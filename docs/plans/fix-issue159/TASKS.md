@@ -380,6 +380,8 @@ go test ./internal/instance/opencode_web/ -count=1
 回退方式：git revert a16a31e
 评审意见：首轮评审1 APPROVE / 评审2 REQUEST_CHANGES（评审2 chain：minimax-cn/MiniMax-M3.1-Flash 连续 2 次运行故障后切 opencode-go-openai/minimax-m3.1-flash）；仲裁（kimi-cn/k3.1-pro）裁定 R2-F1/R2-F2 本轮必修、R2-F3/F4 与 R1-F1 登记后续；修复轮后评审1 差量 APPROVE、评审2 差量复审唯一阻塞为 gofmt 空格 nit（已修并确认 APPROVE）；全程无方向仲裁冲突（评审2 与 R1-F3 在 fail-closed 上的分歧由仲裁按证据裁定）
 稳定性观察：台账提交后全包测试首跑出现 1 次 FAIL，立即单独复跑与定向 -count=2 均通过；归因为负载下时序抖动（T03 零锚点探针实测余量约 1s，评审2b-F5 已登记），非产品缺陷；T06 前如再复发优先按评审2b-F5 放宽 graceChecks 而非复跑
+
+T04-fix2 修复轮（T06 真机归因后，commit 1347e4f）：T06 真机验收发现宿主级置灰（disableHosts 上溯 + dropdown 静态宿主 + observer 宿主分支 + aside:has 宿主级 CSS）在真实 v2.2.7 页面把 13 个高层容器置灰 → 整页死壳（hidden-report 诚实上报 disable-failed，反假绿未失效；直连上游对照 0 置灰，raw .task-issue159-t06/tester-auto/）。修复：删除全部宿主级置灰，回到计划 D2 入口级语义（两 data-action 入口 disable + MutationObserver 入口级新增 + verify collateral/inertNode 反假绿保留）；v1 防误点由入口级 data-project/project-switch disable 完整保留，删除 aside:has 为有据偏离（评审双 APPROVE 裁定，README.md:246 已同步修订）。夹具替换 1 例+新增 2 例（行晚渲染宿主可交互），评审2 六组变异全活性；沙盒复验：置灰=1（恰为 add 入口自身）、home-project-row 可见、hidden-report=ok（tester-recheck/）。登记：F1 静态 CSS 宿主选择器仅字符串断言保护（后续升语义断言）、F3 真实点击流验证留 T06 用户复验、F5 e2e 端口就绪 flake、P1 SIGSTOP 后 54s 未转 Unhealthy、P2 preload css 瞬态 404、CLI mw start flag 后置被忽略
 ```
 
 ---

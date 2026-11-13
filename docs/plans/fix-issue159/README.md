@@ -243,7 +243,7 @@ anchorsPresent 因 home-session-search 而通过
 
 - 对 `[data-action="home-add-project"]` 和 `[data-action="home-add-project-row"]` 明确执行 `disable()`；
 - MutationObserver 对新增节点及子树执行同样规则；
-- 保留 v1 的 `data-project`/`project-switch` 逻辑及既有 home aside 防护；
+- 保留 v1 的 `data-project`/`project-switch` 逻辑；既有 `aside:has([data-slot="home-projects-scroll"])` 宿主级整列置灰规则已在 T06 修复轮移除（T06 真机实证：宿主级置灰在真实 v2.2.7 DOM 将整页置灰死壳，v1 防误点由入口级 `data-project`/`project-switch` disable 完整保留，评审双 APPROVE）；
 - v2 项目行使用 D1 的 current-only 数据约束；不得把 `data-project-name` 或可见文本当 worktree；
 - 检查 `home-projects-dropdown` 的 portal/动态内容，不能只依赖 `aside:has(...)` 选择器；
 - 不新增对任意 API 的项目过滤，不把防误操作升级为硬隔离。
