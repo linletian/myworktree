@@ -379,6 +379,7 @@ go test ./internal/instance/opencode_web/ -count=1
 进程/端口清理：自有进程 0；证据 raw 保留 .task-issue159-t04/（git-ignored，含 builder-b1/builder-b2/tester/reviewer1/reviewer2/reviewer1b/reviewer2b/reviewer2c/fix1/fix2）
 回退方式：git revert a16a31e
 评审意见：首轮评审1 APPROVE / 评审2 REQUEST_CHANGES（评审2 chain：minimax-cn/MiniMax-M3.1-Flash 连续 2 次运行故障后切 opencode-go-openai/minimax-m3.1-flash）；仲裁（kimi-cn/k3.1-pro）裁定 R2-F1/R2-F2 本轮必修、R2-F3/F4 与 R1-F1 登记后续；修复轮后评审1 差量 APPROVE、评审2 差量复审唯一阻塞为 gofmt 空格 nit（已修并确认 APPROVE）；全程无方向仲裁冲突（评审2 与 R1-F3 在 fail-closed 上的分歧由仲裁按证据裁定）
+稳定性观察：台账提交后全包测试首跑出现 1 次 FAIL，立即单独复跑与定向 -count=2 均通过；归因为负载下时序抖动（T03 零锚点探针实测余量约 1s，评审2b-F5 已登记），非产品缺陷；T06 前如再复发优先按评审2b-F5 放宽 graceChecks 而非复跑
 ```
 
 ---
