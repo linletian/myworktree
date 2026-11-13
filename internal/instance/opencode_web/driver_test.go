@@ -2,6 +2,7 @@ package opencode_web
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"os"
 	"os/exec"
@@ -192,11 +193,37 @@ func TestExtractListeningAddress(t *testing.T) {
 		name, line, wantH, wantP string
 		wantOK                   bool
 	}{
-		{"normal", "opencode server listening on http://127.0.0.1:4096", "127.0.0.1", "4096", true},
-		{"trailing whitespace", "opencode server listening on http://127.0.0.1:4096  ", "127.0.0.1", "4096", true},
-		{"with ANSI", "\x1b[33mopencode server listening on http://127.0.0.1:4096\x1b[0m", "127.0.0.1", "4096", true},
+		// v1 form: `opencode server listening on http://<host>:<port>`.
+		{"v1 normal", "opencode server listening on http://127.0.0.1:4096", "127.0.0.1", "4096", true},
+		{"v1 trailing whitespace", "opencode server listening on http://127.0.0.1:4096  ", "127.0.0.1", "4096", true},
+		{"v1 with ANSI", "\x1b[33mopencode server listening on http://127.0.0.1:4096\x1b[0m", "127.0.0.1", "4096", true},
+		{"v1 localhost host", "opencode server listening on http://localhost:1234", "localhost", "1234", true},
+		{"v1 leading log token", "INFO  opencode server listening on http://127.0.0.1:4096", "127.0.0.1", "4096", true},
+		// v2.2.7 real form (issue #159): no `opencode ` prefix.
+		{"v2 no prefix", "server listening on http://127.0.0.1:4096", "127.0.0.1", "4096", true},
+		{"v2 trailing whitespace", "server listening on http://127.0.0.1:4096  ", "127.0.0.1", "4096", true},
+		{"v2 with ANSI", "\x1b[32mserver listening on http://127.0.0.1:4096\x1b[0m", "127.0.0.1", "4096", true},
+		{"v2 localhost host", "server listening on http://localhost:1234", "localhost", "1234", true},
+		{"v2 leading log token", "INFO  server listening on http://127.0.0.1:4096", "127.0.0.1", "4096", true},
+		// Negative cases: must fail under both prefix forms.
 		{"empty", "", "", "", false},
+		{"whitespace only", "   ", "", "", false},
 		{"unrelated", "hello world", "", "", false},
+		{"unrelated startup", "Starting migration of storage", "", "", false},
+		{"v1 no url", "opencode server listening", "", "", false},
+		{"v2 no url", "server listening", "", "", false},
+		{"v1 missing port", "opencode server listening on http://127.0.0.1:", "", "", false},
+		{"v2 missing port", "server listening on http://127.0.0.1:", "", "", false},
+		{"v1 missing host", "opencode server listening on http://:4096", "", "", false},
+		{"v2 missing host", "server listening on http://:4096", "", "", false},
+		{"v1 no scheme", "opencode server listening on 127.0.0.1:4096", "", "", false},
+		{"v2 no scheme", "server listening on 127.0.0.1:4096", "", "", false},
+		{"v1 non-numeric port", "opencode server listening on http://127.0.0.1:abcd", "", "", false},
+		{"v2 non-numeric port", "server listening on http://127.0.0.1:abcd", "", "", false},
+		{"wrong verb", "server listens on http://127.0.0.1:4096", "", "", false},
+		{"missing server word", "opencode listening on http://127.0.0.1:4096", "", "", false},
+		// https is not part of the two accepted forms (unchanged v1 boundary).
+		{"v2 https rejected", "server listening on https://127.0.0.1:4096", "", "", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -302,6 +329,105 @@ func TestPumpAndWatch_DrainsAfterListening(t *testing.T) {
 	h.mu.Unlock()
 	if host != "127.0.0.1" || port != "4096" {
 		t.Fatalf("parsed host=%q port=%q, want 127.0.0.1 / 4096", host, port)
+	}
+}
+
+// recordingPublisher is a fake framework.Publisher that records what the
+// kind pushes (T01 Blob-write evidence for the v2 readiness path).
+type recordingPublisher struct {
+	mu       sync.Mutex
+	instance string
+	blobs    []json.RawMessage
+	running  int
+}
+
+func (p *recordingPublisher) InstanceID() string { return p.instance }
+func (p *recordingPublisher) MarkRunning() error {
+	p.mu.Lock()
+	p.running++
+	p.mu.Unlock()
+	return nil
+}
+func (p *recordingPublisher) MarkFailed(reason string) error { return nil }
+func (p *recordingPublisher) MarkExited(exitCode int) error   { return nil }
+func (p *recordingPublisher) SetPID(pid int) error            { return nil }
+func (p *recordingPublisher) UpdateKindBlob(blob json.RawMessage) error {
+	p.mu.Lock()
+	p.blobs = append(p.blobs, append(json.RawMessage(nil), blob...))
+	p.mu.Unlock()
+	return nil
+}
+
+// TestPumpAndWatch_V2ListeningLine drives the full pumpAndWatch pipeline
+// (no subprocess) with the v2.2.7 readiness line — `server listening on
+// http://host:port` without the `opencode ` prefix (issue #159) — and
+// asserts the ready signal, handle host/port, blob host/port/IframeURL and
+// the UpdateKindBlob/MarkRunning pushes. Full instance Running is
+// verified separately in T06.
+func TestPumpAndWatch_V2ListeningLine(t *testing.T) {
+	const instanceID = "inst-t01v2"
+	in := strings.NewReader(
+		"starting up...\n" +
+			"server listening on http://127.0.0.1:4096\n" +
+			"trailing chatter after ready\n")
+
+	h := &Handle{
+		ready:  framework.NewReadySignal(),
+		cancel: func() {},
+		wg:     &sync.WaitGroup{},
+	}
+	h.wg.Add(1)
+	pub := &recordingPublisher{instance: instanceID}
+	d := Driver{}
+	d.SetPublishers(framework.NewHandle("opencode-web", h), pub)
+
+	done := make(chan struct{})
+	go func() {
+		d.pumpAndWatch(context.Background(), h, in)
+		close(done)
+	}()
+
+	select {
+	case <-h.ready.Channel():
+	case <-time.After(2 * time.Second):
+		t.Fatal("ready signal not closed within 2s for v2 listening line")
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pumpAndWatch did not return after EOF")
+	}
+
+	h.mu.Lock()
+	host, port := h.host, h.port
+	blob := h.blob
+	h.mu.Unlock()
+	if host != "127.0.0.1" || port != "4096" {
+		t.Fatalf("parsed host=%q port=%q, want 127.0.0.1 / 4096", host, port)
+	}
+	if blob.Host != "127.0.0.1" || blob.Port != "4096" {
+		t.Fatalf("blob host=%q port=%q, want 127.0.0.1 / 4096", blob.Host, blob.Port)
+	}
+	wantURL := "/__opencode/" + instanceID + "/"
+	if blob.IframeURL != wantURL {
+		t.Fatalf("blob IframeURL = %q, want %q", blob.IframeURL, wantURL)
+	}
+
+	pub.mu.Lock()
+	blobs, running := pub.blobs, pub.running
+	pub.mu.Unlock()
+	if running != 1 {
+		t.Fatalf("MarkRunning calls = %d, want 1", running)
+	}
+	if len(blobs) != 1 {
+		t.Fatalf("UpdateKindBlob calls = %d, want 1", len(blobs))
+	}
+	var pushed Blob
+	if err := json.Unmarshal(blobs[0], &pushed); err != nil {
+		t.Fatalf("pushed blob is not valid JSON: %v", err)
+	}
+	if pushed.Host != "127.0.0.1" || pushed.Port != "4096" || pushed.IframeURL != wantURL {
+		t.Fatalf("pushed blob = %+v, want host/port set and url_path %q", pushed, wantURL)
 	}
 }
 
