@@ -15,7 +15,7 @@
 |---|---|---:|---|---|---|---|
 | T01 | 兼容 v1/v2 就绪行 | P0 | 无 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp；评审1: opencode-go/glm-5.3-flash；评审2: minimax-cn/MiniMax-M3.1-Flash） | 已完成（双评审 APPROVE） | `b2f8e60`；证据 `.task-issue159-t01/`（git-ignored） |
 | T02 | 恢复健康检查语义 | P1 | T01 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp；评审1: opencode-go/glm-5.3-flash；评审2: minimax-cn/MiniMax-M3.1-Flash；仲裁: kimi-cn/k3.1-pro） | 已完成（修复轮后双评审 APPROVE） | `cc150e7`；证据 `.task-issue159-t02/`（git-ignored） |
-| T03 | 消除 hidden-report 假绿 | P0 | 无 | 待分配 | 待开始 | — |
+| T03 | 消除 hidden-report 假绿 | P0 | 无 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp，升级 deepseek/deepseek-flash 未启用；评审1: opencode-go/muse-spark-1.3-contributor；评审2: minimax-cn/MiniMax-M3.1-Flash） | 已完成（双评审 APPROVE） | `7d86d46`；证据 `.task-issue159-t03/`（git-ignored） |
 | T04 | 恢复 v2 单 worktree 防误操作 | P1 | T03 | 待分配 | 待开始 | — |
 | T05 | 对齐目录监测与默认目录注入 | P2 | T01 | 待分配 | 待开始 | — |
 | T06 | v2.2.7 真实 iframe 沙盒验收 | 门禁 | T01–T05 | 待分配 | 待开始 | — |
@@ -270,6 +270,22 @@ go test ./internal/instance/opencode_web/ -count=1
 - 真实生成脚本的零锚点复现从 `ok` 变为非 `ok`；
 - 合法 v1 夹具没有被一律判失败；
 - 本任务没有夹带 v2 项目存储或新选择器适配。
+
+### T03 交接记录（实际执行结果）
+
+```text
+任务 ID：T03
+基线 commit：a9ecc02
+结果 commit：7d86d46
+实际修改文件：internal/instance/opencode_web/proxy.go（runL3 入口新增 els.length===0 守卫，零 [data-project] 锚点时复用 report('structure-changed') 并说明缺锚点）、proxy_test.go（新增 TestInjectHideReportRequiresVerifiableProjectAnchors，表驱动 4 子用例，Node 执行 buildInjectScript 真实脚本并捕获 mw-oc/hidden-report）
+失败前证据：修复前定向测试 exit=1，zero_project_anchors_must_not_be_ok FAIL 且真实脚本上报 {"status":"ok"}（假绿复现）；证据 .task-issue159-t03/builder/fail-before.log
+验证命令与结果：两条最小验证 exit=0（go test ./internal/instance/opencode_web/ -run 'TestBuildInjectScript|TestInjectHideReport' -count=1 -v，定向 4/4 子用例通过；go test ./internal/instance/opencode_web/ -count=1，全包通过）；tester 独立复跑 + 变异攻击（守卫移除→FAIL、断言放宽→FAIL）；评审2 独立复跑 + 7 个变异（M1-M7）全 FAIL + 边界探针
+未验证事项：真实 v2.2.7 iframe 端到端（T06）；race detector；data-project="" 空值形态（集合非空但属性值为空时仍可落 ok）登记为后续项，属 T04「结构不认识即非 ok」范围；既有 TestBuildInjectScriptSingleServer/TestInjectURLRewriteBehavior 立即 process.exit(0) 未覆盖 L2/L3（既有测试结构，后续项）；MutationObserver mock 为 no-op，动态新增节点路径无行为级覆盖（后续项）；真前端对 structure-changed detail 的展示效果（T06 门禁）
+隐私与 token 检查：staged diff 逐类扫描 0 命中（sk-/Bearer/token/secret/password/私钥/私网 IP/127.0.0.1/localhost/linletian//home//邮箱）；评审2 独立扫描一致
+进程/端口清理：自有进程 0（node 随 go test 退出，变异副本 /tmp 已删）；证据 raw 保留于 .task-issue159-t03/（git-ignored，含 builder/tester/reviewer1/reviewer2 子目录）
+回退方式：git revert 7d86d46
+评审意见：双 APPROVE；评审2 R2-01（data-project 空值边界，low，登记后续项并入 T04 或后续）、R2-02（node 缺失时 Skip 属仓库既有约定+CI 已 setup-node）、R2-03（detailContains 子串粒度，info）均非阻塞
+```
 
 ---
 
