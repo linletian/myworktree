@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -300,6 +301,229 @@ process.exit(0);
 	}
 	if !strings.Contains(string(out), "SINGLE_SERVER_SIM_OK") {
 		t.Fatalf("simulation did not complete: %s", out)
+	}
+}
+
+// TestInjectStoreNormalizationCurrentWorktreeOnly executes the REAL script
+// produced by buildInjectScript under Node against seeded persisted stores
+// (no jsdom, no new dependencies) and asserts what the instance-scoped
+// opencode store actually contains afterwards — issue159 T04 step B / plan
+// README §D1:
+//
+//   - the legacy `projects.local` migration input is normalized to the
+//     CURRENT worktree on every load, not only when it is missing or empty
+//     (before the fix a store that already listed foreign directories kept
+//     them, so the v2 home page kept offering foreign projects);
+//   - the server `list` converges to a single current-origin entry even when
+//     the first entry is already correct but extra servers follow it; the
+//     retained entry keeps its credentials;
+//   - when the v2 fields exist, `usedProjectIDs.local` is cleared and
+//     `lastProjectID.local` deleted, so upstream's own legacy migration maps
+//     the single current directory to the current project ID (the proxy never
+//     invents a project ID);
+//   - only that instance key's `local` presentation metadata changes: foreign
+//     scopes, `hidden`, `hostnames`, unrelated localStorage keys and the raw
+//     shared `opencode.global.dat:server` key are untouched, and the v1
+//     `defaultServerUrl` write stays;
+//   - two instances sharing the origin normalize their own keys without
+//     clobbering each other;
+//   - a corrupt store does NOT silently count as success: the script leaves a
+//     store-normalization status marker (window.__mwOcStoreNorm) that batch 2
+//     feeds into L3, and it does not overwrite the unreadable value.
+func TestInjectStoreNormalizationCurrentWorktreeOnly(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+	const origin = "http://opencode.test"
+	const keyA = "opencode.global.dat:server/__opencode/A"
+	const keyB = "opencode.global.dat:server/__opencode/B"
+	const sharedKey = "opencode.global.dat:server"
+	const defKey = "opencode.settings.dat:defaultServerUrl"
+	scriptA := buildInjectScript("/__opencode/A", "d3RB", "/wtA")
+	scriptB := buildInjectScript("/__opencode/B", "d3RC", "/wtB")
+
+	probe := `
+const assert = require("node:assert");
+const origin = "http://opencode.test";
+const storage = new Map();
+const SEED = __SEED__;
+const seedRaw = new Map();
+for (const k of Object.keys(SEED)) {
+  const v = SEED[k];
+  const raw = typeof v === "string" ? v : JSON.stringify(v);
+  seedRaw.set(k, raw);
+  storage.set(k, raw);
+}
+global.localStorage = {
+  getItem: function (k) { return storage.has(k) ? storage.get(k) : null; },
+  setItem: function (k, v) {
+    if (__OPTS__.setItemThrows) throw new Error("QuotaExceededError (fixture)");
+    storage.set(k, String(v));
+  },
+  removeItem: function (k) { storage.delete(k); },
+};
+global.history = { replaceState: function () {} };
+global.location = { origin: origin, hostname: "opencode.test", pathname: "/__opencode/A" };
+global.document = {
+  readyState: "complete",
+  addEventListener: function () {},
+  createElement: function () { return { textContent: "", appendChild: function () {} }; },
+  head: { appendChild: function () {} },
+  documentElement: { nodeType: 1 },
+  querySelector: function () { return null; },
+  querySelectorAll: function () { return []; },
+};
+global.window = global;
+global.fetch = async function () { return { ok: true, status: 200 }; };
+global.EventSource = function () {};
+global.XMLHttpRequest = function () {};
+global.XMLHttpRequest.prototype.open = function () {};
+global.Worker = function () {};
+global.WebSocket = function () {};
+global.MutationObserver = function () { this.observe = function () {}; };
+Object.defineProperty(global, "navigator", { value: { sendBeacon: function () { return true; } }, configurable: true, writable: true });
+global.parent = { postMessage: function () {} };
+
+// One eval per instance load, each with its own proxy prefix (location) — a
+// faithful reproduction of two iframes on the same origin loading in order.
+for (const round of __ROUNDS__) {
+  global.location = { origin: origin, hostname: "opencode.test", pathname: round.prefix };
+  delete global.__mwOcStoreNorm;
+  eval(round.script);
+}
+
+const EXPECT = __EXPECT__;
+for (const k of Object.keys(EXPECT.store)) {
+  const exp = EXPECT.store[k];
+  const raw = storage.get(k);
+  if (exp === "@UNTOUCHED") {
+    assert.strictEqual(raw, seedRaw.has(k) ? seedRaw.get(k) : undefined,
+      "key must survive untouched: " + k);
+    continue;
+  }
+  assert.notStrictEqual(raw, undefined, "key must exist after normalization: " + k);
+  if (typeof exp === "string") {
+    assert.strictEqual(raw, exp, "raw store value for " + k);
+    continue;
+  }
+  let got;
+  try { got = JSON.parse(raw); } catch (e) { assert.fail("store value is not valid JSON for " + k + ": " + raw); }
+  assert.deepStrictEqual(got, exp, "store content for " + k);
+}
+if (EXPECT.markerOk !== null) {
+  const mk = global.__mwOcStoreNorm;
+  assert.ok(mk && typeof mk === "object", "store-normalization status marker must be set on window");
+  assert.strictEqual(mk.ok, EXPECT.markerOk, "store normalization marker.ok (error=" + (mk && mk.error) + ")");
+  if (EXPECT.markerErrNonEmpty) {
+    assert.strictEqual(typeof mk.error, "string", "marker.error must be a string");
+    assert.ok(mk.error.length > 0, "marker.error must explain the failure");
+  }
+}
+console.log("STORE_NORM_SIM_OK");
+process.exit(0);
+`
+	// The store shape is the real v2.2.7 ServerState schema (packages/app/src/
+	// runtime/server/persistence.ts): list / hidden / lastProjectID /
+	// usedProjectIDs / hostnames / projects.
+	v2OriginEntry := `{"type":"http","http":{"url":"http://opencode.test"},"displayName":"wtA"}`
+	tests := []struct {
+		name   string
+		rounds string
+		seed   string
+		expect string
+		opts   string
+	}{
+		{
+			name:   "empty_store_preseed_is_unchanged",
+			rounds: `[{"prefix":"/__opencode/A","script":__SCRIPT_A__}]`,
+			seed:   `{}`,
+			expect: `{"store":{"` + keyA + `":{"list":[` + v2OriginEntry + `],"projects":{"local":[{"worktree":"/wtA","expanded":true}]}},"` + defKey + `":"http://opencode.test","` + sharedKey + `":"@UNTOUCHED"},"markerOk":true,"markerErrNonEmpty":false}`,
+		},
+		{
+			// The core defect: a legacy store that already lists foreign
+			// directories used to be left alone because the preseed only
+			// fired on missing/empty arrays.
+			name:   "legacy_store_multiple_projects_collapses_to_current",
+			rounds: `[{"prefix":"/__opencode/A","script":__SCRIPT_A__}]`,
+			seed:   `{"` + keyA + `":{"list":[` + v2OriginEntry + `],"projects":{"local":[{"worktree":"/wtA"},{"worktree":"/foreign/one"},{"worktree":"/foreign/two"}],"remote":[{"worktree":"/remote/x"}]}}}`,
+			expect: `{"store":{"` + keyA + `":{"list":[` + v2OriginEntry + `],"projects":{"local":[{"worktree":"/wtA","expanded":true}],"remote":[{"worktree":"/remote/x"}]}},"` + defKey + `":"http://opencode.test","` + sharedKey + `":"@UNTOUCHED"},"markerOk":true,"markerErrNonEmpty":false}`,
+		},
+		{
+			// v2 store with external project residue: foreign used IDs and a
+			// foreign lastProjectID must go, foreign scopes stay.
+			name:   "v2_store_external_project_residue_is_cleared",
+			rounds: `[{"prefix":"/__opencode/A","script":__SCRIPT_A__}]`,
+			seed:   `{"` + keyA + `":{"list":[` + v2OriginEntry + `],"hidden":{"pid_foreign":true},"hostnames":{"local":"host-a"},"lastProjectID":{"local":"pid_foreign","remote":"pid_remote"},"usedProjectIDs":{"local":["pid_foreign","pid_stale"],"remote":["pid_remote"]},"projects":{"local":[{"worktree":"/foreign/one"}],"remote":[{"worktree":"/remote/x"}]}},"opencode.global.dat:model":{"user":[]}}`,
+			expect: `{"store":{"` + keyA + `":{"list":[` + v2OriginEntry + `],"hidden":{"pid_foreign":true},"hostnames":{"local":"host-a"},"lastProjectID":{"remote":"pid_remote"},"usedProjectIDs":{"local":[],"remote":["pid_remote"]},"projects":{"local":[{"worktree":"/wtA","expanded":true}],"remote":[{"worktree":"/remote/x"}]}},"opencode.global.dat:model":{"user":[]},"` + defKey + `":"http://opencode.test","` + sharedKey + `":"@UNTOUCHED"},"markerOk":true,"markerErrNonEmpty":false}`,
+		},
+		{
+			// First entry already correct but extra servers listed behind it:
+			// must still converge to one entry, credentials preserved.
+			name:   "multi_server_list_converges_and_keeps_credentials",
+			rounds: `[{"prefix":"/__opencode/A","script":__SCRIPT_A__}]`,
+			seed:   `{"` + keyA + `":{"list":[{"type":"http","http":{"url":"http://opencode.test","password":"stored-pw"},"displayName":"kept-name"},{"type":"http","http":{"url":"http://other.test"}},{"type":"http","http":{"url":"http://third.test"}}],"projects":{"local":[{"worktree":"/wtA","expanded":true}]}}}`,
+			expect: `{"store":{"` + keyA + `":{"list":[{"type":"http","http":{"url":"http://opencode.test","password":"stored-pw"},"displayName":"kept-name"}],"projects":{"local":[{"worktree":"/wtA","expanded":true}]}},"` + defKey + `":"http://opencode.test","` + sharedKey + `":"@UNTOUCHED"},"markerOk":true,"markerErrNonEmpty":false}`,
+		},
+		{
+			// Two instances on one origin, both polluted: each normalizes its
+			// own instance key only.
+			name:   "two_instances_do_not_clobber_each_other",
+			rounds: `[{"prefix":"/__opencode/A","script":__SCRIPT_A__},{"prefix":"/__opencode/B","script":__SCRIPT_B__}]`,
+			seed:   `{"` + keyA + `":{"list":[` + v2OriginEntry + `],"usedProjectIDs":{"local":["pid_foreign_a"]},"lastProjectID":{"local":"pid_foreign_a"},"projects":{"local":[{"worktree":"/foreign/a"}]}},"` + keyB + `":{"list":[{"type":"http","http":{"url":"http://opencode.test"},"displayName":"wtB"},{"type":"http","http":{"url":"http://other.test"}}],"usedProjectIDs":{"local":["pid_foreign_b"]},"lastProjectID":{"local":"pid_foreign_b"},"projects":{"local":[{"worktree":"/foreign/b"}]}}}`,
+			expect: `{"store":{"` + keyA + `":{"list":[` + v2OriginEntry + `],"usedProjectIDs":{"local":[]},"lastProjectID":{},"projects":{"local":[{"worktree":"/wtA","expanded":true}]}},"` + keyB + `":{"list":[{"type":"http","http":{"url":"http://opencode.test"},"displayName":"wtB"}],"usedProjectIDs":{"local":[]},"lastProjectID":{},"projects":{"local":[{"worktree":"/wtB","expanded":true}]}},"` + defKey + `":"http://opencode.test","` + sharedKey + `":"@UNTOUCHED"},"markerOk":true,"markerErrNonEmpty":false}`,
+		},
+		{
+			// The current-origin entry is not first: it must be promoted, not
+			// discarded, so its credentials survive the convergence.
+			name:   "current_origin_entry_not_first_is_promoted",
+			rounds: `[{"prefix":"/__opencode/A","script":__SCRIPT_A__}]`,
+			seed:   `{"` + keyA + `":{"list":[{"type":"http","http":{"url":"http://other.test"},"displayName":"stale"},{"type":"http","http":{"url":"http://opencode.test","password":"stored-pw"}}],"projects":{"local":[{"worktree":"/foreign/one"}]}}}`,
+			expect: `{"store":{"` + keyA + `":{"list":[{"type":"http","http":{"url":"http://opencode.test","password":"stored-pw"}}],"projects":{"local":[{"worktree":"/wtA","expanded":true}]}},"` + defKey + `":"http://opencode.test","` + sharedKey + `":"@UNTOUCHED"},"markerOk":true,"markerErrNonEmpty":false}`,
+		},
+		{
+			// Negative fixture: unreadable JSON must surface as a failed
+			// marker instead of being swallowed and reported as success, and
+			// the unreadable value must not be overwritten.
+			name:   "corrupt_store_json_sets_failure_marker",
+			rounds: `[{"prefix":"/__opencode/A","script":__SCRIPT_A__}]`,
+			seed:   `{"` + keyA + `":"{not json"}`,
+			expect: `{"store":{"` + keyA + `":"@UNTOUCHED","` + defKey + `":"http://opencode.test","` + sharedKey + `":"@UNTOUCHED"},"markerOk":false,"markerErrNonEmpty":true}`,
+		},
+		{
+			// Second negative fixture: a failing persist (quota / storage
+			// disabled) must also land in the marker, not in silence — the
+			// normalization is reported as failed and the old value stands.
+			name:   "store_write_failure_sets_failure_marker",
+			rounds: `[{"prefix":"/__opencode/A","script":__SCRIPT_A__}]`,
+			seed:   `{"` + keyA + `":{"list":[{"type":"http","http":{"url":"http://other.test"}}],"projects":{"local":[{"worktree":"/foreign/one"}]}}}`,
+			expect: `{"store":{"` + keyA + `":"@UNTOUCHED","` + sharedKey + `":"@UNTOUCHED"},"markerOk":false,"markerErrNonEmpty":true}`,
+			opts:   `{"setItemThrows":true}`,
+		},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			src := strings.Replace(probe, "__SEED__", tt.seed, 1)
+			src = strings.Replace(src, "__EXPECT__", tt.expect, 1)
+			opts := tt.opts
+			if opts == "" {
+				opts = `{"setItemThrows":false}`
+			}
+			src = strings.Replace(src, "__OPTS__", opts, 1)
+			src = strings.Replace(src, "__ROUNDS__", strings.Replace(strings.Replace(tt.rounds, "__SCRIPT_A__", strconv.Quote(scriptA), 1), "__SCRIPT_B__", strconv.Quote(scriptB), 1), 1)
+			cmd := exec.Command(node, "-")
+			cmd.Stdin = strings.NewReader(src)
+			cmd.Env = append(os.Environ(), "NODE_NO_WARNINGS=1")
+			out, err := cmd.CombinedOutput()
+			t.Logf("node store simulation:\n%s", out)
+			if err != nil {
+				t.Fatalf("store normalization simulation failed: %v\n%s", err, out)
+			}
+			if !strings.Contains(string(out), "STORE_NORM_SIM_OK") {
+				t.Fatalf("store normalization simulation did not complete: %s", out)
+			}
+		})
 	}
 }
 
@@ -650,6 +874,399 @@ __SCRIPT__;
 			}
 			if !strings.Contains(string(out), "HIDE_REPORT_SIM_OK") {
 				t.Fatalf("hidden-report simulation did not complete: %s", out)
+			}
+		})
+	}
+}
+
+// mockV2Dom builds a minimal, subtree-aware DOM for the injected-script
+// fixtures: elements hold children, querySelectorAll is scoped to the node's
+// own subtree (so a dropdown portal is only found through the node it lives
+// under), and document-level queries search every live node. MutationObserver
+// is NOT a no-op here: registering a node fires the recorded observer
+// callbacks synchronously, which is the behaviour T04 step C relies on for
+// dynamically rendered add-project entries. No jsdom, no new dependencies.
+func mockV2DomProbe(t *testing.T) string {
+	t.Helper()
+	return `
+const assert = require("node:assert");
+const origin = "http://opencode.test";
+const WT = "d3RB"; // worktreeB64 baked into the injected script below
+const reports = [];
+const storage = new Map();
+const OPTS = __OPTS__;
+for (const k of Object.keys(__SEED__)) {
+  const v = __SEED__[k];
+  storage.set(k, typeof v === "string" ? v : JSON.stringify(v));
+}
+global.localStorage = {
+  getItem: function (k) { return storage.has(k) ? storage.get(k) : null; },
+  setItem: function (k, v) { if (OPTS.setItemThrows) throw new Error("QuotaExceededError (fixture)"); storage.set(k, String(v)); },
+  removeItem: function (k) { storage.delete(k); },
+};
+global.history = { replaceState: function () {} };
+global.location = { origin: origin, hostname: "opencode.test", pathname: "/__opencode/A" };
+const selCache = new Map();
+function parseSel(sel) {
+  let s = selCache.get(sel);
+  if (!s) {
+    const m = /^(?:([a-zA-Z][a-zA-Z0-9]*))?\[([a-zA-Z-]+)(?:="([^"]*)")?\]$/.exec(sel);
+    if (!m) throw new Error("fixture selector not supported: " + sel);
+    s = { tag: m[1] || null, attr: m[2], value: m[3] };
+    selCache.set(sel, s);
+  }
+  return s;
+}
+function matchOne(el, sel) {
+  const s = parseSel(sel);
+  if (s.tag && el.tag !== s.tag) return false;
+  const v = el.getAttribute(s.attr);
+  return s.value === undefined ? v !== null : v === s.value;
+}
+const live = [];
+function descendants(el) {
+  let out = [];
+  for (const c of el.children) { out.push(c); out = out.concat(descendants(c)); }
+  return out;
+}
+function makeEl(spec) {
+  const attrsMap = Object.assign({}, spec.attrs);
+  const el = {
+    nodeType: 1,
+    tag: spec.tag,
+    tagName: spec.tag.toUpperCase(),
+    children: [],
+    // parentElement is a REAL upward chain (set when the child is attached
+    // below): disableHosts() walks ancestors, and without this chain its loop
+    // body never ran in this mock, so the whole host-grey rule had zero
+    // coverage (reviewer mutations E/F both stayed green).
+    parentElement: null,
+    // getPropertyValue is the DOM API disable() writes through, so verify()
+    // can observe pointer-events on a node exactly like a browser does.
+    style: { props: new Map(), setProperty: function (k, v, pri) { this.props.set(k, [v, pri]); }, getPropertyValue: function (k) { const e = this.props.get(k); return e ? e[0] : ""; } },
+    getAttribute: function (k) { return Object.prototype.hasOwnProperty.call(attrsMap, k) ? attrsMap[k] : null; },
+    setAttribute: function (k, v) { if (spec.refuseAttr === k) return; attrsMap[k] = String(v); },
+    querySelectorAll: function (sel) { return descendants(this).filter(function (e) { return matchOne(e, sel); }); },
+    querySelector: function (sel) { const f = descendants(this).filter(function (e) { return matchOne(e, sel); }); return f.length ? f[0] : null; },
+  };
+  for (const c of (spec.children || [])) { const ch = makeEl(c); ch.parentElement = el; el.children.push(ch); }
+  return el;
+}
+global.document = {
+  readyState: "complete",
+  addEventListener: function () {},
+  createElement: function () { return { textContent: "", appendChild: function () {} }; },
+  head: { appendChild: function () {} },
+  documentElement: { nodeType: 1 },
+  querySelector: function (sel) { for (const el of live) { if (matchOne(el, sel)) return el; } return null; },
+  querySelectorAll: function (sel) { return live.filter(function (e) { return matchOne(e, sel); }); },
+};
+global.window = global;
+global.fetch = async function () { return { ok: true, status: 200 }; };
+global.EventSource = function () {};
+global.XMLHttpRequest = function () {};
+global.XMLHttpRequest.prototype.open = function () {};
+global.Worker = function () {};
+global.WebSocket = function () {};
+const observerCallbacks = [];
+let observedRoot = null;
+global.MutationObserver = function (cb) {
+  if (typeof cb !== "function") throw new Error("MutationObserver callback missing");
+  this._cb = cb;
+  this.observe = function (root) { observedRoot = root; };
+  observerCallbacks.push(this);
+};
+function addLive(el) { live.push(el); for (const d of descendants(el)) live.push(d); }
+// addNode = a portal/row appearing after load: register it, then deliver the
+// childList mutation to every registered observer (sync; the injected handler
+// is synchronous too, so the ordering matches the browser's microtask flush).
+function addNode(el) {
+  addLive(el);
+  for (const o of observerCallbacks) o._cb([{ type: "childList", target: global.document.documentElement, addedNodes: [el], removedNodes: [] }], o);
+}
+Object.defineProperty(global, "navigator", { value: { sendBeacon: function () { return true; } }, configurable: true, writable: true });
+global.parent = { postMessage: function (msg) { if (msg && msg.type === "mw-oc/hidden-report") reports.push({ status: msg.status, detail: typeof msg.detail === "string" ? msg.detail : JSON.stringify(msg.detail || {}), at: Date.now() }); } };
+const T0 = Date.now();
+for (const spec of __FIXTURE__) addLive(makeEl(spec));
+__SCRIPT__;
+for (const d of __DYNAMIC__) setTimeout(function () { addNode(makeEl(d.node)); }, d.atMs);
+const EXPECT = __EXPECT__;
+(async function () {
+  while (reports.length === 0 && Date.now() - T0 < EXPECT.firstReportMaxMs) { await new Promise(function (r) { setTimeout(r, 50); }); }
+  await new Promise(function (r) { setTimeout(r, EXPECT.settleMs); });
+  console.log("REPORTS_JSON=" + JSON.stringify(reports.map(function (r) { return { status: r.status, detail: r.detail, atMs: r.at - T0 }; })));
+  assert.strictEqual(reports.length, 1, "exactly one hidden-report per verification round");
+  const rep = reports[0];
+  assert.strictEqual(rep.status, EXPECT.status, "hidden-report status (detail=" + rep.detail + ")");
+  for (const frag of EXPECT.detailContains) { assert.ok(rep.detail.indexOf(frag) !== -1, "detail must contain " + frag + ", got: " + rep.detail); }
+  const firstMs = rep.at - T0;
+  if (EXPECT.firstReportMinMs) { assert.ok(firstMs >= EXPECT.firstReportMinMs, "verdict must wait for the bounded polling window, got " + firstMs + "ms"); }
+  for (const sel of EXPECT.mustBeDisabled) {
+    const els = live.filter(function (e) { return matchOne(e, sel); });
+    assert.ok(els.length >= 1, "fixture must render " + sel);
+    for (const el of els) {
+      assert.strictEqual(el.getAttribute("aria-disabled"), "true", sel + " must end aria-disabled");
+      const pe = el.style.props.get("pointer-events");
+      assert.ok(pe && pe[0] === "none", sel + " must carry pointer-events:none");
+    }
+  }
+  for (const sel of EXPECT.mustNotBeDisabled || []) {
+    // Collateral-damage guard: the current project row and the containers that
+    // host it (dropdown/portal/scroll) must stay reachable. aria-disabled or
+    // an inline pointer-events:none on any of them means the guard greyed out
+    // the working project entry instead of only the add entry.
+    const els = live.filter(function (e) { return matchOne(e, sel); });
+    assert.ok(els.length >= 1, "fixture must render " + sel);
+    for (const el of els) {
+      assert.notStrictEqual(el.getAttribute("aria-disabled"), "true", sel + " must stay interactive (aria-disabled)");
+      const pe = el.style.props.get("pointer-events");
+      assert.ok(!pe || pe[0] !== "none", sel + " must not carry pointer-events:none");
+    }
+  }
+  if (EXPECT.mustHaveObserver) {
+    assert.ok(observerCallbacks.length >= 1, "inject script must register a MutationObserver");
+    assert.ok(observedRoot, "MutationObserver.observe must be called with a root");
+  }
+  console.log("V2_DOM_SIM_OK");
+  process.exit(0);
+})().catch(function (e) { console.error(e && e.message ? e.message : e); process.exit(1); });
+`
+}
+
+// TestInjectV2DomCoverageAndVerdicts runs the REAL injected script (T04 steps
+// C+D, plan README §D2/§D3) against v2.2.7-shaped DOM fixtures inside node and
+// asserts the actual hidden-report verdict:
+//
+//   - both v2 add-project entries ([data-action="home-add-project"] and
+//     [data-action="home-add-project-row"]) are disabled by the existing
+//     disable() rule, including entries that appear later inside the
+//     home-projects-dropdown portal (MutationObserver over the added node
+//     itself AND its subtree — the observer mock really fires);
+//   - a bare [data-component="home-session-search"] no longer unlocks
+//     verification, and an empty project list while data is loading is not
+//     ok either: the verdict only arrives after the bounded polling window;
+//   - a failed instance-store normalization is reported as non-ok with the
+//     error in the detail (never swallowed into ok);
+//   - a [data-project] anchor carrying an EMPTY value is unverifiable, so it
+//     is non-ok (the boundary T03 registered for this batch);
+//   - the legitimate v1 DOM keeps its existing ok path (no regression).
+//
+// Project identity is never inferred from display names or row counts: the
+// fixture carries data-project-name on the row and the injected script still
+// only proves "the store was normalized to the current worktree" plus
+// "the rendered entries are disabled".
+func TestInjectV2DomCoverageAndVerdicts(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+	script := buildInjectScript("/__opencode/A", "d3RB", "/wtA")
+
+	// v2.2.7 home shape per plan §2.4: the project row carries no worktree
+	// attribute, only a boolean data-project-name display state.
+	const v2Home = `[
+ {"tag":"div","attrs":{"data-component":"home-session-search"}},
+ {"tag":"button","attrs":{"data-action":"home-add-project"}},
+ {"tag":"div","attrs":{"data-component":"home-projects-dropdown"},"children":[
+   {"tag":"button","attrs":{"data-action":"home-add-project-row"}},
+   {"tag":"div","attrs":{"data-component":"home-project-row"},"children":[{"tag":"span","attrs":{"data-project-name":"wtA"}}]}
+ ]}]`
+	const v2HomeEmptyList = `[
+ {"tag":"div","attrs":{"data-component":"home-session-search"}},
+ {"tag":"button","attrs":{"data-action":"home-add-project"}},
+ {"tag":"div","attrs":{"data-component":"home-projects-dropdown"},"children":[
+   {"tag":"button","attrs":{"data-action":"home-add-project-row"}}
+ ]}]`
+
+	tests := []struct {
+		name    string
+		fixture string
+		dynamic string
+		opts    string
+		expect  string
+	}{
+		{
+			name:    "v2_home_add_entries_disabled_then_ok",
+			fixture: v2Home,
+			// The dropdown is the host of BOTH the add row and the current
+			// project row: the add entry gets greyed, its host may not (R2-F2).
+			expect: `{"status":"ok","detailContains":["v2","add-project"],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project\"]","[data-action=\"home-add-project-row\"]"],"mustNotBeDisabled":["[data-component=\"home-projects-dropdown\"]","[data-component=\"home-project-row\"]"],"mustHaveObserver":true}`,
+		},
+		{
+			// The false-green the plan forbids: the list is still empty because
+			// the data has not loaded. The verdict must wait for the whole
+			// bounded polling window and then report non-ok.
+			name:    "v2_empty_project_list_never_ok_while_loading",
+			fixture: v2HomeEmptyList,
+			expect:  `{"status":"structure-changed","detailContains":["home-project-row"],"firstReportMaxMs":11500,"firstReportMinMs":9000,"settleMs":400,"mustBeDisabled":["[data-action=\"home-add-project\"]","[data-action=\"home-add-project-row\"]"],"mustHaveObserver":true}`,
+		},
+		{
+			// home-session-search is a generic page anchor only: on its own it
+			// must not unlock the project-hiding verdict.
+			//
+			// R2-F1 fail-closed timing: an unrecognised structure now gets a
+			// bounded grace (6 polls ≈ 3s of continued polling, plan README
+			// §D3 "数据尚在加载时继续有界轮询") before it is reported
+			// non-ok, because a late-rendering v2 home really does grow its
+			// anchors after the first poll (see
+			// v2_late_v2_anchors_mount_late_and_recover_ok below). The
+			// verdict is still non-ok and still lands well inside the
+			// committed T03 window of the same input
+			// (TestInjectHideReportRequiresVerifiableProjectAnchors /
+			// zero_project_anchors_must_not_be_ok asserts a report inside its
+			// 4000+800ms probe window): 3000ms + jitter < 3900ms.
+			name:    "v2_generic_anchor_alone_is_not_recognised",
+			fixture: `[{"tag":"div","attrs":{"data-component":"home-session-search"}}]`,
+			expect:  `{"status":"structure-changed","detailContains":["v1","v2","[data-project]"],"firstReportMaxMs":3900,"firstReportMinMs":2400,"settleMs":400,"mustBeDisabled":[],"mustHaveObserver":true}`,
+		},
+		{
+			// Store normalization failed (persist refused): nothing about the
+			// project list is provable, so the verdict is non-ok and the
+			// detail carries the error.
+			name:    "v2_store_normalization_failure_is_not_ok",
+			fixture: v2Home,
+			opts:    `{"setItemThrows":true}`,
+			expect:  `{"status":"store-normalization-failed","detailContains":["QuotaExceededError"],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project\"]","[data-action=\"home-add-project-row\"]"],"mustHaveObserver":false}`,
+		},
+		{
+			// The dropdown portal renders its add-project row after the page
+			// shell: the observer must disable the added ENTRY itself (not only
+			// its subtree) before the verdict may be ok. The portal node itself
+			// hosts the current project row here, so it stays reachable (R2-F2
+			// exemption); the host-grey rule is covered by
+			// v2_add_entry_host_with_no_current_row_inside_is_disabled.
+			name:    "v2_dynamic_dropdown_entry_is_disabled",
+			fixture: `[{"tag":"div","attrs":{"data-component":"home-session-search"}},{"tag":"button","attrs":{"data-action":"home-add-project"}},{"tag":"div","attrs":{"data-component":"home-projects-dropdown"},"children":[]}]`,
+			dynamic: `[{"atMs":700,"node":{"tag":"div","attrs":{"data-component":"home-projects-portal"},"children":[{"tag":"button","attrs":{"data-action":"home-add-project-row"}},{"tag":"div","attrs":{"data-component":"home-project-row"}}]}}]`,
+			expect:  `{"status":"ok","detailContains":["v2","add-project"],"firstReportMaxMs":4000,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project\"]","[data-action=\"home-add-project-row\"]"],"mustNotBeDisabled":["[data-component=\"home-projects-portal\"]","[data-component=\"home-project-row\"]"],"mustHaveObserver":true}`,
+		},
+		{
+			// A dynamically added entry whose disable does not stick (upstream
+			// re-render) must fail the dynamic-entry invariant.
+			name:    "v2_dynamic_entry_refusing_disable_is_disable_failed",
+			fixture: `[{"tag":"div","attrs":{"data-component":"home-session-search"}},{"tag":"button","attrs":{"data-action":"home-add-project"}},{"tag":"div","attrs":{"data-component":"home-project-row"}}]`,
+			dynamic: `[{"atMs":300,"node":{"tag":"button","attrs":{"data-action":"home-add-project-row"},"refuseAttr":"aria-disabled"}}]`,
+			expect:  `{"status":"disable-failed","detailContains":["addProjectEnabled"],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":[],"mustHaveObserver":true}`,
+		},
+		{
+			// T03 registered boundary closed here: the [data-project] set is
+			// non-empty but one anchor carries an empty value, so the project
+			// identity cannot be verified at all.
+			name:    "v1_empty_data_project_value_is_unverifiable",
+			fixture: `[{"tag":"div","attrs":{"data-component":"home-session-search"}},{"tag":"div","attrs":{"data-project":""}},{"tag":"div","attrs":{"data-project":"d3RB"}}]`,
+			expect:  `{"status":"structure-changed","detailContains":["empty value"],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":[],"mustHaveObserver":false}`,
+		},
+		{
+			// Regression guard: the legitimate v1 DOM keeps its ok path.
+			name:    "v1_valid_dom_still_ok",
+			fixture: `[{"tag":"div","attrs":{"data-component":"home-session-search"}},{"tag":"div","attrs":{"data-project":"d3RB"}},{"tag":"div","attrs":{"data-project":"Zm9yZWlnbg"}},{"tag":"button","attrs":{"aria-label":"Open project"}}]`,
+			expect:  `{"status":"ok","detailContains":[],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["button[aria-label=\"Open project\"]","[data-project=\"Zm9yZWlnbg\"]"],"mustHaveObserver":false}`,
+		},
+		{
+			// v2 structure whose only add entry is the row variant: still a
+			// verified guard (the entry present in the DOM is disabled), while
+			// a v2 structure with NO add entry at all never turns ok.
+			name:    "v2_row_only_add_entry_is_verified",
+			fixture: `[{"tag":"div","attrs":{"data-component":"home-session-search"}},{"tag":"button","attrs":{"data-action":"home-add-project-row"}},{"tag":"div","attrs":{"data-component":"home-project-row"}}]`,
+			expect:  `{"status":"ok","detailContains":["v2","add-project"],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project-row\"]"],"mustHaveObserver":false}`,
+		},
+		{
+			name:    "v2_without_any_add_entry_never_ok",
+			fixture: `[{"tag":"div","attrs":{"data-component":"home-session-search"}},{"tag":"div","attrs":{"data-component":"home-project-row"}}]`,
+			expect:  `{"status":"structure-changed","detailContains":["add-project"],"firstReportMaxMs":11500,"firstReportMinMs":9000,"settleMs":400,"mustBeDisabled":[],"mustHaveObserver":false}`,
+		},
+		{
+			// R2-F2, real DOM shape: the add-project row lives INSIDE the same
+			// scroll container as the current project row. Greying that shared
+			// host (or any ancestor up to the dropdown) makes the working
+			// project unreachable, so only the add entry may be inert. With the
+			// mock's real parentElement chain this row used to be greyed by
+			// disableHosts() and the verdict still said ok (false green).
+			name: "v2_add_entry_sharing_container_with_current_row_stays_reachable",
+			fixture: `[
+  {"tag":"div","attrs":{"data-component":"home-session-search"}},
+  {"tag":"div","attrs":{"data-component":"home-projects-dropdown"},"children":[
+    {"tag":"div","attrs":{"data-slot":"home-projects-scroll"},"children":[
+      {"tag":"div","attrs":{"data-component":"home-project-row"},"children":[{"tag":"span","attrs":{"data-project-name":"wtA"}}]},
+      {"tag":"button","attrs":{"data-action":"home-add-project-row"}}
+    ]}
+  ]}]`,
+			expect: `{"status":"ok","detailContains":["v2","add-project"],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project-row\"]"],"mustNotBeDisabled":["[data-component=\"home-projects-dropdown\"]","[data-slot=\"home-projects-scroll\"]","[data-component=\"home-project-row\"]"],"mustHaveObserver":true}`,
+		},
+		{
+			// R2-F2 false-green killer: identical shape, but the container that
+			// hosts the current project row is greyed out (aria-disabled is the
+			// observable anchor of pointer-events:none). Every add entry is
+			// properly disabled, so only a collateral-damage check can stop this
+			// from reporting ok — before the fix it did report ok.
+			name: "v2_current_row_host_wrongly_inert_is_not_ok",
+			fixture: `[
+  {"tag":"div","attrs":{"data-component":"home-session-search"}},
+  {"tag":"div","attrs":{"data-component":"home-projects-dropdown"},"children":[
+    {"tag":"div","attrs":{"data-slot":"home-projects-scroll","aria-disabled":"true"},"children":[
+      {"tag":"div","attrs":{"data-component":"home-project-row"}}
+    ]},
+    {"tag":"button","attrs":{"data-action":"home-add-project-row"}}
+  ]}]`,
+			expect: `{"status":"disable-failed","detailContains":["currentRowHostInert","home-project-row"],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project-row\"]"],"mustHaveObserver":true}`,
+		},
+		{
+			// The exemption is scoped, not a blanket stop: a host that contains
+			// NO current project row still gets inerted by disableHosts(), which
+			// is what keeps an add entry inside a late dropdown unreachable.
+			name: "v2_add_entry_host_with_no_current_row_inside_is_disabled",
+			fixture: `[
+  {"tag":"div","attrs":{"data-component":"home-session-search"}},
+  {"tag":"div","attrs":{"data-component":"home-project-row"}},
+  {"tag":"div","attrs":{"data-component":"home-projects-portal"},"children":[
+    {"tag":"button","attrs":{"data-action":"home-add-project-row"}}
+  ]}]`,
+			expect: `{"status":"ok","detailContains":["v2","add-project"],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project-row\"]","[data-component=\"home-projects-portal\"]"],"mustNotBeDisabled":["[data-component=\"home-project-row\"]"],"mustHaveObserver":true}`,
+		},
+		{
+			// R2-F1 false-red killer (reviewer probe, plan README §D3): a real
+			// v2 home whose anchors mount at 2500ms. The unrecognised structure
+			// must keep polling through the grace window and end in ok; a
+			// first-poll fail-closed reported structure-changed here at 502ms.
+			name:    "v2_late_v2_anchors_mount_late_and_recover_ok",
+			fixture: `[{"tag":"div","attrs":{"data-component":"home-session-search"}}]`,
+			dynamic: `[{"atMs":2500,"node":{"tag":"div","attrs":{"data-component":"home-projects-dropdown"},"children":[
+  {"tag":"div","attrs":{"data-slot":"home-projects-scroll"},"children":[
+    {"tag":"div","attrs":{"data-component":"home-project-row"},"children":[{"tag":"span","attrs":{"data-project-name":"wtA"}}]},
+    {"tag":"button","attrs":{"data-action":"home-add-project-row"}}
+  ]},
+  {"tag":"button","attrs":{"data-action":"home-add-project"}}
+]}}]`,
+			expect: `{"status":"ok","detailContains":["v2","add-project"],"firstReportMaxMs":4800,"firstReportMinMs":2400,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project\"]","[data-action=\"home-add-project-row\"]"],"mustNotBeDisabled":["[data-component=\"home-projects-dropdown\"]","[data-slot=\"home-projects-scroll\"]","[data-component=\"home-project-row\"]"],"mustHaveObserver":true}`,
+		},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			src := strings.Replace(mockV2DomProbe(t), "__FIXTURE__", tt.fixture, 1)
+			dyn := tt.dynamic
+			if dyn == "" {
+				dyn = `[]`
+			}
+			src = strings.Replace(src, "__DYNAMIC__", dyn, 1)
+			opts := tt.opts
+			if opts == "" {
+				opts = `{"setItemThrows":false}`
+			}
+			src = strings.Replace(src, "__OPTS__", opts, 1)
+			src = strings.Replace(src, "__SEED__", `{}`, 1)
+			src = strings.Replace(src, "__EXPECT__", tt.expect, 1)
+			src = strings.Replace(src, "__SCRIPT__", script, 1)
+			cmd := exec.Command(node, "-")
+			cmd.Stdin = strings.NewReader(src)
+			cmd.Env = append(os.Environ(), "NODE_NO_WARNINGS=1")
+			out, err := cmd.CombinedOutput()
+			t.Logf("node v2 DOM simulation:\n%s", out)
+			if err != nil {
+				t.Fatalf("v2 DOM/verdict simulation failed: %v\n%s", err, out)
+			}
+			if !strings.Contains(string(out), "V2_DOM_SIM_OK") {
+				t.Fatalf("v2 DOM/verdict simulation did not complete: %s", out)
 			}
 		})
 	}

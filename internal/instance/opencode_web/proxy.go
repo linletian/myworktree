@@ -277,19 +277,47 @@ try{
 // state.active points at a key absent from the merged server list and the
 // project preseed (scoped under the canonical "local" key) is never read.
 try{localStorage.setItem('opencode.settings.dat:defaultServerUrl',location.origin)}catch(_){}
+var sn=false,se='';
 try{
   var sr=localStorage.getItem(sk);
   var sd=sr?JSON.parse(sr):{};
-  var ch=false;
-  if(!Array.isArray(sd.list)){sd.list=[];ch=true;}
-  var origin0={type:"http",http:{url:location.origin},displayName:dn};
-  var cur=Array.isArray(sd.list)&&sd.list[0];
-  var ok=cur&&cur.http&&cur.http.url===location.origin;
-  if(!ok){sd.list=[origin0];ch=true;}
+  if(!sd||typeof sd!=='object'||Array.isArray(sd))throw new Error('server store is not an object');
+  var ch=false,i,ent;
+  // Server list: exactly ONE entry, the bare origin, on EVERY load. An entry
+  // that already points at this origin is kept as-is (its password/authToken
+  // survive), even when it is not first; anything else in the list is dropped.
+  var ls=Array.isArray(sd.list)?sd.list:[];
+  if(!Array.isArray(sd.list)){sd.list=ls;ch=true;}
+  var keep=null;
+  for(i=0;i<ls.length;i++){ent=ls[i];if(ent&&ent.http&&ent.http.url===location.origin){keep=ent;break;}}
+  if(!keep){keep={type:"http",http:{url:location.origin},displayName:dn};}
+  if(ls.length!==1||ls[0]!==keep){sd.list=[keep];ch=true;}
   if(!sd.projects||typeof sd.projects!=='object'){sd.projects={};ch=true;}
-  if(!Array.isArray(sd.projects['local'])||sd.projects['local'].length===0){sd.projects['local']=[{worktree:wtp,expanded:true}];ch=true;}
+  // Legacy migration input (v2.2.7 ServerState.projects): normalize the local
+  // scope to the CURRENT worktree on every load, not only when it is missing
+  // or empty — v2 only reads this list once, maps its directories to project
+  // IDs via its own migration, then deletes it, so any foreign directory left
+  // here (or in usedProjectIDs/lastProjectID) shows up as a switchable project.
+  var pj=sd.projects['local'];
+  if(!(Array.isArray(pj)&&pj.length===1&&pj[0]&&pj[0].worktree===wtp&&pj[0].expanded===true)){sd.projects['local']=[{worktree:wtp,expanded:true}];ch=true;}
+  // v2 presentation state: drop the used/last project residue so upstream's
+  // migration above re-maps the single current directory to the current
+  // project ID. We never invent or guess a project ID ourselves.
+  var hu=sd.usedProjectIDs&&typeof sd.usedProjectIDs==='object';
+  var hl=sd.lastProjectID&&typeof sd.lastProjectID==='object';
+  if(hu||hl){
+    if(hu){var up=sd.usedProjectIDs['local'];if(!(Array.isArray(up)&&up.length===0)){sd.usedProjectIDs['local']=[];ch=true;}}
+    if(hl&&Object.prototype.hasOwnProperty.call(sd.lastProjectID,'local')){delete sd.lastProjectID['local'];ch=true;}
+  }
   if(ch)localStorage.setItem(sk,JSON.stringify(sd));
-}catch(_){}
+  sn=true;
+}catch(e){sn=false;se=String(e&&e.message||e)}
+// Normalization status marker: a failed read/parse/write must never look like
+// success. runL3 reads window.__mwOcStoreNorm on every poll and refuses an
+// 'ok' verdict unless ok===true AND worktree===wtp — the single data-layer
+// proof that what the v2 home page renders was seeded from THIS instance's
+// current worktree (v2 has no [data-project] identity anchor to check).
+try{window.__mwOcStoreNorm={ok:sn,error:se,worktree:sn?wtp:''};}catch(_){}
 var o=location.origin,pl=o.length;
 function r(u){if(typeof u!=='string')return u;if(u.indexOf(p)!==-1)return u;if(u.startsWith(o+'/'))return o+p+u.slice(pl);if(u.charAt(0)==='/'&&u.charAt(1)!=='/')return o+p+u;var lo='http://127.0.0.1';if(u.startsWith(lo)){var c=u.indexOf(':',lo.length);if(c===-1)return u;var s=u.indexOf('/',c);if(s===-1)s=u.length;return o+p+u.slice(s)}var wss=u.slice(0,2)==='ws';if(wss||u.slice(0,3)==='wss'){var h=u.indexOf('/',7);if(h===-1)return u;return u.slice(0,h)+p+u.slice(h)}return u}
 function ri(i){if(typeof i==='string')return r(i);if(i&&i.url){var n=r(i.url);if(n!==i.url){try{var q=new Request(n,{method:i.method,headers:i.headers,body:i.body,duplex:'half',cache:i.cache,credentials:i.credentials,integrity:i.integrity,keepalive:i.keepalive,mode:i.mode,redirect:i.redirect,referrer:i.referrer,referrerPolicy:i.referrerPolicy,signal:i.signal});if(i.timeout!==undefined)q.timeout=i.timeout;return q}catch(e){try{console.warn('[mw-oc] request rewrite failed, forwarding original request:',e)}catch(_2){}}}}if(i&&i.href&&typeof i.href==='string'){var h=r(i.href);if(h!==i.href)return new URL(h)}return i}
@@ -327,13 +355,60 @@ var nb=navigator.sendBeacon;if(typeof nb==='function'){navigator.sendBeacon=func
 var WS=window.WebSocket;if(WS){window.WebSocket=function(u,prot){return new WS(r(u),prot)};window.WebSocket.prototype=WS.prototype;}
 function disable(el){if(!el)return;try{el.style.setProperty('pointer-events','none','important');el.style.setProperty('opacity','0.45','important');el.setAttribute('aria-disabled','true');}catch(_){}}
 function foreign(el){var d=el.getAttribute?el.getAttribute('data-project'):null;return !!d&&d!==wt;}
+// v2.2.7 dropped the [data-project] identity anchor (plan §2.4) and added two
+// new ways to open another directory: the home column's add-project button and
+// the add-project row inside home-projects-dropdown. Both get the SAME
+// disable() rule (visible but inert), matched by data-action only — never by
+// display name or data-project-name. qsel keeps the scan scoped to a subtree
+// so a portal rendered outside the home aside is still covered.
+function isAddEntry(el){var a=null;try{a=el.getAttribute?el.getAttribute('data-action'):null}catch(_){}return a==='home-add-project'||a==='home-add-project-row';}
+// An add-project entry is only unreachable while the node HOSTING it is inert
+// as well: pointer-events is inherited, so an inert host keeps an entry that
+// upstream re-renders (a dropdown portal appearing after load) unreachable,
+// and aria-disabled on the host is the observable anchor of that state. The
+// current project's own [data-project] anchor is exempt — the guard may never
+// grey out the working session column — and the host walk stops at the page
+// landmarks (html/body/main/nav/header/footer, max 8 steps) so it can never
+// disable the page or its top-level layout regions.
+function hostsAddEntry(el){return !!el&&!!el.querySelectorAll&&(qsel(el,'[data-action="home-add-project"]').length>0||qsel(el,'[data-action="home-add-project-row"]').length>0)}
+// hostsCurrentRow is the v2-safe half of that exemption. v2.2.7 renders the
+// add-project row INSIDE the same scroll/dropdown/portal container as
+// home-project-row and offers no [data-project] to hide behind, so containment
+// of the project row is the only observable proof that a container belongs to
+// the current project view — greying such a container takes the CURRENT
+// project offline instead of protecting the guard.
+function hostsCurrentRow(el){return !!el&&!!el.querySelectorAll&&qsel(el,'[data-component="home-project-row"]').length>0}
+// inertNode reads back what disable() leaves behind (aria-disabled, or an
+// inline pointer-events:none) through the DOM APIs a browser really offers.
+function inertNode(el){if(!el)return false;var a=null;try{a=el.getAttribute?el.getAttribute('aria-disabled'):null}catch(_){}if(a==='true')return true;var pe='';try{pe=el.style&&el.style.getPropertyValue?el.style.getPropertyValue('pointer-events'):''}catch(_){}if(pe==='none')return true;try{if(!pe&&el.style&&el.style.pointerEvents==='none')pe='none'}catch(_){}return pe==='none'}
+// currentRowCollateral counts greyed nodes on the current project row and its
+// host chain (row → scroll → dropdown/portal, max 8 steps, stopping at page
+// landmarks). It is the R2-F2 anti-false-green anchor: v2 has no
+// [data-project], so without this check a collateral host-grey still verified
+// as ok.
+function currentRowCollateral(){var rows=qsel(document,'[data-component="home-project-row"]'),n=null,i,hits=0;for(i=0;i<rows.length;i++){n=rows[i];if(inertNode(n))hits++;for(var j=0;j<8&&(n=n.parentElement);j++){if(isRegion(n))break;if(inertNode(n))hits++}}return hits}
+function currentAnchor(el){try{return !!el&&!!el.getAttribute&&el.getAttribute('data-project')===wt}catch(_){return false}}
+function isRegion(el){var t='';try{t=(el&&el.tagName||'').toLowerCase()}catch(_){}return t==='html'||t==='body'||t==='main'||t==='nav'||t==='header'||t==='footer'||el===document.documentElement}
+function disableHosts(el){var cur=el?el.parentElement:null,i;for(i=0;i<8&&cur&&!isRegion(cur);i++){if(!currentAnchor(cur)&&!hostsCurrentRow(cur))disable(cur);cur=cur.parentElement}}
+function disableSelf(el){if(!el||el.nodeType!==1||!el.getAttribute||isRegion(el))return;if((isAddEntry(el)||hostsAddEntry(el))&&!hostsCurrentRow(el))disable(el);var t='';try{t=(el.tagName||'').toLowerCase()}catch(_){}if(t==='button'&&el.getAttribute('aria-label')==='Open project')disable(el);}
+function qsel(root,sel){var out=[],i,els;try{els=(root&&root.querySelectorAll)?root.querySelectorAll(sel):null;if(!els)return out;for(i=0;i<els.length;i++)out.push(els[i])}catch(_){}return out;}
 function filter(root){
-  if(!wt||!root||!root.querySelectorAll)return;
+  if(!root||!root.querySelectorAll)return;
   var i,els;
-  els=root.querySelectorAll('[data-project]');for(i=0;i<els.length;i++){if(foreign(els[i]))disable(els[i]);}
+  if(wt){els=root.querySelectorAll('[data-project]');for(i=0;i<els.length;i++){if(foreign(els[i]))disable(els[i]);}}
   els=root.querySelectorAll('button[aria-label="Open project"]');for(i=0;i<els.length;i++)disable(els[i]);
+  els=qsel(root,'[data-action="home-add-project"]');for(i=0;i<els.length;i++){disable(els[i]);disableHosts(els[i]);}
+  els=qsel(root,'[data-action="home-add-project-row"]');for(i=0;i<els.length;i++){disable(els[i]);disableHosts(els[i]);}
+  // Same rule for the statically rendered v2 dropdown container: whichever
+  // shape the entry takes, the surface hosting it is inert from the first
+  // scan, not only after a mutation fires — unless that same surface also
+  // hosts the current project row (R2-F2 exemption, shared with disableHosts).
+  els=qsel(root,'[data-component="home-projects-dropdown"]');for(i=0;i<els.length;i++){if(hostsAddEntry(els[i])&&!hostsCurrentRow(els[i]))disable(els[i]);}
 }
-var st=document.createElement('style');st.textContent='aside:has([data-slot="home-projects-scroll"]){pointer-events:none!important;opacity:.45!important}[data-action="project-switch"]:not([data-project="'+wt+'"]){pointer-events:none!important;opacity:.45!important}';(document.head||document.documentElement).appendChild(st);
+// The add-project rules are also static CSS: a portal node that appears after
+// the last poll is inert from the moment it renders, without relying on
+// aside:has(...) — which cannot reach content rendered outside the aside.
+var st=document.createElement('style');st.textContent='aside:has([data-slot="home-projects-scroll"]){pointer-events:none!important;opacity:.45!important}[data-action="project-switch"]:not([data-project="'+wt+'"]){pointer-events:none!important;opacity:.45!important}[data-action="home-add-project"],[data-action="home-add-project-row"]{pointer-events:none!important;opacity:.45!important}';(document.head||document.documentElement).appendChild(st);
 function run(){filter(document);}
 if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',run);}else{run();}
 var mo=new MutationObserver(function(muts){
@@ -342,6 +417,7 @@ var mo=new MutationObserver(function(muts){
     for(var j=0;j<ns.length;j++){
       var n=ns[j];
       if(n&&n.nodeType===1){
+        disableSelf(n);
         if(n.getAttribute&&n.getAttribute('data-project')&&foreign(n))disable(n);
         if(n.querySelectorAll)filter(n);
       }
@@ -351,31 +427,97 @@ var mo=new MutationObserver(function(muts){
 function obs(){if(document.documentElement)mo.observe(document.documentElement,{childList:true,subtree:true});}
 if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',obs);}else{obs();}
 function report(status,detail){try{parent.postMessage({type:'mw-oc/hidden-report',status:status,detail:detail},'*');}catch(_){}}
-function anchorsPresent(){return !!(document.querySelector('[data-component="sidebar-rail"]')||document.querySelector('[data-action="project-switch"]')||document.querySelector('[data-component="home-session-search"]')||document.querySelector('[data-action="home-add-project"]'));}
-var checks=0,maxChecks=20;
-var l2=setInterval(function(){
-  checks++;
-  if(anchorsPresent()){clearInterval(l2);runL3();return;}
-  if(checks>=maxChecks){clearInterval(l2);report('structure-changed','no sidebar anchor after 10s');}
-},500);
-function runL3(){
-  var foreignEnabled=0,currentDisabled=false,els=document.querySelectorAll('[data-project]');
-  // An empty target set proves NOTHING was verified — opencode v2 keeps the
-  // generic page anchors but no longer renders [data-project] entries, so a
-  // zero-length NodeList here used to fall through to report('ok') (the
-  // issue159 false green). Report the structure change instead, reusing the
-  // existing non-ok status the frontend already warns on.
-  if(els.length===0){report('structure-changed','no verifiable [data-project] project anchors in DOM');return;}
-  for(var i=0;i<els.length;i++){
-    var el=els[i],d=el.getAttribute('data-project');
-    if(!d)continue;
-    var disabled=el.getAttribute('aria-disabled')==='true';
-    if(d!==wt&&!disabled)foreignEnabled++;
-    if(d===wt&&disabled)currentDisabled=true;
-  }
-  if(foreignEnabled>0||currentDisabled){report('disable-failed',JSON.stringify({foreignEnabled:foreignEnabled,currentDisabled:currentDisabled}));}
-  else{report('ok','');}
+// L2 classifies the rendered structure instead of accepting any generic
+// anchor. v1 keeps the project identity in the DOM ([data-project]); v2.2.7
+// moved it into the store, so home-project-row / home-add-project-row /
+// home-projects-dropdown are the only structural anchors it offers. A bare
+// home-session-search proves only that the page shell exists — on its own it
+// never unlocks the hiding verdict (plan §2.4 / §D3).
+function q1(sel){var e=null;try{e=document.querySelector(sel)}catch(_){}return e}
+function structure(){
+  if(document.querySelectorAll('[data-project]').length>0||q1('[data-component="sidebar-rail"]')||q1('[data-action="project-switch"]'))return 'v1';
+  if(q1('[data-component="home-project-row"]')||q1('[data-action="home-add-project-row"]')||q1('[data-component="home-projects-dropdown"]'))return 'v2';
+  return '';
 }
+function enabledCount(els){var n=0;for(var i=0;i<els.length;i++){if(els[i].getAttribute&&els[i].getAttribute('aria-disabled')!=='true')n++}return n}
+// verify checks what can actually be proven in this structure. Project
+// identity is NEVER inferred from a visible name, a row count or
+// data-project-name: in v2 the rows can only descend from the store this
+// instance normalized (marker checked by the caller), and what L3 measures is
+// that every known switch/add entry is inert. 'ok' therefore means "the
+// mis-click guard is verified", not "foreign projects are unreachable".
+function verify(kind){
+  var i,el,d,els=document.querySelectorAll('[data-project]');
+  var foreignEnabled=0,currentDisabled=0,emptyValue=0;
+  for(i=0;i<els.length;i++){
+    el=els[i];d=el.getAttribute('data-project');
+    if(d===null||d===''){emptyValue++;continue;}
+    if(d!==wt){if(el.getAttribute('aria-disabled')!=='true')foreignEnabled++}
+    else if(el.getAttribute('aria-disabled')==='true')currentDisabled++;
+  }
+  if(emptyValue>0)return{state:'fail',status:'structure-changed',detail:'unverifiable project identity in '+kind+' DOM: '+emptyValue+' [data-project] anchor(s) carry an empty value'};
+  var addCols=qsel(document,'[data-action="home-add-project"]');
+  var addRows=qsel(document,'[data-action="home-add-project-row"]');
+  var addFound=addCols.length+addRows.length;
+  var addEnabled=enabledCount(addCols)+enabledCount(addRows);
+  var openEnabled=enabledCount(document.querySelectorAll('button[aria-label="Open project"]'));
+  if(kind==='v2'){
+    if(document.querySelectorAll('[data-component="home-project-row"]').length===0)return{state:'pending',detail:'v2 project list not rendered yet (no [data-component="home-project-row"]) - data still loading, an empty list is not proof'};
+    if(addFound===0)return{state:'pending',detail:'no v2 add-project entry in the DOM ([data-action="home-add-project"] / [data-action="home-add-project-row"]) - the guard cannot be verified'};
+  }
+  // R2-F2: in v2 the current project row is the only proof that the current
+  // project stayed reachable. If it — or any host container up the chain — is
+  // greyed, the guard disarmed the working project instead of the cross
+  // entry, so the round must not verify as ok.
+  var collateral=kind==='v2'?currentRowCollateral():0;
+  if(addEnabled>0||openEnabled>0||foreignEnabled>0||currentDisabled>0||collateral>0){
+    var msg=JSON.stringify({structure:kind,addProjectEnabled:addEnabled,addProjectFound:addFound,openProjectEnabled:openEnabled,foreignEnabled:foreignEnabled,currentDisabled:currentDisabled>0,currentRowHostInert:collateral});
+    if(collateral>0)msg='current project row [data-component="home-project-row"] or one of its dropdown/portal hosts is greyed out (collateral damage on the current project) - '+msg;
+    return{state:'fail',status:'disable-failed',detail:msg};
+  }
+  return{state:'ok',detail:kind+' verified: store normalized to the current worktree (window.__mwOcStoreNorm), add-project entries disabled ('+addFound+'), no enabled switch/add entry left in the DOM; mis-click guard only, not hard isolation'};
+}
+var checks=0,maxChecks=20,graceChecks=6,l2=null,stable=0;
+function finish(status,detail){if(l2){clearInterval(l2);l2=null}report(status,detail)}
+function tick(){
+  checks++;
+  // Without a verified current-only store nothing rendered below is provable,
+  // so a failed normalization ends the round immediately as non-ok.
+  var sm=window.__mwOcStoreNorm;
+  if(!sm||sm.ok!==true||sm.worktree!==wtp){finish('store-normalization-failed','instance store not normalized to the current worktree, project entries unverifiable: '+String((sm&&sm.error)||'missing window.__mwOcStoreNorm marker'));return;}
+  var kind=structure();
+  if(!kind){
+    // Nothing identifiable rendered YET. A real v2 home mounts its project
+    // anchors after the shell (reviewer probe: the v2 list appeared at
+    // 2500ms), so failing closed on the first poll produced a reachable false
+    // red that the frontend keeps on screen without re-checking. Plan
+    // README §D3 requires bounded polling while data is still loading, so the
+    // unrecognised state is tolerated for graceChecks polls (≈3s) and only
+    // then reported non-ok — still inside the committed fail-closed window.
+    // Only generic anchors like home-session-search prove nothing, so the
+    // detail still names every v1 and v2 anchor that stayed missing; a
+    // recognised structure that never converges keeps maxChecks (20×500ms).
+    if(checks>=graceChecks)finish('structure-changed','unrecognised structure: only generic anchors (home-session-search) - no v1 verifiable [data-project] project anchor (sidebar-rail/project-switch) and no v2 anchor (home-project-row/home-add-project-row/home-projects-dropdown) in DOM after '+graceChecks+' polls ('+(graceChecks/2)+'s of bounded polling, poll '+checks+')');
+    return;
+  }
+  var v=verify(kind);
+  if(v.state==='pending'){
+    if(checks>=maxChecks)finish('structure-changed',kind+' structure recognised but its invariants stayed unverified after '+(maxChecks/2)+'s - '+v.detail);
+    return;
+  }
+  if(v.state==='fail'){finish(v.status,v.detail);return;}
+  // One clean pass is not proof: re-verify on the next poll so a list that
+  // only looks complete (or a portal that re-enables an entry) cannot slip an
+  // ok through.
+  if(stable<1){stable++;return}
+  finish('ok',v.detail);
+}
+// L2 starts on the same readyState gate as run() and obs(): the polling
+// budget belongs to the rendered document, not to the inline script's own
+// evaluation time (an interval started there burns the grace window while the
+// page is still parsing and turns a loading shell into a false red).
+function startL2(){if(!l2)l2=setInterval(tick,500);}
+if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',startL2);}else{startL2();}
 })();`, jsQuote(proxyPrefix), jsQuote(worktreeB64), jsQuote(worktree), dn)
 }
 
