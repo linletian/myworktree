@@ -381,54 +381,49 @@ function foreign(el){var d=el.getAttribute?el.getAttribute('data-project'):null;
 // disable() rule (visible but inert), matched by data-action only — never by
 // display name or data-project-name. qsel keeps the scan scoped to a subtree
 // so a portal rendered outside the home aside is still covered.
+//
+// fix2 (T06 real-page attribution): the guard is ENTRY-LEVEL only (plan §D2).
+// T04 additionally greyed every HOST/ancestor of an add entry (an ancestor
+// walk, a static dropdown-container rule and a host branch in the observer).
+// On the real v2.2.7
+// DOM the add entry sits inside the containers that carry the project rows,
+// and at scan time no row had rendered yet, so the row-presence exemption
+// could not fire: 13 ancestors (content-wrap with 251 children, aside, a
+// titlebar BUTTON) all ended up pointer-events:none!important and the whole
+// page was a dead shell. Host-level grey-out is therefore removed: hosts
+// stay reachable, late add entries appearing in a dropdown/portal are caught
+// at entry level by the MutationObserver, and verify()'s currentRowCollateral
+// still fails the round if anything ever greys the current project row chain.
 function isAddEntry(el){var a=null;try{a=el.getAttribute?el.getAttribute('data-action'):null}catch(_){}return a==='home-add-project'||a==='home-add-project-row';}
-// An add-project entry is only unreachable while the node HOSTING it is inert
-// as well: pointer-events is inherited, so an inert host keeps an entry that
-// upstream re-renders (a dropdown portal appearing after load) unreachable,
-// and aria-disabled on the host is the observable anchor of that state. The
-// current project's own [data-project] anchor is exempt — the guard may never
-// grey out the working session column — and the host walk stops at the page
-// landmarks (html/body/main/nav/header/footer, max 8 steps) so it can never
-// disable the page or its top-level layout regions.
-function hostsAddEntry(el){return !!el&&!!el.querySelectorAll&&(qsel(el,'[data-action="home-add-project"]').length>0||qsel(el,'[data-action="home-add-project-row"]').length>0)}
-// hostsCurrentRow is the v2-safe half of that exemption. v2.2.7 renders the
-// add-project row INSIDE the same scroll/dropdown/portal container as
-// home-project-row and offers no [data-project] to hide behind, so containment
-// of the project row is the only observable proof that a container belongs to
-// the current project view — greying such a container takes the CURRENT
-// project offline instead of protecting the guard.
-function hostsCurrentRow(el){return !!el&&!!el.querySelectorAll&&qsel(el,'[data-component="home-project-row"]').length>0}
 // inertNode reads back what disable() leaves behind (aria-disabled, or an
 // inline pointer-events:none) through the DOM APIs a browser really offers.
 function inertNode(el){if(!el)return false;var a=null;try{a=el.getAttribute?el.getAttribute('aria-disabled'):null}catch(_){}if(a==='true')return true;var pe='';try{pe=el.style&&el.style.getPropertyValue?el.style.getPropertyValue('pointer-events'):''}catch(_){}if(pe==='none')return true;try{if(!pe&&el.style&&el.style.pointerEvents==='none')pe='none'}catch(_){}return pe==='none'}
 // currentRowCollateral counts greyed nodes on the current project row and its
 // host chain (row → scroll → dropdown/portal, max 8 steps, stopping at page
 // landmarks). It is the R2-F2 anti-false-green anchor: v2 has no
-// [data-project], so without this check a collateral host-grey still verified
-// as ok.
+// [data-project], so without this check a collateral host-grey (manual or by
+// any future regression of the removed host rules) still verified as ok.
 function currentRowCollateral(){var rows=qsel(document,'[data-component="home-project-row"]'),n=null,i,hits=0;for(i=0;i<rows.length;i++){n=rows[i];if(inertNode(n))hits++;for(var j=0;j<8&&(n=n.parentElement);j++){if(isRegion(n))break;if(inertNode(n))hits++}}return hits}
-function currentAnchor(el){try{return !!el&&!!el.getAttribute&&el.getAttribute('data-project')===wt}catch(_){return false}}
+// isRegion is retained ONLY for currentRowCollateral/verify (the walk from
+// the project row stops at page landmarks so a landmark itself is never
+// counted as collateral); the entry-level guard needs no such stop any more.
 function isRegion(el){var t='';try{t=(el&&el.tagName||'').toLowerCase()}catch(_){}return t==='html'||t==='body'||t==='main'||t==='nav'||t==='header'||t==='footer'||el===document.documentElement}
-function disableHosts(el){var cur=el?el.parentElement:null,i;for(i=0;i<8&&cur&&!isRegion(cur);i++){if(!currentAnchor(cur)&&!hostsCurrentRow(cur))disable(cur);cur=cur.parentElement}}
-function disableSelf(el){if(!el||el.nodeType!==1||!el.getAttribute||isRegion(el))return;if((isAddEntry(el)||hostsAddEntry(el))&&!hostsCurrentRow(el))disable(el);var t='';try{t=(el.tagName||'').toLowerCase()}catch(_){}if(t==='button'&&el.getAttribute('aria-label')==='Open project')disable(el);}
+function disableSelf(el){if(!el||el.nodeType!==1||!el.getAttribute||isRegion(el))return;if(isAddEntry(el))disable(el);var t='';try{t=(el.tagName||'').toLowerCase()}catch(_){}if(t==='button'&&el.getAttribute('aria-label')==='Open project')disable(el);}
 function qsel(root,sel){var out=[],i,els;try{els=(root&&root.querySelectorAll)?root.querySelectorAll(sel):null;if(!els)return out;for(i=0;i<els.length;i++)out.push(els[i])}catch(_){}return out;}
 function filter(root){
   if(!root||!root.querySelectorAll)return;
   var i,els;
   if(wt){els=root.querySelectorAll('[data-project]');for(i=0;i<els.length;i++){if(foreign(els[i]))disable(els[i]);}}
   els=root.querySelectorAll('button[aria-label="Open project"]');for(i=0;i<els.length;i++)disable(els[i]);
-  els=qsel(root,'[data-action="home-add-project"]');for(i=0;i<els.length;i++){disable(els[i]);disableHosts(els[i]);}
-  els=qsel(root,'[data-action="home-add-project-row"]');for(i=0;i<els.length;i++){disable(els[i]);disableHosts(els[i]);}
-  // Same rule for the statically rendered v2 dropdown container: whichever
-  // shape the entry takes, the surface hosting it is inert from the first
-  // scan, not only after a mutation fires — unless that same surface also
-  // hosts the current project row (R2-F2 exemption, shared with disableHosts).
-  els=qsel(root,'[data-component="home-projects-dropdown"]');for(i=0;i<els.length;i++){if(hostsAddEntry(els[i])&&!hostsCurrentRow(els[i]))disable(els[i]);}
+  els=qsel(root,'[data-action="home-add-project"]');for(i=0;i<els.length;i++)disable(els[i]);
+  els=qsel(root,'[data-action="home-add-project-row"]');for(i=0;i<els.length;i++)disable(els[i]);
 }
-// The add-project rules are also static CSS: a portal node that appears after
-// the last poll is inert from the moment it renders, without relying on
-// aside:has(...) — which cannot reach content rendered outside the aside.
-var st=document.createElement('style');st.textContent='aside:has([data-slot="home-projects-scroll"]){pointer-events:none!important;opacity:.45!important}[data-action="project-switch"]:not([data-project="'+wt+'"]){pointer-events:none!important;opacity:.45!important}[data-action="home-add-project"],[data-action="home-add-project-row"]{pointer-events:none!important;opacity:.45!important}';(document.head||document.documentElement).appendChild(st);
+// The add-project entry rules are also static CSS: a portal entry that
+// appears after the last poll is inert from the moment it renders. Only
+// ENTRY-scoped selectors live here — T04's host-level aside selector over
+// the projects-scroll slot was removed after it
+// greyed the live column on the real v2.2.7 page.
+var st=document.createElement('style');st.textContent='[data-action="project-switch"]:not([data-project="'+wt+'"]){pointer-events:none!important;opacity:.45!important}[data-action="home-add-project"],[data-action="home-add-project-row"]{pointer-events:none!important;opacity:.45!important}';(document.head||document.documentElement).appendChild(st);
 function run(){filter(document);}
 if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',run);}else{run();}
 var mo=new MutationObserver(function(muts){

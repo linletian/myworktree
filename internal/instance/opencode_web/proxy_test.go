@@ -132,13 +132,12 @@ func TestBuildInjectScript(t *testing.T) {
 		"defaultServerUrl',location.origin", // default server must be the origin too, else
 		// state.active keys a server absent from the merged list and the
 		// preseeded project (scoped under canonical "local") is never read
-		"projects['local']",    // project preseed under the canonical scope key
-		"var OW=Worker",        // rewrite Worker() script URLs (markdown highlight worker)
-		"home-projects-scroll", // disable the home page project list (visible but inert)
-		"project-switch",       // disable session-page project switcher
-		"pointer-events:none",  // disable = block pointer events (keep visible)
-		"aria-disabled",        // disable = mark aria-disabled
-		"disable-failed",       // L3 reports when a foreign entry is still enabled
+		"projects['local']",   // project preseed under the canonical scope key
+		"var OW=Worker",       // rewrite Worker() script URLs (markdown highlight worker)
+		"project-switch",      // disable session-page project switcher
+		"pointer-events:none", // disable = block pointer events (keep visible)
+		"aria-disabled",       // disable = mark aria-disabled
+		"disable-failed",      // L3 reports when a foreign entry is still enabled
 		// The project-switch rule must disable only NON-current worktree
 		// entries: the current entry doubles as the sidebar expand/collapse
 		// toggle and must stay interactive (WORKTREE-ISOLATION.md §2.4 entry
@@ -147,6 +146,15 @@ func TestBuildInjectScript(t *testing.T) {
 	} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("buildInjectScript missing %q", want)
+		}
+	}
+	// fix2 (T06 real-page attribution): host-level grey-out caused collateral
+	// damage on the real v2.2.7 DOM (13 dead elements: content-wrap/aside/etc.,
+	// all pointer-events:none!important). The guard is entry-level only (plan
+	// §D2): no host-grey code may remain in the script, static CSS included.
+	for _, notWant := range []string{"disableHosts", "hostsCurrentRow", "hostsAddEntry", "aside:has("} {
+		if strings.Contains(s, notWant) {
+			t.Fatalf("buildInjectScript must not contain host-grey code %q", notWant)
 		}
 	}
 }
@@ -937,9 +945,10 @@ function makeEl(spec) {
     tagName: spec.tag.toUpperCase(),
     children: [],
     // parentElement is a REAL upward chain (set when the child is attached
-    // below): disableHosts() walks ancestors, and without this chain its loop
-    // body never ran in this mock, so the whole host-grey rule had zero
-    // coverage (reviewer mutations E/F both stayed green).
+    // below): currentRowCollateral() walks ancestors from the project row,
+    // and without this chain its loop body never ran in this mock, so the
+    // anti-false-green collateral rule had zero coverage (reviewer mutations
+    // E/F both stayed green).
     parentElement: null,
     // getPropertyValue is the DOM API disable() writes through, so verify()
     // can observe pointer-events on a node exactly like a browser does.
@@ -1088,17 +1097,22 @@ func TestInjectV2DomCoverageAndVerdicts(t *testing.T) {
 		{
 			name:    "v2_home_add_entries_disabled_then_ok",
 			fixture: v2Home,
-			// The dropdown is the host of BOTH the add row and the current
-			// project row: the add entry gets greyed, its host may not (R2-F2).
+			// Plan §D2 entry-level semantics: the add entry gets greyed, EVERY
+			// host of it (dropdown, row container) stays reachable — the guard
+			// never greys a host, whether or not it also carries the current
+			// project row (fix2: host-grey removed after T06 collateral damage).
 			expect: `{"status":"ok","detailContains":["v2","add-project"],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project\"]","[data-action=\"home-add-project-row\"]"],"mustNotBeDisabled":["[data-component=\"home-projects-dropdown\"]","[data-component=\"home-project-row\"]"],"mustHaveObserver":true}`,
 		},
 		{
 			// The false-green the plan forbids: the list is still empty because
 			// the data has not loaded. The verdict must wait for the whole
-			// bounded polling window and then report non-ok.
+			// bounded polling window and then report non-ok. fix2: the empty
+			// dropdown hosting only the add row must STILL stay reachable —
+			// "no current row inside yet" is no longer a reason to grey a host
+			// (rows render later; greying the host kills the whole page).
 			name:    "v2_empty_project_list_never_ok_while_loading",
 			fixture: v2HomeEmptyList,
-			expect:  `{"status":"structure-changed","detailContains":["home-project-row"],"firstReportMaxMs":11500,"firstReportMinMs":9000,"settleMs":400,"mustBeDisabled":["[data-action=\"home-add-project\"]","[data-action=\"home-add-project-row\"]"],"mustHaveObserver":true}`,
+			expect:  `{"status":"structure-changed","detailContains":["home-project-row"],"firstReportMaxMs":11500,"firstReportMinMs":9000,"settleMs":400,"mustBeDisabled":["[data-action=\"home-add-project\"]","[data-action=\"home-add-project-row\"]"],"mustNotBeDisabled":["[data-component=\"home-projects-dropdown\"]"],"mustHaveObserver":true}`,
 		},
 		{
 			// home-session-search is a generic page anchor only: on its own it
@@ -1126,19 +1140,19 @@ func TestInjectV2DomCoverageAndVerdicts(t *testing.T) {
 			name:    "v2_store_normalization_failure_is_not_ok",
 			fixture: v2Home,
 			opts:    `{"setItemThrows":true}`,
-			expect:  `{"status":"store-normalization-failed","detailContains":["QuotaExceededError"],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project\"]","[data-action=\"home-add-project-row\"]"],"mustHaveObserver":false}`,
+			expect:  `{"status":"store-normalization-failed","detailContains":["QuotaExceededError"],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project\"]","[data-action=\"home-add-project-row\"]"],"mustNotBeDisabled":["[data-component=\"home-projects-dropdown\"]","[data-component=\"home-project-row\"]"],"mustHaveObserver":false}`,
 		},
 		{
 			// The dropdown portal renders its add-project row after the page
 			// shell: the observer must disable the added ENTRY itself (not only
-			// its subtree) before the verdict may be ok. The portal node itself
-			// hosts the current project row here, so it stays reachable (R2-F2
-			// exemption); the host-grey rule is covered by
-			// v2_add_entry_host_with_no_current_row_inside_is_disabled.
+			// its subtree) before the verdict may be ok. fix2: neither the
+			// static dropdown (empty at load) nor the late portal may be
+			// greyed — hosts stay reachable regardless of their content; the
+			// late add entry is caught by the observer at entry level.
 			name:    "v2_dynamic_dropdown_entry_is_disabled",
 			fixture: `[{"tag":"div","attrs":{"data-component":"home-session-search"}},{"tag":"button","attrs":{"data-action":"home-add-project"}},{"tag":"div","attrs":{"data-component":"home-projects-dropdown"},"children":[]}]`,
 			dynamic: `[{"atMs":700,"node":{"tag":"div","attrs":{"data-component":"home-projects-portal"},"children":[{"tag":"button","attrs":{"data-action":"home-add-project-row"}},{"tag":"div","attrs":{"data-component":"home-project-row"}}]}}]`,
-			expect:  `{"status":"ok","detailContains":["v2","add-project"],"firstReportMaxMs":4000,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project\"]","[data-action=\"home-add-project-row\"]"],"mustNotBeDisabled":["[data-component=\"home-projects-portal\"]","[data-component=\"home-project-row\"]"],"mustHaveObserver":true}`,
+			expect:  `{"status":"ok","detailContains":["v2","add-project"],"firstReportMaxMs":4000,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project\"]","[data-action=\"home-add-project-row\"]"],"mustNotBeDisabled":["[data-component=\"home-projects-dropdown\"]","[data-component=\"home-projects-portal\"]","[data-component=\"home-project-row\"]"],"mustHaveObserver":true}`,
 		},
 		{
 			// A dynamically added entry whose disable does not stick (upstream
@@ -1160,7 +1174,7 @@ func TestInjectV2DomCoverageAndVerdicts(t *testing.T) {
 			// Regression guard: the legitimate v1 DOM keeps its ok path.
 			name:    "v1_valid_dom_still_ok",
 			fixture: `[{"tag":"div","attrs":{"data-component":"home-session-search"}},{"tag":"div","attrs":{"data-project":"d3RB"}},{"tag":"div","attrs":{"data-project":"Zm9yZWlnbg"}},{"tag":"button","attrs":{"aria-label":"Open project"}}]`,
-			expect:  `{"status":"ok","detailContains":[],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["button[aria-label=\"Open project\"]","[data-project=\"Zm9yZWlnbg\"]"],"mustHaveObserver":false}`,
+			expect:  `{"status":"ok","detailContains":[],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["button[aria-label=\"Open project\"]","[data-project=\"Zm9yZWlnbg\"]"],"mustNotBeDisabled":["[data-project=\"d3RB\"]"],"mustHaveObserver":false}`,
 		},
 		{
 			// v2 structure whose only add entry is the row variant: still a
@@ -1168,7 +1182,7 @@ func TestInjectV2DomCoverageAndVerdicts(t *testing.T) {
 			// a v2 structure with NO add entry at all never turns ok.
 			name:    "v2_row_only_add_entry_is_verified",
 			fixture: `[{"tag":"div","attrs":{"data-component":"home-session-search"}},{"tag":"button","attrs":{"data-action":"home-add-project-row"}},{"tag":"div","attrs":{"data-component":"home-project-row"}}]`,
-			expect:  `{"status":"ok","detailContains":["v2","add-project"],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project-row\"]"],"mustHaveObserver":false}`,
+			expect:  `{"status":"ok","detailContains":["v2","add-project"],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project-row\"]"],"mustNotBeDisabled":["[data-component=\"home-project-row\"]"],"mustHaveObserver":false}`,
 		},
 		{
 			name:    "v2_without_any_add_entry_never_ok",
@@ -1177,11 +1191,9 @@ func TestInjectV2DomCoverageAndVerdicts(t *testing.T) {
 		},
 		{
 			// R2-F2, real DOM shape: the add-project row lives INSIDE the same
-			// scroll container as the current project row. Greying that shared
-			// host (or any ancestor up to the dropdown) makes the working
-			// project unreachable, so only the add entry may be inert. With the
-			// mock's real parentElement chain this row used to be greyed by
-			// disableHosts() and the verdict still said ok (false green).
+			// scroll container as the current project row. fix2: NO host on the
+			// chain may ever be greyed — this is now the unconditional plan §D2
+			// entry-level rule, not an exemption keyed on row presence.
 			name: "v2_add_entry_sharing_container_with_current_row_stays_reachable",
 			fixture: `[
   {"tag":"div","attrs":{"data-component":"home-session-search"}},
@@ -1211,17 +1223,53 @@ func TestInjectV2DomCoverageAndVerdicts(t *testing.T) {
 			expect: `{"status":"disable-failed","detailContains":["currentRowHostInert","home-project-row"],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project-row\"]"],"mustHaveObserver":true}`,
 		},
 		{
-			// The exemption is scoped, not a blanket stop: a host that contains
-			// NO current project row still gets inerted by disableHosts(), which
-			// is what keeps an add entry inside a late dropdown unreachable.
-			name: "v2_add_entry_host_with_no_current_row_inside_is_disabled",
+			// REPLACES v2_add_entry_host_with_no_current_row_inside_is_disabled.
+			// Old semantics: a host with NO current row inside (dropdown/scroll
+			// of a not-yet-populated list, plus the content wrapper above it)
+			// was greyed by disableHosts()/the static dropdown rule. T06 real
+			// v2.2.7 evidence: that exact walk greyed 13 ancestors of the add
+			// entry (content-wrap with 251 children, aside, titlebar BUTTON)
+			// because at scan time no project row had rendered inside them —
+			// the whole page became a dead shell. New plan §D2 semantics: every
+			// host/ancestor of an add entry must stay reachable; only the
+			// entry itself is inert. FAILS on the pre-fix2 script.
+			name: "v2_add_entry_hosts_with_no_current_row_inside_stay_reachable",
 			fixture: `[
   {"tag":"div","attrs":{"data-component":"home-session-search"}},
-  {"tag":"div","attrs":{"data-component":"home-project-row"}},
-  {"tag":"div","attrs":{"data-component":"home-projects-portal"},"children":[
-    {"tag":"button","attrs":{"data-action":"home-add-project-row"}}
+  {"tag":"div","attrs":{"data-slot":"content-wrap"},"children":[
+    {"tag":"div","attrs":{"data-component":"home-project-row"}},
+    {"tag":"div","attrs":{"data-component":"home-projects-dropdown"},"children":[
+      {"tag":"div","attrs":{"data-slot":"home-projects-scroll"},"children":[
+        {"tag":"button","attrs":{"data-action":"home-add-project-row"}}
+      ]}
+    ]}
   ]}]`,
-			expect: `{"status":"ok","detailContains":["v2","add-project"],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project-row\"]","[data-component=\"home-projects-portal\"]"],"mustNotBeDisabled":["[data-component=\"home-project-row\"]"],"mustHaveObserver":true}`,
+			expect: `{"status":"ok","detailContains":["v2","add-project"],"firstReportMaxMs":3500,"firstReportMinMs":0,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project-row\"]"],"mustNotBeDisabled":["[data-slot=\"content-wrap\"]","[data-component=\"home-projects-dropdown\"]","[data-slot=\"home-projects-scroll\"]","[data-component=\"home-project-row\"]"],"mustHaveObserver":true}`,
+		},
+		{
+			// T06's exact mechanism: the add-project column renders BEFORE the
+			// project rows. Pre-fix2 the ancestor walk greyed every host that
+			// did not yet contain a row (they never un-greyed), and when the
+			// row finally mounted inside the greyed scroll container the round
+			// ended in disable-failed — collateral damage on the current
+			// project. Post-fix2 every host stays reachable from the first
+			// scan and the late entry is disabled at entry level by the
+			// observer. FAILS on the pre-fix2 script (greyed hosts + verdict).
+			name: "v2_add_entry_hosts_stay_reachable_before_rows_render",
+			fixture: `[
+  {"tag":"div","attrs":{"data-component":"home-session-search"}},
+  {"tag":"div","attrs":{"data-slot":"content-wrap"},"children":[
+    {"tag":"div","attrs":{"data-component":"home-column"},"children":[
+      {"tag":"button","attrs":{"data-action":"home-add-project"}}
+    ]}
+  ]},
+  {"tag":"div","attrs":{"data-component":"home-projects-dropdown"}}]`,
+			dynamic: `[{"atMs":1200,"node":{"tag":"div","attrs":{"data-component":"home-projects-portal"},"children":[
+  {"tag":"div","attrs":{"data-slot":"home-projects-scroll"},"children":[
+    {"tag":"button","attrs":{"data-action":"home-add-project-row"}}
+  ]}
+]}},{"atMs":2400,"node":{"tag":"div","attrs":{"data-component":"home-project-row"},"children":[{"tag":"span","attrs":{"data-project-name":"wtA"}}]}}]`,
+			expect: `{"status":"ok","detailContains":["v2","add-project"],"firstReportMaxMs":4800,"firstReportMinMs":2400,"settleMs":600,"mustBeDisabled":["[data-action=\"home-add-project\"]","[data-action=\"home-add-project-row\"]"],"mustNotBeDisabled":["[data-slot=\"content-wrap\"]","[data-component=\"home-column\"]","[data-component=\"home-projects-dropdown\"]","[data-component=\"home-projects-portal\"]","[data-slot=\"home-projects-scroll\"]","[data-component=\"home-project-row\"]"],"mustHaveObserver":true}`,
 		},
 		{
 			// R2-F1 false-red killer (reviewer probe, plan README §D3): a real
