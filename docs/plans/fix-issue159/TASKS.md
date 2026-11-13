@@ -17,7 +17,7 @@
 | T02 | 恢复健康检查语义 | P1 | T01 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp；评审1: opencode-go/glm-5.3-flash；评审2: minimax-cn/MiniMax-M3.1-Flash；仲裁: kimi-cn/k3.1-pro） | 已完成（修复轮后双评审 APPROVE） | `cc150e7`；证据 `.task-issue159-t02/`（git-ignored） |
 | T03 | 消除 hidden-report 假绿 | P0 | 无 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp，升级 deepseek/deepseek-flash 未启用；评审1: opencode-go/muse-spark-1.3-contributor；评审2: minimax-cn/MiniMax-M3.1-Flash） | 已完成（双评审 APPROVE） | `7d86d46`；证据 `.task-issue159-t03/`（git-ignored） |
 | T04 | 恢复 v2 单 worktree 防误操作 | P1 | T03 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp，升级 deepseek/deepseek-flash 未启用；评审1: opencode-go/muse-spark-1.3-contributor；评审2: minimax-cn/MiniMax-M3.1-Flash → opencode-go-openai/minimax-m3.1-flash（技术切换）；仲裁: kimi-cn/k3.1-pro） | 已完成（修复轮后双评审 APPROVE） | `a16a31e`；证据 `.task-issue159-t04/`（git-ignored） |
-| T05 | 对齐目录监测与默认目录注入 | P2 | T01 | 待分配 | 待开始 | — |
+| T05 | 对齐目录监测与默认目录注入 | P2 | T01 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp，升级 deepseek/deepseek-flash 未启用；评审1: opencode-go/muse-spark-1.3-contributor；评审2: minimax-cn/MiniMax-M3.1-Flash；仲裁: kimi-cn/k3.1-pro） | 已完成（修复轮后双评审 APPROVE） | `1218156`；证据 `.task-issue159-t05/`（git-ignored） |
 | T06 | v2.2.7 真实 iframe 沙盒验收 | 门禁 | T01–T05 | 待分配 | 待开始 | — |
 | T07 | 精确加入 2.2.7 版本白名单 | P1 | T06 全部通过 | 待分配 | 待开始 | — |
 | T08 | 集成复核与最终交付 | 门禁 | T01–T07 | 待分配 | 待开始 | — |
@@ -408,18 +408,18 @@ go test ./internal/instance/opencode_web/ -count=1
 
 ### 实施步骤
 
-- [ ] 为 `location[directory]` 添加解析失败测试；保持 header 优先，再读 v2 query，最后保留旧 `directory` 兜底。
-- [ ] GET/HEAD API 没有显式目录时，优先写 `x-opencode-directory=<worktree>`，不再盲目追加 plain `directory` query。
-- [ ] 已有 header、`location[directory]` 或旧 `directory` 时不得覆盖。
-- [ ] `scope=project` 仅保留 v1 跨项目检测；添加 `project=<projectID>` 不误报的回归用例。
-- [ ] 用真实 v2.2.7 请求验证 header 和 `location[directory]` 的代表性 API 行为。
-- [ ] 记录旧 plain query 的实际响应；无论结果是忽略还是 400，都按证据描述，不猜测。
+- [x] 为 `location[directory]` 添加解析失败测试；监测源顺序为 `location[directory]` 优先、再 header、最后旧 `directory` 兜底（v2.2.7 实测上游为 `location[directory] || header || cwd`，双源异值假阴性经用户裁定修复；原"header 优先"口径作废）。
+- [x] GET/HEAD API 没有显式目录时，优先写 `x-opencode-directory=<worktree>`，不再盲目追加 plain `directory` query。
+- [x] 已有 header、`location[directory]` 或旧 `directory` 时不得覆盖。
+- [x] `scope=project` 仅保留 v1 跨项目检测；添加 `project=<projectID>` 不误报的回归用例。
+- [x] 用真实 v2.2.7 请求验证 header 和 `location[directory]` 的代表性 API 行为。
+- [x] 记录旧 plain query 的实际响应；无论结果是忽略还是 400，都按证据描述，不猜测。
 
 ### 必测行为
 
 | 请求 | 期望 |
 |---|---|
-| header 与 query 同时存在 | header 优先 |
+| header 与 query 同时存在 | `location[directory]` 优先（上游实测一致） |
 | 仅 `location[directory]` | 正确解析并分类 |
 | 仅旧 `directory` | 保持旧兼容 |
 | 无目录的 GET/HEAD API | 上游收到 worktree header |
@@ -445,6 +445,23 @@ OPENCODE_CONTRACT=1 go test ./internal/instance/opencode_web/ \
 - 代理测试断言上游实际收到的 header/query，而不只测试 helper；
 - 真实 v2 契约覆盖代表性 location 行为；
 - 用户显式外部目录仍被观察和警告，不被静默重写。
+
+### T05 交接记录（实际执行结果）
+
+```text
+任务 ID：T05
+基线 commit：5ddb718
+结果 commit：1218156
+实际修改文件：internal/instance/opencode_web/ 下 scope.go（parseDirectory 三源顺序 location[directory]→header→旧 directory，对齐上游 v2.2.7 Yo() 实测；header 畸形 %zz 原值语义保留；注释记录偏差修复与 v2 忽略 plain 的已知偏差）、scope_test.go（location 解析/优先级反转/空回退/畸形用例；原 header>location 断言反转为 location>header 且保留 v1 legacy 断言）、proxy.go（Director 默认注入改 x-opencode-directory=worktree，SDK 线格式 QueryEscape+'+'→%20；三显式来源按存在性抑制默认；删除 plain directory 默认写入；证据注释修正）、proxy_handler_test.go（seen 捕获扩展 location 值/三来源存在性；TestProxyHandlerExplicitDirectorySources 与 TestProxyHandlerEmptyExplicitSourcesSuppressDefault 三空源用例；project=<id> 不误报、scope=project 保留 cross-project、静态资源不注入不清越界状态）、contract_test.go（getEchoDir /api/location 7 探针活性断言：no-dir/header/header-encoded/location=当前/location=外部回显外部/legacy plain 回显 cwd/双源 location 胜；/api/project 8 探针降级 record-only）
+另有：docs/plans/fix-issue159/TASKS.md 与 README.md 三处计划口径修订（监测源顺序 location[directory] 优先，用户裁定；随 docs 提交单独入库）
+失败前证据：scope 夹具实现前 FAIL（.task-issue159-t05/builder-b1/fail-before-scope.log）；handler 夹具实现前 FAIL（.task-issue159-t05/builder-b1/fail-before-proxy-handler.log，行号锚点为早期测试版本，R2-04 登记以 fix1/reviewer 复现为准）；R2-02 修复前 location>header 断言 FAIL（.task-issue159-t05/fix1/fail-before-scope-R2-02.log，scope_test.go:89）
+验证命令与结果：三条最小验证（定向/全包/OPENCODE_CONTRACT=1 真实契约）exit=0；tester 独立复跑 + 4 组变异（A-D）全部可失败；评审2 首轮 10 组变异（M1-M10）+ 契约复跑 + 优先级探针；修复轮变异 A/B/C1/C2/D + 评审2 复审 5 组变异（M1-M5）全部可失败；真实 v2.2.7 契约证实 location 优先、plain 忽略、外部 location 回显外部
+未验证事项：真实浏览器 iframe 端到端（T06 门禁）；v1 上游行为（本机仅 v2.2.7，header 契约对 v1 效力未实证）；双源冲突真实浏览器流量；非 ASCII worktree 真机往返（代码论证+单测模拟）；登记后续项：R2-04 fail-before 行号漂移（证据卫生）、R2-05 旧 plain query 假阳性偏安全 + authq 畸形转义丢 query（基线行为）、R1-F1 location 解码与 header 解码差异（+→空格，SDK 恒 encodeURIComponent 无自发流量歧义）、R1-F2 header 键规范化（真实流量无影响）
+隐私与 token 检查：staged diff 逐类扫描 0 真实命中（contract-test-token 为占位假凭据；路径为测试 tmp）
+进程/端口清理：自有进程 0（评审/测试沙盒 serve 与变异副本已清理；两个早于本会话的外部 opencode 进程未触碰）；证据 raw 保留 .task-issue159-t05/（git-ignored，含 builder-b1/tester/reviewer1/reviewer2/reviewer1b/reviewer2b/fix1）
+回退方式：git revert 1218156（计划口径修订随 docs 提交独立可逆）
+评审意见：首轮评审1 APPROVE（F1/F2/F3 info）/ 评审2 REQUEST_CHANGES（R2-01 契约空断言、R2-02 监测优先级与上游相反=计划级冲突、R2-03 空源覆盖、R2-04/R2-05 登记）；仲裁（kimi-cn/k3.1-pro）裁定 R2-01/R2-03 本轮必修、R2-02 NEEDS_USER→用户裁定改为 location[directory] 优先并修订计划两文档、R2-04/R2-05 登记；修复轮后评审1 差量 APPROVE、评审2 差量复审 5 组变异全验证后 APPROVE（其前序实例一次返回损坏，同节点纠正重试成功）
+```
 
 ---
 

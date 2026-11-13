@@ -262,7 +262,7 @@ anchorsPresent 因 home-session-search 而通过
 
 修改 `scope.go`、`scope_test.go`、`proxy.go`、`proxy_handler_test.go`：
 
-1. `parseDirectory` 保持 header 优先，新增 `location[directory]` query，再保留旧 `directory` query 兜底；
+1. `parseDirectory` 监测源顺序为 `location[directory]` 优先、再 header、最后旧 `directory` query 兜底（对齐 v2.2.7 实测上游 `location[directory] || header || cwd`；双源异值假阴性经用户裁定修复，原"header 优先"口径作废）；
 2. 对没有显式目录的 GET/HEAD API，默认目录优先写入 `x-opencode-directory`，利用 v1/v2 共同支持的 header 契约；不要继续向上游盲目追加 plain `directory`；
 3. 不覆盖调用方已有的 header、`location[directory]` 或旧 `directory`；只观察/补默认值，不重写用户主动选择的外部目录；
 4. `scope=project` 仅保留为 v1 跨项目检测；**不要**把 v2 `project=<projectID>` 一律标为 `cross-project`；
