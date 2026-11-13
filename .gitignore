@@ -17,3 +17,7 @@ myworktree_netgo
 
 # Local Go build cache (sandbox GOCACHE) — build artifact, never commit.
 .gocache/
+
+# issue159 orchestration evidence dirs (raw logs, overlays, mutants) —
+# referenced by docs/plans/fix-issue159/TASKS.md handover records; local only.
+.task-issue159-*/
