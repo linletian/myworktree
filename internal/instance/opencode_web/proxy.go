@@ -30,7 +30,8 @@ import (
 //   - reads the upstream host:port from the instance's KindBlob
 //   - forwards <rest> to http://host:port/<rest> with Basic auth
 //     (username "opencode", password = authToken)
-//   - adds ?directory=<worktree> for GET/HEAD requests to API paths
+//   - adds the x-opencode-directory=<worktree> header (SDK wire
+//     spelling) for directory-less GET/HEAD requests to API paths
 func ProxyHandler(m *framework.Manager, authToken string, tracker *ScopeTracker) http.Handler {
 	logger := proxyLogger(m)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -113,11 +114,30 @@ func ProxyHandler(m *framework.Manager, authToken string, tracker *ScopeTracker)
 			// internal/authq).
 			req.URL.RawQuery = authq.StripToken(r.URL.RawQuery)
 			req.Header.Set("Authorization", "Basic "+basicAuth("opencode", authToken))
+			// Default directory for directory-less GET/HEAD API calls goes
+			// on the x-opencode-directory header — an input v1 and v2
+			// upstreams both honor (T05). Do NOT append the legacy plain
+			// ?directory= query: v2.2.7 ignores it — proven on the real
+			// server by the directory-echoing /api/location contract probe
+			// (plain ?directory=<external> still echoes the server cwd;
+			// see contract_test.go major>=2 branch). Never overrides an
+			// explicit source: existence (not non-emptiness) of any of
+			// location[directory] / header / plain directory suppresses
+			// the default, so an explicit-but-empty user value is
+			// preserved untouched. Monitoring order in parseDirectory is
+			// location[directory] first (aligned with upstream v2.2.7
+			// location || header || cwd, T05-fix1/R2-02 user ruling).
 			if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
-				isAPIPath(rest) && !req.URL.Query().Has("directory") && worktree != "" {
+				isAPIPath(rest) && worktree != "" {
 				q := req.URL.Query()
-				q.Set("directory", worktree)
-				req.URL.RawQuery = q.Encode()
+				_, hasDirHeader := req.Header["X-Opencode-Directory"]
+				if !hasDirHeader && !q.Has("location[directory]") && !q.Has("directory") {
+					// SDK wire spelling (v2.2.7 binary): the SDK sends
+					// encodeURIComponent(directory) and upstream decodes with
+					// decodeURIComponent; match it exactly (QueryEscape +
+					// '%20' fix == encodeURIComponent).
+					req.Header.Set("x-opencode-directory", strings.ReplaceAll(url.QueryEscape(worktree), "+", "%20"))
+				}
 			}
 			// Accept-Encoding negotiation: the HTML injection rewrites the
 			// body, so a navigation request (Accept contains text/html) must

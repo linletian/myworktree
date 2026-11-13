@@ -16,13 +16,21 @@ import (
 )
 
 // seen captures what the proxy actually forwarded to the upstream opencode
-// server: the method/path plus the directory as delivered via the
-// x-opencode-directory header and the ?directory= query parameter.
+// server: the method/path, the directory as delivered via the
+// x-opencode-directory header, the legacy ?directory= query and the v2
+// ?location[directory]= query, including whether each pair was present
+// at all (Has semantics on header map / query map, not just a decoded
+// empty string — required by T05-fix1/R2-03 to prove an explicit-but-
+// empty source suppresses the default instead of being overwritten).
 type seen struct {
-	method    string
-	path      string
-	dirHeader string
-	dirQuery  string
+	method           string
+	path             string
+	dirHeader        string
+	hasDirHeader     bool
+	dirQuery         string
+	hasDirQuery      bool
+	locationQuery    string
+	hasLocationQuery bool
 }
 
 // newProxyTestUpstream starts a fake opencode upstream and builds the full
@@ -34,12 +42,18 @@ func newProxyTestUpstream(t *testing.T) (handler http.Handler, tracker *ScopeTra
 	var mu sync.Mutex
 	var records []seen
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
 		mu.Lock()
+		_, hasHdr := r.Header["X-Opencode-Directory"]
 		records = append(records, seen{
-			method:    r.Method,
-			path:      r.URL.Path,
-			dirHeader: r.Header.Get("x-opencode-directory"),
-			dirQuery:  r.URL.Query().Get("directory"),
+			method:           r.Method,
+			path:             r.URL.Path,
+			dirHeader:        r.Header.Get("x-opencode-directory"),
+			hasDirHeader:     hasHdr,
+			dirQuery:         q.Get("directory"),
+			hasDirQuery:      q.Has("directory"),
+			locationQuery:    q.Get("location[directory]"),
+			hasLocationQuery: q.Has("location[directory]"),
 		})
 		mu.Unlock()
 		if strings.Contains(r.URL.Path, "/session") {
@@ -123,20 +137,202 @@ func TestProxyHandlerScopeAndInject(t *testing.T) {
 		t.Fatalf("client directory was rewritten: got %q, want %q (opencode keeps cross-directory capability)", last.dirQuery, other)
 	}
 
-	// API request without a directory gets the worktree injected for
-	// GET/HEAD (legacy default-directory hint), per the original contract.
+	// API request without a directory gets the worktree injected as the
+	// x-opencode-directory header (the v1/v2 shared contract, T05) — and
+	// no longer as a plain ?directory= query, which v2 upstream ignores.
+	// Wire spelling matches the SDK: encodeURIComponent(worktree), i.e.
+	// Go QueryEscape with '+' widened to %20; upstream's decodeURIComponent
+	// (and our PathUnescape) must recover the exact worktree path.
+	enc := strings.ReplaceAll(url.QueryEscape(wt), "+", "%20")
 	req = httptest.NewRequest(http.MethodGet, "http://x/__opencode/inst1/session", nil)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if last := got()[len(got())-1]; last.dirQuery != wt {
-		t.Fatalf("directory-less GET not defaulted to worktree: got %q, want %q", last.dirQuery, wt)
+	if last := got()[len(got())-1]; last.dirHeader != enc || last.hasDirQuery {
+		t.Fatalf("directory-less GET default = header %q query-present %v, want header %q with no plain directory query",
+			last.dirHeader, last.hasDirQuery, enc)
+	}
+	if back, err := url.PathUnescape(enc); err != nil || back != wt {
+		t.Fatalf("encoded default does not decode back to worktree: %q err=%v", back, err)
 	}
 
-	// Directory-less static asset must NOT clobber the out-of-scope state.
+	// HEAD API requests get the same header default.
+	req = httptest.NewRequest(http.MethodHead, "http://x/__opencode/inst1/session", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if last := got()[len(got())-1]; last.dirHeader != enc || last.hasDirQuery {
+		t.Fatalf("directory-less HEAD default = header %q query-present %v, want header %q with no plain directory query",
+			last.dirHeader, last.hasDirQuery, enc)
+	}
+
+	// Directory-less static asset must NOT get any directory injection and
+	// must not clobber the out-of-scope state.
 	req = httptest.NewRequest(http.MethodGet, "http://x/__opencode/inst1/assets/y.js", nil)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if st, _ := tracker.Get("inst1"); st.Scope != ScopeOutOfScope {
 		t.Fatalf("static asset clobbered state: scope=%q, want out-of-scope preserved", st.Scope)
 	}
+	if last := got()[len(got())-1]; last.dirHeader != "" || last.hasDirQuery || last.hasLocationQuery {
+		t.Fatalf("static asset got directory injection: header=%q dirQuery=%v locQuery=%v, want none",
+			last.dirHeader, last.hasDirQuery, last.hasLocationQuery)
+	}
+}
+
+// TestProxyHandlerExplicitDirectorySources verifies T05: an explicit
+// directory from ANY source (header, v2 location[directory], legacy
+// plain directory) is forwarded untouched and never overridden by the
+// default worktree header; location[directory] is monitored and classified;
+// scope=project still records cross-project, while v2 project=<projectID>
+// alone never does.
+func TestProxyHandlerExplicitDirectorySources(t *testing.T) {
+	handler, tracker, wt, got := newProxyTestUpstream(t)
+	other := t.TempDir()
+	last := func() seen {
+		g := got()
+		return g[len(g)-1]
+	}
+
+	// Explicit header with a foreign directory: forwarded verbatim, no
+	// default injected, recorded out-of-scope.
+	req := httptest.NewRequest(http.MethodGet, "http://x/__opencode/inst1/session", nil)
+	req.Header.Set("x-opencode-directory", other)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if l := last(); l.dirHeader != other || l.hasDirQuery || l.hasLocationQuery {
+		t.Fatalf("explicit header overridden: %+v, want header %q forwarded verbatim, no query", l, other)
+	}
+	if st, _ := tracker.Get("inst1"); st.Scope != ScopeOutOfScope || st.Directory != other {
+		t.Fatalf("explicit header recorded (%+v), want out-of-scope %q", st, other)
+	}
+
+	// Explicit location[directory] (v2 spell): forwarded verbatim, no
+	// default header injected, monitored as out-of-scope.
+	req = httptest.NewRequest(http.MethodGet, "http://x/__opencode/inst1/session?location[directory]="+url.QueryEscape(other), nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if l := last(); l.locationQuery != other || !l.hasLocationQuery {
+		t.Fatalf("location[directory] rewritten or lost: %+v, want %q preserved", l, other)
+	}
+	if l := last(); l.dirHeader != "" || l.hasDirQuery {
+		t.Fatalf("default header injected despite explicit location[directory]: %+v", l)
+	}
+	if st, ok := tracker.Get("inst1"); !ok || st.Scope != ScopeOutOfScope || st.Directory != other {
+		t.Fatalf("location[directory] recorded (%+v, %v), want out-of-scope %q", st, ok, other)
+	}
+
+	// location[directory] pointing at the worktree: in-scope.
+	req = httptest.NewRequest(http.MethodGet, "http://x/__opencode/inst1/session?location[directory]="+url.QueryEscape(wt), nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if st, _ := tracker.Get("inst1"); st.Scope != ScopeInScope {
+		t.Fatalf("worktree location[directory] recorded scope=%q, want in-scope", st.Scope)
+	}
+
+	// Legacy plain directory (user-selected foreign): forwarded untouched,
+	// and the default header must NOT be added on top of it.
+	req = httptest.NewRequest(http.MethodGet, "http://x/__opencode/inst1/session?directory="+url.QueryEscape(other), nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if l := last(); l.dirQuery != other || l.dirHeader != "" {
+		t.Fatalf("legacy explicit directory: %+v, want query %q untouched and no default header", l, other)
+	}
+
+	// v2 project=<projectID> must NOT be treated as cross-project — with
+	// the current worktree it is in-scope …
+	req = httptest.NewRequest(http.MethodGet, "http://x/__opencode/inst1/session?project=proj_abc&directory="+url.QueryEscape(wt), nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if st, _ := tracker.Get("inst1"); st.Scope != ScopeInScope || st.CrossProject {
+		t.Fatalf("project=<id> with worktree recorded (%+v), want in-scope crossProject=false", st)
+	}
+	// … and with a foreign directory it is out-of-scope but still not
+	// flagged cross-project (the parameter alone is not the v1
+	// scope=project signal).
+	req = httptest.NewRequest(http.MethodGet, "http://x/__opencode/inst1/session?project=proj_abc&directory="+url.QueryEscape(other), nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if st, _ := tracker.Get("inst1"); st.Scope != ScopeOutOfScope || st.CrossProject {
+		t.Fatalf("project=<id> with foreign dir recorded (%+v), want out-of-scope crossProject=false", st)
+	}
+
+	// v1 scope=project keeps its cross-project detection.
+	req = httptest.NewRequest(http.MethodGet, "http://x/__opencode/inst1/session?scope=project", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if st, ok := tracker.Get("inst1"); !ok || st.Scope != ScopeCrossProject || !st.CrossProject {
+		t.Fatalf("scope=project recorded (%+v, %v), want cross-project", st, ok)
+	}
+}
+
+// TestProxyHandlerEmptyExplicitSourcesSuppressDefault is T05-fix1/R2-03:
+// an EXPLICIT-BUT-EMPTY directory source — empty x-opencode-directory
+// header, empty ?location[directory]=, empty plain ?directory= (three
+// independent cases) — still suppresses the default worktree injection.
+// Suppression is keyed on existence (header map key present / query Has),
+// never on non-emptiness, so the upstream must never receive the default
+// directory for these requests. Evidence is the forwarded-request capture
+// (seen), not the response.
+func TestProxyHandlerEmptyExplicitSourcesSuppressDefault(t *testing.T) {
+	handler, tracker, _, got := newProxyTestUpstream(t)
+	last := func() seen {
+		g := got()
+		return g[len(g)-1]
+	}
+
+	t.Run("empty header", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://x/__opencode/inst1/session", nil)
+		req.Header.Set("x-opencode-directory", "")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		l := last()
+		// The empty header itself must survive verbatim (present, empty)
+		// and no default worktree value may replace it.
+		if !l.hasDirHeader || l.dirHeader != "" {
+			t.Fatalf("empty header got (present=%v value=%q), want present=true value=\"\" (no default injected)",
+				l.hasDirHeader, l.dirHeader)
+		}
+		if l.hasDirQuery || l.hasLocationQuery {
+			t.Fatalf("empty header request got extra directory queries: dir=%v loc=%v, want none",
+				l.hasDirQuery, l.hasLocationQuery)
+		}
+		if _, ok := tracker.Get("inst1"); ok {
+			t.Fatal("empty explicit source must not record a scope state (no directory resolved)")
+		}
+	})
+
+	t.Run("empty location[directory]", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://x/__opencode/inst1/session?location[directory]=", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		l := last()
+		if !l.hasLocationQuery || l.locationQuery != "" {
+			t.Fatalf("empty location[directory] got (present=%v value=%q), want preserved present-empty",
+				l.hasLocationQuery, l.locationQuery)
+		}
+		if l.hasDirHeader || l.dirHeader != "" {
+			t.Fatalf("default header injected despite explicit empty location[directory]: (present=%v value=%q)",
+				l.hasDirHeader, l.dirHeader)
+		}
+		if l.hasDirQuery {
+			t.Fatalf("default plain query injected despite explicit empty location[directory]: %v", l.hasDirQuery)
+		}
+	})
+
+	t.Run("empty plain directory", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://x/__opencode/inst1/session?directory=", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		l := last()
+		if !l.hasDirQuery || l.dirQuery != "" {
+			t.Fatalf("empty plain directory got (present=%v value=%q), want preserved present-empty",
+				l.hasDirQuery, l.dirQuery)
+		}
+		if l.hasDirHeader || l.dirHeader != "" {
+			t.Fatalf("default header injected despite explicit empty plain directory: (present=%v value=%q)",
+				l.hasDirHeader, l.dirHeader)
+		}
+		if l.hasLocationQuery {
+			t.Fatalf("location[directory] invented for empty plain directory request: %v", l.hasLocationQuery)
+		}
+	})
 }

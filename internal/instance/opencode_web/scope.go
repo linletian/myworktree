@@ -44,12 +44,25 @@ type ScopeState struct {
 	CSPAnchorMissing bool `json:"csp_anchor_missing,omitempty"`
 }
 
-// parseDirectory extracts the directory a request targets. The v2 SDK
-// sends it in the x-opencode-directory header (encodeURIComponent
-// encoded); GET/HEAD additionally set it as the ?directory= query
-// parameter. Header wins; query is the fallback. ok is false when the
-// request carries no directory at all.
+// parseDirectory extracts the directory a request targets. Fixed source
+// order (T05-fix1, R2-02 user arbitration): the v2 location middleware
+// input ?location[directory]= wins, then the x-opencode-directory header
+// (v1/v2 shared contract, encodeURIComponent encoded), then the legacy
+// plain ?directory= query. This matches upstream v2.2.7 as measured:
+// Yo() = location[directory] || header || cwd, and the real-service
+// precedence probe (header=wtA+loc=wtB → wtB; plain ?directory= ignored).
+// The earlier "header 优先" order deviated from upstream on dual-source
+// requests with different values (false in-scope risk); that historical
+// deviation is fixed here per the user ruling. The legacy plain query is
+// kept only as a v1-monitoring fallback — v2 upstream ignores it (known
+// benign false-positive direction, see R2-05 registration).
+// url.Values.Get percent-decodes once; a malformed or empty
+// location[directory] falls through to the next source without aborting.
+// ok is false when the request carries no directory at all.
 func parseDirectory(r *http.Request) (dir string, ok bool) {
+	if ls := r.URL.Query().Get("location[directory]"); ls != "" {
+		return ls, true // url.Values.Get already percent-decodes
+	}
 	if h := r.Header.Get("x-opencode-directory"); h != "" {
 		if d, err := url.PathUnescape(h); err == nil {
 			return d, true

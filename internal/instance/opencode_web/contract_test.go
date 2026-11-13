@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -85,13 +86,13 @@ func TestOpencodeUpstreamContract(t *testing.T) {
 		t.Fatalf("opencode serve did not print listening address within 20s")
 	}
 
-	url := "http://" + host + ":" + port + "/"
-	req, _ := http.NewRequest(http.MethodGet, url, nil)
+	homeURL := "http://" + host + ":" + port + "/"
+	req, _ := http.NewRequest(http.MethodGet, homeURL, nil)
 	req.SetBasicAuth("opencode", "contract-test-token")
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("GET %s: %v", url, err)
+		t.Fatalf("GET %s: %v", homeURL, err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
@@ -142,6 +143,95 @@ func TestOpencodeUpstreamContract(t *testing.T) {
 		if got := probeHealth(context.Background(), host, port, "contract-test-token", healthPathV2); got != probeOK {
 			t.Fatalf("probeHealth(%s) = %v, want probeOK against the real v2 server", healthPathV2, got)
 		}
+
+		// 4. T05-fix1 (R2-01) directory-input contract on a directory-ECHOING
+		// endpoint. The old /api/project probes below are record-only:
+		// /api/project answers 200 with [] (or the full global project list)
+		// for EVERY spelling — including a nonexistent directory — so it
+		// cannot prove directory adoption or rejection (reviewer2
+		// raw/oracle-probe2.log). /api/location instead echoes the directory
+		// upstream actually selected: {"directory":…,"project":{…}} (probe:
+		// fix1/location-probe.log; shape confirmed live on v2.2.7 before
+		// these assertions were written).
+		encWt := strings.ReplaceAll(url.QueryEscape(wt), "+", "%20")
+		// getDir: record-only probe (logs status/body, only fails on 5xx).
+		getDir := func(label, path, header string) {
+			req, err := http.NewRequest(http.MethodGet, "http://"+host+":"+port+path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.SetBasicAuth("opencode", "contract-test-token")
+			if header != "" {
+				req.Header.Set("x-opencode-directory", header)
+			}
+			rr, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("GET %s (%s): %v", path, label, err)
+			}
+			defer rr.Body.Close()
+			b, _ := io.ReadAll(rr.Body)
+			if len(b) > 200 {
+				b = append(append([]byte(nil), b[:200]...), []byte("…")...)
+			}
+			t.Logf("contract dir-record %s %s: status=%d content-type=%q body=%s", label, path, rr.StatusCode, rr.Header.Get("Content-Type"), b)
+			if rr.StatusCode >= 500 {
+				t.Fatalf("dir-input %s (%s) returned 5xx %d", path, label, rr.StatusCode)
+			}
+		}
+		getEchoDir := func(label, path, header, want string) string {
+			req, err := http.NewRequest(http.MethodGet, "http://"+host+":"+port+path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.SetBasicAuth("opencode", "contract-test-token")
+			if header != "" {
+				req.Header.Set("x-opencode-directory", header)
+			}
+			rr, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("GET %s (%s): %v", path, label, err)
+			}
+			defer rr.Body.Close()
+			b, _ := io.ReadAll(rr.Body)
+			var obj struct {
+				Directory string `json:"directory"`
+			}
+			if rr.StatusCode != http.StatusOK || json.Unmarshal(b, &obj) != nil {
+				t.Fatalf("dir-echo %s %s: status=%d want 200 + JSON object, body=%s", label, path, rr.StatusCode, b)
+			}
+			t.Logf("contract dir-echo %-28s status=%d directory=%q (want %q)", label, rr.StatusCode, obj.Directory, want)
+			if normalizeDir(obj.Directory) != normalizeDir(want) {
+				t.Fatalf("dir-echo %s: upstream selected %q, want %q — directory-input contract changed?", label, obj.Directory, want)
+			}
+			return obj.Directory
+		}
+		// Existing external dir: distinct from wt (the server cwd) so
+		// adopted vs ignored inputs are distinguishable in the echo.
+		ext := t.TempDir()
+		getEchoDir("no-dir→cwd", "/api/location", "", wt)
+		getEchoDir("header-current→current", "/api/location", wt, wt)
+		getEchoDir("header-encoded→current", "/api/location", encWt, wt)
+		getEchoDir("location-current→current", "/api/location?location[directory]="+url.QueryEscape(wt), "", wt)
+		getEchoDir("location-external→external", "/api/location?location[directory]="+url.QueryEscape(ext), "", ext)
+		// Legacy plain ?directory= must be IGNORED by v2.2.7: the echo stays
+		// at the server cwd. This is the real evidence behind proxy.go's
+		// "do NOT append the plain query" comment (replaces the invalid
+		// /api/project-200 argument, R2-01).
+		getEchoDir("legacy-plain-external→cwd(ignored)", "/api/location?directory="+url.QueryEscape(ext), "", wt)
+		// Dual-source conflict: location[directory] wins over the header
+		// (upstream Yo() order; basis of the R2-02 monitoring fix).
+		getEchoDir("header-current+loc-external→external", "/api/location?location[directory]="+url.QueryEscape(ext), wt, ext)
+
+		// Record-only /api/project spelling probes (kept as non-assuming
+		// telemetry: must not 5xx; adoption/ignoring is NOT inferred here).
+		getDir("no-dir", "/api/project", "")
+		getDir("header-plain", "/api/project", wt)
+		getDir("header-encoded", "/api/project", encWt)
+		getDir("location-current", "/api/project?location[directory]="+url.QueryEscape(wt), "")
+		getDir("location-external", "/api/project?location[directory]="+url.QueryEscape(ext), "")
+		getDir("legacy-plain-current", "/api/project?directory="+url.QueryEscape(wt), "")
+		getDir("legacy-plain-external", "/api/project?directory="+url.QueryEscape(ext), "")
+		getDir("legacy-plain-foreign", "/api/project?directory="+url.QueryEscape(dataDir+"/nope"), "")
 	}
 
 	v1Code, v1CT, v1IsObj := getJSON(healthPathV1)
