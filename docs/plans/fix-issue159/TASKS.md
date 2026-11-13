@@ -16,7 +16,7 @@
 | T01 | 兼容 v1/v2 就绪行 | P0 | 无 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp；评审1: opencode-go/glm-5.3-flash；评审2: minimax-cn/MiniMax-M3.1-Flash） | 已完成（双评审 APPROVE） | `b2f8e60`；证据 `.task-issue159-t01/`（git-ignored） |
 | T02 | 恢复健康检查语义 | P1 | T01 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp；评审1: opencode-go/glm-5.3-flash；评审2: minimax-cn/MiniMax-M3.1-Flash；仲裁: kimi-cn/k3.1-pro） | 已完成（修复轮后双评审 APPROVE） | `cc150e7`；证据 `.task-issue159-t02/`（git-ignored） |
 | T03 | 消除 hidden-report 假绿 | P0 | 无 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp，升级 deepseek/deepseek-flash 未启用；评审1: opencode-go/muse-spark-1.3-contributor；评审2: minimax-cn/MiniMax-M3.1-Flash） | 已完成（双评审 APPROVE） | `7d86d46`；证据 `.task-issue159-t03/`（git-ignored） |
-| T04 | 恢复 v2 单 worktree 防误操作 | P1 | T03 | 待分配 | 待开始 | — |
+| T04 | 恢复 v2 单 worktree 防误操作 | P1 | T03 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp，升级 deepseek/deepseek-flash 未启用；评审1: opencode-go/muse-spark-1.3-contributor；评审2: minimax-cn/MiniMax-M3.1-Flash → opencode-go-openai/minimax-m3.1-flash（技术切换）；仲裁: kimi-cn/k3.1-pro） | 已完成（修复轮后双评审 APPROVE） | `a16a31e`；证据 `.task-issue159-t04/`（git-ignored） |
 | T05 | 对齐目录监测与默认目录注入 | P2 | T01 | 待分配 | 待开始 | — |
 | T06 | v2.2.7 真实 iframe 沙盒验收 | 门禁 | T01–T05 | 待分配 | 待开始 | — |
 | T07 | 精确加入 2.2.7 版本白名单 | P1 | T06 全部通过 | 待分配 | 待开始 | — |
@@ -364,6 +364,22 @@ go test ./internal/instance/opencode_web/ -count=1
 - Node 行为测试证明 store/DOM/L3 规则，不只证明代码字符串存在；
 - 本任务可以将“自动测试”标为通过，但**不能将真实 iframe 兼容标为通过**；
 - T06 若失败且归因于本任务，回本任务修复并重新执行 T03/T04/T06 相关回归；不得先进入 T07。
+
+### T04 交接记录（实际执行结果）
+
+```text
+任务 ID：T04
+基线 commit：d9aa73a
+结果 commit：a16a31e
+实际修改文件：proxy.go（store 每次归一化：server list 收敛当前 origin 单条目保凭据、projects.local 归一 [{worktree:当前,expanded:true}]、v2 字段存在时清 usedProjectIDs.local/删 lastProjectID.local、异常记 window.__mwOcStoreNorm 标记；v2 DOM 防护：home-add-project/home-add-project-row 显式 disable+宿主置灰+hostsCurrentRow 豁免含 home-project-row 容器+observer 子树含 dropdown portal；L2/L3 v1/v2 锚点分类+宽限 6 拍 fail-closed+有界轮询+ok 前提=归一标记+入口禁用+无当前行误伤）、proxy_test.go（TestInjectStoreNormalizationCurrentWorktreeOnly 8 子用例、TestInjectV2DomCoverageAndVerdicts 10+4 子用例、mock 补真实 parentElement）
+失败前证据：store 夹具 8/8 FAIL（.task-issue159-t04/builder-b1/fail-before.log）；v2 DOM 夹具 9F/1P（.task-issue159-t04/builder-b2/fail-before-v2.log）；修复轮 6 子用例 FAIL（.task-issue159-t04/fix1/before-1-targeted-fail.log）
+验证命令与结果：两条最小验证（定向 + 全包 -count=1）exit=0；tester 独立复跑 + 4 组变异（删 store 标记检查/删 v2 add 禁用/未识别报 ok/恢复空态写入→均 FAIL）；评审2 独立 8 组变异 + 晚渲染探针；修复轮变异 E/F 在新夹具下 FAIL 闭环
+未验证事项：真实 v2.2.7 iframe 端到端（T06 门禁）；disableHosts 浏览器端 parentElement 上溯真机行为；v2 锚点名真实页面取证；grace=3s 边界与真实首页挂载时序（T06 后可放宽至 ≤8 拍）；上游 v2.2.7 迁移端到端真机验证；登记后续项：R2-F3 detail 措辞收敛、R2-F4 corrupt-JSON e2e 用例、R1-F1 usedProjectIDs 数组守卫、R2b-F2 DCL 起算仓库级回归、R2b-F3 dropdown 宿主置灰断言、R2b-F4 observer 正向断言、既有 CSS aside:has 整列置灰（基线行为，未改）
+隐私与 token 检查：staged diff 逐类扫描 0 真实命中（stored-pw/authToken 为 .test 域合成夹具；127.0.0.1 为既有 rewrite 上下文行）
+进程/端口清理：自有进程 0；证据 raw 保留 .task-issue159-t04/（git-ignored，含 builder-b1/builder-b2/tester/reviewer1/reviewer2/reviewer1b/reviewer2b/reviewer2c/fix1/fix2）
+回退方式：git revert a16a31e
+评审意见：首轮评审1 APPROVE / 评审2 REQUEST_CHANGES（评审2 chain：minimax-cn/MiniMax-M3.1-Flash 连续 2 次运行故障后切 opencode-go-openai/minimax-m3.1-flash）；仲裁（kimi-cn/k3.1-pro）裁定 R2-F1/R2-F2 本轮必修、R2-F3/F4 与 R1-F1 登记后续；修复轮后评审1 差量 APPROVE、评审2 差量复审唯一阻塞为 gofmt 空格 nit（已修并确认 APPROVE）；全程无方向仲裁冲突（评审2 与 R1-F3 在 fail-closed 上的分歧由仲裁按证据裁定）
+```
 
 ---
 
