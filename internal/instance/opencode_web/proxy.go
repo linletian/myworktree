@@ -360,6 +360,12 @@ var l2=setInterval(function(){
 },500);
 function runL3(){
   var foreignEnabled=0,currentDisabled=false,els=document.querySelectorAll('[data-project]');
+  // An empty target set proves NOTHING was verified — opencode v2 keeps the
+  // generic page anchors but no longer renders [data-project] entries, so a
+  // zero-length NodeList here used to fall through to report('ok') (the
+  // issue159 false green). Report the structure change instead, reusing the
+  // existing non-ok status the frontend already warns on.
+  if(els.length===0){report('structure-changed','no verifiable [data-project] project anchors in DOM');return;}
   for(var i=0;i<els.length;i++){
     var el=els[i],d=el.getAttribute('data-project');
     if(!d)continue;

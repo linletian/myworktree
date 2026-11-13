@@ -470,3 +470,187 @@ Promise.resolve()
 		t.Fatalf("rewrite simulation did not complete: %s", out)
 	}
 }
+
+// TestInjectHideReportRequiresVerifiableProjectAnchors executes the REAL
+// script produced by buildInjectScript under Node with a minimal DOM fixture
+// (no new dependencies) and asserts what mw-oc/hidden-report actually posts
+// back for every row of the issue159 T03 behavior matrix:
+//
+//   - generic page anchor present but ZERO [data-project] entries: must NOT
+//     report ok — an empty target set proves nothing was verified. Before the
+//     T03 fix the real script reported ok here (the false green); after the
+//     fix it reports structure-changed with a detail naming the missing
+//     [data-project] project anchors;
+//   - foreign project entry still enabled at check time (disable() ran but an
+//     upstream re-render reverted the aria-disabled mark): disable-failed
+//     with foreignEnabled counted;
+//   - current project wrongly disabled (aria-disabled preset true):
+//     disable-failed with currentDisabled;
+//   - valid v1 DOM with the rules in effect: ok.
+//
+// The injected L2 poll fires its first callback ~500ms after evaluation, so
+// every case waits (bounded) for the captured hidden-report to arrive and
+// then settles before asserting — it must NOT exit immediately like the
+// existing rewrite-probe tail does, or it would never see the report.
+func TestInjectHideReportRequiresVerifiableProjectAnchors(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+	script := buildInjectScript("/__opencode/A", "d3RB", "/wtA") // wt baked into the script = "d3RB"
+	probe := `
+const assert = require("node:assert");
+const origin = "http://opencode.test";
+const WT = "d3RB"; // worktreeB64 baked into the injected script above
+const reports = [];
+const storage = new Map();
+const selCache = new Map();
+// Minimal attribute-selector matcher covering exactly the selectors the
+// injected script uses: [attr] and [attr="value"], with optional tag prefix
+// (button[aria-label="Open project"]). No jsdom, no new dependencies.
+function matchOne(el, sel) {
+  let s = selCache.get(sel);
+  if (!s) {
+    const m = /^(?:([a-zA-Z][a-zA-Z0-9]*))?\[([a-zA-Z-]+)(?:="([^"]*)")?\]$/.exec(sel);
+    if (!m) throw new Error("fixture selector not supported: " + sel);
+    s = { tag: m[1] || null, attr: m[2], value: m[3] };
+    selCache.set(sel, s);
+  }
+  if (s.tag && el.tag !== s.tag) return false;
+  const v = el.getAttribute(s.attr);
+  return s.value === undefined ? v !== null : v === s.value;
+}
+const allElements = [];
+function makeEl(tag, attrs, opts) {
+  opts = opts || {};
+  const attrsMap = Object.assign({}, attrs);
+  return {
+    nodeType: 1,
+    tag: tag,
+    style: { props: new Map(), setProperty: function (k, v, pri) { this.props.set(k, [v, pri]); } },
+    getAttribute: function (k) { return Object.prototype.hasOwnProperty.call(attrsMap, k) ? attrsMap[k] : null; },
+    // refuseAttr simulates upstream re-renders reverting our disable marks:
+    // the inject script does call disable() on the entry, but the
+    // aria-disabled verification anchor never sticks at check time.
+    setAttribute: function (k, v) { if (opts.refuseAttr === k) return; attrsMap[k] = String(v); },
+    querySelectorAll: function (sel) { return allElements.filter(function (e) { return matchOne(e, sel); }); },
+  };
+}
+global.localStorage = {
+  getItem: function (k) { return storage.has(k) ? storage.get(k) : null; },
+  setItem: function (k, v) { storage.set(k, String(v)); },
+  removeItem: function (k) { storage.delete(k); },
+};
+global.history = { replaceState: function () {} };
+global.location = { origin: origin, hostname: "opencode.test", pathname: "/__opencode/A" };
+global.document = {
+  readyState: "complete",
+  addEventListener: function () {},
+  createElement: function () { return { textContent: "", appendChild: function () {} }; },
+  head: { appendChild: function () {} },
+  documentElement: { nodeType: 1 },
+  querySelector: function (sel) { for (const el of allElements) { if (matchOne(el, sel)) return el; } return null; },
+  querySelectorAll: function (sel) { return allElements.filter(function (e) { return matchOne(e, sel); }); },
+};
+global.window = global;
+global.fetch = async function () { return { ok: true, status: 200 }; };
+global.EventSource = function () {};
+global.XMLHttpRequest = function () {};
+global.XMLHttpRequest.prototype.open = function () {};
+global.Worker = function () {};
+global.WebSocket = function () {};
+global.MutationObserver = function () { this.observe = function () {}; };
+Object.defineProperty(global, "navigator", { value: { sendBeacon: function () { return true; } }, configurable: true, writable: true });
+// Capture the report the injected script posts to the parent frame.
+global.parent = { postMessage: function (msg) { if (msg && msg.type === "mw-oc/hidden-report") reports.push(msg); } };
+
+const EXPECT = __EXPECT__;
+for (const spec of __FIXTURE__) { allElements.push(makeEl(spec[0], spec[1], spec[2])); }
+// Execute the real injected script (not a copy): it evaluates synchronously
+// (readyState complete), schedules the 500ms L2 poll, then runL3 reports.
+__SCRIPT__;
+(async function () {
+  // Wait for the L2 first callback (~500ms) plus a settle window: a second
+  // report would indicate the checker re-verifies and flips its verdict.
+  const t0 = Date.now();
+  while (reports.length === 0 && Date.now() - t0 < 4000) { await new Promise(function (r) { setTimeout(r, 50); }); }
+  await new Promise(function (r) { setTimeout(r, 800); });
+  console.log("REPORTS_JSON=" + JSON.stringify(reports));
+  assert.ok(reports.length >= 1, "script must emit a mw-oc/hidden-report within the L2 window");
+  assert.strictEqual(reports.length, 1, "exactly one hidden-report per verification round");
+  assert.strictEqual(reports[0].status, EXPECT.status, "hidden-report status");
+  const detail = typeof reports[0].detail === "string" ? reports[0].detail : "";
+  for (const frag of EXPECT.detailContains) {
+    assert.ok(detail.includes(frag), "detail must contain " + frag + ", got: " + detail);
+  }
+  if (EXPECT.checks === "valid") {
+    for (const el of allElements.filter(function (e) { return matchOne(e, "[data-project]"); })) {
+      const d = el.getAttribute("data-project");
+      if (d !== WT) { assert.strictEqual(el.getAttribute("aria-disabled"), "true", "foreign entry must end up aria-disabled"); }
+      else { assert.notStrictEqual(el.getAttribute("aria-disabled"), "true", "current entry must stay interactive"); }
+    }
+    const btn = allElements.find(function (e) { return matchOne(e, 'button[aria-label="Open project"]'); });
+    assert.ok(btn && btn.style.props.get("pointer-events") && btn.style.props.get("pointer-events")[0] === "none", "Open project button must be disabled");
+  }
+  if (EXPECT.checks === "foreign") {
+    let el = null;
+    for (const e of allElements) { if (matchOne(e, "[data-project]") && e.getAttribute("data-project") !== WT) { el = e; } }
+    assert.ok(el, "fixture must provide a foreign data-project entry");
+    assert.ok(el.style.props.has("pointer-events"), "disable() must have been attempted on the foreign entry");
+    assert.notStrictEqual(el.getAttribute("aria-disabled"), "true", "fixture: aria-disabled mark did not stick");
+  }
+  if (EXPECT.checks === "current") {
+    const el = allElements.find(function (e) { return matchOne(e, "[data-project]") && e.getAttribute("data-project") === WT; });
+    assert.ok(el && el.getAttribute("aria-disabled") === "true", "current entry is disabled in this fixture");
+  }
+  console.log("HIDE_REPORT_SIM_OK");
+})().catch(function (e) { console.error(e && e.message ? e.message : e); process.exit(1); });
+`
+	tests := []struct {
+		name    string
+		fixture string
+		expect  string
+	}{
+		{
+			// The false-green row: home-session-search present, zero
+			// [data-project] entries. Pre-fix this reported ok (FAIL below).
+			name:    "zero_project_anchors_must_not_be_ok",
+			fixture: `[["div",{"data-component":"home-session-search"}]]`,
+			expect:  `{"status":"structure-changed","detailContains":["[data-project]"],"checks":""}`,
+		},
+		{
+			name:    "foreign_project_not_disabled_reports_disable_failed",
+			fixture: `[["div",{"data-component":"home-session-search"}],["div",{"data-project":"d3RB"}],["div",{"data-project":"Zm9yZWlnbg"},{"refuseAttr":"aria-disabled"}]]`,
+			expect:  `{"status":"disable-failed","detailContains":["\"foreignEnabled\":1"],"checks":"foreign"}`,
+		},
+		{
+			name:    "current_project_wrongly_disabled_reports_disable_failed",
+			fixture: `[["div",{"data-component":"home-session-search"}],["div",{"data-project":"d3RB","aria-disabled":"true"}],["div",{"data-project":"Zm9yZWlnbg"}]]`,
+			expect:  `{"status":"disable-failed","detailContains":["\"currentDisabled\":true"],"checks":"current"}`,
+		},
+		{
+			name:    "valid_v1_dom_reports_ok",
+			fixture: `[["div",{"data-component":"home-session-search"}],["div",{"data-project":"d3RB"}],["div",{"data-project":"Zm9yZWlnbg"}],["button",{"aria-label":"Open project"}]]`,
+			expect:  `{"status":"ok","detailContains":[],"checks":"valid"}`,
+		},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			src := strings.Replace(probe, "__EXPECT__", tt.expect, 1)
+			src = strings.Replace(src, "__FIXTURE__", tt.fixture, 1)
+			src = strings.Replace(src, "__SCRIPT__", script, 1)
+			cmd := exec.Command(node, "-")
+			cmd.Stdin = strings.NewReader(src)
+			cmd.Env = append(os.Environ(), "NODE_NO_WARNINGS=1")
+			out, err := cmd.CombinedOutput()
+			t.Logf("node report capture:\n%s", out)
+			if err != nil {
+				t.Fatalf("hidden-report simulation failed: %v\n%s", err, out)
+			}
+			if !strings.Contains(string(out), "HIDE_REPORT_SIM_OK") {
+				t.Fatalf("hidden-report simulation did not complete: %s", out)
+			}
+		})
+	}
+}
