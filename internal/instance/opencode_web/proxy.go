@@ -220,10 +220,36 @@ func fixProxyHTML(resp *http.Response, proxyPrefix, baseTag, worktree string) (c
 	worktreeB64 := base64.RawURLEncoding.EncodeToString([]byte(worktree))
 	inject := buildInjectScript(proxyPrefix, worktreeB64, worktree)
 	injectScript := "<script>" + inject + "</script>"
-	body = bytes.Replace(body, []byte("<head>"), []byte("<head>"+baseTag+injectScript), 1)
 
-	// Patch CSP to allow the injected inline script. Per CSP spec the hash
+	// fix5 (T06 round 5): import map prefix remap. The decisive raw evidence
+	// is the helper the sandbox upstream really serves
+	// (/tmp/mw-t06/preload-helper.js): vite hardcodes a leading slash onto
+	// every dependency — var e=function(e){return `/`+e} — and then resolves
+	// it via import.meta.resolve / native import(), so '/_assets/x.css'
+	// lands BARE on the parent origin and 404s (fix4-flow measured 118 bare
+	// /_assets/*.js, initiator=script). The DOM-level patches of fix3/fix4
+	// rewrite the link ASSIGNMENT point but cannot intercept those: specifier
+	// resolution happens before any setter or observer runs. A trailing-slash
+	// prefix entry in an import map redirects BOTH import() and
+	// import.meta.resolve at the source, so it is spliced at the very front
+	// of <head> — Chrome only consults a map that is parsed before the first
+	// module resolution. Only /_assets/ is mapped; /assets/ (Inter.ttf) is a
+	// CSS url() case registered separately, not fix5's to change. If the
+	// page already declares a map of its own we stand back: Chrome ignores a
+	// duplicate map, and injecting ours would silently fight the upstream one
+	// (the upstream mappings stay authoritative).
+	importMap, importMapTag := "", ""
+	if m := buildImportMap(proxyPrefix); m != "" && !existingImportMapRe.Match(body) {
+		importMap = m
+		importMapTag = `<script type="importmap">` + importMap + `</script>`
+	}
+	body = bytes.Replace(body, []byte("<head>"), []byte("<head>"+importMapTag+baseTag+injectScript), 1)
+
+	// Patch CSP to allow the injected inline scripts. Per CSP spec the hash
 	// covers the script content (between tags), not the <script> wrapper.
+	// fix5 adds a second inline script (the import map — Chrome validates
+	// inline import maps against script-src too), so both hashes are
+	// appended, main script first. A map that was not spliced gets no hash.
 	if csp := resp.Header.Get("Content-Security-Policy"); csp != "" {
 		const anchor = "'wasm-unsafe-eval'"
 		if !strings.Contains(csp, anchor) {
@@ -233,8 +259,12 @@ func fixProxyHTML(resp *http.Response, proxyPrefix, baseTag, worktree string) (c
 			cspAnchorMissing = true
 		} else {
 			h := sha256.Sum256([]byte(inject))
-			hashB64 := base64.StdEncoding.EncodeToString(h[:])
-			csp = strings.Replace(csp, anchor, anchor+" 'sha256-"+hashB64+"'", 1)
+			hashes := " 'sha256-" + base64.StdEncoding.EncodeToString(h[:]) + "'"
+			if importMap != "" {
+				hm := sha256.Sum256([]byte(importMap))
+				hashes += " 'sha256-" + base64.StdEncoding.EncodeToString(hm[:]) + "'"
+			}
+			csp = strings.Replace(csp, anchor, anchor+hashes, 1)
 		}
 		resp.Header.Set("Content-Security-Policy", csp)
 	}
@@ -410,6 +440,86 @@ function currentRowCollateral(){var rows=qsel(document,'[data-component="home-pr
 function isRegion(el){var t='';try{t=(el&&el.tagName||'').toLowerCase()}catch(_){}return t==='html'||t==='body'||t==='main'||t==='nav'||t==='header'||t==='footer'||el===document.documentElement}
 function disableSelf(el){if(!el||el.nodeType!==1||!el.getAttribute||isRegion(el))return;if(isAddEntry(el))disable(el);var t='';try{t=(el.tagName||'').toLowerCase()}catch(_){}if(t==='button'&&el.getAttribute('aria-label')==='Open project')disable(el);}
 function qsel(root,sel){var out=[],i,els;try{els=(root&&root.querySelectorAll)?root.querySelectorAll(sel):null;if(!els)return out;for(i=0;i<els.length;i++)out.push(els[i])}catch(_){}return out;}
+// fixAssetEl adapts root-relative URLs on runtime-created resource nodes —
+// T06 real-device attribution: opencode's vite preload-helper builds
+// <link rel="stylesheet"> at RUNTIME (setAttribute('href','/_assets/list-*.
+// css') then head.appendChild). The absolute path BYPASSES the injected
+// <base>: <base> only redirects RELATIVE resolution, a leading-slash URL is
+// already origin-absolute, so the browser requests it on the myworktree
+// parent origin where no /_assets/* route exists (measured: parent origin
+// 404, /__opencode/<id>/_assets/… 200, upstream direct 200; user toast
+// "Unable to preload CSS for …/_assets/list-BHdRw_Na.css"). fixProxyHTML
+// only rewrites the served HTML's attributes, so it cannot reach these
+// late nodes. fixAssetUrl is idempotent (already-prefixed values are kept)
+// and never touches protocol-relative //host/x or scheme URLs (data:, blob:
+// — they fail the leading-single-slash test). Covered: link→href,
+// script/img/source→src, use→href, per the T06 fix3 brief.
+function fixAssetUrl(u){return typeof u==='string'&&u.charAt(0)==='/'&&u.charAt(1)!=='/'&&u.slice(0,p.length)!==p}
+function fixAssetAttr(el,at){try{var v=el.getAttribute?el.getAttribute(at):null;if(fixAssetUrl(v))el.setAttribute(at,p+v)}catch(_){}}
+function fixAssetEl(el){if(!el||el.nodeType!==1||!el.getAttribute||!el.setAttribute)return;var t='';try{t=(el.tagName||'').toLowerCase()}catch(_){}if(t==='link'||t==='use')fixAssetAttr(el,'href');else if(t==='script'||t==='img'||t==='source')fixAssetAttr(el,'src');}
+// sweepAssets fixes the node itself plus every asset descendant (the added
+// node is often an innerHTML-shaped container carrying several link/script/
+// img children). qsel swallows unsupported selectors, so foreign mock DOMs
+// from the other fixtures keep working unchanged.
+function sweepAssets(root){if(!root)return;fixAssetEl(root);var els=qsel(root,'link,script,img,source,use');for(var k=0;k<els.length;k++)fixAssetEl(els[k]);}
+// isAssetAttr is the single table of (tag,url-attribute) pairs the proxy owns
+// — the same set fixAssetEl sweeps, now also enforced at the ASSIGNMENT point.
+function isAssetAttr(t,n){return(n==='href'&&(t==='link'||t==='use'))||(n==='src'&&(t==='script'||t==='img'||t==='source'))}
+// patchAssetAssign rewrites root-relative asset URLs at the ASSIGNMENT point
+// instead of after the fact. T06 fix3-flow raw (real click stream, 117 bare
+// /_assets/*.js 404s on the project page): a MutationObserver callback runs
+// in a MICROTASK queued after the mutation, while the browser starts a
+// resource fetch synchronously at the href/src assignment — so for the real
+// producer order (appendChild(node) first, then node.href='/…' — vite's
+// preload-helper plus modulepreload on inserted links) an observer-level sweep
+// can NEVER precede the bare request, no matter how it is scheduled. Wrapping
+// the two assignment entry points makes the rewrite deterministic: the value
+// the native setter sees is already prefixed, so no bare URL is ever resolved.
+// Scope is deliberately the asset assignment points ONLY: fetch/XHR/
+// EventSource/Worker/WebSocket/sendBeacon keep their existing r() interception
+// above, history routing and the store stay untouched (fix4 brief).
+// Idempotent twice over: fixAssetUrl leaves prefixed/scheme///values alone,
+// and each wrapper is marked so a re-run never double-wraps. Every step is
+// inside try/catch and each interface is optional, so a partial or failed
+// patch (frozen prototype, exotic DOM) degrades to fix3's sweep behaviour
+// rather than throwing and killing the rest of the injected script.
+// SVGUseElement.href is intentionally NOT wrapped: per spec it is a read-only
+// SVGAnimatedString, not a DOMString, so there is no setter to wrap — <use>
+// stays covered by the setAttribute wrapper plus the observer/initial sweep.
+function patchAssetAssign(){
+  try{
+    var D=Object.getOwnPropertyDescriptor;if(!D)return;
+    var EL=window.Element&&window.Element.prototype;
+    if(EL&&typeof EL.setAttribute==='function'){
+      var osa=EL.setAttribute;
+      if(!osa.__mwOcAsset){
+        var sa=function(n,v){try{if(typeof v==='string'){var t='';try{t=(this.tagName||'').toLowerCase()}catch(_t){}if(isAssetAttr(t,n)&&fixAssetUrl(v))v=p+v}}catch(_){}return osa.call(this,n,v)};
+        sa.__mwOcAsset=1;EL.setAttribute=sa;
+      }
+    }
+    var ifs=[['HTMLLinkElement','href'],['HTMLScriptElement','src'],['HTMLImageElement','src'],['HTMLSourceElement','src']];
+    // wrapProp installs the wrapper for one interface/attribute pair in its
+    // OWN scope: a shared loop variable would let every installed getter close
+    // over the LAST pair's native getter (var hoisting), silently breaking the
+    // href/src reads of the earlier interfaces.
+    function wrapProp(PR,at){
+      try{
+        var d=D(PR,at);if(!d||!d.get||!d.set||d.set.__mwOcAsset)return;
+        var gs=d.get,ss=d.set;
+        var set=function(v){try{if(fixAssetUrl(v))v=p+v}catch(_){}return ss.call(this,v)};
+        set.__mwOcAsset=1;
+        Object.defineProperty(PR,at,{configurable:d.configurable,enumerable:d.enumerable,get:function(){return gs.call(this)},set:set});
+      }catch(_){}
+    }
+    for(var i=0;i<ifs.length;i++){
+      try{
+        var I=window[ifs[i][0]];var PR=I&&I.prototype;if(!PR)continue;
+        wrapProp(PR,ifs[i][1]);
+      }catch(_){}
+    }
+  }catch(_){}
+}
+patchAssetAssign();
 function filter(root){
   if(!root||!root.querySelectorAll)return;
   var i,els;
@@ -432,6 +542,10 @@ var mo=new MutationObserver(function(muts){
     for(var j=0;j<ns.length;j++){
       var n=ns[j];
       if(n&&n.nodeType===1){
+        // T06 fix3: fix root-relative asset URLs on every added node and
+        // its subtree (vite preload-helper's runtime <link> — see
+        // fixAssetEl). Idempotent, so re-deliveries never double-prefix.
+        sweepAssets(n);
         disableSelf(n);
         if(n.getAttribute&&n.getAttribute('data-project')&&foreign(n))disable(n);
         if(n.querySelectorAll)filter(n);
@@ -441,6 +555,14 @@ var mo=new MutationObserver(function(muts){
 });
 function obs(){if(document.documentElement)mo.observe(document.documentElement,{childList:true,subtree:true});}
 if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',obs);}else{obs();}
+// One-shot sweep of the initial document: defence-in-depth for any
+// root-relative asset attribute fixProxyHTML's whitelist would miss
+// (attribute spellings, inline-injected markup). The added-node observer
+// above covers everything created afterwards; vite sets href/src BEFORE
+// appendChild, so childList-only observation is sufficient for the
+// observed producers.
+function sweep(){sweepAssets(document);}
+if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',sweep);}else{sweep();}
 function report(status,detail){try{parent.postMessage({type:'mw-oc/hidden-report',status:status,detail:detail},'*');}catch(_){}}
 // L2 classifies the rendered structure instead of accepting any generic
 // anchor. v1 keeps the project identity in the DOM ([data-project]); v2.2.7
@@ -535,6 +657,39 @@ function startL2(){if(!l2)l2=setInterval(tick,500);}
 if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',startL2);}else{startL2();}
 })();`, jsQuote(proxyPrefix), jsQuote(worktreeB64), jsQuote(worktree), dn)
 }
+
+// buildImportMap returns the import map JSON spliced as
+// <script type="importmap"> in front of <head>, or "" if it cannot be
+// encoded (the injection is then simply skipped). It carries a single
+// trailing-slash prefix entry, /_assets/ → <proxyPrefix>/_assets/, because
+// that is the prefix vite's preload-helper hardcodes onto every runtime
+// dependency before resolving it through import.meta.resolve / native
+// import() (see fixProxyHTML, fix5). A trailing-slash key is a prefix map,
+// so it covers every module and stylesheet under that prefix while leaving
+// every other specifier — bare specifiers, /assets/ included — exactly as
+// the upstream resolution behaved. encoding/json escapes < > & by default,
+// so a hostile mount value can never terminate the script element early;
+// the CSP hash is computed over these exact bytes.
+func buildImportMap(proxyPrefix string) string {
+	m, err := json.Marshal(map[string]map[string]string{
+		"imports": {assetPrefix: proxyPrefix + assetPrefix},
+	})
+	if err != nil {
+		return ""
+	}
+	return string(m)
+}
+
+// existingImportMapRe matches a script element that already declares an
+// import map (double, single or unquoted type attribute, any case), so
+// fixProxyHTML can stand back instead of adding a second map — Chrome keeps
+// the first map it parses and ignores later ones, so a duplicate would
+// silently override the prefix remap this fix depends on.
+var existingImportMapRe = regexp.MustCompile(`(?is)<script[^>]*\btype\s*=\s*["']?importmap["']?[^>]*>`)
+
+// assetPrefix is the runtime asset prefix opencode's vite preload-helper
+// hardcodes and the only prefix fix5's import map owns.
+const assetPrefix = "/_assets/"
 
 // rewriteTagRe/rewriteAttrRe match a root-relative URL inside an HTML tag
 // attribute. Anchored on "<tag … " plus a whitespace/quote before the

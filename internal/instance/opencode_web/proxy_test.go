@@ -1,10 +1,14 @@
 package opencode_web
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -143,6 +147,23 @@ func TestBuildInjectScript(t *testing.T) {
 		// toggle and must stay interactive (WORKTREE-ISOLATION.md §2.4 entry
 		// 2: keep current).
 		`[data-action="project-switch"]:not([data-project="`,
+		// fix3 (T06 attribution): runtime-created asset nodes (vite
+		// preload-helper's <link>) bypass <base> with root-relative URLs —
+		// the added-node sweep and its entry point must be in the script.
+		"fixAssetEl",
+		"sweepAssets",
+		// fix4 (T06 fix3-flow raw): the observer sweep runs in a microtask
+		// AFTER the browser already issued the bare request for a
+		// post-insertion href/src assignment, so the rewrite must also exist
+		// at the ASSIGNMENT point — the wrapped setAttribute, the wrapped
+		// per-interface property setters, the install call itself, and the
+		// idempotence marker that keeps a re-run from double-wrapping.
+		"patchAssetAssign",
+		"Object.getOwnPropertyDescriptor",
+		"isAssetAttr",
+		"HTMLLinkElement",
+		"HTMLSourceElement",
+		"__mwOcAsset",
 	} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("buildInjectScript missing %q", want)
@@ -152,7 +173,12 @@ func TestBuildInjectScript(t *testing.T) {
 	// damage on the real v2.2.7 DOM (13 dead elements: content-wrap/aside/etc.,
 	// all pointer-events:none!important). The guard is entry-level only (plan
 	// §D2): no host-grey code may remain in the script, static CSS included.
-	for _, notWant := range []string{"disableHosts", "hostsCurrentRow", "hostsAddEntry", "aside:has("} {
+	for _, notWant := range []string{"disableHosts", "hostsCurrentRow", "hostsAddEntry", "aside:has(",
+		// fix4 registered boundary: SVGUseElement.href is a read-only
+		// SVGAnimatedString per spec, so there is no setter to wrap; the
+		// interface must not appear in the wrap table (a wrong attempt would
+		// shadow the spec getter and break <use> resolution in real browsers).
+		"['SVGUseElement'"} {
 		if strings.Contains(s, notWant) {
 			t.Fatalf("buildInjectScript must not contain host-grey code %q", notWant)
 		}
@@ -1042,6 +1068,617 @@ const EXPECT = __EXPECT__;
 `
 }
 
+// TestInjectAssetRootRelativeUrls runs the REAL script produced by
+// buildInjectScript under Node against a mock DOM (no jsdom, no new deps)
+// reproducing the T06 real-device failure: opencode's vite preload-helper
+// creates <link rel="stylesheet"> AT RUNTIME via
+// setAttribute('href','/_assets/list-BHdRw_Na.css') + document.head.appendChild.
+// The value is root-relative, so it BYPASSES the injected <base> — <base>
+// only redirects RELATIVE resolution; a root-relative URL is already absolute
+// against the origin. The browser therefore requests the asset on the
+// myworktree parent origin, where the proxy has no /_assets/* route
+// (T06 raw evidence, main-thread reviewed: parent origin → 404,
+// /__opencode/<id>/_assets/… → 200, upstream direct → 200; user-visible
+// toast "Unable to preload CSS for …/_assets/list-BHdRw_Na.css").
+// fixProxyHTML only rewrites attributes in the served HTML, so it cannot see
+// nodes created later; the existing observer only handled add entries for
+// the disable guard.
+//
+// Asserted (through the REAL MutationObserver + the one-shot initial sweep):
+//   - the exact vite-helper order (setAttribute BEFORE appendChild — that is
+//     the only order the helper uses, so the childList observer sees href
+//     already set) rewrites to /__opencode/A/_assets/list-BHdRw_Na.css;
+//   - a subtree batch append (innerHTML-shaped container with link/script/
+//     img/source/use children) rewrites every child;
+//   - re-delivery of already-fixed nodes is idempotent (no double prefix);
+//   - protocol-relative (//host/x), data:, blob: and non-asset attributes on
+//     covered tags (img data-src) stay untouched;
+//   - a node present in the initial document BEFORE the script runs is fixed
+//     by the one-shot initial sweep (defence in depth for attribute
+//     spellings fixProxyHTML's whitelist would miss).
+//
+// REGISTERED, DELIBERATE NON-GOAL: href/src mutated AFTER insertion is not
+// caught — the observer options stay childList+subtree unchanged (per the
+// fix3 brief the change is scoped to added nodes; attributes:true was
+// rejected to keep the behavioural surface minimal). The two implemented
+// hooks cover the real-world shape: vite sets the attribute before appending,
+// and everything predating the script is covered by the initial sweep.
+func TestInjectAssetRootRelativeUrls(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+	script := buildInjectScript("/__opencode/A", "d3RB", "/wtA")
+	probe := `
+const assert = require("node:assert");
+const origin = "http://opencode.test";
+const P = "/__opencode/A";
+const storage = new Map();
+global.localStorage = {
+  getItem: function (k) { return storage.has(k) ? storage.get(k) : null; },
+  setItem: function (k, v) { storage.set(k, String(v)); },
+  removeItem: function (k) { storage.delete(k); },
+};
+global.history = { replaceState: function () {} };
+global.location = { origin: origin, hostname: "opencode.test", pathname: P };
+// Selector support the sweep needs on top of the attribute selectors the
+// other fixtures use: comma-separated LISTS and bare tag selectors
+// ('link,script,img,source,use'), which is exactly what real browsers
+// answer in querySelectorAll. Anything else throws (loud fixture bugs).
+const selCache = new Map();
+function parseSel(sel) {
+  let s = selCache.get(sel);
+  if (!s) {
+    s = sel.split(",").map(function (part) {
+      part = part.trim();
+      const m = /^(?:([a-zA-Z][a-zA-Z0-9]*))?(?:\[([a-zA-Z-]+)(?:="([^"]*)")?\])?$/.exec(part);
+      if (!m || (!m[1] && !m[2])) throw new Error("fixture selector not supported: " + part);
+      return { tag: m[1] || null, attr: m[2] || null, value: m[3] };
+    });
+    selCache.set(sel, s);
+  }
+  return s;
+}
+function matchEl(el, sel) {
+  return parseSel(sel).some(function (s) {
+    if (s.tag && el.tag !== s.tag) return false;
+    if (!s.attr) return true;
+    const v = el.getAttribute(s.attr);
+    return s.value === undefined ? v !== null : v === s.value;
+  });
+}
+const live = [];
+function descendants(el) {
+  let out = [];
+  for (const c of el.children) { out.push(c); out = out.concat(descendants(c)); }
+  return out;
+}
+function makeEl(spec) {
+  const attrsMap = Object.assign({}, spec.attrs);
+  const el = {
+    nodeType: 1,
+    tag: spec.tag,
+    tagName: spec.tag.toUpperCase(),
+    children: [],
+    parentElement: null,
+    style: { props: new Map(), setProperty: function (k, v, pri) { this.props.set(k, [v, pri]); }, getPropertyValue: function (k) { const e = this.props.get(k); return e ? e[0] : ""; } },
+    getAttribute: function (k) { return Object.prototype.hasOwnProperty.call(attrsMap, k) ? attrsMap[k] : null; },
+    // setAttribute is how the injected fixAssetEl writes the rewritten URL
+    // back; in a browser a link.href property assignment reflects onto the
+    // attribute, so the vite helper's property assignment and this fixture's
+    // setAttribute are equivalent.
+    setAttribute: function (k, v) { attrsMap[k] = String(v); },
+    querySelectorAll: function (sel) { return descendants(this).filter(function (e) { return matchEl(e, sel); }); },
+    querySelector: function (sel) { const f = descendants(this).filter(function (e) { return matchEl(e, sel); }); return f.length ? f[0] : null; },
+  };
+  for (const c of (spec.children || [])) { const ch = makeEl(c); ch.parentElement = el; el.children.push(ch); }
+  return el;
+}
+function registerLive(el) { live.push(el); for (const d of descendants(el)) live.push(d); }
+const observerCallbacks = [];
+global.MutationObserver = function (cb) {
+  if (typeof cb !== "function") throw new Error("MutationObserver callback missing");
+  this._cb = cb;
+  this.observe = function () {};
+  observerCallbacks.push(this);
+};
+const headEl = makeEl({ tag: "head", attrs: {} });
+const htmlEl = { nodeType: 1, children: [] };
+// attachNode = the vite preload-helper's appendChild: the childList mutation
+// reaches the observer on the next microtask in a browser; the injected
+// callback is synchronous, so delivering it synchronously right after the
+// insertion matches the ordering. href is ALREADY SET at this point (the
+// helper sets the attribute before appending — the registered 'late attribute
+// mutation' limitation below is unreachable for this producer).
+function attachNode(parent, el) {
+  el.parentElement = parent;
+  if (parent && parent.children) parent.children.push(el);
+  registerLive(el);
+  for (const o of observerCallbacks) o._cb([{ type: "childList", target: parent, addedNodes: [el], removedNodes: [] }], o);
+}
+global.document = {
+  readyState: "complete",
+  addEventListener: function () {},
+  createElement: function (tag) { return makeEl({ tag: String(tag).toLowerCase(), attrs: {} }); },
+  head: headEl,
+  documentElement: htmlEl,
+  appendChild: function (el) { attachNode(htmlEl, el); },
+  querySelector: function (sel) { for (const el of live) { if (matchEl(el, sel)) return el; } return null; },
+  querySelectorAll: function (sel) { return live.filter(function (e) { return matchEl(e, sel); }); },
+};
+headEl.appendChild = function (el) { attachNode(headEl, el); };
+global.window = global;
+global.fetch = async function () { return { ok: true, status: 200 }; };
+global.EventSource = function () {};
+global.XMLHttpRequest = function () {};
+global.XMLHttpRequest.prototype.open = function () {};
+global.Worker = function () {};
+global.WebSocket = function () {};
+Object.defineProperty(global, "navigator", { value: { sendBeacon: function () { return true; } }, configurable: true, writable: true });
+global.parent = { postMessage: function () {} };
+
+// Nodes that predate the injected script: only the one-shot initial sweep
+// can reach them (fixProxyHTML would have rewritten the served-HTML
+// attribute in a browser; this fixture deliberately starts unprefixed to
+// prove the sweep itself works).
+for (const spec of __INITIAL__) registerLive(makeEl(spec));
+__SCRIPT__;
+// Runtime batch — vite-helper-shaped: attributes set at creation (before
+// append), then appendChild fires the real childList observer.
+const dynEls = [];
+for (const spec of __DYNAMIC__) {
+  const el = makeEl(spec);
+  dynEls.push(el);
+  headEl.appendChild(el);
+}
+// Re-delivery of the SAME already-fixed nodes: the sweep must be idempotent
+// and never double-prefix (this is what the startsWith(p) guard guards).
+for (const o of observerCallbacks) o._cb([{ type: "childList", target: headEl, addedNodes: dynEls.slice(), removedNodes: [] }], o);
+const EXPECT = __EXPECT__;
+setTimeout(function () {
+  for (const exp of EXPECT) {
+    const els = live.filter(function (e) { return matchEl(e, exp.sel); });
+    assert.ok(els.length >= 1, "fixture must render " + exp.sel);
+    for (const el of els) {
+      assert.strictEqual(el.getAttribute(exp.attr), exp.want, exp.sel + " " + exp.attr);
+    }
+  }
+  console.log("ASSET_URL_SIM_OK");
+  process.exit(0);
+}, 250);
+`
+	tests := []struct {
+		name    string
+		initial string
+		dynamic string
+		expect  string
+	}{
+		{
+			// T06's exact toast: vite preload-helper's runtime stylesheet link.
+			name:    "vite_preload_helper_link_is_prefixed",
+			initial: `[]`,
+			dynamic: `[{"tag":"link","attrs":{"rel":"stylesheet","data-test":"vite","href":"/_assets/list-BHdRw_Na.css"}}]`,
+			expect:  `[{"sel":"[data-test=\"vite\"]","attr":"href","want":"/__opencode/A/_assets/list-BHdRw_Na.css"}]`,
+		},
+		{
+			// innerHTML-shaped batch: one container appended, the observer
+			// must sweep its whole subtree, not just the added root.
+			name:    "subtree_batch_all_asset_tags_prefixed",
+			initial: `[]`,
+			dynamic: `[{"tag":"div","attrs":{"data-test":"batch"},"children":[
+  {"tag":"link","attrs":{"data-test":"l","rel":"stylesheet","href":"/_assets/a.css"}},
+  {"tag":"script","attrs":{"data-test":"s","src":"/_assets/app.js"}},
+  {"tag":"img","attrs":{"data-test":"i","src":"/logo.png"}},
+  {"tag":"source","attrs":{"data-test":"so","src":"/media/v.mp4"}},
+  {"tag":"svg","attrs":{},"children":[{"tag":"use","attrs":{"data-test":"u","href":"/sprite.svg#x"}}]}
+]}]`,
+			expect: `[{"sel":"[data-test=\"l\"]","attr":"href","want":"/__opencode/A/_assets/a.css"},
+ {"sel":"[data-test=\"s\"]","attr":"src","want":"/__opencode/A/_assets/app.js"},
+ {"sel":"[data-test=\"i\"]","attr":"src","want":"/__opencode/A/logo.png"},
+ {"sel":"[data-test=\"so\"]","attr":"src","want":"/__opencode/A/media/v.mp4"},
+ {"sel":"[data-test=\"u\"]","attr":"href","want":"/__opencode/A/sprite.svg#x"}]`,
+		},
+		{
+			// Idempotence: prefixed values survive the sweep AND the observer
+			// re-delivery byte-identical (no double prefix — the startsWith(p)
+			// guard). Separate case so an unconditional-rewrite mutation fails
+			// here specifically.
+			name:    "prefixed_values_idempotent_untouched",
+			initial: `[{"tag":"link","attrs":{"data-test":"keep0","href":"/__opencode/A/assets/early.css"}}]`,
+			dynamic: `[{"tag":"link","attrs":{"data-test":"keep1","href":"/__opencode/A/_assets/ok.css"}}]`,
+			expect: `[{"sel":"[data-test=\"keep0\"]","attr":"href","want":"/__opencode/A/assets/early.css"},
+ {"sel":"[data-test=\"keep1\"]","attr":"href","want":"/__opencode/A/_assets/ok.css"}]`,
+		},
+		{
+			// Pass-through: protocol-relative, data:, blob: and non-asset
+			// attributes on covered tags stay untouched.
+			name:    "protocol_relative_and_schemes_untouched",
+			initial: `[]`,
+			dynamic: `[{"tag":"link","attrs":{"data-test":"keep2","href":"//cdn.test/x.css"}},
+ {"tag":"img","attrs":{"data-test":"keep3","src":"data:image/gif;base64,R0lGOD"}},
+ {"tag":"script","attrs":{"data-test":"keep4","src":"blob:https://opencode.test/abc"}},
+ {"tag":"img","attrs":{"data-test":"keep5","data-src":"/lazy.png"}}]`,
+			expect: `[{"sel":"[data-test=\"keep2\"]","attr":"href","want":"//cdn.test/x.css"},
+ {"sel":"[data-test=\"keep3\"]","attr":"src","want":"data:image/gif;base64,R0lGOD"},
+ {"sel":"[data-test=\"keep4\"]","attr":"src","want":"blob:https://opencode.test/abc"},
+ {"sel":"[data-test=\"keep5\"]","attr":"data-src","want":"/lazy.png"}]`,
+		},
+		{
+			// Defence in depth: a node the fixProxyHTML attribute whitelist
+			// could miss is still caught once by the initial-document sweep.
+			name:    "initial_document_swept_once",
+			initial: `[{"tag":"link","attrs":{"data-test":"pre","href":"/assets/early.css"}},{"tag":"img","attrs":{"data-test":"preimg","src":"/early.png"}}]`,
+			dynamic: `[]`,
+			expect: `[{"sel":"[data-test=\"pre\"]","attr":"href","want":"/__opencode/A/assets/early.css"},
+ {"sel":"[data-test=\"preimg\"]","attr":"src","want":"/__opencode/A/early.png"}]`,
+		},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			src := strings.Replace(probe, "__INITIAL__", tt.initial, 1)
+			src = strings.Replace(src, "__DYNAMIC__", tt.dynamic, 1)
+			src = strings.Replace(src, "__EXPECT__", tt.expect, 1)
+			src = strings.Replace(src, "__SCRIPT__", script, 1)
+			cmd := exec.Command(node, "-")
+			cmd.Stdin = strings.NewReader(src)
+			cmd.Env = append(os.Environ(), "NODE_NO_WARNINGS=1")
+			out, err := cmd.CombinedOutput()
+			t.Logf("node asset-URL simulation:\n%s", out)
+			if err != nil {
+				t.Fatalf("asset URL simulation failed: %v\n%s", err, out)
+			}
+			if !strings.Contains(string(out), "ASSET_URL_SIM_OK") {
+				t.Fatalf("asset URL simulation did not complete: %s", out)
+			}
+		})
+	}
+}
+
+// TestInjectAssetAssignmentPointRewrite is the fix4 failing-first fixture for
+// the race fix3 could not close. Mock DOM here is PROTOTYPE-shaped (like a
+// real browser): setAttribute lives on Element.prototype and href/src are
+// reflected ACCESSORS on the per-interface prototypes, and every URL the mock
+// "browser" really starts a load for is pushed to `requests` at the moment a
+// browser would — the assignment itself.
+//
+// T06 fix3-flow raw (real click stream on the project page): 117 bare
+// /_assets/*.js 404s, unhandledrejection "Unable to preload CSS for
+// …/_assets/open-in-app-sdwqxKcO.css", app crashed into the ErrorBoundary.
+// WHY fix3 MUST FAIL HERE (not a flake): a MutationObserver callback is a
+// microtask queued after the mutation is recorded, while the browser resolves
+// and dispatches a resource load synchronously inside the href/src assignment.
+// For the observed producer order — appendChild(node) with no URL, then
+// node.href='/…' — fix3's sweep runs on a node that has no URL yet (nothing
+// to fix), and the later assignment produces no childList record at all, so
+// no observer ever sees it; even if it did, its microtask runs after the
+// fetch task was already queued. The bare request is therefore unavoidable at
+// the observer level. Only rewriting AT THE ASSIGNMENT POINT (the wrapped
+// setAttribute and the wrapped property setter, installed from the injected
+// <head> script — before any app script in <body> runs) makes the prefixed
+// value the first one the engine ever resolves.
+//
+// Asserted per case: no bare root-relative URL is ever handed to the loader
+// (`requests`), the final attribute AND the property read-back carry the
+// prefix, prefixed/scheme/protocol-relative values pass through byte-identical
+// (idempotence — the target of mutation M2), SVGUseElement.href stays the
+// read-only SVGAnimatedString of the spec (no wrapper installed), and a
+// parser-internal raw attribute write (innerHTML-shaped) is still caught by
+// the retained observer sweep (defence in depth).
+//
+// The observer callback is delivered SYNCHRONOUSLY on insertion here, which is
+// EARLIER than a real browser's microtask — a mock that is more favourable to
+// the implementation than reality cannot mask the race it is testing.
+func TestInjectAssetAssignmentPointRewrite(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+	script := buildInjectScript("/__opencode/A", "d3RB", "/wtA")
+	probe := `
+const assert = require("node:assert");
+const origin = "http://opencode.test";
+const P = "/__opencode/A";
+const storage = new Map();
+global.localStorage = {
+  getItem: function (k) { return storage.has(k) ? storage.get(k) : null; },
+  setItem: function (k, v) { storage.set(k, String(v)); },
+  removeItem: function (k) { storage.delete(k); },
+};
+global.history = { replaceState: function () {} };
+global.location = { origin: origin, hostname: "opencode.test", pathname: P };
+
+// requests = every URL this mock browser starts loading. A browser begins the
+// fetch synchronously at the href/src assignment, so that is where it is
+// recorded: asserting requests carries no bare root-relative URL is asserting
+// no 404-prone request was ever issued, not merely that the attribute ended
+// up correct.
+const requests = [];
+const live = [];
+const attrStore = new WeakMap();
+function A(el) { let m = attrStore.get(el); if (!m) { m = {}; attrStore.set(el, m); } return m; }
+// raw(el,k,v) = a parser-internal attribute write (innerHTML shape): visible
+// to getAttribute but it bypasses BOTH patched assignment points, so only the
+// retained sweep can fix it. It starts no load of its own.
+function raw(el, k, v) { A(el)[k] = String(v); }
+function isLoadAttr(tag, name) { return (name === "href" && tag === "link") || (name === "src" && (tag === "script" || tag === "img" || tag === "source")); }
+
+const selCache = new Map();
+function parseSel(sel) {
+  let s = selCache.get(sel);
+  if (!s) {
+    s = sel.split(",").map(function (part) {
+      part = part.trim();
+      const m = /^(?:([a-zA-Z][a-zA-Z0-9]*))?(?:\[([a-zA-Z-]+)(?:="([^"]*)")?\])?$/.exec(part);
+      if (!m || (!m[1] && !m[2])) throw new Error("fixture selector not supported: " + part);
+      return { tag: m[1] || null, attr: m[2] || null, value: m[3] };
+    });
+    selCache.set(sel, s);
+  }
+  return s;
+}
+function matchEl(el, sel) {
+  return parseSel(sel).some(function (s) {
+    if (s.tag && el.tag !== s.tag) return false;
+    if (!s.attr) return true;
+    const v = el.getAttribute(s.attr);
+    return s.value === undefined ? v !== null : v === s.value;
+  });
+}
+function descendants(el) { let out = []; for (const c of el.children) { out.push(c); out = out.concat(descendants(c)); } return out; }
+
+function Element(tag) {
+  this.nodeType = 1;
+  this.tag = String(tag).toLowerCase();
+  this.tagName = this.tag.toUpperCase();
+  this.children = [];
+  this.parentElement = null;
+  this.style = { props: new Map(), setProperty: function (k, v, pr) { this.props.set(k, [v, pr]); }, getPropertyValue: function (k) { const e = this.props.get(k); return e ? e[0] : ""; } };
+}
+// The two assignment entry points the proxy owns, installed where a browser
+// installs them: on Element.prototype, not as per-element closures (fix3's
+// mock used closures, which a prototype patch cannot reach — that is why this
+// fixture is a new one instead of an extension of the old table).
+Element.prototype.getAttribute = function (k) { const m = attrStore.get(this); return m && Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null; };
+Element.prototype.setAttribute = function (k, v) { const s = String(v); A(this)[k] = s; if (isLoadAttr(this.tag, k)) requests.push(s); };
+Element.prototype.appendChild = function (el) { el.parentElement = this; this.children.push(el); live.push(el); for (const d of descendants(el)) live.push(d); fire(this, [el]); return el; };
+Element.prototype.querySelectorAll = function (sel) { return descendants(this).filter(function (e) { return matchEl(e, sel); }); };
+Element.prototype.querySelector = function (sel) { const f = descendants(this).filter(function (e) { return matchEl(e, sel); }); return f.length ? f[0] : null; };
+
+function reflect(proto, at) {
+  Object.defineProperty(proto, at, {
+    configurable: true, enumerable: true,
+    get: function () { const v = this.getAttribute(at); return v === null ? "" : v; },
+    set: function (v) { const s = String(v); A(this)[at] = s; if (isLoadAttr(proto.__tag, at)) requests.push(s); },
+  });
+}
+function htmlCtor(name, tag, at) {
+  const C = function () { Element.call(this, tag); };
+  C.prototype = Object.create(Element.prototype);
+  C.prototype.constructor = C;
+  C.prototype.__tag = tag;
+  if (at) reflect(C.prototype, at);
+  global[name] = C;
+  return C;
+}
+htmlCtor("HTMLLinkElement", "link", "href");
+htmlCtor("HTMLScriptElement", "script", "src");
+htmlCtor("HTMLImageElement", "img", "src");
+htmlCtor("HTMLSourceElement", "source", "src");
+htmlCtor("HTMLElement", "div", null);
+global.Element = Element;
+// SVGUseElement.href is a READ-ONLY SVGAnimatedString per spec — no setter
+// exists to wrap, so the proxy must leave this descriptor alone.
+function SVGUseElement() { Element.call(this, "use"); }
+SVGUseElement.prototype = Object.create(Element.prototype);
+SVGUseElement.prototype.constructor = SVGUseElement;
+Object.defineProperty(SVGUseElement.prototype, "href", {
+  configurable: true, enumerable: true,
+  get: function () { const v = this.getAttribute("href") || ""; return { baseVal: v, animVal: v }; },
+});
+global.SVGUseElement = SVGUseElement;
+
+const observerCallbacks = [];
+global.MutationObserver = function (cb) {
+  if (typeof cb !== "function") throw new Error("MutationObserver callback missing");
+  this._cb = cb;
+  this.observe = function () {};
+  observerCallbacks.push(this);
+};
+// Synchronous delivery — strictly EARLIER than a real browser's microtask.
+function fire(target, added) { for (const o of observerCallbacks) o._cb([{ type: "childList", target: target, addedNodes: added.slice(), removedNodes: [] }], o); }
+
+const CTORS = { link: HTMLLinkElement, script: HTMLScriptElement, img: HTMLImageElement, source: HTMLSourceElement, use: SVGUseElement, div: HTMLElement };
+const htmlEl = new Element("html");
+const headEl = new Element("head");
+htmlEl.children.push(headEl);
+global.document = {
+  nodeType: 9,
+  readyState: "complete",
+  addEventListener: function () {},
+  createElement: function (tag) { const t = String(tag).toLowerCase(); const C = CTORS[t] || Element; const el = new C(t); el.tag = t; el.tagName = t.toUpperCase(); live.push(el); return el; },
+  head: headEl,
+  documentElement: htmlEl,
+  querySelector: function (sel) { for (const el of live) { if (matchEl(el, sel)) return el; } return null; },
+  querySelectorAll: function (sel) { return live.filter(function (e) { return matchEl(e, sel); }); },
+};
+global.window = global;
+global.fetch = async function () { return { ok: true, status: 200 }; };
+global.EventSource = function () {};
+global.XMLHttpRequest = function () {};
+global.XMLHttpRequest.prototype.open = function () {};
+global.Worker = function () {};
+global.WebSocket = function () {};
+Object.defineProperty(global, "navigator", { value: { sendBeacon: function () { return true; } }, configurable: true, writable: true });
+global.parent = { postMessage: function () {} };
+
+__SCRIPT__;
+__STEPS__;
+
+setTimeout(function () {
+  const bare = requests.filter(function (u) { return u.charAt(0) === "/" && u.charAt(1) !== "/" && u.slice(0, P.length) !== P; });
+  assert.deepStrictEqual(bare, [], "no bare root-relative asset request may be issued, got " + JSON.stringify(bare));
+  for (const exp of __EXPECT__) {
+    const els = live.filter(function (e) { return matchEl(e, exp.sel); });
+    assert.ok(els.length >= 1, "fixture must render " + exp.sel);
+    for (const el of els) {
+      const got = exp.via === "prop" ? el[exp.attr] : el.getAttribute(exp.attr);
+      assert.strictEqual(got, exp.want, exp.sel + " " + exp.attr + (exp.via === "prop" ? " (property)" : " (attribute)"));
+    }
+  }
+  console.log("ASSIGN_POINT_SIM_OK requests=" + JSON.stringify(requests));
+  process.exit(0);
+}, 250);
+`
+	tests := []struct {
+		name   string
+		steps  string
+		expect string
+	}{
+		{
+			// THE fix3-flow race, verbatim shape: the node enters the document
+			// before its URL exists, then href is assigned through the
+			// property. Under fix3 the observer already fired with an empty
+			// href and never sees the assignment → the loader records the
+			// bare URL → this case FAILs (raw: fixture-PRE-fix3.log).
+			name: "property_href_after_insert_prefixed_at_assignment",
+			steps: `
+const l = document.createElement("link");
+l.setAttribute("rel", "stylesheet");
+l.setAttribute("data-test", "late");
+headEl.appendChild(l);
+assert.strictEqual(l.getAttribute("href"), null, "precondition: the node is appended WITHOUT a URL");
+l.href = "/_assets/x.css";`,
+			expect: `[{"sel":"[data-test=\"late\"]","attr":"href","want":"/__opencode/A/_assets/x.css"},
+ {"sel":"[data-test=\"late\"]","attr":"href","want":"/__opencode/A/_assets/x.css","via":"prop"}]`,
+		},
+		{
+			// Same post-insertion order through setAttribute, on every covered
+			// tag (script/img/source), plus a second assignment to the SAME
+			// node: the second value is rewritten too, and the first one was
+			// never resolved bare.
+			name: "setAttribute_after_insert_prefixed_every_covered_tag",
+			steps: `
+const s = document.createElement("script");
+s.setAttribute("data-test", "lates");
+headEl.appendChild(s);
+s.setAttribute("src", "/_assets/app.js");
+s.setAttribute("src", "/_assets/app2.js");
+const im = document.createElement("img");
+im.setAttribute("data-test", "lateimg");
+headEl.appendChild(im);
+im.src = "/logo.png";
+const so = document.createElement("source");
+so.setAttribute("data-test", "lateso");
+headEl.appendChild(so);
+so.src = "/media/v.mp4";`,
+			expect: `[{"sel":"[data-test=\"lates\"]","attr":"src","want":"/__opencode/A/_assets/app2.js"},
+ {"sel":"[data-test=\"lateimg\"]","attr":"src","want":"/__opencode/A/logo.png"},
+ {"sel":"[data-test=\"lateso\"]","attr":"src","want":"/__opencode/A/media/v.mp4"}]`,
+		},
+		{
+			// Idempotence at the assignment point (mutation M2 target): a
+			// value that already carries the mount prefix is written through
+			// UNCHANGED — no double prefix.
+			name: "prefixed_assignment_idempotent",
+			steps: `
+const k1 = document.createElement("link");
+k1.setAttribute("data-test", "keep1");
+headEl.appendChild(k1);
+k1.href = "/__opencode/A/_assets/ok.css";
+const k2 = document.createElement("script");
+k2.setAttribute("data-test", "keep2");
+headEl.appendChild(k2);
+k2.setAttribute("src", "/__opencode/A/_assets/ok.js");`,
+			expect: `[{"sel":"[data-test=\"keep1\"]","attr":"href","want":"/__opencode/A/_assets/ok.css"},
+ {"sel":"[data-test=\"keep2\"]","attr":"src","want":"/__opencode/A/_assets/ok.js"}]`,
+		},
+		{
+			// Pass-through at the assignment point: protocol-relative, data:
+			// and blob: URLs are not the proxy's to rewrite.
+			name: "scheme_and_protocol_relative_pass_through",
+			steps: `
+const a1 = document.createElement("link");
+a1.setAttribute("data-test", "prot");
+headEl.appendChild(a1);
+a1.href = "//cdn.test/x.css";
+const a2 = document.createElement("img");
+a2.setAttribute("data-test", "datauri");
+headEl.appendChild(a2);
+a2.src = "data:image/gif;base64,R0lGOD";
+const a3 = document.createElement("script");
+a3.setAttribute("data-test", "blob");
+headEl.appendChild(a3);
+a3.src = "blob:http://opencode.test/abc";
+const a4 = document.createElement("img");
+a4.setAttribute("data-test", "datadir");
+headEl.appendChild(a4);
+a4.setAttribute("data-src", "/lazy.png");`,
+			expect: `[{"sel":"[data-test=\"prot\"]","attr":"href","want":"//cdn.test/x.css"},
+ {"sel":"[data-test=\"datauri\"]","attr":"src","want":"data:image/gif;base64,R0lGOD"},
+ {"sel":"[data-test=\"blob\"]","attr":"src","want":"blob:http://opencode.test/abc"},
+ {"sel":"[data-test=\"datadir\"]","attr":"data-src","want":"/lazy.png"}]`,
+		},
+		{
+			// Registered boundary: <use> keeps the spec's read-only
+			// SVGAnimatedString accessor (the proxy installs no wrapper there,
+			// so the descriptor must stay setter-less), while its setAttribute
+			// path is rewritten at the assignment point like every other tag.
+			name: "svg_use_set_attribute_rewritten_accessor_untouched",
+			steps: `
+const u = document.createElement("use");
+u.setAttribute("data-test", "use");
+headEl.appendChild(u);
+u.setAttribute("href", "/sprite.svg#x");
+const d = Object.getOwnPropertyDescriptor(SVGUseElement.prototype, "href");
+assert.ok(d, "SVGUseElement.prototype.href must exist");
+assert.strictEqual(d.set, undefined, "the proxy must NOT install a setter on the read-only SVGAnimatedString href");
+assert.strictEqual(typeof u.href, "object", "href still answers an SVGAnimatedString-shaped value");
+assert.ok(String(u.href.baseVal).indexOf(P) === 0, "SVGAnimatedString.baseVal carries the prefix");`,
+			expect: `[{"sel":"[data-test=\"use\"]","attr":"href","want":"/__opencode/A/sprite.svg#x"}]`,
+		},
+		{
+			// Defence in depth survives the upgrade: an attribute written by
+			// the parser (innerHTML-shaped, bypassing both patched points) is
+			// still fixed by the retained added-node sweep, subtree included.
+			name: "parser_raw_attribute_still_swept_in_subtree",
+			steps: `
+const box = document.createElement("div");
+box.setAttribute("data-test", "box");
+const rl = document.createElement("link");
+rl.setAttribute("data-test", "rawl");
+raw(rl, "href", "/_assets/raw.css");
+const rs = document.createElement("script");
+rs.setAttribute("data-test", "raws");
+raw(rs, "src", "/_assets/raw.js");
+box.appendChild(rl);
+box.appendChild(rs);
+headEl.appendChild(box);`,
+			expect: `[{"sel":"[data-test=\"rawl\"]","attr":"href","want":"/__opencode/A/_assets/raw.css"},
+ {"sel":"[data-test=\"raws\"]","attr":"src","want":"/__opencode/A/_assets/raw.js"}]`,
+		},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			src := strings.Replace(probe, "__SCRIPT__", script, 1)
+			src = strings.Replace(src, "__STEPS__", tt.steps, 1)
+			src = strings.Replace(src, "__EXPECT__", tt.expect, 1)
+			cmd := exec.Command(node, "-")
+			cmd.Stdin = strings.NewReader(src)
+			cmd.Env = append(os.Environ(), "NODE_NO_WARNINGS=1")
+			out, err := cmd.CombinedOutput()
+			t.Logf("node assignment-point simulation:\n%s", out)
+			if err != nil {
+				t.Fatalf("assignment-point simulation failed: %v\n%s", err, out)
+			}
+			if !strings.Contains(string(out), "ASSIGN_POINT_SIM_OK") {
+				t.Fatalf("assignment-point simulation did not complete: %s", out)
+			}
+		})
+	}
+}
+
 // TestInjectV2DomCoverageAndVerdicts runs the REAL injected script (T04 steps
 // C+D, plan README §D2/§D3) against v2.2.7-shaped DOM fixtures inside node and
 // asserts the actual hidden-report verdict:
@@ -1317,5 +1954,198 @@ func TestInjectV2DomCoverageAndVerdicts(t *testing.T) {
 				t.Fatalf("v2 DOM/verdict simulation did not complete: %s", out)
 			}
 		})
+	}
+}
+
+// ── fix5 (T06 round 5): import map prefix remap ────────────────────────────
+//
+// Decisive raw evidence (/tmp/mw-t06/preload-helper.js, the real helper the
+// sandbox upstream serves): vite's preload helper opens with
+//
+//	var e=function(e){return `/`+e}
+//
+// — every dependency path gets a HARDCODED leading '/' — and then resolves it
+// with
+//
+//	function l(e){return import.meta.resolve?import.meta.resolve(e):new URL(e,import.meta.url).href}
+//
+// A root-relative '/_assets/x.css' resolved that way lands on the PARENT
+// origin (bare) and 404s (fix4-flow raw: 118 bare /_assets/*.js, initiator=
+// script). The DOM-level patches of fix3/fix4 rewrite the link ASSIGNMENT
+// point, but import.meta.resolve and a native import() resolve BEFORE any
+// setter or observer runs, so no DOM patch can reach them. The page carries no
+// existing import map (verified on the real page). An import map with a
+// trailing-slash prefix entry is therefore the only mechanism that redirects
+// BOTH import() and import.meta.resolve at the source, and the parser must see
+// it before the first module resolution — i.e. spliced into <head> ahead of
+// every module script.
+//
+// These fixtures call only fixProxyHTML (no new exported surface) and inspect
+// what the browser would actually receive, so against the fix4 implementation
+// they fail on behaviour, not on a missing symbol.
+
+// fix5MapRE captures the JSON payload between the import-map script tags.
+const fix5MapRE = `(?s)<script[^>]*\btype="importmap"[^>]*>(.*?)</script>`
+
+// fix5MainScriptRE captures the main inline inject script payload.
+// The open tag must be a bare <script> (no attributes) so the import map /
+// module scripts are not mistaken for it; the capture then starts exactly where
+// the CSP hash begins.
+const fix5MainScriptRE = `(?s)<script>(.*?)</script>`
+
+// fix5UpstreamPageHTML is a minimal but faithful stand-in for the real
+// v2.2.7 page shape: module entry in <head>, a late module in <body>,
+// root-relative asset URLs everywhere, no import map of its own.
+const fix5UpstreamPageHTML = `<html><head><script type="module" crossorigin src="/_assets/entry.js"></script></head><body><div id="root"></div><script type="module" src="/_assets/app.js"></script></body></html>`
+
+// fix5ExtractMaps returns every import-map JSON payload in a fixed body, in
+// document order, with the byte offset of each map tag.
+func fix5ExtractMaps(t *testing.T, body string) ([]string, []int) {
+	t.Helper()
+	var payloads []string
+	var offsets []int
+	for _, m := range regexp.MustCompile(fix5MapRE).FindAllStringSubmatchIndex(body, -1) {
+		payloads = append(payloads, body[m[2]:m[3]])
+		offsets = append(offsets, m[0])
+	}
+	return payloads, offsets
+}
+
+// TestInjectImportMapRemapsAssetsPrefix is the decisive fix5 fixture: the
+// served body must carry an import map whose /_assets/ prefix entry maps onto
+// the proxy mount (parsed as JSON, not just grep'd), positioned ahead of
+// <base>, the main inline script and every module script; /assets/ stays
+// UNmapped (the Inter.ttf 404 is a CSS url() case, registered separately —
+// mapping it here would change behaviour fix5 does not own). A page that
+// already declares an import map must not get a second one (Chrome ignores
+// duplicates and the upstream mappings would silently win), and a hostile
+// mount value must be JSON-escaped so it can never terminate its script tag.
+func TestInjectImportMapRemapsAssetsPrefix(t *testing.T) {
+	const prefix = "/__opencode/abc"
+
+	// Happy path: exactly one map, correct prefix entry, earliest position.
+	resp := newHTMLResponse(t, fix5UpstreamPageHTML)
+	fixProxyHTML(resp, prefix, `<base href="`+prefix+`/">`, "/tmp/wt")
+	body := readBody(t, resp)
+	maps, offs := fix5ExtractMaps(t, body)
+	if len(maps) != 1 {
+		t.Fatalf("expected exactly one import map spliced, got %d:\n%s", len(maps), body)
+	}
+	var p struct {
+		Imports map[string]string `json:"imports"`
+	}
+	if err := json.Unmarshal([]byte(maps[0]), &p); err != nil {
+		t.Fatalf("spliced import map is not valid JSON: %v\n%s", err, maps[0])
+	}
+	if len(p.Imports) != 1 {
+		t.Fatalf("fix5 maps only the /_assets/ prefix, got %v", p.Imports)
+	}
+	if got := p.Imports["/_assets/"]; got != prefix+"/_assets/" {
+		t.Fatalf("imports[\"/_assets/\"] = %q, want %q", got, prefix+"/_assets/")
+	}
+	if _, bad := p.Imports["/assets/"]; bad {
+		t.Fatal("/assets/ must stay unmapped in fix5 (CSS url() case, registered separately)")
+	}
+	imIdx, baseIdx := offs[0], strings.Index(body, `<base href="`+prefix+`/">`)
+	injIdx, modIdx := strings.Index(body, `<script>(function(){`), strings.Index(body, `<script type="module"`)
+	if baseIdx < 0 || injIdx < 0 || modIdx < 0 {
+		t.Fatalf("fixture page lost its anchors:\n%s", body)
+	}
+	if !(imIdx < baseIdx && imIdx < injIdx && imIdx < modIdx) {
+		t.Fatalf("import map (offset %d) must precede <base>(%d), the main inline script(%d) and the first module script(%d) — a late map is never consulted:\n%s", imIdx, baseIdx, injIdx, modIdx, body)
+	}
+
+	// Idempotent / defensive: upstream's own map is kept, no second map added.
+	resp = newHTMLResponse(t, `<html><head><script type="importmap">{"imports":{"x":"y"}}</script></head><body></body></html>`)
+	fixProxyHTML(resp, prefix, `<base href="`+prefix+`/">`, "/tmp/wt")
+	body = readBody(t, resp)
+	maps, _ = fix5ExtractMaps(t, body)
+	if len(maps) != 1 || maps[0] != `{"imports":{"x":"y"}}` {
+		t.Fatalf("existing import map must survive unchanged and must not be doubled: %#v\n%s", maps, body)
+	}
+	if strings.Contains(body, prefix+"/_assets/") {
+		t.Fatalf("a second map was injected next to the upstream one:\n%s", body)
+	}
+
+	// Script-tag breakout safety: '<' '>' '&' are JSON-escaped by the encoder,
+	// so a hostile mount value cannot terminate the script element early, yet
+	// still decodes back to the exact value the browser must resolve against.
+	const hostile = "/__opencode/a<b>&c"
+	resp = newHTMLResponse(t, fix5UpstreamPageHTML)
+	fixProxyHTML(resp, hostile, `<base href="/__opencode/x/">`, "/tmp/wt")
+	body = readBody(t, resp)
+	maps, _ = fix5ExtractMaps(t, body)
+	if len(maps) != 1 {
+		t.Fatalf("hostile prefix: expected one map, got %d:\n%s", len(maps), body)
+	}
+	if strings.ContainsAny(maps[0], "<>&") {
+		t.Fatalf("import map JSON must escape < > & for script-element embedding: %s", maps[0])
+	}
+	p.Imports = nil
+	if err := json.Unmarshal([]byte(maps[0]), &p); err != nil {
+		t.Fatalf("hostile import map must stay valid JSON: %v\n%s", err, maps[0])
+	}
+	if got := p.Imports["/_assets/"]; got != hostile+"/_assets/" {
+		t.Fatalf("hostile prefix must decode back intact: %q", got)
+	}
+}
+
+// TestFixProxyHTMLCSPHashesImportMap pins the CSP contract for fix5: BOTH
+// inline scripts — main inject and import map — must be covered by hashes
+// computed over the exact bytes spliced between their tags, appended after the
+// existing 'wasm-unsafe-eval' anchor (main first). Two hashes is the new
+// normal: the previous single-hash shape is widened here, and the pinned
+// equality below documents it. When our map is NOT spliced (upstream map
+// present) its hash must not be added either, and the main hash must stay
+// byte-identical. Anchor drift keeps its old semantics: flagged, CSP
+// untouched, zero hashes.
+func TestFixProxyHTMLCSPHashesImportMap(t *testing.T) {
+	const prefix = "/__opencode/abc"
+	csp := "script-src 'self' 'wasm-unsafe-eval'"
+
+	resp := newHTMLResponse(t, fix5UpstreamPageHTML)
+	resp.Header.Set("Content-Security-Policy", csp)
+	if missing := fixProxyHTML(resp, prefix, `<base href="`+prefix+`/">`, "/tmp/wt"); missing {
+		t.Fatal("anchor present but reported missing")
+	}
+	got := resp.Header.Get("Content-Security-Policy")
+	body := readBody(t, resp)
+
+	maps, _ := fix5ExtractMaps(t, body)
+	if len(maps) != 1 {
+		t.Fatalf("no import map to hash:\n%s", body)
+	}
+	hm := sha256.Sum256([]byte(maps[0]))
+	wantMap := "'sha256-" + base64.StdEncoding.EncodeToString(hm[:]) + "'"
+	sm := regexp.MustCompile(fix5MainScriptRE).FindStringSubmatch(body)
+	if sm == nil {
+		t.Fatalf("main inject script missing from body:\n%s", body)
+	}
+	hj := sha256.Sum256([]byte(sm[1]))
+	wantMain := "'sha256-" + base64.StdEncoding.EncodeToString(hj[:]) + "'"
+	if want := csp + " " + wantMain + " " + wantMap; got != want {
+		t.Fatalf("CSP must append main-hash then map-hash right after the anchor:\n got %s\nwant %s", got, want)
+	}
+
+	// Un-spliced map → no stranded hash; main hash unchanged (same bytes).
+	resp = newHTMLResponse(t, `<html><head><script type="importmap">{"imports":{"x":"y"}}</script></head><body></body></html>`)
+	resp.Header.Set("Content-Security-Policy", csp)
+	fixProxyHTML(resp, prefix, `<base href="`+prefix+`/">`, "/tmp/wt")
+	got = resp.Header.Get("Content-Security-Policy")
+	if n := strings.Count(got, "'sha256-"); n != 1 {
+		t.Fatalf("upstream map must not gain a second hash, hashes=%d csp=%s", n, got)
+	}
+	if !strings.Contains(got, wantMain) {
+		t.Fatalf("main inject hash must stay byte-identical when the map is skipped: %s", got)
+	}
+
+	// Anchor drift: unchanged semantics.
+	resp = newHTMLResponse(t, fix5UpstreamPageHTML)
+	resp.Header.Set("Content-Security-Policy", "script-src 'self'")
+	if missing := fixProxyHTML(resp, prefix, `<base href="`+prefix+`/">`, "/tmp/wt"); !missing {
+		t.Fatal("anchor absent but not reported missing")
+	}
+	if got := resp.Header.Get("Content-Security-Policy"); strings.Contains(got, "'sha256-") {
+		t.Fatalf("hash appended without anchor: %q", got)
 	}
 }
