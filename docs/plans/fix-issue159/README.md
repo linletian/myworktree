@@ -258,6 +258,12 @@ anchorsPresent 因 home-session-search 而通过
 
 如果真实 v2 页面无法证明 D1–D3，**停止在警告状态，不扩大白名单**；不要退化为按按钮文字、项目名称或“最多一行”猜测成功。
 
+#### 阶段 D 补遗（T06 复验轮）
+
+- 宿主级置灰已移除，恢复入口级防误操作语义，详见 `TASKS.md` 的 T04-fix2 段；
+- 运行时资产 URL 采用 import map 前缀映射、赋值点确定性 patch 与 observer 节点级 sweep 三层适配，这是 T06 实测驱动的新增契约；
+- CSS `url()` 字体类资源不在 import map 覆盖范围，相关 bare 404 登记为已知边界，不据此宣称全量资产零 404。
+
 ### 阶段 E（P2）：对齐目录监测与默认目录注入
 
 修改 `scope.go`、`scope_test.go`、`proxy.go`、`proxy_handler_test.go`：
