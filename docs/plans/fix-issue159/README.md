@@ -1,6 +1,6 @@
 # issue159：opencode v2.2.7 兼容性复现与修复方案
 
-> 状态：已完成定向复现与方案设计；**尚未修改产品代码，尚未做真实浏览器/iframe 验收**。
+> 状态：T01–T05 已完成；T06 修复与核心场景验收完成，正在收尾剩余门禁。
 >
 > 上游问题：[myworktree#159](https://github.com/linletian/myworktree/issues/159)  
 > 工程分配与执行清单：[TASKS.md](./TASKS.md)  
@@ -361,12 +361,8 @@ OPENCODE_CONTRACT=1 go test ./internal/instance/opencode_web/ \
 
 每个提交只带自己的直接测试。若 v2 隐藏验收失败，可独立回退阶段 D/F，同时保留阶段 A–C，让功能至少可启动且失效有警告。
 
-## 7. 当前仍未验证
+## 7. 当前状态与剩余验证
 
-- 真实浏览器中的 v2 iframe 渲染、视觉效果和键盘操作；
-- current-only legacy preseed 在本项目代理+CSP+实例存储重定向下的完整运行迁移；
-- `Open project` 的运行时 aria-label；
-- v2 各 API 对多余旧 query 的实际 schema 响应；
-- service worker 404 噪音是否需要在后续独立任务处理。
+最新行为记录以 [T06-PROCESS.md](./T06-PROCESS.md) 为准。T01–T05 已完成，T06 的 v2.2.7 核心功能已经用户确认，包括进入当前 worktree、创建并回复会话，以及按实例目录隔离会话列表。
 
-以上均不得在本轮交付中写成“已通过”。
+仍待完成：移动端 dropdown/负例等剩余真机门禁、v1.18.x 真实回归、T07 精确版本白名单和 T08 集成复核。PWA/service worker、主题串扰和其他旁支问题继续保持非目标；没有证据的项目不得写成通过。
