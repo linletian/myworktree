@@ -110,7 +110,11 @@ func (m *Manager) Restart(id string) (store.ManagedInstance, error) {
 	if idx == -1 {
 		return store.ManagedInstance{}, fmt.Errorf("%w: %s", ErrInstanceNotFound, id)
 	}
-	if old.Status == StatusRunning.String() || old.Status == StatusStarting.String() {
+	if old.Status == StatusRunning.String() || old.Status == StatusStarting.String() ||
+		old.Status == StatusUnhealthy.String() {
+		// Unhealthy is rejected too: batch 1 persists "unhealthy" while
+		// the process and its running handle stay alive, so Restart from
+		// here would spawn a second live instance over the old one.
 		return store.ManagedInstance{}, fmt.Errorf("instance is running: %s", id)
 	}
 
@@ -232,12 +236,15 @@ func (m *Manager) ReorderInstances(worktreeID string, orderIDs []string, expecte
 	return m.Store.SaveWithVersion(st, expectedVersion)
 }
 
-// ReconcileRunningOnStartup marks stale "running" / "starting"
-// instances as "stopped". The previous server's PIDs are dead — with
-// one exception: kinds implementing RestartSurvivor (reasonix) may
-// keep a live subprocess across restarts, so the framework asks the
+// ReconcileRunningOnStartup marks stale "running" / "starting" /
+// "unhealthy" instances as "stopped". The previous server's PIDs are
+// dead — with one exception: kinds implementing RestartSurvivor (reasonix)
+// may keep a live subprocess across restarts, so the framework asks the
 // kind to re-attach; on success the record stays "running" and gets an
 // in-memory handle, on failure it is marked stopped like any other.
+// "unhealthy" is swept too (issue #159 R2): batch 1 persists it while
+// the process is still alive, so after a restart it is exactly as stale
+// as "running" and would otherwise wedge there forever.
 func (m *Manager) ReconcileRunningOnStartup() (int, error) {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
@@ -249,7 +256,8 @@ func (m *Manager) ReconcileRunningOnStartup() (int, error) {
 	changed := 0
 	for i := range st.Instances {
 		if st.Instances[i].Status != StatusRunning.String() &&
-			st.Instances[i].Status != StatusStarting.String() {
+			st.Instances[i].Status != StatusStarting.String() &&
+			st.Instances[i].Status != StatusUnhealthy.String() {
 			continue
 		}
 		kindName := st.Instances[i].Kind
