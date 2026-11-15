@@ -2,6 +2,7 @@ package opencode_web
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -15,13 +16,339 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"myworktree/internal/authq"
 	"myworktree/internal/framework"
 )
 
-// ProxyHandler returns a single reverse-proxy handler for ALL
-// opencode-web instances. Registered once at /__opencode/ in the
+// ── batch 4a (T06 §8.1-1 / §8.2 批次4 slice 1): the served-page location proof ─
+//
+// Upstream v2.2.7 never REGISTERS the directory a proxy hands it: its legacy
+// migration only maps directories that ALREADY exist in the project table, so a
+// fresh library migrates to an EMPTY store and a library that happens to hold a
+// broad row (e.g. "/") binds a FOREIGN project (T06 §8.1-1). A preseeded
+// localStorage therefore proves a write happened, nothing more (§8.1-3). The one
+// answer that proves this instance's directory really is a project on THIS
+// upstream is GET /api/location?location[directory]=<worktree>, which echoes the
+// directory upstream actually selected plus the project it belongs to — the real
+// shape measured on v2.2.7 (.task-issue159-t05/fix1/location-probe.log):
+//
+//	{"directory":…,"project":{"id":…,"directory":…,"canonical":…}}
+//
+// locationProof carries that outcome into the injected page. project.canonical
+// is RECORDED (the next batch has to face the canonical-vs-worktree gap of
+// §8.1-2) and never applied or overwritten here. A failure is recorded honestly
+// with a reason and never blocks the page.
+type locationProof struct {
+	OK        bool   `json:"ok"`
+	Directory string `json:"directory,omitempty"`
+	ProjectID string `json:"projectID,omitempty"`
+	Canonical string `json:"canonical,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// Reasons a probe can fail. They are part of the served page (and of the L3
+// detail), so they name what actually happened instead of a bare false.
+const (
+	proofReasonRequest    = "request-failed"
+	proofReasonNotJSON    = "not-json"
+	proofReasonOversize   = "oversized-body"
+	proofReasonDirDiff    = "directory-mismatch"
+	proofReasonNoProject  = "no-project-id"
+	locationProofPath     = "/api/location"
+	locationProofTimeout  = 5 * time.Second
+	locationProofMaxBytes = 64 << 10
+)
+
+// fetchLocationProof resolves THIS instance's worktree on THIS upstream once.
+// Internal Basic auth (the opencode instance token, never myworktree's own
+// ?token=), Accept JSON, the caller's request context (a client that goes away
+// stops the probe) plus a hard wall-clock bound and a bounded read, so a hung
+// upstream cannot hold a navigation open. Read-only: nothing is posted, no
+// service is started, no response is rewritten.
+func fetchLocationProof(ctx context.Context, host, port, authToken, worktree string) *locationProof {
+	u := "http://" + host + ":" + port + locationProofPath + "?location[directory]=" +
+		strings.ReplaceAll(url.QueryEscape(worktree), "+", "%20")
+	ctx, cancel := context.WithTimeout(ctx, locationProofTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return &locationProof{Reason: proofReasonRequest}
+	}
+	req.Header.Set("Accept", "application/json")
+	req.SetBasicAuth("opencode", authToken)
+	resp, err := (&http.Client{Timeout: locationProofTimeout}).Do(req)
+	if err != nil {
+		return &locationProof{Reason: proofReasonRequest}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &locationProof{Reason: "http-" + strconv.Itoa(resp.StatusCode)}
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, locationProofMaxBytes+1))
+	if err != nil {
+		return &locationProof{Reason: proofReasonRequest}
+	}
+	if len(body) > locationProofMaxBytes {
+		return &locationProof{Reason: proofReasonOversize}
+	}
+	// Strict decode: the two fields the verdict depends on must be JSON
+	// strings of the RIGHT shape. A number, a null, a missing project object or
+	// a foreign directory is not a proof, so a drifted contract fails closed.
+	var obj struct {
+		Directory *string `json:"directory"`
+		Project   *struct {
+			ID        string `json:"id"`
+			Canonical string `json:"canonical"`
+		} `json:"project"`
+	}
+	if json.Unmarshal(body, &obj) != nil || obj.Directory == nil {
+		return &locationProof{Reason: proofReasonNotJSON}
+	}
+	p := &locationProof{Directory: *obj.Directory}
+	if p.Directory != worktree {
+		p.Reason = proofReasonDirDiff
+		return p
+	}
+	if obj.Project == nil || obj.Project.ID == "" {
+		p.Reason = proofReasonNoProject
+		return p
+	}
+	p.OK = true
+	p.ProjectID = obj.Project.ID
+	p.Canonical = obj.Project.Canonical
+	return p
+}
+
+// scriptLiteral is the proof spliced into the injected script. json.Marshal
+// escapes < > & by default, so a hostile directory can never terminate the
+// script element; nil means no proof was collected (v1 upstream, empty
+// worktree, non-navigation) and the injected script keeps the pre-batch
+// legacy preseed while L3 refuses a v2 ok.
+func (p *locationProof) scriptLiteral() string {
+	if p == nil {
+		return "null"
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		return "null"
+	}
+	return string(b)
+}
+
+// ── batch 4b (T06 §8.1-2 / §8.2 批次4 slice 2): the same-project display alias ─
+//
+// A myworktree instance is a LINKED worktree of a Git project whose canonical
+// is the main checkout. Upstream keeps ONE identity for that project: /api/location
+// answers the same project.id whether it resolved the worktree or the main
+// checkout, and it reports project.canonical = the main checkout. v2 takes the
+// new-session directory from that canonical (T06 §8.1-2), so a session started
+// from the current project lands in the main checkout — the directory chain
+// breaks exactly where batch 4a's proof left off.
+//
+// The approved fix is a DISPLAY-metadata alias for the CURRENT project only: a
+// proxied answer is rewritten when, and only when, (a) THIS instance proved its
+// own directory on THIS upstream (batch 4a, kept per instance in ScopeTracker),
+// (b) the answer names that proven project ID, and (c) the answer already sits
+// on the proven worktree or on that project's canonical. Everything else —
+// sibling linked worktrees, external directories, subdirectories, foreign
+// projects, unproven instances, non-JSON, non-2xx — returns byte-for-byte as
+// upstream wrote it. No request is rewritten, no ID is invented, no project or
+// session is deleted: the alias makes the current project READ as this
+// worktree, it does not hide or isolate anything.
+//
+// A rewritten object keeps every field upstream sent (unknown fields survive as
+// raw JSON); only the targeted string values change. The objects that are
+// touched are re-marshalled, so their key ORDER can normalise (Go marshals map
+// keys sorted) — the bytes of every untouched value, numbers included, stay as
+// upstream wrote them.
+const (
+	locationDisplayPath = "/api/location"
+	projectDisplayPath  = "/api/project"
+)
+
+// isDisplayAliasPath gates the alias on the two display endpoints upstream
+// itself answers with directory metadata. Anything else (per-session routes,
+// assets, the HTML page) is not the alias's to touch.
+func isDisplayAliasPath(rest string) string {
+	p := strings.TrimRight(rest, "/")
+	if p == "" {
+		p = "/"
+	}
+	switch p {
+	case locationDisplayPath:
+		return locationDisplayPath
+	case projectDisplayPath:
+		return projectDisplayPath
+	}
+	return ""
+}
+
+// aliasStringKey replaces ONE key of an already-decoded JSON object with the
+// worktree, and only when the key exists as a string with a different value.
+// A missing key is NOT added (the alias normalises what upstream said, it does
+// not invent fields), and a non-string value is left alone.
+func aliasStringKey(obj map[string]json.RawMessage, key, want string) bool {
+	raw, ok := obj[key]
+	if !ok {
+		return false
+	}
+	var cur string
+	if json.Unmarshal(raw, &cur) != nil || cur == want {
+		return false
+	}
+	b, err := json.Marshal(want)
+	if err != nil {
+		return false
+	}
+	obj[key] = b
+	return true
+}
+
+// aliasLocationJSON normalises the display directory of an /api/location
+// answer to the instance worktree when it names the proven project and sits on
+// the worktree or on that project's canonical (the shape a stale draft carries).
+func aliasLocationJSON(body []byte, proof InstanceProof) ([]byte, bool) {
+	var top map[string]json.RawMessage
+	if json.Unmarshal(body, &top) != nil {
+		return nil, false
+	}
+	var dir string
+	if json.Unmarshal(top["directory"], &dir) != nil {
+		return nil, false // no directory of its own: not a location answer to alias
+	}
+	var proj map[string]json.RawMessage
+	if json.Unmarshal(top["project"], &proj) != nil {
+		return nil, false
+	}
+	var id string
+	if json.Unmarshal(proj["id"], &id) != nil {
+		return nil, false
+	}
+	if !proof.SameProject(id, dir) {
+		return nil, false
+	}
+	wt := proof.Directory
+	changed := aliasStringKey(top, "directory", wt)
+	// The project object lives in top["project"] as raw bytes: mutating the
+	// decoded copy only counts once it is written BACK, so the two project
+	// fields are aliased first and spliced in below.
+	projChanged := aliasStringKey(proj, "directory", wt)
+	if aliasStringKey(proj, "canonical", wt) {
+		projChanged = true
+	}
+	if projChanged {
+		pb, err := json.Marshal(proj)
+		if err != nil {
+			return nil, false
+		}
+		top["project"] = pb
+		changed = true
+	}
+	if !changed {
+		return nil, false
+	}
+	b, err := json.Marshal(top)
+	if err != nil {
+		return nil, false
+	}
+	return b, true
+}
+
+// aliasProjectListJSON normalises the CURRENT project row of the upstream
+// project array so the home row and every draft seeded from it name this
+// instance's worktree. Matching is by project ID against the proven proof —
+// never by display name. Other rows keep their exact bytes, the array is
+// neither filtered nor reordered, and nothing is deleted.
+func aliasProjectListJSON(body []byte, proof InstanceProof) ([]byte, bool) {
+	var items []json.RawMessage
+	if json.Unmarshal(body, &items) != nil {
+		return nil, false
+	}
+	wt := proof.Directory
+	changed := false
+	for i, raw := range items {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(raw, &obj) != nil {
+			continue
+		}
+		var id string
+		if json.Unmarshal(obj["id"], &id) != nil || id != proof.ProjectID {
+			continue
+		}
+		if !aliasStringKey(obj, "canonical", wt) {
+			continue
+		}
+		b, err := json.Marshal(obj)
+		if err != nil {
+			continue
+		}
+		items[i] = b
+		changed = true
+	}
+	if !changed {
+		return nil, false
+	}
+	b, err := json.Marshal(items)
+	if err != nil {
+		return nil, false
+	}
+	return b, true
+}
+
+// aliasDisplayJSONBody rewrites a proxied display answer in place, with the
+// body-handling discipline the observation batches established: the upstream
+// stream is read ONCE up to a bounded size and handed back readable with its
+// original Closer, so one Close still closes the upstream connection. A
+// non-2xx answer, a non-JSON Content-Type, a compressed body (rewriting
+// compressed bytes would corrupt them) and an oversized body all travel through
+// untouched — the read prefix is stitched back onto the untouched tail.
+// Reports what it changed for the log; returns false when nothing changed.
+func aliasDisplayJSONBody(resp *http.Response, path string, proof InstanceProof) bool {
+	if resp == nil || resp.Body == nil {
+		return false
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false
+	}
+	if !strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
+		return false
+	}
+	if enc := resp.Header.Get("Content-Encoding"); enc != "" && enc != "identity" {
+		return false
+	}
+	if resp.ContentLength > locationProofMaxBytes {
+		return false
+	}
+	orig := resp.Body
+	body, err := io.ReadAll(io.LimitReader(orig, locationProofMaxBytes+1))
+	if err != nil {
+		resp.Body = restoredBody{Reader: io.MultiReader(bytes.NewReader(body), orig), orig: orig}
+		return false
+	}
+	if len(body) > locationProofMaxBytes {
+		resp.Body = restoredBody{Reader: io.MultiReader(bytes.NewReader(body), orig), orig: orig}
+		return false
+	}
+	var out []byte
+	var changed bool
+	if path == projectDisplayPath {
+		out, changed = aliasProjectListJSON(body, proof)
+	} else {
+		out, changed = aliasLocationJSON(body, proof)
+	}
+	if !changed {
+		resp.Body = restoredBody{Reader: bytes.NewReader(body), orig: orig}
+		return false
+	}
+	resp.Body = restoredBody{Reader: bytes.NewReader(out), orig: orig}
+	resp.ContentLength = int64(len(out))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(out)))
+	return true
+}
+
+// ProxyHandler returns a single reverse-proxy handler for ALL// opencode-web instances. Registered once at /__opencode/ in the
 // main mux. The path format is /__opencode/<id>/<rest...>.
 //
 // Each request:
@@ -32,6 +359,8 @@ import (
 //     (username "opencode", password = authToken)
 //   - adds the x-opencode-directory=<worktree> header (SDK wire
 //     spelling) for directory-less GET/HEAD requests to API paths
+//   - read-only observes location.directory in a v2 session.create
+//     (POST /api/session) JSON body, restoring the body for forwarding
 func ProxyHandler(m *framework.Manager, authToken string, tracker *ScopeTracker) http.Handler {
 	logger := proxyLogger(m)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -76,6 +405,19 @@ func ProxyHandler(m *framework.Manager, authToken string, tracker *ScopeTracker)
 		// static assets and directory-less global endpoints do not clobber
 		// a previous out-of-scope observation.
 		dir, hasDir := parseDirectory(r)
+		// v2 session.create (POST /api/session) puts the directory the
+		// session is ACTUALLY created in in the JSON body, at
+		// location.directory — query/header alone miss the real create
+		// target (T06 §8.1-5 / §8.2 batch 2). The body is read read-only
+		// and restored byte-for-byte before forwarding (nothing injected,
+		// nothing truncated), the body value OUTRANKS this request's
+		// query/header because it is what upstream honours, and an
+		// out-of-scope target is recorded but never blocked. Missing or
+		// malformed bodies fall back to the query/header observation, so an
+		// unparseable payload never becomes a fabricated in-scope.
+		if bodyDir, ok := observeCreateSessionDirectory(r, rest); ok {
+			dir, hasDir = bodyDir, true
+		}
 		crossProject := r.URL.Query().Get("scope") == "project"
 		scope := ScopeInScope
 		if hasDir || crossProject {
@@ -100,6 +442,29 @@ func ProxyHandler(m *framework.Manager, authToken string, tracker *ScopeTracker)
 		target := &url.URL{Scheme: "http", Host: host + ":" + port}
 		proxy := httputil.NewSingleHostReverseProxy(target)
 		proxy.FlushInterval = -1
+
+		// batch 4a (T06 §8.1-1): BEFORE a navigation is delivered, ask THIS
+		// upstream to resolve THIS instance's worktree once, so the page can
+		// carry the answer (§8.1-3: without it the v2 verdict has no project
+		// identity). GET only — a HEAD has no body to inject into — and only
+		// when the blob actually carries a worktree.
+		var proof *locationProof
+		if worktree != "" && r.Method == http.MethodGet && strings.Contains(r.Header.Get("Accept"), "text/html") {
+			proof = fetchLocationProof(r.Context(), host, port, authToken, worktree)
+			// batch 4b: the accepted proof is kept per instance so the display
+			// answers that follow in the same instance can be judged against it
+			// (§8.1-2). A refused or failed probe CLEARS the stored proof: a
+			// proof upstream no longer confirms must never alias a fresh answer.
+			if proof != nil && proof.OK {
+				tracker.SaveProof(id, InstanceProof{ProjectID: proof.ProjectID, Directory: proof.Directory, Canonical: proof.Canonical})
+			} else {
+				tracker.ClearProof(id)
+			}
+			if logger != nil {
+				logger.Printf("[opencode-proxy] %s location proof ok=%v directory=%q project=%q canonical=%q reason=%q",
+					id, proof.OK, proof.Directory, proof.ProjectID, proof.Canonical, proof.Reason)
+			}
+		}
 
 		origDirector := proxy.Director
 		proxy.Director = func(req *http.Request) {
@@ -138,6 +503,49 @@ func ProxyHandler(m *framework.Manager, authToken string, tracker *ScopeTracker)
 					// '%20' fix == encodeURIComponent).
 					req.Header.Set("x-opencode-directory", strings.ReplaceAll(url.QueryEscape(worktree), "+", "%20"))
 				}
+				// issue159: v2's session LIST filters ONLY on the plain
+				// `directory` field of ListInput — location[directory] and
+				// the x-opencode-directory header do NOT substitute for it
+				// (user ruling), so a directory-less GET /api/session from
+				// the Home page answers with the sessions of EVERY worktree.
+				// For this ONE route fill plain directory with the request's
+				// CURRENT effective directory, in this exact precedence: a
+				// non-empty location[directory], else an explicit non-empty
+				// x-opencode-directory percent-decoded, else — only when
+				// NEITHER source is present at all — this instance's own
+				// worktree. An explicit-but-empty location/header keeps the
+				// status quo (existence suppresses the fill, no blind value
+				// padding), an existing plain directory is NEVER overridden,
+				// the explicit header/default above still travels untouched,
+				// and GET /api/session (trailing slash included) is the ONLY
+				// route touched — POST create and every other endpoint
+				// forward exactly as before. No response is filtered, no
+				// session is hidden: the list is scoped, not pruned.
+				if r.Method == http.MethodGet &&
+					strings.TrimRight(rest, "/") == "/api/session" && !q.Has("directory") {
+					fill := ""
+					_, hasExplicitHdr := r.Header["X-Opencode-Directory"]
+					switch {
+					case q.Get("location[directory]") != "":
+						fill = q.Get("location[directory]") // url.Values.Get already percent-decodes
+					case q.Has("location[directory]") ||
+						!hasExplicitHdr && req.Header.Get("x-opencode-directory") == "":
+						// explicit-but-empty source: status quo, no fill
+					case hasExplicitHdr:
+						h := req.Header.Get("x-opencode-directory")
+						if d, err := url.PathUnescape(h); err == nil {
+							fill = d
+						} else {
+							fill = h
+						}
+					default:
+						fill = worktree
+					}
+					if fill != "" {
+						q.Set("directory", fill)
+						req.URL.RawQuery = q.Encode()
+					}
+				}
 			}
 			// Accept-Encoding negotiation: the HTML injection rewrites the
 			// body, so a navigation request (Accept contains text/html) must
@@ -168,8 +576,23 @@ func ProxyHandler(m *framework.Manager, authToken string, tracker *ScopeTracker)
 		proxy.ModifyResponse = func(resp *http.Response) error {
 			ct := resp.Header.Get("Content-Type")
 			if strings.Contains(ct, "text/html") {
-				missing := fixProxyHTML(resp, proxyPrefix, baseTag, worktree)
+				missing := fixProxyHTML(resp, proxyPrefix, baseTag, worktree, proof)
 				tracker.SetCSPAnchorMissing(id, missing)
+				return nil
+			}
+			// batch 4b (T06 §8.1-2): the current project's DISPLAY metadata.
+			// Only a GET of the two directory-bearing endpoints, and only
+			// against a proof THIS instance collected on THIS upstream; the
+			// rewrite never reaches a request, a session or another project.
+			if r.Method == http.MethodGet && !strings.Contains(ct, "text/html") {
+				if path := isDisplayAliasPath(rest); path != "" {
+					if pr, ok := tracker.GetProof(id); ok && pr.ProjectID != "" {
+						if aliasDisplayJSONBody(resp, path, pr) && logger != nil {
+							logger.Printf("[opencode-proxy] %s %s display directory aliased to worktree %q (project=%q upstream canonical=%q)",
+								id, r.Method, pr.Directory, pr.ProjectID, pr.Canonical)
+						}
+					}
+				}
 			}
 			return nil
 		}
@@ -188,7 +611,7 @@ func ProxyHandler(m *framework.Manager, authToken string, tracker *ScopeTracker)
 // through the reverse proxy, then injects the <base> tag. The <base> tag
 // alone only helps root-relative URLs — opencode emits absolute paths
 // (src="/assets/…", href="/favicon…", etc.) that bypass <base>.
-func fixProxyHTML(resp *http.Response, proxyPrefix, baseTag, worktree string) (cspAnchorMissing bool) {
+func fixProxyHTML(resp *http.Response, proxyPrefix, baseTag, worktree string, proof *locationProof) (cspAnchorMissing bool) {
 	// Safety net: if upstream still served a compressed HTML response (e.g.
 	// an XHR fetch of HTML whose Accept: */* negotiated gzip), do not splice
 	// the injection into the compressed body — pass it through untouched.
@@ -218,7 +641,7 @@ func fixProxyHTML(resp *http.Response, proxyPrefix, baseTag, worktree string) (c
 	// cross-directory capability while the UI discourages accidental switches),
 	// and intercept fetch/EventSource/XHR as defense-in-depth.
 	worktreeB64 := base64.RawURLEncoding.EncodeToString([]byte(worktree))
-	inject := buildInjectScript(proxyPrefix, worktreeB64, worktree)
+	inject := buildInjectScript(proxyPrefix, worktreeB64, worktree, proof)
 	injectScript := "<script>" + inject + "</script>"
 
 	// fix5 (T06 round 5): import map prefix remap. The decisive raw evidence
@@ -288,7 +711,7 @@ func fixProxyHTML(resp *http.Response, proxyPrefix, baseTag, worktree string) (c
 // cross-directory capability (agent cd, session history across worktrees) is
 // untouched — the proxy only observes the request directory and surfaces
 // out-of-scope state via the ScopeTracker.
-func buildInjectScript(proxyPrefix, worktreeB64, worktree string) string {
+func buildInjectScript(proxyPrefix, worktreeB64, worktree string, proof *locationProof) string {
 	// jsQuote produces a JS string literal that is also safe to splice into
 	// an HTML <script> tag: strconv.Quote escapes quotes/backslashes/control
 	// chars, and `<` becomes \u003c so a worktree path can never break out of
@@ -298,7 +721,23 @@ func buildInjectScript(proxyPrefix, worktreeB64, worktree string) string {
 	}
 	dn := jsQuote(filepath.Base(worktree)) // server displayName literal (same escaping as p/wt/wtp)
 	return fmt.Sprintf(`(function(){
-var p=%s,wt=%s,wtp=%s,dn=%s;
+var p=%s,wt=%s,wtp=%s,dn=%s,lp=%s;
+// lp is the served-page LOCATION PROOF this proxy collected from THIS upstream
+// before the page was delivered (fetchLocationProof). It is the only evidence
+// that this instance's directory is really a project upstream — a preseeded
+// localStorage proves a write happened, nothing else (T06 §8.1-1/§8.1-3). It is
+// never invented here: lp.ok is true only when upstream answered 2xx JSON whose
+// directory equals wtp AND whose project.id is non-empty, and lp then carries
+// that id plus project.canonical (recorded for the next batch, never applied).
+// lp=null means no proof was collected (v1 upstream, no worktree in the blob,
+// or the probe could not run); a failed proof carries an honest reason.
+var lpo=false,lpi='',lreason='no-proof-collected';
+if(lp&&typeof lp==='object'){
+  if(lp.ok!==true){lreason=(typeof lp.reason==='string'&&lp.reason)?String(lp.reason):'proof-not-accepted';}
+  else if(lp.directory!==wtp){lreason='directory-mismatch';}
+  else if(typeof lp.projectID!=='string'||lp.projectID===''){lreason='empty-project-id';}
+  else{lpo=true;lpi=String(lp.projectID);lreason='';}
+}
 var a=location.pathname.slice(p.length);
 if(a)history.replaceState(null,'',a);
 // Instance-scoped server store: every opencode-web instance iframe shares
@@ -309,13 +748,39 @@ if(a)history.replaceState(null,'',a);
 // project. Redirect that ONE key to an instance-unique key so each instance
 // keeps its own list/projects/lastProject while still presenting a single
 // server (bare origin, merged with entry.tsx's canonical server below).
+// batch 3 (T06 §8.1-4 / §8.2 批次3): the same argument covers the app's own
+// per-window state, which the pre-batch script left on the BARE keys. Every
+// localStorage key is origin-scoped, so instance B's ordinary startup writes
+// clobbered instance A's layout and tab strip (and A's home page then reopened
+// B's directory). ik() is the SINGLE mapping table for all of them — exact
+// names (KX) plus prefix families (KP), each suffixed with THIS instance's
+// prefix. The names are the real v2.2.7 ones (T06 sandbox Chrome leveldb):
+// opencode.global.dat:layout + opencode.global.dat:layout.scoped (home
+// selection / pane layout) and opencode.window.browser.dat:{tabs,tabs.info,
+// tabs.recent,…} (tab strip, tab info, recents, closed panes). Deliberately
+// NOT mapped, because they are shared by design or already unique:
+// opencode.workspace.<dir>.… (keyed by directory, so two worktrees never
+// collide and the shared session history the product requires keeps working),
+// opencode.settings.dat:defaultServerUrl (single-server mode, written below),
+// global prefs like opencode.global.dat:model, and drafts (upstream keys them
+// by a random draftID). Bare keys are never written and never deleted: legacy
+// bytes stay on disk untouched.
+// Idempotent twice over: an already-suffixed key passes through, and every
+// installed wrapper is marked, so a second run inside one realm cannot stack a
+// second map (no double-prefixed keys) while the same instance reloads onto
+// byte-identical keys and any other instance gets its own.
 var sk='opencode.global.dat:server';
-var ski=sk+p;
+var KX=['opencode.global.dat:server','opencode.global.dat:layout'];
+var KP=['opencode.window.browser.dat:','opencode.global.dat:layout.'];
+function ik(k){if(typeof k!=='string')return k;var pl=p.length;if(k.length>pl&&k.slice(-pl)===p)return k;var i;for(i=0;i<KX.length;i++){if(k===KX[i])return k+p}for(i=0;i<KP.length;i++){var q=KP[i];if(k.length>q.length&&k.slice(0,q.length)===q)return k+p}return k}
 try{
   var gs=localStorage.getItem, ss=localStorage.setItem, rs=localStorage.removeItem;
-  localStorage.getItem=function(k){return gs.call(this,k===sk?ski:k)};
-  localStorage.setItem=function(k,v){return ss.call(this,k===sk?ski:k,v)};
-  localStorage.removeItem=function(k){return rs.call(this,k===sk?ski:k)};
+  if(!gs.__mwOcScope){
+    var gi=function(k){return gs.call(this,ik(k))};gi.__mwOcScope=1;
+    var si=function(k,v){return ss.call(this,ik(k),v)};si.__mwOcScope=1;
+    var rmi=function(k){return rs.call(this,ik(k))};rmi.__mwOcScope=1;
+    localStorage.getItem=gi;localStorage.setItem=si;localStorage.removeItem=rmi;
+  }
 }catch(_){}
 // Single-server mode: the persisted server entry must use the bare origin
 // (same key as opencode's own canonical server from entry.tsx), so
@@ -342,22 +807,55 @@ try{
   for(i=0;i<ls.length;i++){ent=ls[i];if(ent&&ent.http&&ent.http.url===location.origin){keep=ent;break;}}
   if(!keep){keep={type:"http",http:{url:location.origin},displayName:dn};}
   if(ls.length!==1||ls[0]!==keep){sd.list=[keep];ch=true;}
-  if(!sd.projects||typeof sd.projects!=='object'){sd.projects={};ch=true;}
-  // Legacy migration input (v2.2.7 ServerState.projects): normalize the local
-  // scope to the CURRENT worktree on every load, not only when it is missing
-  // or empty — v2 only reads this list once, maps its directories to project
-  // IDs via its own migration, then deletes it, so any foreign directory left
-  // here (or in usedProjectIDs/lastProjectID) shows up as a switchable project.
-  var pj=sd.projects['local'];
-  if(!(Array.isArray(pj)&&pj.length===1&&pj[0]&&pj[0].worktree===wtp&&pj[0].expanded===true)){sd.projects['local']=[{worktree:wtp,expanded:true}];ch=true;}
-  // v2 presentation state: drop the used/last project residue so upstream's
-  // migration above re-maps the single current directory to the current
-  // project ID. We never invent or guess a project ID ourselves.
-  var hu=sd.usedProjectIDs&&typeof sd.usedProjectIDs==='object';
-  var hl=sd.lastProjectID&&typeof sd.lastProjectID==='object';
-  if(hu||hl){
-    if(hu){var up=sd.usedProjectIDs['local'];if(!(Array.isArray(up)&&up.length===0)){sd.usedProjectIDs['local']=[];ch=true;}}
-    if(hl&&Object.prototype.hasOwnProperty.call(sd.lastProjectID,'local')){delete sd.lastProjectID['local'];ch=true;}
+  // A bare typeof check lets an ARRAY through (typeof [] === 'object'), and
+  // assigning .local onto an array is silently dropped by JSON.stringify —
+  // the marker would then claim a store the persisted bytes never received.
+  // These three fields are RECORDS keyed by scope; an array is normalized.
+  if(!sd.projects||typeof sd.projects!=='object'||Array.isArray(sd.projects)){sd.projects={};ch=true;}
+  // batch 4a (T06 §8.1-1): with a served location proof (lpo) the instance does
+  // NOT preseed the legacy migration input any more — upstream maps whatever it
+  // finds in projects.local onto project IDs by ITS OWN rules and then deletes
+  // the input, so on a fresh library that migration lands empty and on a shared
+  // library it can bind a foreign project (the exact §8.1-1 defect). Instead the
+  // store is written as CURRENT-ONLY to the REAL identity upstream just named:
+  // projects.local (the migration input) is removed, usedProjectIDs.local=[id]
+  // and lastProjectID.local=id. The ID is the one upstream answered — never
+  // invented, never guessed from a name, never rewritten by us. Foreign scopes
+  // stay untouched (they belong to other servers the app may still reach).
+  // Without a proof the pre-batch writes stay byte-for-byte the same so a v1
+  // upstream (which has no /api/location) keeps working; L3 then refuses the v2
+  // verdict below instead of calling a prewrite a migration (§8.1-3).
+  var pj,up;
+  if(lpo){
+    if(Object.prototype.hasOwnProperty.call(sd.projects,'local')){delete sd.projects['local'];ch=true;}
+    if(!sd.usedProjectIDs||typeof sd.usedProjectIDs!=='object'||Array.isArray(sd.usedProjectIDs)){sd.usedProjectIDs={};ch=true;}
+    up=sd.usedProjectIDs['local'];
+    if(!(Array.isArray(up)&&up.length===1&&up[0]===lpi)){sd.usedProjectIDs['local']=[lpi];ch=true;}
+    if(!sd.lastProjectID||typeof sd.lastProjectID!=='object'||Array.isArray(sd.lastProjectID)){sd.lastProjectID={};ch=true;}
+    if(sd.lastProjectID['local']!==lpi){sd.lastProjectID['local']=lpi;ch=true;}
+  }else{
+    // Legacy migration input (v2.2.7 ServerState.projects): normalize the local
+    // scope to the CURRENT worktree on every load, not only when it is missing
+    // or empty — v2 only reads this list once, maps its directories to project
+    // IDs via its own migration, then deletes it, so any foreign directory left
+    // here (or in usedProjectIDs/lastProjectID) shows up as a switchable project.
+    pj=sd.projects['local'];
+    if(!(Array.isArray(pj)&&pj.length===1&&pj[0]&&pj[0].worktree===wtp&&pj[0].expanded===true)){sd.projects['local']=[{worktree:wtp,expanded:true}];ch=true;}
+    // v2 presentation state: drop the used/last project residue so upstream's
+    // migration above re-maps the single current directory to the current
+    // project ID. We never invent or guess a project ID ourselves.
+    var hu=sd.usedProjectIDs&&typeof sd.usedProjectIDs==='object';
+    var hl=sd.lastProjectID&&typeof sd.lastProjectID==='object';
+    // Same array hole on the v1 branch: an existing ARRAY passes the bare
+    // typeof check and then swallows the .local write. A field that is ABSENT
+    // stays absent (no new keys on the legacy path); a field present as an
+    // array is only ever wrong, so it becomes the empty record.
+    if(Array.isArray(sd.usedProjectIDs)){sd.usedProjectIDs={};hu=true;ch=true;}
+    if(Array.isArray(sd.lastProjectID)){sd.lastProjectID={};hl=true;ch=true;}
+    if(hu||hl){
+      if(hu){up=sd.usedProjectIDs['local'];if(!(Array.isArray(up)&&up.length===0)){sd.usedProjectIDs['local']=[];ch=true;}}
+      if(hl&&Object.prototype.hasOwnProperty.call(sd.lastProjectID,'local')){delete sd.lastProjectID['local'];ch=true;}
+    }
   }
   if(ch)localStorage.setItem(sk,JSON.stringify(sd));
   sn=true;
@@ -367,7 +865,10 @@ try{
 // 'ok' verdict unless ok===true AND worktree===wtp — the single data-layer
 // proof that what the v2 home page renders was seeded from THIS instance's
 // current worktree (v2 has no [data-project] identity anchor to check).
-try{window.__mwOcStoreNorm={ok:sn,error:se,worktree:sn?wtp:''};}catch(_){}
+// Batch 4a adds the LOCATION PROOF identity beside it: proofDir/projectID are
+// the directory and project ID upstream itself answered, so a v2 verdict can
+// demand real evidence instead of a prewrite that merely did not throw.
+try{window.__mwOcStoreNorm={ok:sn,error:se,worktree:sn?wtp:'',proof:(sn&&lpo)?true:false,proofDir:(sn&&lpo)?String(lp.directory):'',projectID:(sn&&lpo)?lpi:'',reason:lreason};}catch(_){}
 var o=location.origin,pl=o.length;
 function r(u){if(typeof u!=='string')return u;if(u.indexOf(p)!==-1)return u;if(u.startsWith(o+'/'))return o+p+u.slice(pl);if(u.charAt(0)==='/'&&u.charAt(1)!=='/')return o+p+u;var lo='http://127.0.0.1';if(u.startsWith(lo)){var c=u.indexOf(':',lo.length);if(c===-1)return u;var s=u.indexOf('/',c);if(s===-1)s=u.length;return o+p+u.slice(s)}var wss=u.slice(0,2)==='ws';if(wss||u.slice(0,3)==='wss'){var h=u.indexOf('/',7);if(h===-1)return u;return u.slice(0,h)+p+u.slice(h)}return u}
 function ri(i){if(typeof i==='string')return r(i);if(i&&i.url){var n=r(i.url);if(n!==i.url){try{var q=new Request(n,{method:i.method,headers:i.headers,body:i.body,duplex:'half',cache:i.cache,credentials:i.credentials,integrity:i.integrity,keepalive:i.keepalive,mode:i.mode,redirect:i.redirect,referrer:i.referrer,referrerPolicy:i.referrerPolicy,signal:i.signal});if(i.timeout!==undefined)q.timeout=i.timeout;return q}catch(e){try{console.warn('[mw-oc] request rewrite failed, forwarding original request:',e)}catch(_2){}}}}if(i&&i.href&&typeof i.href==='string'){var h=r(i.href);if(h!==i.href)return new URL(h)}return i}
@@ -390,7 +891,32 @@ if(OR){
     try{
       if(typeof u==='string')return new OR(r(u),init);
       if(u&&u.href&&typeof u.href==='string')return new OR(r(u.href),init);
-      if(u&&u.url&&typeof u.url==='string')return new OR(r(u.url),init==null?u:init);
+      if(u&&u.url&&typeof u.url==='string'){
+        if(init==null)return new OR(r(u.url),u);
+        // Copy WITH an override init is a merge, and the native copy
+        // constructor is the only thing that performs it: upstream's
+        // request-queue dispatches new Request(originalRequest,{signal:…}),
+        // so the override init carries no method and no body. Passing that
+        // bare init to the native constructor together with the rewritten
+        // URL — new OR(r(u.url),init) — builds a bodyless GET, upstream
+        // answers the session list instead of creating one, and the caller
+        // stores an undefined id. So merge first (method/body/headers all
+        // come from u), then re-point the merged URL — and ONLY when the
+        // rewrite actually changes it. Re-pointing unconditionally
+        // (new OR(r(mg.url), mg), the previous shape) re-passes the merged
+        // request as its own init: a SELF-copy. Chromium yields a request
+        // whose body cannot be transferred (the POST reaches the proxy with an
+        // empty body and the upload fails); undici hands out the very same
+        // stream twice, so whoever reads one loses the other. When
+        // r(mg.url) === mg.url — the normal case, because stage 1 already
+        // prefixed the URL — the merge result is returned untouched: exactly
+        // one native copy, owning its own body stream. Only a URL that really
+        // changed costs a second construction. If merging is impossible (u is
+        // not a real Request, or the override is illegal for the inherited
+        // body, e.g. GET), fall back to the previous shape, which is what
+        // that case used to do anyway.
+        try{var mg=new OR(u,init);var nu=r(mg.url);if(nu===mg.url)return mg;return new OR(nu,mg)}catch(_){return new OR(r(u.url),init)}
+      }
     }catch(_){}
     return new OR(u,init);
   };
@@ -403,6 +929,24 @@ var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u)
 var OW=Worker;window.Worker=function(u,opts){return new OW(r(u),opts)};window.Worker.prototype=OW.prototype;
 var nb=navigator.sendBeacon;if(typeof nb==='function'){navigator.sendBeacon=function(u,d){return nb.call(navigator,r(u),d)}}
 var WS=window.WebSocket;if(WS){window.WebSocket=function(u,prot){return new WS(r(u),prot)};window.WebSocket.prototype=WS.prototype;}
+// batch 3: the instance-scoped sync channel. The upstream server persisted
+// store mirrors its state across tabs on a BroadcastChannel named after its
+// storage key ('opencode.persist:opencode.global.dat:server'). BroadcastChannel
+// is scoped by (origin, name) and both iframes are on ONE origin, so that
+// channel kept syncing instances live no matter how the keys above were named:
+// whichever instance wrote last pushed its server/project state into the other
+// instance's memory. Wrap the constructor minimally — same prototype, same
+// instance behaviour (postMessage/addEventListener/close untouched), every
+// other channel name untouched — and rename ONLY that exact channel, the same
+// way ik() renames the exact keys. Unwrap-free and idempotent: the mapped name
+// never matches the source name again, and the marker stops a second run in the
+// same realm from stacking a wrapper.
+var CHS='opencode.persist:'+sk;
+var OBC=window.BroadcastChannel;
+if(typeof OBC==='function'&&!OBC.__mwOcBc){
+  var BCW=function(n){return new OBC((typeof n==='string'&&n===CHS)?n+p:n)};
+  BCW.prototype=OBC.prototype;BCW.__mwOcBc=1;window.BroadcastChannel=BCW;
+}
 function disable(el){if(!el)return;try{el.style.setProperty('pointer-events','none','important');el.style.setProperty('opacity','0.45','important');el.setAttribute('aria-disabled','true');}catch(_){}}
 function foreign(el){var d=el.getAttribute?el.getAttribute('data-project'):null;return !!d&&d!==wt;}
 // v2.2.7 dropped the [data-project] identity anchor (plan §2.4) and added two
@@ -612,7 +1156,16 @@ function verify(kind){
     if(collateral>0)msg='current project row [data-component="home-project-row"] or one of its dropdown/portal hosts is greyed out (collateral damage on the current project) - '+msg;
     return{state:'fail',status:'disable-failed',detail:msg};
   }
-  return{state:'ok',detail:kind+' verified: store normalized to the current worktree (window.__mwOcStoreNorm), add-project entries disabled ('+addFound+'), no enabled switch/add entry left in the DOM; mis-click guard only, not hard isolation'};
+  // The ok wording is deliberately honest about WHAT was proven. A v2 round may
+  // only reach this line when the served /api/location proof is in hand (the
+  // gate in tick), so the detail names the directory and project ID upstream
+  // itself answered. A v1 round has no such endpoint: its ok still means only
+  // "the entry-level guard held", never "the directory was migrated (§8.1-3).
+  if(kind==='v2'){
+    var mk=window.__mwOcStoreNorm||{};
+    return{state:'ok',detail:'v2 verified: upstream /api/location proof directory='+String(mk.proofDir||'')+' project='+String(mk.projectID||'')+' (store current-only to that real ID, no legacy local preseed), add-project entries disabled ('+addFound+'), no enabled switch/add entry left in the DOM; mis-click guard only, not hard isolation'};
+  }
+  return{state:'ok',detail:'v1 verified: store normalized to the current worktree (window.__mwOcStoreNorm), add-project entries disabled ('+addFound+'), no enabled switch/add entry left in the DOM; mis-click guard only, not hard isolation'};
 }
 var checks=0,maxChecks=20,graceChecks=6,l2=null,stable=0;
 function finish(status,detail){if(l2){clearInterval(l2);l2=null}report(status,detail)}
@@ -643,6 +1196,15 @@ function tick(){
     return;
   }
   if(v.state==='fail'){finish(v.status,v.detail);return;}
+  // batch 4a (T06 §8.1-3): a v2 round only reaches ok when the served page
+  // carried an ACCEPTED location proof — upstream echoed THIS instance's
+  // directory and named a real project ID for it, and the store was written to
+  // exactly that ID. Without it a v2 home page can render a project row for a
+  // directory that is not this instance's (or none at all), so the round ends
+  // non-ok with the reason instead of dressing a prewrite up as a migration.
+  // v1 needs no such evidence: its identity is in the DOM ([data-project]) and
+  // v1 upstreams have no /api/location at all.
+  if(kind==='v2'&&!(lpo&&sm&&sm.proof===true&&sm.proofDir===wtp&&typeof sm.projectID==='string'&&sm.projectID!=='')){finish('location-proof-unavailable','v2 verdict refused: no accepted /api/location proof for directory '+wtp+' (reason='+lreason+', projectID='+String((sm&&sm.projectID)||'')+'); a preseeded store is a prewrite, not proof the directory resolved');return;}
   // One clean pass is not proof: re-verify on the next poll so a list that
   // only looks complete (or a portal that re-enables an entry) cannot slip an
   // ok through.
@@ -655,7 +1217,7 @@ function tick(){
 // page is still parsing and turns a loading shell into a false red).
 function startL2(){if(!l2)l2=setInterval(tick,500);}
 if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',startL2);}else{startL2();}
-})();`, jsQuote(proxyPrefix), jsQuote(worktreeB64), jsQuote(worktree), dn)
+})();`, jsQuote(proxyPrefix), jsQuote(worktreeB64), jsQuote(worktree), dn, proof.scriptLiteral())
 }
 
 // buildImportMap returns the import map JSON spliced as
