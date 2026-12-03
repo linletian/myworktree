@@ -62,8 +62,10 @@ These verify that legitimate text is NOT filtered.
 | F2 | Array index | `arr[0]` | `arr[0]` |
 | F3 | JSON array | `{"pos": [100, 200]}` | `{"pos": [100, 200]}` |
 | F4 | Small coords | `[0;5;9M` | `[0;5;9M` |
+| F5 | Plain response-shaped text | `A11R B1R C` | `A11R B1R C` |
+| F6 | Colour-like configuration | `cfg 1;rgb:ff0000 keep` | `cfg 1;rgb:ff0000 keep` |
 
-**Rationale**: Array notation, JSON, and small coordinates should be preserved.
+**Rationale**: Array notation, JSON, small coordinates and ordinary text that merely resembles a response should be preserved.
 
 ### 4. Legitimate Escape Sequences (Preserved)
 
@@ -96,11 +98,11 @@ These test the frontend `isTerminalQueryResponse()` function.
 
 | ID | Test Name | Input | Expected |
 |----|-----------|-------|----------|
-| Q1 | OSC 11 color response | `11;rgb:0b0b/1010/2020` | Filtered |
-| Q2 | Device Attributes | `1;2c` | Filtered |
-| Q3 | Cursor Position | `;1R` | Filtered |
-| Q4 | DEC Private Mode | `2027;0$y` | Filtered |
-| Q5 | OSC with ESC | `\x1b]11;rgb:...` | Filtered |
+| Q1 | Bare OSC-like text | `11;rgb:0b0b/1010/2020` | Preserved |
+| Q2 | Bare Device Attributes shape | `1;2c` | Preserved |
+| Q3 | Bare Cursor Position shape | `;1R` | Preserved |
+| Q4 | Bare DEC Private Mode shape | `2027;0$y` | Preserved |
+| Q5 | Complete OSC colour response | `\x1b]11;rgb:0b0b/1010/2020\x1b\\` | Filtered |
 | Q6 | Normal text | `hello world` | Preserved |
 | Q7 | User ESC sequence | `\x1b[c` | Preserved |
 
@@ -119,7 +121,7 @@ These verify that ESC key and common ESC sequences pass through correctly.
 | E5 | Page Up | `\x1b[5~` | 4 | Preserved (not a response pattern) |
 | E6 | F1 key | `\x1bOP` | 3 | Preserved (not `\x1b]` or `\x1bP` OSC) |
 
-**Rationale**: User keyboard input including ESC sequences must pass through. Only xterm.js auto-generated responses (OSC color, Device Attributes, cursor position) are filtered. The MIN_RESPONSE_LENGTH=2 guard ensures single ESC passes.
+**Rationale**: User keyboard input including ESC sequences must pass through. Only complete, case-sensitive xterm.js response shapes with an ESC prefix are filtered; bare text, OSC titles, DCS requests and lowercase `r` sequences pass. The MIN_RESPONSE_LENGTH=2 guard ensures single ESC passes. A paste that is byte-for-byte a complete response remains an unavoidable collision because public `onData` has no source metadata.
 
 **Code**: `internal/ui/static/index.html:isTerminalQueryResponse()`
 
@@ -166,14 +168,14 @@ These verify that UTF-8 multi-byte characters are correctly decoded across WebSo
 |----------|-----------|--------|
 | Secret redaction | 3 | ✓ Pass |
 | Mouse residues | 4 | ⚠️ Disabled |
-| False positives | 4 | ✓ Pass |
+| False positives | 6 | ✓ Pass |
 | Legitimate sequences | 5 | ✓ Pass |
 | Input handling | 4 | ✓ Pass |
 | Query responses | 7 | ✓ Pass |
 | ESC key handling | 6 | ✓ Pass |
 | Instance switch reset | 5 | ✓ Pass |
 | UTF-8 multi-byte | 4 | ✓ Pass |
-| **Total** | **42** | **90% Active** |
+| **Total** | **44** | **90% Active** |
 
 ## Adding New Test Cases
 

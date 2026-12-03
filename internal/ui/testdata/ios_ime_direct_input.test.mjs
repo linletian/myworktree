@@ -816,13 +816,11 @@ test("ios-ime 14: per-code-point chunking — an astral char is ONE code point",
   assert.ok(!h.term.inputCalls.some((c) => c.length === 1 && c.charCodeAt(0) >= 0xD800 && c.charCodeAt(0) <= 0xDBFF), "no lone high surrogate is EVER emitted");
 });
 
-test("ios-ime 15: a whole rgb: delta is never swallowed by the query-response filter", () => {
-  // M6: isTerminalQueryResponse (SLICED from index.html) matches WHOLE strings
-  // (^rgb:/i) — a bulk "rgb:ff0000" delivery would be filtered away upstream,
-  // while per-code-point single chars never match. The sliced filter pins both
-  // halves of that claim, then the bridge delivers the same string per cp.
+test("ios-ime 15: a whole rgb: delta passes the filter and keeps per-code-point delivery", () => {
+  // Issue #163 removed the bare rgb: response guess. The bridge still delivers
+  // per code point, preserving its existing ordering and watermark semantics.
   const h = makeHarness({ debug: true });
-  assert.equal(isTerminalQueryResponse("rgb:ff0000"), true, "the whole string IS a query-response shape");
+  assert.equal(isTerminalQueryResponse("rgb:ff0000"), false, "plain text is never a query response without ESC");
   for (const cp of Array.from("rgb:ff0000")) {
     assert.equal(isTerminalQueryResponse(cp), false, `a lone ${JSON.stringify(cp)} is never a query response`);
   }
