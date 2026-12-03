@@ -7622,9 +7622,12 @@
                     const renderer = (window.KindRenderers || {})[stoppedInst.kind];
                     if (renderer && typeof renderer.destroyFrame === 'function') renderer.destroyFrame(stoppedId);
                 }
-                // Render stop banner immediately before refresh/reload
-                const session = getActiveTerminalSession();
-                if (session && session.term) session.term.write("\r\n\r\n\x1b[41;37m[Process Stopped]\x1b[0m\r\n");
+                // Render stop banner immediately before refresh/reload only
+                // while the instance that requested the stop is still active.
+                if (state.activeInst === stoppedId) {
+                    const session = getTerminalSession(stoppedId);
+                    if (session && session.term) session.term.write("\r\n\r\n\x1b[41;37m[Process Stopped]\x1b[0m\r\n");
+                }
                 await refresh(); 
                 // Refresh will trigger re-render, which might re-load logs. 
                 // Ideally loadLog() handles the banner too, so it persists on reload.
