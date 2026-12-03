@@ -1141,12 +1141,11 @@ test("issue #114 v8: a multi-frame burst of mixed compressibility over >=4MB pai
   // message at a time) -> >=4MB inflated. Drain-lag regression shape kept
   // from the old W13/N1+N2 pin: the pump lags the feed during a burst of
   // this size, and the connection must still survive with the painted total
-  // complete and the backlog drained. The random alphabet is LETTERS ONLY:
-  // digits/semicolons would let the pre-existing sanitizeTerminalOutput
-  // cursor-report patterns strip bytes, and this test must account every
-  // byte exactly.
+  // complete and the backlog drained. Digits, semicolons and response-like
+  // terminators are deliberate: issue #163 requires every plain-text byte to
+  // survive sanitizeTerminalOutput, so this test accounts every byte exactly.
   let s = 99 >>> 0;
-  const ALPHA = "abdefghijlmnopqstuvwxyzABDEFGHIJKLMNOPQTVWXYZ ";
+  const ALPHA = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789;:?$ ";
   const rand = (n) => {
     let out = "";
     for (let j = 0; j < n; j++) { s = (s * 1103515245 + 12345) & 0x7fffffff; out += ALPHA[s % ALPHA.length]; }

@@ -7664,17 +7664,12 @@
             // Block DECSET 1007 (alternate scroll mode), which maps mouse wheel
             // to Up/Down key input in shell contexts.
             text = text.replace(/\x1b\[\?1007h/g, '');
-            text = text.replace(/\x1b?\]11;[^\x07\x1b]*(\x07|\x1b\\|($|[\r\n]))/g, '');
-            text = text.replace(/\x1b?\]4;[^\x07\x1b]*(\x07|\x1b\\|($|[\r\n]))/g, '');
-            text = text.replace(/\x1b?\](\d+;)?rgb:[^\x07\x1b\r\n]+/g, '');
-            text = text.replace(/\x1b?\[\?[\d;]*\$y/g, '');
-            text = text.replace(/\x1b?\[\?[\d;]+c/g, '');
-            text = text.replace(/\x1b?\[;?\d+(;\d+)?R/g, '');
-            text = text.replace(/;?\d+(;\d+)*;rgb:[^\r\n]+/g, '');
-            text = text.replace(/;?\d+(;\d+)+\$y/g, '');
-            text = text.replace(/\d+;\d+\$y/g, '');
-            text = text.replace(/;?\d+(;\d+)*R(?!\w)/g, '');
-            text = text.replace(/\d+;\d+c(?!\w)/g, '');
+            text = text.replace(/\x1b\]11;[^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+            text = text.replace(/\x1b\]4;[^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+            text = text.replace(/\x1b\](?:\d+;)?rgb:[^\x07\x1b\r\n]+(?:\x07|\x1b\\)/g, '');
+            text = text.replace(/\x1b\[\??\d+(?:;\d+)*\$y/g, '');
+            text = text.replace(/\x1b\[\?[\d;]+c/g, '');
+            text = text.replace(/\x1b\[\??;?\d+(?:;\d+)?R/g, '');
             return text;
         }
 
@@ -8736,20 +8731,12 @@
         const MIN_RESPONSE_LENGTH = 2;
 
         function isTerminalQueryResponse(data) {
-            if (!data || data.length < MIN_RESPONSE_LENGTH) return false;
-            if (data.charCodeAt(0) !== 0x1b) {
-                if (/^;?\d+(;\d+)?R$/i.test(data)) return true;
-                if (/^\?\d+(;\d+)*\$y$/i.test(data)) return true;
-                if (/^rgb:/i.test(data)) return true;
-                return false;
-            }
-            if (data[1] === ']' || data[1] === 'P') return true;
-            if (data[1] === '[' && data.length > 2 && data[2] === '?') {
-                if (/\$\d*y$/.test(data)) return true;
-                if (/\?[\d;]+c$/.test(data)) return true;
-                if (/\?[\d;]+R$/i.test(data)) return true;
-            }
-            if (data[1] === '[' && /\[\d+;\d+R$/i.test(data)) return true;
+            if (!data || data.length < MIN_RESPONSE_LENGTH || data.charCodeAt(0) !== 0x1b) return false;
+            if (/^\x1b\[\??;?\d+(?:;\d+)?R$/.test(data)) return true;
+            if (/^\x1b\[\?[\d;]+c$/.test(data)) return true;
+            if (/^\x1b\[\?[\d;]*\$y$/.test(data)) return true;
+            if (/^\x1b\](?:4;\d+|10|11|12);rgb:[0-9a-fA-F]{1,4}\/[0-9a-fA-F]{1,4}\/[0-9a-fA-F]{1,4}(?:\x07|\x1b\\)$/.test(data)) return true;
+            if (/^\x1bP(?:0\$r|1\$r[^\x1b]*)\x1b\\$/.test(data)) return true;
             return false;
         }
 

@@ -94,6 +94,88 @@ function sliceStatement(src, header) {
   return src.slice(start, end + 1);
 }
 
+const terminalFilterFunctions = new Function(`
+  ${sliceStatement(inlineScript(indexSource), "const MIN_RESPONSE_LENGTH")}
+  ${sliceBlockQuoted(inlineScript(indexSource), "function sanitizeTerminalOutput")}
+  ${sliceBlockQuoted(inlineScript(indexSource), "function isTerminalQueryResponse")}
+  return { sanitizeTerminalOutput, isTerminalQueryResponse };
+`)();
+
+test("issue #163: output sanitizing preserves plain text and filters only complete ESC responses", () => {
+  const preserved = [
+    "A11R B1R C",
+    "run 1;1R now",
+    "res 640x480R",
+    "DDR3R memory",
+    "test 2024;2R x",
+    "v1;2c rel",
+    "cfg 1;rgb:ff0000 keep",
+    "[1;1R] report",
+    "]11;rgb:0000/0000/0000 in json",
+    "2027;0$y",
+    "x11R6 dir",
+    "12RPM ok",
+  ];
+  for (const text of preserved) {
+    assert.equal(terminalFilterFunctions.sanitizeTerminalOutput(text), text, JSON.stringify(text));
+  }
+  assert.equal(
+    terminalFilterFunctions.sanitizeTerminalOutput("A11") + terminalFilterFunctions.sanitizeTerminalOutput("R B1R C"),
+    "A11R B1R C",
+    "plain text must survive arbitrary decoded-chunk boundaries",
+  );
+  const splitOsc = ["\x1b]11;rgb:0b0b/1010/2020", "\x1b\\"];
+  assert.equal(
+    splitOsc.map(terminalFilterFunctions.sanitizeTerminalOutput).join(""),
+    splitOsc.join(""),
+    "OSC split before its terminator is deliberately preserved, not partially stripped",
+  );
+
+  const filtered = [
+    "\x1b]11;rgb:0b0b/1010/2020\x1b\\",
+    "\x1b]4;0;rgb:2e2e/3434/3636\x07",
+    "\x1b[?1;2c",
+    "\x1b[?2027;0$y",
+    "\x1b[35;107R",
+    "\x1b[?35;107R",
+    "\x1b[?1007h",
+  ];
+  for (const text of filtered) {
+    assert.equal(terminalFilterFunctions.sanitizeTerminalOutput(text), "", JSON.stringify(text));
+  }
+});
+
+test("issue #163: input filtering requires a complete ESC response", () => {
+  const preserved = [
+    "11R", "1R", ";1R", "1;1R", "2025R", "11r", "1r",
+    "rgb:ff0000", "?1$y", "1;2c", "a11R", "11RR", "hello world",
+    "\x1b[1;1r",
+    "\x1b[?1;1r",
+    "\x1b]0;window title\x07",
+    "\x1b]11;?\x07",
+    "\x1bP$qm\x1b\\",
+    "\x1bP0\x1b\\",
+    "\x1b[200~11R\x1b[201~",
+  ];
+  for (const data of preserved) {
+    assert.equal(terminalFilterFunctions.isTerminalQueryResponse(data), false, `PASS ${JSON.stringify(data)}`);
+  }
+
+  const filtered = [
+    "\x1b[1;1R",
+    "\x1b[?1;1R",
+    "\x1b[?1;2c",
+    "\x1b[?2027;0$y",
+    "\x1b]11;rgb:0b0b/1010/2020\x1b\\",
+    "\x1b]4;0;rgb:2e2e/3434/3636\x07",
+    "\x1bP1$r0m\x1b\\",
+    "\x1bP0$r\x1b\\",
+  ];
+  for (const data of filtered) {
+    assert.equal(terminalFilterFunctions.isTerminalQueryResponse(data), true, `DROP ${JSON.stringify(data)}`);
+  }
+});
+
 // --- index.html harness -----------------------------------------------------
 
 const indexFactory = new Function("deps", `
@@ -2224,6 +2306,21 @@ function legacyInputHarness(status = "running", transport = null) {
   };
   return { api, posts, session, type };
 }
+
+test("issue #163: both onData factories forward plain paste chunks to a live socket", async () => {
+  for (const data of ["11R", "rgb:ff0000", "1;2c", "\x1b]0;window title\x07", "\x1b[1;1r"]) {
+    const legacy = legacyInputHarness("running", { ttyState: "READY", stale: false });
+    await legacy.type(data);
+    assert.deepEqual(legacy.session.ttySocket.sent, [data], `legacy ${JSON.stringify(data)}`);
+    assert.equal(legacy.posts.length, 0, "the live socket must not be duplicated into HTTP");
+
+    const renderer = ptySessionHarness("running", { ttyState: "READY", stale: false });
+    renderer.window.isTerminalQueryResponse = terminalFilterFunctions.isTerminalQueryResponse;
+    await renderer.type(data);
+    assert.deepEqual(renderer.session.ttySocket.sent, [data], `renderer ${JSON.stringify(data)}`);
+    assert.equal(renderer.posts.length, 0, "the live socket must not be duplicated into HTTP");
+  }
+});
 
 test("issue #83 FIX-A (index.html factory): a keystroke on a heartbeat-stale socket takes the HTTP fallback, never send()", async () => {
   const h = legacyInputHarness("running", { ttyState: "READY", stale: true });
