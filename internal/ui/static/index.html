@@ -8733,7 +8733,7 @@
             if (/^\x1b\[\?[\d;]+c$/.test(data)) return true;
             if (/^\x1b\[\?[\d;]*\$y$/.test(data)) return true;
             if (/^\x1b\](?:4;\d+|10|11|12);rgb:[0-9a-fA-F]{1,4}\/[0-9a-fA-F]{1,4}\/[0-9a-fA-F]{1,4}(?:\x07|\x1b\\)$/.test(data)) return true;
-            if (/^\x1bP(?:0|1\$r[^\x1b]*)\x1b\\$/.test(data)) return true;
+            if (/^\x1bP(?:0\$r|1\$r[^\x1b]*)\x1b\\$/.test(data)) return true;
             return false;
         }
 

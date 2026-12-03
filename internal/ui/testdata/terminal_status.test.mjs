@@ -148,6 +148,7 @@ test("issue #163: input filtering requires a complete ESC response", () => {
     "\x1b]0;window title\x07",
     "\x1b]11;?\x07",
     "\x1bP$qm\x1b\\",
+    "\x1bP0\x1b\\",
     "\x1b[200~11R\x1b[201~",
   ];
   for (const data of preserved) {
@@ -162,7 +163,7 @@ test("issue #163: input filtering requires a complete ESC response", () => {
     "\x1b]11;rgb:0b0b/1010/2020\x1b\\",
     "\x1b]4;0;rgb:2e2e/3434/3636\x07",
     "\x1bP1$r0m\x1b\\",
-    "\x1bP0\x1b\\",
+    "\x1bP0$r\x1b\\",
   ];
   for (const data of filtered) {
     assert.equal(terminalFilterFunctions.isTerminalQueryResponse(data), true, `DROP ${JSON.stringify(data)}`);
