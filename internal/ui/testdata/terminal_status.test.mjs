@@ -124,6 +124,12 @@ test("issue #163: output sanitizing preserves plain text and filters only comple
     "A11R B1R C",
     "plain text must survive arbitrary decoded-chunk boundaries",
   );
+  const splitOsc = ["\x1b]11;rgb:0b0b/1010/2020", "\x1b\\"];
+  assert.equal(
+    splitOsc.map(terminalFilterFunctions.sanitizeTerminalOutput).join(""),
+    splitOsc.join(""),
+    "OSC split before its terminator is deliberately preserved, not partially stripped",
+  );
 
   const filtered = [
     "\x1b]11;rgb:0b0b/1010/2020\x1b\\",

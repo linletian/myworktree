@@ -237,7 +237,7 @@ function focusTerminalIfPossible() {
 
 **Issue #163**: Bare shapes such as `11R`, `1;2c` and `rgb:...` were previously filtered from both output and whole input chunks. Those rules also removed readline remnants, but the same bytes can be ordinary text, so no output-side regex can separate the two.
 
-**Mitigation**: Bare shapes now always pass. Output rules require complete ESC-prefixed sequences, OSC rules require BEL/ST, and input rules match the whole chunk case-sensitively. This removes the ordinary-text false positives without claiming to solve the byte-identical full-response collision.
+**Mitigation**: Bare shapes now always pass. Output rules require complete ESC-prefixed sequences, OSC rules require BEL/ST, and input rules match the whole chunk case-sensitively. This removes the ordinary-text false positives without claiming to solve the byte-identical full-response collision. Output filtering remains chunk-local: an OSC response split before BEL/ST is preserved across both writes, not partially stripped or buffered.
 
 ---
 

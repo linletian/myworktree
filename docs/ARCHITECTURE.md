@@ -421,7 +421,7 @@ Output sanitization follows the same boundary: response-shaped text without ESC 
 
 1. **Cannot distinguish identical bytes**: A user paste that is byte-for-byte a complete automatic response can still be filtered; public `term.onData()` exposes no source metadata.
 
-2. **Chunk boundaries**: A response split across separate `onData` chunks is not reassembled by this predicate.
+2. **Chunk boundaries**: A response split across separate `onData` chunks is not reassembled by the input predicate. Output filtering is also chunk-local: an OSC response split before BEL/ST is deliberately preserved in full across both writes rather than partially removed or buffered, a trade-off accepted to stop ordinary-text loss.
 
 3. **Automatic response policy is unchanged**: Complete automatic responses are still dropped, even when a program might be waiting for one. Issue #163 does not settle that independent protocol question.
 

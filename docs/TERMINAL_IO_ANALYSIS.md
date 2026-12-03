@@ -197,7 +197,7 @@ text = text.replace(/\x1b\](?:\d+;)?rgb:[^\x07\x1b\r\n]+(?:\x07|\x1b\\)/g, '');
 // ... complete DECRPM, DA and CPR patterns
 ```
 
-**Purpose**: Clean up complete response control sequences in historical logs. Bare readline fragments are preserved because ordinary text can contain exactly the same bytes; filtering them caused issue #163's silent data loss.
+**Purpose**: Clean up complete response control sequences in historical logs. Bare readline fragments are preserved because ordinary text can contain exactly the same bytes; filtering them caused issue #163's silent data loss. Filtering is chunk-local, so an OSC response split before BEL/ST is preserved across both writes rather than partially removed or buffered.
 
 ### Layer 3: State Machine
 
