@@ -476,12 +476,87 @@ test("maybeDestroyInactiveStoppedSession keeps a starting instance alive", () =>
   assert.deepEqual(calls.destroy, ["a2"]);
 });
 
-// --- loadLog: the [Process Stopped] banner itself ---------------------------
+// --- [Process Stopped] banner paths -----------------------------------------
 
 const STOPPED_BANNER = "\r\n\r\n\x1b[41;37m[Process Stopped]\x1b[0m\r\n";
 
-// loadLog is sliced separately: it is the only place that paints the banner,
-// so it is worth exercising against a stubbed fetch rather than stubbed out.
+const stopInstanceFactory = new Function("deps", `
+  const { state, terminalSessions, window, api, refresh, alert } = deps;
+  ${sliceStatement(inlineScript(indexSource), "const WEB_UI_KINDS")}
+  ${sliceBlock(inlineScript(indexSource), "function getTerminalSession")}
+  ${sliceBlock(inlineScript(indexSource), "function getActiveTerminalSession")}
+  ${sliceBlock(inlineScript(indexSource), "async function stopInstance")}
+  return { stopInstance };
+`);
+
+function stopInstanceHarness(kind = "pty") {
+  const state = {
+    activeInst: "A",
+    instances: [
+      { id: "A", kind, status: "running" },
+      { id: "B", kind: "pty", status: "running" },
+    ],
+  };
+  const writes = { A: [], B: [] };
+  const terminalSessions = {
+    B: makeSession("B", { term: { write: text => writes.B.push(text) } }),
+  };
+  if (kind === "pty") {
+    terminalSessions.A = makeSession("A", { term: { write: text => writes.A.push(text) } });
+  }
+  const destroyedFrames = [];
+  const window = {
+    KindRenderers: {
+      "dsh-web": { destroyFrame: id => destroyedFrames.push(id) },
+    },
+  };
+  let releaseStop;
+  const stopResponse = new Promise(resolve => { releaseStop = resolve; });
+  const calls = { refreshes: 0, alerts: [] };
+  const api = stopInstanceFactory({
+    state,
+    terminalSessions,
+    window,
+    api: () => stopResponse,
+    refresh: async () => { calls.refreshes++; },
+    alert: e => calls.alerts.push(String(e)),
+  });
+  return {
+    api, state, writes, destroyedFrames, calls,
+    releaseStop: () => releaseStop({}),
+  };
+}
+
+for (const kind of ["pty", "dsh-web"]) {
+  test(`stopInstance does not paint the stopped banner after switching away from ${kind}`, async () => {
+    const h = stopInstanceHarness(kind);
+    const pending = h.api.stopInstance();
+    h.state.activeInst = "B";
+    h.releaseStop();
+    await pending;
+
+    assert.deepEqual(h.writes.A, [], "the inactive stopped instance gets no immediate banner");
+    assert.deepEqual(h.writes.B, [], "the newly active live terminal is never painted as stopped");
+    assert.deepEqual(h.destroyedFrames, kind === "dsh-web" ? ["A"] : []);
+    assert.equal(h.calls.refreshes, 1, "the normal refresh still runs");
+    assert.deepEqual(h.calls.alerts, []);
+  });
+}
+
+test("stopInstance keeps the immediate banner on the stopped active PTY", async () => {
+  const h = stopInstanceHarness();
+  const pending = h.api.stopInstance();
+  h.releaseStop();
+  await pending;
+
+  assert.equal(h.writes.A.filter(text => text.includes(STOPPED_BANNER)).length, 1);
+  assert.deepEqual(h.writes.B, []);
+  assert.equal(h.calls.refreshes, 1);
+  assert.deepEqual(h.calls.alerts, []);
+});
+
+// loadLog is sliced separately to exercise its status-driven persistent banner
+// against a stubbed fetch rather than stubbed out.
 const loadLogFactory = new Function("deps", `
   const {
     state, fetch, headers, rememberServerRevision, AbortController,
