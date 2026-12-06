@@ -6,6 +6,13 @@
 
 [iPadOS 前端 UI 兼容性机制](docs/IPADOS-UI-COMPATIBILITY.md) 以提交 `5268869` 为冻结基线。没有用户新的明确需求指令，不得调整该文档所述产品实现、样式、诊断、测试、设计稿或验收口径；新反馈先记录并等待指令，不自动回退或试修。
 
+## FigCraft 调用约定
+
+- Agent 读写 `.figcraft` 默认使用 **`figcraft-cli mcp --headless`（MCP over stdio）**，不以 GUI 点击作为常规接口；确定性批处理用 `run`，整页或分层导出用 `render` / `export`。
+- 本机直接调用 `${HOME}/.local/share/flatpak/app/ai.storyteller.figcraft/x86_64/stable/active/files/bin/figcraft-cli`，不要为项目路径另改 Flatpak override。直接运行脱离 Flatpak 隔离，必须同时指定已存在的 `--automation-read-root` 与 `--automation-write-root`，写根尽量只覆盖设计输出目录。
+- 仅在需要观察当前窗口时使用 `figcraft --control <port>` 配合 `figcraft-cli mcp --attach <port>`；否则不额外启动 GUI 或长期进程。
+- 交付前至少用 `figcraft-cli info` 重新打开并检查；有视觉改动时再实际 `render` / `export` 验证。
+
 ## 1. 先限定范围，再开始修改
 
 开始实现前，用一句话明确目标，并确定：
