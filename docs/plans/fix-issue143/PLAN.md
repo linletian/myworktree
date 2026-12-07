@@ -4,7 +4,7 @@
 > **状态**：计划草案；尚未实施产品代码、设计稿或运行时验证  
 > **来源**：[issue #143](https://github.com/linletian/myworktree/issues/143)、[#137 现有认证失效显示](../../../internal/ui/static/index.html)  
 > **分支**：`fix/fix-issue143`  
-> **本目录当前交付物**：本计划、[详细任务清单](TASK.md)与[评审及处置](REVIEW.md)；后续设计稿和实现必须按本文门禁另行执行
+> **本目录当前交付物**：本计划与[详细任务清单](TASK.md)；后续设计稿和实现必须按本文门禁另行执行
 
 ## 0. 目标、默认范围与完成边界
 
@@ -41,7 +41,7 @@
 | 日志 SSE | 1 秒 ticker 只等待请求结束并继续读日志 | 撤销时发送 `auth_expired` 事件并结束响应，不再发送日志帧 |
 | opencode-web | `/__opencode/` 由主站认证后进入 `httputil.ReverseProxy`；已建立流式通道不消失 | 取消本次代理请求并拆除下游、上游两侧通道；不修改上游进程生命周期和 Basic Auth 凭证 |
 | dsh-web | 独立 listener；客户端 gate 和 `iframe_src` 使用启动时 token 快照；bridge 会 hijack 下游并持有上游 WS | gate 改用动态来源；撤销时关闭普通反代和 bridge 两侧连接；重认证时使用新 token 建立新通道 |
-| Portal | 使用启动时 `AuthToken`；当前没有主要 WS 传输面 | 登录、校验和 Cookie 刷新使用同一动态 token 来源；不虚构不存在的 Portal 长连接 |
+| Portal | 使用启动时 `AuthToken`；当前没有主要 WS 传输面 | 登录、校验和 Cookie 刷新使用同一动态 token 来源；不虚构不存在的 Portal 长连接；脱敏启动横幅中明文输出的 remote access token（T50 执行） |
 | Web UI | #137 的 401/429 遮罩会停止轮询，但不会主动断开所有本地 WS/SSE；TTY `onclose` 默认会重连 | 明确认证撤销事件先置 `state.authExpired`，再关闭所有本地传输并禁止重连；保留现有登录出口 |
 
 相关实现锚点：[app.go](../../../internal/app/app.go)、[opencode proxy.go](../../../internal/instance/opencode_web/proxy.go)、[dsh proxy.go](../../../internal/instance/dsh_web/proxy.go)、[dsh bridge.go](../../../internal/instance/dsh_web/bridge.go)、[portal.go](../../../internal/portal/portal.go)、[index.html](../../../internal/ui/static/index.html)。
@@ -56,8 +56,9 @@
 | 非空 token → 不同非空 token | `authGen + 1`；撤销旧代际全部远程长连接 | 旧 token 401，新 token 可按各入口原规则认证 |
 | 非空 token → 空 token | `authGen + 1`；撤销旧代际全部远程长连接 | **保留现状：空 token 表示关闭主站远程 token 认证，不是把所有新用户锁在门外** |
 | 空 token → 非空 token | `authGen + 1`；包括关闭认证期间建立的远程长连接也必须撤销 | 主站开始要求新 token；dsh/Portal 从 fail-closed 不可用恢复为接受新 token |
-| 读取或解析失败 | `authGen` 不变；已有连接不断流 | 主站 `withAuth` 与 `POST /login` 均返回 503；dsh/Portal 在已观察到刷新失败后也不得签发新会话。不得把“暂时不知道”当成“凭证无效” |
+| 读取或解析失败 | `authGen` 不变；已有连接不断流 | 主站 `withAuth` 与 `POST /login` 均返回 503（`POST /login` 为本计划目标值，现状为 401，见 §4.2 第 4 条）；dsh/Portal 在已观察到刷新失败后也不得签发新会话。不得把“暂时不知道”当成“凭证无效” |
 | loopback 请求 | 维持当前信任模型，不登记为远程 token 会话 | 保持 loopback bypass，不因全局轮换踢掉本地页面 |
+| 正常 logout | 不属于全局 token 撤销；本批不断开该页传输 | 登出不在本计划交付范围；若需“本页登出断本页传输”，另立客户端任务（§4.2 第 5 条） |
 
 文件不存在目前由 `config.Load()` 成功返回空配置，因此按“成功加载到空 token”处理；不能与权限、I/O 或 JSON 解析错误混为一谈。
 
@@ -115,7 +116,7 @@
 | CLI 说明 | `internal/cli/cli.go` 中 `-auth` flag/直接注释及必要测试 | 只同步客户端真源和 opencode 上游用途，不改 CLI 配置写盘行为 |
 | opencode 反代 | `internal/instance/opencode_web/proxy.go` 及直接 proxy 测试 | 仅请求取消、hijack/流式连接拆除所需改动；保留上游 Basic Auth |
 | dsh 反代与 bridge | `internal/instance/dsh_web/proxy.go`、`bridge.go`、必要的 driver 配置接线及直接测试 | 动态客户端 gate、代际登记、两侧连接关闭；不动上游 relay 凭证规则 |
-| Portal | `internal/portal/portal.go` 及直接测试 | 登录、校验、Cookie 刷新的动态 token 来源；无新传输协议 |
+| Portal | `internal/portal/portal.go` 及直接测试 | 登录、校验、Cookie 刷新的动态 token 来源；无新传输协议；脱敏启动横幅中明文输出的 remote access token（D1 签署记录的范围决定，T50 执行） |
 | Web UI | `internal/ui/static/index.html`、必要的 `kinds/opencode_web.js` / `kinds/dsh_web.js` 和直接 UI 测试 | 认证失效入口、传输清理、iframe 恢复；复用现有遮罩 |
 | 设计 | `docs/plans/fix-issue143/design/auth-revocation.figcraft` 及对应 PNG | §4.1 的失效与恢复状态，不改冻结的 iPadOS 设计 |
 | 当前产品文档 | `docs/ARCHITECTURE.md`、`docs/API.md`、`README.md`、`README.zh-CN.md`、`CHANGELOG.md` | 撤销语义、时延上界、close/event 契约、进程保留和行为变更说明 |
@@ -162,13 +163,21 @@
 
 默认采用以下口径，Phase 0 评审需明确确认：
 
-1. 只主动撤销非 loopback 连接；loopback 保持既有信任域。经本机反向代理访问时 daemon 看到的 `RemoteAddr` 仍为 loopback，也属于该信任域，本计划不改用 `X-Forwarded-For` 重新分类；
+1. 只主动撤销非 loopback 连接；loopback 保持既有信任域。经本机反向代理访问时 daemon 看到的 `RemoteAddr` 仍为 loopback，也属于该信任域，本计划不改用 `X-Forwarded-For` 重新分类。Portal 现有 `getIP` 对 `X-Forwarded-For` 的用法用于 CSRF/登录限流（portal.go:862-864、902-904），不参与主站 loopback 信任分类，本计划不改其行为；
 2. `set-auth` / `regen` / 非空与空 token 之间的成功变化都撤销旧代际；
 3. `clear-auth` 断旧连接，但空 token 只关闭主站远程认证；dsh 远程 gate 与 Portal 继续 fail-closed，具体 401/400 按 §2.1，不把它们改成无认证放行；
 4. 配置读失败只影响新会话，不踢已有连接；主站 `withAuth` 返回现有 503，`POST /login` 则由现状 401 明确改为 503，无效 token 仍 401；dsh/Portal 在观察到失败后也不能继续用最后成功 token 签发新会话；
 5. 正常 logout 不是全局撤销。issue 原文“登出”一行不在本计划交付范围；主站无 logout，Portal logout 只清自身 Cookie 且无长连接。本页登出若需断本页传输，是独立客户端行为；
 6. 默认 1 秒轮询是检测机制，文档不得写成绝对零延迟。选择集中轮询/推送而不是只搭载 TTY 心跳，是因为 opencode/dsh 代理流没有共同心跳 tick 可复用；
 7. 显式 `-auth` 按 §2.1 的新默认语义处理：客户端 gate 统一读 `auth.json`，`-auth` 仅保留 opencode 上游进程凭证用途；启动安全校验也使用初始客户端 token。该行为变更必须进入 README 和 CHANGELOG。
+8. 现状注记：`clear-auth` 清空文件后，daemon 重启会经 `resolveGlobalAuthToken` 隐式生成并持久化新 token；该现状行为不在本批修改范围，沙盒与验收按既有“避免隐式生成”约束执行。
+
+### 4.2.1 D1 签署记录（T01）
+
+- **决策**：产品 owner 于 2026-12-07 逐项确认 §4.2 第 1–7 条默认口径，结论为 **APPROVE**（按原文签署，未修改任何一条口径）。第 8 条为签署时补录的现状事实注记，不是新增产品决策，随第 3 条一并生效。
+- **实施基线**：分支 `fix/fix-issue143`，HEAD `477a495`（docs(issue143) 计划提交），签署时工作树干净，无未提交改动。该 commit 作为 T90 冻结核对与回退点。
+- **随签署生效的澄清**（已同步落入正文）：§1 与 §2.1 补 Portal 明文 token 修复项与“正常 logout”行；§2.1 读失败行注明 `POST /login` 现状 401 → 目标 503；第 1 条注明 Portal `getIP` 的 XFF 用法仅用于 CSRF/登录限流、不参与 loopback 信任分类；新增第 8 条 clear-auth 重启隐式生成 token 的现状注记。
+- **范围决定（owner 裁定）**：portal.go 启动横幅明文打印 remote access token 的现状，**纳入本 issue 修复**，实现时彻底移除 token 值输出，并验证完整值及片段均不残留；由 Portal 任务 T50 执行；已同步扩展 §1/§3.1 Portal 行。
 
 任何一项需要改变，都先修订本计划和验收矩阵，不由实现者自行猜测。
 
@@ -378,7 +387,7 @@ T60/T61 必须按主站与代理行为拆分交付批次；主集成者可在提
 
 ### Phase 0
 
-- [ ] D1 撤销语义确认
+- [x] D1 撤销语义确认（2026-12-07 owner APPROVE，见 §4.2.1）
 - [ ] D2-A / D2-B 自然到期范围选择
 - [ ] `design/auth-revocation.figcraft` 与五张 PNG 完成并评审
 - [ ] FigCraft `info` 重开与 `render` / `export` 验证有实际证据
