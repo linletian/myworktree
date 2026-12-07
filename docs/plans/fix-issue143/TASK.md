@@ -1,0 +1,489 @@
+# Issue #143 完整详细任务清单
+
+> **配套计划**：[PLAN.md](PLAN.md)  
+> **日期**：2026-12-07；**最近修订**：2026-12-07（FigCraft 迁移与评审修订）  
+> **状态**：全部任务未开始；本清单本身不代表任何产品行为已实现  
+> **目标**：把 PLAN 的每一项决策、实现、设计、验证、隐私和收尾要求拆成可独立派发的窄任务。所有适用任务完成且证据经主集成者核实后，才能完成 PLAN 当前选定范围。
+
+## 0. 派单与完成规则
+
+### 0.1 “可独立分配”不等于“可并行改同一工作区”
+
+- 每个任务都可单独交给一名工程师或 agent；必须同时提供本任务卡片、PLAN 相关章节和全局约束。
+- 有依赖关系的任务按依赖顺序执行；无依赖关系也不允许多个 agent 并发修改同一工作区或同一文件。
+- 需要并行时使用独立 worktree，由主集成者串行合并并审查实际 diff；agent 报告不是验收证据。
+- 子任务不得自行扩大文件范围。发现范围外问题，记录现象、影响和最小复现后停止，不顺手修复。
+- 任务不等于 commit。是否提交、如何按 PLAN §7 组合原子提交，由用户和主集成者决定；不得为了“完成任务”自行 commit、amend 或 rebase。
+
+### 0.2 主集成者固定职责
+
+1. 派发前核对前置任务证据和实际代码，不只看报告。
+2. 为每个执行者明确工作区、基线、允许文件、验证预算和清理责任。
+3. 统一维护本文件勾选状态和唯一证据账本 `docs/plans/fix-issue143/VALIDATION.md`；普通实现 agent 不编辑这两个状态文件，避免并发污染。
+4. 在 VALIDATION 中记录任务 ID、实际 diff、命令、结果、未验证项和证据路径；敏感原始材料不进入 Git。
+5. 返工只回到拥有该行为的任务。例如 T33 发现 opencode 关闭不完整，只重开 T32，不让测试 agent 顺手改生产代码。
+6. 每次返工后重跑该任务最小验证；最终交付前再按 T85 做一次全仓门禁。
+
+### 0.3 全局禁止事项
+
+除非某个任务明确列出例外，所有执行者均不得：
+
+- 读取、复制、输出、轮换或删除真实认证 token；不得执行指向真实配置的 `mw config set-auth/clear-auth/regen`；
+- 把 token 放进 argv、日志、截图、测试失败输出、`.figcraft`、PNG、VALIDATION 或提交；
+- 启动生产 daemon 的替代实例、修改生产进程、使用生产端口或启动 Headless Chrome；
+- 修改 opencode/dsh 上游凭证、实例 Stop/Restart/Delete 语义或 PTY 压缩/resize/cursor/overflow 协议；
+- 修改冻结的 iPadOS UI 兼容机制、样式、诊断、测试、设计稿或验收口径；
+- 新增第三方依赖、通用事件框架、通用诊断平台或与本任务无关的重构；
+- 把“未执行”“环境不可用”写成 PASS。无法取得证据时标为 INCONCLUSIVE 或 BLOCKED，并说明具体条件。
+
+### 0.4 FigCraft 工具约定
+
+- Agent 读写 `.figcraft` 默认使用 `figcraft-cli mcp --headless`（MCP over stdio），不以 GUI 点击作为常规接口；确定性批处理用 `run`，整页或分层导出用 `render` / `export`。
+- 本机直接调用 `${HOME}/.local/share/flatpak/app/ai.storyteller.figcraft/x86_64/stable/active/files/bin/figcraft-cli`，不得为项目路径另改 Flatpak override。直接运行脱离 Flatpak 隔离时，必须同时指定已存在的 `--automation-read-root` 与 `--automation-write-root`，写根尽量只覆盖设计输出目录。
+- 仅在需要观察当前窗口时使用 `figcraft --control <port>` 配合 `figcraft-cli mcp --attach <port>`；否则不额外启动 GUI 或长期进程。
+- 设计交付前至少用 `figcraft-cli info` 重新打开并检查源文件；有视觉改动时实际执行 `render` / `export`。本任务固定有五个视觉画面，因此 T04/T71 不得以只读源码或 `info` 替代实际导出验证。
+
+### 0.5 任务完成的统一证据格式
+
+每个任务至少返回：
+
+```text
+任务 ID：
+基线 / 工作区：
+实际修改文件：
+实现或决策摘要：
+执行的验证命令与结果：
+逐项完成判据：
+未验证 / 风险 / 范围外发现：
+进程、端口与临时资源清理：
+```
+
+主集成者必须对照实际文件和命令输出核实后，才能勾选任务。纯决策或评审任务没有代码 diff，但必须有明确结论、评审人和日期。
+
+### 0.6 全部完成与 issue 关闭的区别
+
+- T02 选择 **D2-A** 时，本清单全部完成表示 PLAN 的 token 撤销范围完成，**不能宣称 issue #143 的 cookie 自然到期也完成**。
+- T02 选择 **D2-B** 时，必须先形成自然到期补充计划和补充任务；那些任务未完成前，T91 不得勾选，也不得关闭原 issue。
+- 真实 token 轮换沙盒未获专项授权时，T80–T84 保持 BLOCKED，进而 T91 不能完成；自动测试全绿不能替代这一状态。此时可交付“实现与自动验证已完成”的中间结果，但 PLAN 必须标记未收口、issue 不关闭，不得写成计划全部完成。
+
+## 1. 依赖总览
+
+| 阶段 | 任务 | 可以开始的前提 |
+|---|---|---|
+| 产品与设计 | T01–T05 | T01/T02 为产品决策；T03 依赖两者；T05 是 UI 编码门禁 |
+| 认证核心 | T10–T14 | T10 可在设计评审期间开始；后续依次依赖 |
+| 主站与客户端 | T20–T24 | T20/T21 依赖 T14；T22 依赖 T05；T23 汇总；T24 收尾 |
+| 代理与 Portal | T30–T50 | T30 依赖 T14；dsh 动态源依赖 T13；各任务按卡片依赖执行 |
+| 当前文档 | T60–T63 | 对应实现行为已确定，不根据猜测提前写完成声明 |
+| 自动验证 | T70、T71、T85 | T70/T71 在实现后；T85 是沙盒返工后的最终门禁 |
+| 真实沙盒 | T80–T84 | T80 先取得专项授权；T81–T83 串行；T84 最终清理 |
+| 最终交付 | T90–T91 | 所有适用实现、验证和文档任务完成 |
+
+## 2. Phase 0：产品决策与设计门禁
+
+- [ ] **T01 — 签署 D1 撤销语义与记录实施基线**
+  - **执行者**：产品 owner + 主集成者。
+  - **依赖**：无。
+  - **允许修改**：仅 `PLAN.md` 的 D1 决策记录/状态；本清单状态由主集成者维护。
+  - **执行**：逐项确认 PLAN §4.2 的 loopback（含本机反代）、set/regen、空 token 在主站与 dsh/Portal 的差异、配置读失败、login 503、logout 范围偏差、`-auth` 新语义和 1 秒轮询理由；记录当前分支、基线 commit 和工作区状态。
+  - **禁止**：不得由实现 agent 代替 owner 猜测产品语义；不得在此任务修改代码。
+  - **验证**：PLAN 状态矩阵与 D1 决策逐项一致，尤其“空 token 只放行主站”、`POST /login` 配置错误 503、`-auth` 不再覆盖客户端 gate，以及 issue 的登出偏差已明示。
+  - **完成证据**：明确为 APPROVE 或列出修改后的 D1；基线 commit 可用于 T90 冻结核对。
+
+- [ ] **T02 — 选择 D2-A 或 D2-B，固定自然到期范围**
+  - **执行者**：产品 owner。
+  - **依赖**：无，但应阅读 PLAN §0.2、§4.3。
+  - **允许修改**：仅 `PLAN.md` 的 D2 选择记录；若选 D2-B，只允许新增后续补充计划草案，不允许直接实现会话系统。
+  - **执行**：明确本批是只交付 token 撤销，还是另授权服务端可验证的会话寿命设计；确认 Bearer/query 与 cookie 不作未签署的等价处理。
+  - **禁止**：不得把“连接建立后再过 24 小时”当作 cookie 自然到期；不得只靠客户端 timer。
+  - **验证**：选择结果与 issue 关闭口径一致；D2-B 必须触发补充任务，而不是留下隐含工作。
+  - **完成证据**：D2-A 或 D2-B 的唯一选择、owner、日期及 issue 关闭约束。
+
+- [ ] **T03 — 制作认证撤销 FigCraft 源设计稿**
+  - **执行者**：设计工程师/agent。
+  - **依赖**：T01、T02。
+  - **允许修改**：只新增 `design/auth-revocation.figcraft`。
+  - **执行**：按 §0.4 默认通过 `figcraft-cli mcp --headless` 读写，制作 PLAN §4.1 要求的 notes、terminal expired、web-ui expired、reauth resume、narrow expired 五个画面；notes 必须区分撤销、配置不可读、普通断开和独立 429，且只有撤销主动断传输。复用 #137 现有遮罩，标明只断传输、不停实例。
+  - **禁止**：不新增 Retry、不设计 iframe 内第二登录框、不改现有颜色/布局层级、不放真实 token/IP/主机名/路径/会话内容；不启动 GUI 代替 headless MCP。
+  - **验证**：检查五个画面和全部决策标注存在；本任务不宣称 `info` 重开或 PNG 导出已验证。
+  - **完成证据**：`.figcraft` 文件及逐画面清单，交由 T04 做重开和导出验证。
+
+- [ ] **T04 — 执行 FigCraft `info` 重开检查并实际导出五张 PNG**
+  - **执行者**：设计工程师/agent。
+  - **依赖**：T03。
+  - **允许修改**：只新增/更新 `design/auth-revocation.figcraft` 的为通过重开检查或导出所必需的修正，以及 PLAN §4.1 指定的五张 PNG。
+  - **执行**：按 §0.4 使用 headless MCP；交付前用 `figcraft-cli info` 重新打开并检查源文件，再实际执行 `render` / `export`；确定性批处理可用 `run`；检查导出非空、画面与源文件版本一致。
+  - **禁止**：工具不可用或重开失败时不得手写“已通过”；不得安装新设计依赖、启动浏览器替代导出或默认启动 GUI；不得为项目路径另改 Flatpak override。
+  - **验证**：记录实际工具、命令、退出码、`info` 重开结果、五张 PNG 文件和尺寸；读写根路径在证据中脱敏，检查无敏感信息。
+  - **完成证据**：`info` 重开检查 PASS 和五张真实 `render` / `export` PNG；任一缺失则 BLOCKED，不进入 T05。
+
+- [ ] **T05 — 用户确认设计并关闭 UI 编码门禁**
+  - **执行者**：产品 owner + 主集成者。
+  - **依赖**：T04。
+  - **允许修改**：仅 PLAN 的设计确认记录；需要视觉返工时回到 T03/T04。
+  - **执行**：逐张对照 PLAN、现有 #137 overlay 和实例存活语义；确认是否零视觉变化。
+  - **禁止**：不得用 agent 自审替代用户确认；不得在评审中顺带扩大 iPadOS 范围。
+  - **验证**：五个画面全部有结论，返工项闭环。
+  - **完成证据**：用户 APPROVE；此后 T22–T24 才可开始产品 UI 编码。
+
+## 3. 认证核心与主站接线
+
+- [ ] **T10 — 实现 token 快照、刷新结果与 `authGen` 纯状态逻辑**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T01；无需等待设计稿。
+  - **允许修改**：新增 `internal/authn/revocation.go` 和 `internal/authn/revocation_test.go`，本任务只写快照/代际部分。
+  - **执行**：生产 loader 使用 `config.Load`；测试注入 loader；实现初始化基线、成功同值 +0、成功异值 +1、错误保留最后成功代际。判空沿用 `TrimSpace`，代际值比较使用原始字符串精确比较，不做 trim/大小写/等价规范化；明确区分空 token 与读取错误。
+  - **禁止**：本任务不启动 goroutine、不接 HTTP、不读真实 `auth.json`、不记录 token。
+  - **验证**：运行 `go test ./internal/authn/`，覆盖 PLAN §2.1 全部值变化和错误矩阵，并包含原始值空白变化与 `TrimSpace` 判空不同的对偶用例。
+  - **完成证据**：纯状态测试全绿，测试中无真实用户配置路径。
+
+- [ ] **T11 — 实现连接登记、注销和原子撤销发布**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T10。
+  - **允许修改**：仅限 T10 两个文件中新增 registry/notification 逻辑与测试；如必须拆文件，只允许 `internal/authn/registry.go` 和对应测试。
+  - **执行**：登记与代际比较在同一互斥域；撤销后旧代际登记立即失败；回调锁外执行且要求非阻塞、幂等；所有退出路径对称注销。
+  - **禁止**：不在回调中等待网络、调用实例 Stop、写 WS close frame 或持有全局锁执行外部代码。
+  - **验证**：覆盖登记前/中/后撤销、重复注销、重复撤销、多连接和空连接；运行核心测试。
+  - **完成证据**：竞态矩阵通过，无 close panic 和登记泄漏。
+
+- [ ] **T12 — 实现单轮询器及 Start/Stop 生命周期**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T10、T11。
+  - **允许修改**：新增 `internal/authn/poller.go` 与 `poller_test.go`；必要时最小调整已有构造函数。
+  - **执行**：默认 1 秒刷新；无请求时也检测变化；测试可手动刷新/压缩周期；Stop 幂等并 join；错误不递增代际、不刷屏。
+  - **禁止**：不得每连接启动 poller，不得把真实长时间睡眠作为唯一测试，不得增加文件 watcher 依赖。
+  - **验证**：证明无 API 请求也能撤销、Stop 后无 tick/goroutine；运行 `go test -race ./internal/authn/`。
+  - **完成证据**：轮询和 race 结果，生命周期边界明确。
+
+- [ ] **T13 — 将主站认证和登录接入统一认证中心**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T12。
+  - **允许修改**：`internal/app/app.go`，可新增 `internal/app/auth_lifecycle.go` 与 `auth_lifecycle_test.go`；只接 `Server` 字段、New/Start/Shutdown、withAuth、login 和 validateSecurity。
+  - **执行**：主站请求级刷新保留；Start 启动一个 poller，Shutdown 停止并 join。`withAuth` 的 token mismatch/config error 保持 401/503；`POST /login` 的 config error 由现状 401 明确改为 503，无效 token 仍 401。客户端 gate 统一以 `auth.json` 为源，`-auth` 仅保留 opencode 上游进程凭证用途；非 loopback validateSecurity 使用初始客户端 token，不能由 flag 非空掩盖文件为空/不可读。向后续 dsh/Portal 提供共享认证中心句柄。
+  - **禁止**：本任务不处理 TTY/SSE 协议关闭、不改 dsh checkToken、Portal 或 UI；不得让 `-auth` 开始覆盖主站客户端认证。
+  - **验证**：现有 auth/login 测试和新增来源/错误/Shutdown 测试；新增 POST login 配置错误 503、无效 token 401，以及 flag/file 不同、flag 非空文件为空的启动测试；确认 loopback、Origin、限流、Cookie 和 redirect 不变。
+  - **完成证据**：`go test ./internal/app/` 通过，实际 diff 不含传输协议或 CLI 帮助改动。
+
+- [ ] **T14 — 给远程请求绑定代际并提供撤销上下文**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T13。
+  - **允许修改**：`internal/app/auth_lifecycle.go`、必要的 `app.go` 调用点和直接测试。
+  - **执行**：认证成功的远程请求绑定当前代际并在返回时注销；空 token 放行也绑定；loopback 不绑定；向 handler 暴露可区分的撤销通知，而不是只有普通网络 context。
+  - **禁止**：本任务不包装 hijack、不改 TTY/SSE 关闭码；不得让撤销后旧代际请求继续注册成功。
+  - **验证**：远程非空、远程空 token、loopback、撤销竞态和正常返回注销测试。
+  - **完成证据**：代际附着/注销行为可直接被 T20/T21/T32 使用。
+
+## 4. 主站长连接与 Web UI
+
+- [ ] **T20 — TTY WS 收到撤销后发送 `4401` 并完整退出**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T14。
+  - **允许修改**：`internal/app/app.go` 的 TTY handler 必要段、`internal/app/tty_ws_test.go` 或新增窄 TTY auth 测试文件。
+  - **执行**：成功 Upgrade 后、写 ready 前启用既有逐次写超时；`completeHandshake` 每个回放 chunk 写前检查撤销；心跳 ping/text/overflow、output notice/binary 等多写路径也在每次非撤销写前检查，保证至多一次在途写。主 select 增加撤销分支，停止输入/输出，用既有有界写超时 best-effort 发送 `4401 authentication revoked`，再走现有 defer 关闭 socket、读 goroutine 和订阅。健康可写连接发 4401，停滞对端允许写超时后异常断开。
+  - **禁止**：不改其他 close code、心跳、压缩、resize、cursor、overflow、超时数值或环境变量；不使用通用底层 Close 抢先破坏健康连接的 4401；不把整段回放当作不可中断操作。
+  - **验证**：健康真实 WS 收到 4401；之后输入不到 PTY、输出不再下发；分别覆盖 ready 前、回放进行中、心跳连续写之间、notice/binary 之间和对端停滞撤销，均在检测加一个写上界内退出；其他关闭原因和正常停止回归。
+  - **完成证据**：目标 WS 测试和资源释放结果。
+
+- [ ] **T21 — 日志 SSE 收到撤销后发送 `auth_expired` 并结束**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T14。
+  - **允许修改**：`internal/app/app.go` 的 `handleInstanceLogStream` 必要段和直接 SSE 测试。
+  - **执行**：select 增加撤销分支；发送固定非敏感 `event: auth_expired`、flush、返回；不推进 cursor、不再发送日志。用 `http.ResponseController.SetWriteDeadline` 给初始帧、ping、日志和认证事件逐次设置固定 15 秒写 deadline；设置失败必须结束连接，不得忽略错误继续无限写。健康连接发送事件，停滞对端允许 deadline 后直接退出。
+  - **禁止**：不把普通客户端断开、实例结束或 ReadSince 错误改成认证失效；不改 SSE 其他帧格式，不新增环境配置，不设置全局 HTTP Server 超时。
+  - **验证**：事件顺序、事件后无日志帧、普通错误语义和资源注销；分别覆盖初始写和日志写停滞，证明 handler 在固定写上界内退出。
+  - **完成证据**：直接 SSE 测试通过。
+
+- [ ] **T22 — 实现客户端幂等“认证撤销时关闭全部本地传输”原语**
+  - **执行者**：前端工程师/agent。
+  - **依赖**：T05。
+  - **允许修改**：`internal/ui/static/index.html` 的认证/terminal teardown 相关段；新增一个窄 Node 测试文件或扩充 `connection_overlay_auth.test.mjs`。新增 Node 文件时，只允许同步新增/更新直接 Go 测试 wrapper，确保 `go test ./internal/ui/` 会执行它。
+  - **执行**：建立单一幂等撤销入口，顺序为 latch → 停轮询/新拨号 → 遍历所有 terminal session 调现有清理 → 显示现有遮罩。清理所有 session 可达的重连/活性/input/resize timer；另列出 `connectTimeout`、`handshakeTimeout`、startSSE 匿名 retry 等闭包局部定时器，用 latch/入口守卫证明到期后不会重建传输；新增 Node 文件必须接入真实 Go 测试入口。
+  - **禁止**：本任务不接 4401/SSE 事件、不改视觉样式、不复制第二套 teardown、不直接访问跨 origin iframe；不得为了 clear 闭包局部变量而重构 `connectTTY`。
+  - **验证**：从真实 served source 切片，证明调用顺序、多 session、重复调用、无递归 onclose，以及闭包局部定时器到期后被 latch/入口守卫拦截。
+  - **完成证据**：Node 目标测试通过，设计稿无视觉漂移。
+
+- [ ] **T23 — 接线 `4401`、SSE `auth_expired` 和 API 401，禁止认证重连**
+  - **执行者**：前端工程师/agent。
+  - **依赖**：T20、T21、T22。
+  - **允许修改**：`internal/ui/static/index.html` 的 TTY onclose、SSE 和认证错误分类必要段，以及 T22 的直接测试。
+  - **执行**：4401 和 auth_expired 进入 T22；EventSource 先 close；401 复用同一入口；独立 429 只置 latch、停止轮询/新拨号，不调用 T22 的传输撤销清理，也不伪造成服务端撤销。
+  - **禁止**：其他 close code、403/5xx/network 分类不得改变；不得增加自动重试或第二登录链接；不得仅凭 429 关闭仍有授权证据的现有传输。
+  - **验证**：观察多个旧 backoff 周期无新 WS/SSE；4401 不进入普通 reconnect；独立 429 的传输清理调用次数为 0；429/403/network 旧测试继续通过。
+  - **完成证据**：真实源码切片测试和源码锚点检查。
+
+- [ ] **T24 — 收尾 opencode/dsh renderer 停止与重认证恢复行为**
+  - **执行者**：前端工程师/agent。
+  - **依赖**：T05、T23。
+  - **允许修改**：仅在证据显示必要时修改 `kinds/opencode_web.js`、`kinds/dsh_web.js` 及直接测试；否则这是测试/核对任务。
+  - **执行**：确认 scope poll 和 iframe 自动恢复遵守 `authExpired`；重登录依赖整页加载创建新 iframe；对照五张 PNG 检查桌面、窄屏和 Web kind 状态。
+  - **禁止**：不跨 origin 操作 iframe DOM/WS，不新增第二套 overlay，不修改冻结的 iPadOS 资产。
+  - **验证**：相关 Node 测试；若现有实现已满足，记录“零生产 diff”及证据。
+  - **完成证据**：两种 renderer 的失效/恢复矩阵，无未说明视觉变化。
+
+## 5. opencode / dsh / Portal
+
+- [ ] **T30 — 在独立沙盒证明 ReverseProxy cancel 与 hijack 的真实行为**
+  - **执行者**：后端调研工程师/agent。
+  - **依赖**：T14。
+  - **允许修改**：主工作区零修改；只在独立沙盒创建最小临时 Go/TCP/WS 测试，结束后归档文字结论并删除自己创建的资源。
+  - **执行**：分别回答普通流式响应、Upgrade downstream、Upgrade upstream 在 request context cancel 后是否退出；追加“下游写阻塞且对端不读时，cancel 能否让 handler 返回”。记录 Go 版本和最小测试，并列出必须沉淀到 T32/T42 仓库永久回归测试的同场景清单。
+  - **禁止**：不启动浏览器、不操作 token、不实现通用框架、不凭标准库阅读直接下结论；不得把文字报告当作唯一长期证据。
+  - **验证**：主集成者核对实际沙盒源码和输出；四个问题都有实证，永久测试清单与 T32/T42 对齐。
+  - **完成证据**：明确“需要/不需要 hijack 连接捕获”的结论，决定 T31 是否产生代码；T32/T42 已接收相同场景的永久测试要求。
+
+- [ ] **T31 — 按 T30 证据实现认证感知 hijack/ResponseWriter 小助手**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T30、T14。
+  - **允许修改**：仅在确有需要时新增 `internal/authn/http.go` 和 `http_test.go`。
+  - **执行**：登记实际 hijacked `net.Conn`，撤销幂等关闭；保留 WriteHeader/Write、Flush、Hijack、Unwrap 等现有能力；处理“撤销发生在 hijack 前、conn 后才取得”的竞态。
+  - **禁止**：不得用于直接 TTY 的 4401 路径；若 T30 证明无需 helper，不新增“以防万一”的抽象。
+  - **验证**：真实 hijack、Flush、撤销竞态和重复 Close 测试；若零代码，引用 T30 证据。
+  - **完成证据**：helper 测试或经核实的“不需要”结论。
+
+- [ ] **T32 — opencode 代理接入流式与 WS 双端撤销**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T14、T31。
+  - **允许修改**：`internal/instance/opencode_web/proxy.go`，新增 `proxy_auth_test.go` 或最小触及直接 proxy 测试。
+  - **执行**：让 T14 代际贯穿请求；普通 SSE/流式响应取消；Upgrade 按 T31 结果捕获/关闭；验证 downstream 和 upstream 都退出。
+  - **禁止**：不改变上游 Basic Auth token、HTML 注入、scope、Director 其他行为；不停止 opencode 进程。
+  - **验证**：真实 mock upstream 的 WS+SSE 双端关闭、正常短请求和既有 proxy 测试；T30 的四类场景（含下游停滞写）必须成为仓库内永久回归测试，而不是只存在于沙盒报告。
+  - **完成证据**：两种连接的双端证据及无 goroutine/FD 残留。
+
+- [ ] **T33 — opencode 原实例存活与重新认证集成验收**
+  - **执行者**：测试工程师/agent。
+  - **依赖**：T32、T13。
+  - **允许修改**：只新增/修改直接集成测试；若生产行为失败，退回 T32，不在本任务修生产代码。
+  - **执行**：撤销前后核对实例 ID、PID、上游端口、worktree；新 token 建立新通道并读取原 fixture 会话；确认无第二进程。
+  - **禁止**：不验证或宣称真实 Agent 任务连续性；那属于 T83。
+  - **验证**：原实例重连、旧 token 拒绝、新 token 成功、上游 Basic Auth 未随客户端 token 改动。
+  - **完成证据**：通过的集成测试输出；若失败，只提交具体复现并重开 T32，T33 不得勾选。
+
+- [ ] **T40 — dsh 客户端 token gate 改用共享动态来源**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T13。
+  - **允许修改**：`internal/instance/dsh_web/proxy.go`、必要的 `driver.go` 配置接线、`internal/app/app.go` 的 dsh 注入点和直接测试。
+  - **执行**：移除远程 gate 对启动 token 快照和显式 `-auth` 覆盖的依赖，客户端只读共享 `auth.json` 状态；高频请求读内存快照。稳定后非空新 token 可用、旧 token 401；动态 token 为空且 `RequireToken=true` 时，非 loopback 新会话继续 401，不镜像主站空 token 放行；已观察配置刷新失败时新会话 503，旧连接不受影响。
+  - **禁止**：本任务不改 `iframe_src`、bridge 或 upstreamAuth relay；不给 dsh 每请求新增文件 I/O，不把空 token 改成无认证远程访问。
+  - **验证**：动态轮换、非空→空、空→非空、显式 flag 与文件不同、读取失败、loopback bypass、Cookie 同步/302 和现有 token gate 测试。
+  - **完成证据**：dsh gate 与主站在非空 token 稳定状态下的认证和错误分类一致；空 token 的刻意差异有独立测试。
+
+- [ ] **T41 — dsh `iframe_src` 使用当前 token 完成重认证闭环**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T40。
+  - **允许修改**：`internal/app/app.go` 的 dsh info/`iframe_src` 必要段和直接测试。
+  - **执行**：服务端生成远程 src 时读取当前动态 token，保留首次导航验证、独立 origin Cookie 和 302 去 token 流程。动态 token 为空时不附加 token，远程 iframe 保持不可用/401，直到重新设置非空 token。
+  - **禁止**：不把 token 写入日志/响应错误；不改变本地无 gate 的 src；不修改前端读取 HttpOnly Cookie 的既有边界。
+  - **验证**：轮换后 src 不再含旧值，新 src 可通过 T40 gate；空 token 时 src 无 token且远程 gate 401；本地 src 不变。
+  - **完成证据**：直接 handler/gate 组合测试，无凭证进入测试输出。
+
+- [ ] **T42 — dsh 普通 ReverseProxy 流式与 WS 双端撤销**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T31、T40、T14。
+  - **允许修改**：`internal/instance/dsh_web/proxy.go` 的普通代理必要段和直接测试，不处理 bridge。
+  - **执行**：登记远程请求代际，按 T31 方式取消流式响应和 Upgrade 双端；loopback 不登记。
+  - **禁止**：不关闭每实例 listener、不调用 closeFn/Shutdown、不触发 markProxyDead、不改上游 relay。
+  - **验证**：普通 WS+SSE 双端退出，listener 仍可接受新连接，实例状态保持 running；T30 的四类场景（含下游停滞写）成为仓库内永久回归测试。
+  - **完成证据**：直接 proxy 测试和资源释放结果。
+
+- [ ] **T43 — dsh `muxBridge` 每条连接接入撤销**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T40、T14。
+  - **允许修改**：`internal/instance/dsh_web/bridge.go`、必要的 bridge/proxy 接线和 `bridge_test.go`。
+  - **执行**：每条 bridgeConn 绑定代际；撤销调用现有幂等 close 关闭 downstream/upstream，并唤醒 pump、keepAlive、watchDownstream。
+  - **禁止**：不新增第二套 bridge 生命周期，不关闭 listener，不停止 dsh Handle/进程。
+  - **验证**：`mwbridge=1` 撤销、重复 close、正常断开、重连和 goroutine 退出。
+  - **完成证据**：bridge 双端关闭和现有 bridge 测试全绿。
+
+- [ ] **T44 — dsh 原实例存活、listener 保留与重新认证集成验收**
+  - **执行者**：测试工程师/agent。
+  - **依赖**：T41、T42、T43、T23。
+  - **允许修改**：只新增/修改直接集成测试；生产失败退回 T40–T43 对应任务。
+  - **执行**：对普通 WS 和 bridge 分别验证撤销；核对实例 ID/PID/port/worktree 和 running 状态；新 token 重载 iframe 后恢复原 fixture 会话，无第二进程。
+  - **禁止**：不把 listener 关闭后重建冒充“listener 保留”；不宣称真实 Agent 任务无感续跑。
+  - **验证**：普通/bridge 两条路径及动态 src 重认证。
+  - **完成证据**：通过的集成测试输出；若失败，只提交精确返工项并重开对应 T40–T43，T44 不得勾选。
+
+- [ ] **T50 — Portal 登录、校验和 Cookie 刷新接入共享 token**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T13。
+  - **允许修改**：`internal/portal/portal.go` 和直接 portal 测试。
+  - **执行**：登录、checkAuth、refresh cookie 使用共享 `auth.json` 来源，不再接受显式 `-auth` 覆盖；token mismatch 401，刷新失败 503，不再依赖启动快照。动态 token 为空时保持 fail-closed：受保护路由 401，`/api/auth` 维持现有未配置 token 400。
+  - **禁止**：不新增 Portal 长连接 registry，不改 CSRF、logout、滑动 Cookie 或现有路由范围；空 token 不得变成无认证放行。
+  - **验证**：轮换后旧/新 token、非空→空、空→非空、flag/file 不同、配置失败、Cookie 刷新和现有 Portal auth 测试。
+  - **完成证据**：Portal 与主站在非空 token 稳定状态下的认证一致，空 token 的刻意差异有独立测试，logout 语义未变。
+
+## 6. 当前产品文档
+
+- [ ] **T60 — 更新 ARCHITECTURE 的认证撤销架构与边界**
+  - **执行者**：文档工程师/agent。
+  - **依赖**：T13、T20、T21、T32、T33、T40–T44、T50。
+  - **允许修改**：仅 `docs/ARCHITECTURE.md` 的直接相关认证/实例连接章节。
+  - **执行**：记录代际条件、原始值比较、1 秒检测与在途写投递上界、ready/回放/SSE 写 deadline、错误不断旧连接和新会话 503、loopback（含本机反代）、代理双端关闭、进程/listener 保留、重认证、空 token 入口差异及 `-auth` 新语义。主站 TTY/SSE/login 部分随 PLAN 第 2 原子变更，代理/Portal 部分随第 3 原子变更。
+  - **禁止**：不改写历史章节事实，不宣称 D2 自然到期或 issue 的登出偏差已解决，不把整体全局 HTTP 超时治理纳入本任务。
+  - **验证**：与代码和 PLAN 状态矩阵逐项一致；主站第 2 变更单独 revert 后不留下它所不包含的代理协议声明。
+  - **完成证据**：文档 diff 和一致性核对。
+
+- [ ] **T61 — 更新 API 的 4401、SSE event 与 dsh gate 契约**
+  - **执行者**：文档工程师/agent。
+  - **依赖**：T13、T20、T21、T40、T41。
+  - **允许修改**：仅 `docs/API.md` 直接相关端点。
+  - **执行**：记录 TTY close code/reason、日志 SSE `auth_expired`，两者均是健康可写连接的 best-effort 通知；记录旧凭证 401、POST login 配置错误 503、dsh/Portal 配置错误 503、dsh 空 token 401、动态 gate 和重连方式。主站协议随 PLAN 第 2 原子变更，dsh/Portal 部分随第 3 原子变更。
+  - **禁止**：不改变其他 WS/SSE 帧和 API 契约描述。
+  - **验证**：协议字段、状态码和 best-effort 边界与实现完全一致；第 2 变更不含尚未实现的代理文档。
+  - **完成证据**：API diff 和协议核对。
+
+- [ ] **T62 — 同步中英文 README 的 hot auth reload 行为变更**
+  - **执行者**：文档工程师/agent。
+  - **依赖**：T13、T20、T32、T33、T40、T41、T42、T43、T44、T50。
+  - **允许修改**：`README.md`、`README.zh-CN.md` 的现有认证热加载说明；`internal/cli/cli.go` 中 `-auth` flag 帮助/直接注释及必要 `cli_test.go`。不得改 CLI 配置写盘行为。
+  - **执行**：明确轮换会断开远程活跃页面，需要重新登录；实例进程不停止，可连接原实例；主站保持只读 `auth.json`，dsh/Portal 不再接受显式 `-auth` 覆盖，该 flag 只保留 opencode 上游进程凭证用途；空 token 只放行主站，dsh/Portal 继续 fail-closed。同步 CLI flag 帮助和直接注释，不再把 `-auth` 描述为通用 remote-access 覆盖。
+  - **禁止**：不顺带修正无关文档，不写真实命令输出或 token。
+  - **验证**：中英文语义一致，原“`--auth` override takes precedence”客户端语义不得残留；`go test ./internal/cli/` 通过且 CLI 配置写盘不变；该汇总文档和 CLI 说明随 PLAN 第 3 原子变更，不在主站单独变更中提前宣称代理完成。
+  - **完成证据**：双语文档 diff、CLI 帮助 diff 和针对性测试。
+
+- [ ] **T63 — 添加准确边界的 CHANGELOG 条目**
+  - **执行者**：主集成者或文档工程师。
+  - **依赖**：全部实现任务、T02。
+  - **允许修改**：`CHANGELOG.md` 当前 Unreleased。
+  - **执行**：说明撤销范围、4401/SSE 契约、重认证恢复、进程保留、POST login 配置错误 401→503、`-auth` 客户端覆盖移除、dsh/Portal 空 token fail-closed，以及 D2 自然到期和 issue 登出的未覆盖/补充范围。
+  - **禁止**：不得写“所有认证寿命问题均已解决”；测试数量没有实际统计就不写。
+  - **验证**：条目只描述实际已验证行为。
+  - **完成证据**：CHANGELOG diff 与 VALIDATION 一致。
+
+## 7. 自动验证与真实沙盒
+
+- [ ] **T70 — 执行全部针对性 Go/Node 验证和认证核心 race**
+  - **执行者**：验证工程师/agent；主集成者登记 VALIDATION。
+  - **依赖**：T10–T50 所有适用实现任务。
+  - **允许修改**：无生产修改；失败只报告并回到所属任务。主集成者可创建/更新 `VALIDATION.md`。
+  - **执行**：按 PLAN §6.2 运行 gofmt、核心 test/race、受影响包和直接 Node 套件；检查没有跳过被声称为 PASS 的测试。
+  - **禁止**：不并行重复重型测试、不对同一失败无条件重跑、不为让测试绿而改断言。
+  - **验证**：每项记录命令、退出码、失败/跳过和环境限制。
+  - **完成证据**：VALIDATION 的 targeted 矩阵；失败则相应实现任务重开。
+
+- [ ] **T71 — 校验最终 UI、FigCraft、PNG 与冻结边界一致**
+  - **执行者**：设计/前端验证工程师。
+  - **依赖**：T05、T24、T70。
+  - **允许修改**：无产品代码修改；仅允许按最终 `.figcraft` 源文件重新生成五张交付 PNG。发现内容偏差回到 T03/T04 或 T22–T24。
+  - **执行**：按 §0.4 对最终源文件再次执行 `figcraft-cli info` 重开检查和实际 `render` / `export`；逐画面对照最终 DOM/行为，检查五张 PNG 是最终版本；核对 notes 四态（含独立 429 不断连）、桌面、窄屏、opencode、dsh 和无 Retry/无第二登录框。
+  - **禁止**：不启动额外浏览器或默认启动 GUI，不修改冻结 iPadOS 文件，不以源码阅读或 `info` 替代实际导出。
+  - **验证**：实际源文件、`info`/`render`/`export` 结果和 Node 结果支持每个画面；不以设计稿替代行为测试。
+  - **完成证据**：最终 `info` 重开与五张导出验证、设计一致性矩阵和零视觉偏差/已批准偏差记录。
+
+- [ ] **T80 — 获取真实轮换专项授权并建立沙盒/真实 token 基线**
+  - **执行者**：主集成者 + 产品 owner。
+  - **依赖**：T70、T71。
+  - **允许修改**：独立沙盒资源和 VALIDATION 的脱敏记录；主工作区无产品修改。
+  - **执行**：取得用户对沙盒临时 token 轮换的明确授权；记录独立 worktree/二进制/配置根/端口/日志/owner/清理命令。Linux 用 `XDG_CONFIG_HOME`、macOS 用 `HOME` 重定向 `os.UserConfigDir()`，并记录 tags 与 Portal 注册目录随之下移属预期。启动前由 owner 预置 0600 临时测试 `auth.json`，避免隐式生成写入；书面记录与“默认复用既有 token”规则的例外。哈希并记录真实 auth.json 的 mtime/长度/哈希基线，不展示内容。
+  - **禁止**：未获授权不得继续 T81–T83；不得对真实配置执行 regen/set/clear，不用 `-auth`，不让 token 进 argv。
+  - **验证**：沙盒与生产路径、端口和二进制完全分离；资源预算为一个 daemon、最多一个受控浏览器。
+  - **完成证据**：授权记录和脱敏基线；无授权则 BLOCKED。
+
+- [ ] **T81 — 沙盒验收主站 TTY/SSE 撤销、读失败与禁止重连**
+  - **执行者**：端到端验证工程师。
+  - **依赖**：T80。
+  - **允许修改**：仅沙盒临时配置/日志；不得改产品代码，失败回到所属任务。VALIDATION 由主集成者根据核实后的报告更新。
+  - **执行**：非 loopback 打开两个 PTY session 和 SSE；临时配置根轮换为非空新 token；验证 4401、auth_expired、旧输入/API 401、多个退避周期无重连；另验配置读失败旧连接继续、新会话及 `POST /login` 503，而无效 token login 仍 401。
+  - **禁止**：不触碰真实 token，不启动第二个 daemon/浏览器，不把网络偶发失败冒充撤销 PASS。
+  - **验证**：所有证据对应明确时间线，以及检测上界加合理调度与至多一次在途写的终止上界；健康连接通知和停滞连接异常断开分别记录。
+  - **完成证据**：主站端到端矩阵、未验证项和自有资源清理结果。
+
+- [ ] **T82 — 沙盒验收 opencode/dsh 双端撤销及原实例重认证**
+  - **执行者**：端到端验证工程师。
+  - **依赖**：T80；与 T81/T83 串行，不重叠浏览器/daemon。
+  - **允许修改**：仅沙盒临时资源；生产失败退回对应实现任务。VALIDATION 由主集成者根据核实后的报告更新。
+  - **执行**：记录实例 ID/PID/port；撤销普通 opencode/dsh WS/SSE 和 dsh bridge；验证进程/listener 保留、页面无重连风暴；新 token 重新登录，恢复原会话历史且无第二进程。
+  - **禁止**：不安装新 opencode/dsh，不通过重启实例完成“恢复”，不输出 iframe token URL。
+  - **验证**：重连前后身份逐项一致，dsh src 和 gate 都使用新 token。
+  - **完成证据**：两种 Web kind 的撤销/恢复矩阵和清理结果。
+
+- [ ] **T83 — 独立记录上游运行任务在断链后的连续性**
+  - **执行者**：端到端验证工程师。
+  - **依赖**：T80；与 T81/T82 串行，使用环境已有上游。
+  - **允许修改**：仅沙盒临时资源；VALIDATION 由主集成者根据核实后的报告更新。
+  - **执行**：分别观察 opencode/dsh 正在执行的任务在代理断链和重认证后是继续、暂停、取消还是无法判定；与 PID 存活结论分开。
+  - **禁止**：环境缺上游时不得安装；不得为了制造 PASS 修改上游；不得用进程存活替代任务连续性。
+  - **验证**：每个上游独立给 PASS/FAIL/INCONCLUSIVE 和依据。
+  - **完成证据**：上游行为记录；INCONCLUSIVE 也算本调查任务完成，但不得关闭对应行为缺口。
+
+- [ ] **T84 — 清理全部沙盒并复核真实 token 未变**
+  - **执行者**：主集成者 + 各沙盒 owner。
+  - **依赖**：T81–T83。
+  - **允许修改**：只删除自己创建的沙盒资源、注销自己的 worktree；主集成者统一更新脱敏 VALIDATION。
+  - **执行**：停止自有进程树和浏览器；确认端口释放、临时 token 材料删除、worktree 注销；再次记录真实 auth.json mtime/长度/哈希并与 T80 比较。
+  - **禁止**：不清理其他任务或生产资源，不输出真实 token 或完整本机路径到提交。
+  - **验证**：进程、端口、临时文件和 token 基线四项全部有证据。
+  - **完成证据**：清理清单和真实认证文件 0 变化；未完成则 T91 BLOCKED。
+
+- [ ] **T85 — 对最终代码执行一次全仓交付门禁**
+  - **执行者**：主集成者或验证工程师。
+  - **依赖**：T70、T71、T81–T84 引起的全部返工已完成，且返工后的 T70/T71 已按需重新完成，T60–T63 已落位。
+  - **允许修改**：无；失败回到具体任务，不在门禁任务里顺手修。
+  - **执行**：对最终工作树运行一次 `go test ./...`，确认 gofmt 和直接 Node 结果仍对应同一代码版本。
+  - **禁止**：不无条件并发重跑全仓；环境异常时先停止扩大负载。
+  - **验证**：记录最终代码标识、完整结果和 skip；沙盒后任何代码变化都会使旧结果失效。
+  - **完成证据**：最终全仓测试全绿；否则 T85 保持 BLOCKED，不得勾选。
+
+## 8. 最终审计与计划收口
+
+- [ ] **T90 — 审查最终 diff、隐私、文件范围和冻结基线**
+  - **执行者**：独立审查工程师/agent + 主集成者复核。
+  - **依赖**：T60–T63、T85、T84。
+  - **允许修改**：无；发现问题退回所属任务。
+  - **执行**：逐文件审查最终 diff；扫描 token 及片段、Bearer、API key、私钥、私网 IP、主机名、账户名、用户路径、邮箱/手机号和浏览器/PTY 证据；对照 T01 基线确认冻结 iPadOS 文件零变化。
+  - **禁止**：不为了清理历史而 rebase/amend/filter-branch；不扫描后把真实敏感值复制进报告。
+  - **验证**：实际文件范围不超出 PLAN；设计 `.figcraft`/PNG/VALIDATION 同样检查；提交前还需对 staged diff 重复检查。
+  - **完成证据**：0 未解决敏感命中、范围清单和冻结核对；任何未决项阻止 T91。
+
+- [ ] **T91 — 按计划追踪矩阵完成最终收口并更新状态**
+  - **执行者**：主集成者。
+  - **依赖**：T01–T90 所有适用任务完成，D2 补充范围若存在也已完成。
+  - **允许修改**：`PLAN.md`、本 `TASK.md`、`VALIDATION.md` 的状态和最终摘要；不得修改产品行为。
+  - **执行**：逐项核对 §9 追踪矩阵；确认 DoD、设计、实现、文档、验证、清理和隐私均有证据；写明未验证项、D1 的 issue 登出范围偏差和 D2 对 issue 关闭的影响；对本次状态文档 diff 再做一次文件范围与隐私的窄检查，不得引入敏感信息或改变既有验证结论。
+  - **禁止**：不能用“任务已勾选”替代证据；D1 的登出偏差和 D2-A 的自然到期缺口不得被宣称为已完成；T80 未授权或 T84 未清理不得完成。
+  - **验证**：PLAN 每一节都能指向任务和 VALIDATION 证据，所有适用任务状态一致。
+  - **完成证据**：最终摘要明确“PLAN 选定范围完成”及 D2/issue 边界；存在 BLOCKED、缺失证据或未满足 PLAN §6.4 时不得勾选 T91。
+
+## 9. PLAN → 任务追踪矩阵
+
+| PLAN 条目 | 拥有任务 | 最终证据 |
+|---|---|---|
+| §0.1 所有远程长连接与旧实例恢复 | T20/T21、T32/T33、T42–T44、T81/T82 | 协议测试 + 沙盒身份对比 |
+| §0.2 / §4.2–4.3 自然到期与登出边界 | T01、T02、T63、T91 | D1/D2 决策与准确完成声明 |
+| §1 现状问题 | T10–T50 | 各通道实际 diff，无仅靠文档宣称 |
+| §2.1 状态矩阵 | T01、T10、T13、T40、T50、T70 | 纯状态、入口和错误测试 |
+| §2.2 撤销 DoD 1–4 | T10–T14、T20/T21、T70 | 单发布源、检测/投递上界、ready/回放/SSE 阻塞写和 I/O 边界 |
+| §2.2 撤销 DoD 5–8 | T11、T20/T21、T30/T31、T90 | 4401/event、竞态、隐私 |
+| §2.3 实例存活与重认证 | T33、T41、T44、T82、T83 | PID/port/listener/历史与上游行为分列 |
+| §2.4 客户端 DoD | T22–T24、T71、T81/T82 | 多 session、无重连风暴、设计矩阵 |
+| §3.1 文件范围 | 各任务允许文件、T90 | 最终文件清单 |
+| §3.2 非目标 | 各任务禁止项、T90 | diff 审查和冻结核对 |
+| §4.1 FigCraft/PNG | T03–T05、T24、T71 | `info` 重开、实际 `render` / `export` 五张 PNG、用户 APPROVE |
+| §4.2 D1 | T01、T91 | owner 决策 |
+| §5.A 认证核心 | T10–T14 | 核心/race/Shutdown 测试 |
+| §5.B 主站 TTY/SSE | T20/T21 | 真实 WS/SSE 测试 |
+| §5.C1 hijack 实证 | T30 | 沙盒源码与输出 |
+| §5.C2 opencode | T31–T33、T82 | 双端关闭与原实例恢复 |
+| §5.C3 dsh | T40–T44、T82 | gate/src、普通/bridge、listener 保留 |
+| §5.C4 Portal | T50 | 动态来源、CSRF/logout 回归 |
+| §5.D Web UI | T22–T24 | served-source Node 测试 |
+| §5.E 当前文档 | T60–T63 | 文档 diff 与实现一致 |
+| §6.1 自动验证矩阵 | 各实现测试、T70 | VALIDATION targeted 表 |
+| §6.2 针对性命令 | T70 | 实际命令和退出码 |
+| §6.3 沙盒 | T80–T84 | 授权、端到端、上游行为和清理 |
+| §6.4 停止条件 | T85、T90、T91 | 最终门禁与收口摘要 |
+| §7 原子交付/隐私 | 全局派单规则、T60–T63、T90/T91 | 主站/代理文档分批、最终 diff、提交前 staged 复查要求 |
+| §8 风险登记 | T11、T20、T30–T44、T70–T90 | 每个风险对应测试或明确残余 |
+
+## 10. 完成判定
+
+只有同时满足以下条件，主集成者才能宣布本清单对应 PLAN 完成：
+
+1. 所有适用任务已勾选，且每个勾选都有主集成者核实过的实际证据；
+2. T05 用户设计确认、T85 最终全仓门禁、T84 沙盒清理和 T90 隐私/冻结审计均完成；
+3. 所有返工已回到拥有该行为的任务，并重新通过其最小验证和最终门禁；
+4. 没有遗留自有 daemon、浏览器、监听端口、临时 token 材料或未归属 worktree；
+5. D1/D2 的结论与 issue 状态一致：登出偏差明确保留；D2-A 明确保留自然到期缺口，D2-B 的补充计划和任务亦已全部完成；
+6. 最终交付说明实际改动、实际验证、未验证项、进程/实例保留结论和上游任务连续性的独立结论。
+
+**当前仅完成任务清单草案；所有任务、设计、实现和验证均未开始。**
