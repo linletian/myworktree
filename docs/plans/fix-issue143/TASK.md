@@ -1,8 +1,8 @@
 # Issue #143 完整详细任务清单
 
 > **配套计划**：[PLAN.md](PLAN.md)  
-> **日期**：2026-12-07；**最近修订**：2026-12-07（FigCraft 迁移与评审修订）  
-> **状态**：T01 已完成，其余任务未开始；本清单本身不代表任何产品行为已实现  
+> **日期**：2026-12-07；**最近修订**：2026-12-08（终审修订）<br>
+> **状态**：T01/T02 已完成，其余任务未开始；本清单本身不代表任何产品行为已实现<br>
 > **目标**：把 PLAN 的每一项决策、实现、设计、验证、隐私和收尾要求拆成可独立派发的窄任务。所有适用任务完成且证据经主集成者核实后，才能完成 PLAN 当前选定范围。
 
 ## 0. 派单与完成规则
@@ -29,7 +29,7 @@
 除非某个任务明确列出例外，所有执行者均不得：
 
 - 读取、复制、输出、轮换或删除真实认证 token；不得执行指向真实配置的 `mw config set-auth/clear-auth/regen`；
-- 把 token 放进 argv、日志、截图、测试失败输出、`.figcraft`、PNG、VALIDATION 或提交；
+- 把 token、lease、签名材料放进 argv、日志、截图、测试失败输出、`.figcraft`、PNG、VALIDATION 或提交；
 - 启动生产 daemon 的替代实例、修改生产进程、使用生产端口或启动 Headless Chrome；
 - 修改 opencode/dsh 上游凭证、实例 Stop/Restart/Delete 语义或 PTY 压缩/resize/cursor/overflow 协议；
 - 修改冻结的 iPadOS UI 兼容机制、样式、诊断、测试、设计稿或验收口径；
@@ -62,22 +62,26 @@
 
 ### 0.6 全部完成与 issue 关闭的区别
 
-- T02 选择 **D2-A** 时，本清单全部完成表示 PLAN 的 token 撤销范围完成，**不能宣称 issue #143 的 cookie 自然到期也完成**。
-- T02 选择 **D2-B** 时，必须先形成自然到期补充计划和补充任务；那些任务未完成前，T91 不得勾选，也不得关闭原 issue。
+- **T02 已选择 D2-B 范围，但 T06 机制签署仍 PENDING**：T03、T15/T16 及其下游实现必须等待 T06；不得把“加入计划内”解释为已批准 lease-only、固定 24h、地址栏清理等具体取舍。
+- cookie 自然到期属于本清单必交付范围。T15–T19、T25–T28、T45、T46、T51、T52 以及既有连接的 expiry 接线、短寿命沙盒和文档任务全部完成前，T91 不得勾选，也不得宣称 issue #143 的 cookie 验收完成。
+- master-token API 与浏览器 cookie lease 的寿命差异必须保持；不得为了简化实现把所有 API token 一律改成 24 小时，或让地址栏/iframe token 继续自动续期。
+- 登出仍是已登记的 issue 范围偏差，不因 D2-B 纳入而自动完成。
 - 真实 token 轮换沙盒未获专项授权时，T80–T84 保持 BLOCKED，进而 T91 不能完成；自动测试全绿不能替代这一状态。此时可交付“实现与自动验证已完成”的中间结果，但 PLAN 必须标记未收口、issue 不关闭，不得写成计划全部完成。
 
 ## 1. 依赖总览
 
 | 阶段 | 任务 | 可以开始的前提 |
 |---|---|---|
-| 产品与设计 | T01–T05 | T01/T02 为产品决策；T03 依赖两者；T05 是 UI 编码门禁 |
-| 认证核心 | T10–T14 | T10 可在设计评审期间开始；后续依次依赖 |
-| 主站与客户端 | T20–T24 | T20/T21 依赖 T14；T22 依赖 T05；T23 汇总；T24 收尾 |
-| 代理与 Portal | T30–T50 | T30 依赖 T14；dsh 动态源依赖 T13；各任务按卡片依赖执行 |
+| 产品与设计 | T01–T06 | T01/T02 已完成；T06 机制签署是 T03/T15/T16 的门禁；T05 是 UI 编码门禁 |
+| 认证核心 | T10–T19 | T10 可在设计评审期间开始；lease/主站 Cookie/到期计时按卡片依赖执行 |
+| 主站与客户端 | T20–T26 | T20/T21 建立撤销基线；T19/T25 增加 cookie 到期与 bootstrap；T26 验收 opencode |
+| 代理与 Portal | T27–T52 | T27 负责 opencode expiry；T28 注入进程身份；T45/T51 lease；T52 组合隔离 |
 | 当前文档 | T60–T63 | 对应实现行为已确定，不根据猜测提前写完成声明 |
 | 自动验证 | T70、T71、T85 | T70/T71 在实现后；T85 是沙盒返工后的最终门禁 |
 | 真实沙盒 | T80–T84 | T80 先取得专项授权；T81–T83 串行；T84 最终清理 |
 | 最终交付 | T90–T91 | 所有适用实现、验证和文档任务完成 |
+
+> 任务按 **ID + 依赖字段**阅读，卡片在文件中的物理位置不代表执行顺序。为保留历史任务 ID，T19/T25、T45/T46 等增量卡片可能位于其前置卡片之后；派单和拓扑排序只以“依赖”为准。
 
 ## 2. Phase 0：产品决策与设计门禁
 
@@ -91,20 +95,30 @@
   - **完成证据**：明确为 APPROVE 或列出修改后的 D1；基线 commit 可用于 T90 冻结核对。
   - **状态（2026-12-07，主集成者登记）**：owner 会话裁定 **APPROVE**（§4.2 第 1–7 条按原文签署；第 8 条为补录的现状事实注记，非新增产品决策）；澄清与范围决定见 PLAN §4.2.1；基线 `fix/fix-issue143` @ `477a495`、工作树干净，经只读核对 agent 独立复核并经主线程 `git rev-parse`/`git status` 二次核实。Portal 明文 token 日志经 owner 裁定纳入本 issue（T50）。
 
-- [ ] **T02 — 选择 D2-A 或 D2-B，固定自然到期范围**
+- [x] **T02 — 选择 D2-B，将 cookie 自然到期纳入本计划**
   - **执行者**：产品 owner。
-  - **依赖**：无，但应阅读 PLAN §0.2、§4.3。
-  - **允许修改**：仅 `PLAN.md` 的 D2 选择记录；若选 D2-B，只允许新增后续补充计划草案，不允许直接实现会话系统。
-  - **执行**：明确本批是只交付 token 撤销，还是另授权服务端可验证的会话寿命设计；确认 Bearer/query 与 cookie 不作未签署的等价处理。
-  - **禁止**：不得把“连接建立后再过 24 小时”当作 cookie 自然到期；不得只靠客户端 timer。
-  - **验证**：选择结果与 issue 关闭口径一致；D2-B 必须触发补充任务，而不是留下隐含工作。
-  - **完成证据**：D2-A 或 D2-B 的唯一选择、owner、日期及 issue 关闭约束。
+  - **依赖**：无。
+  - **允许修改**：仅 `PLAN.md` 的 D2 决策/设计和本任务状态；产品实现由后续独立任务执行。
+  - **执行**：2026-12-07 owner 明确“加入计划内”，选择服务端可验证的会话寿命；采用无状态签名 lease，保持 Bearer/query master token 与浏览器 cookie 的不同寿命。
+  - **禁止**：不得把“连接建立后再给 24 小时”当作 cookie 自然到期；不得只靠客户端 timer，不得允许地址栏或 iframe master token 自动续期。
+  - **验证**：PLAN §2.5/§4.3/§5.F 与本清单新增 lease、跨 origin、到期计时和真实浏览器任务完整对应。
+  - **完成证据**：D2-B 唯一选择、owner、日期及不可留空的 cookie 验收项均已记录。
+  - **状态（2026-12-07，主集成者登记）**：owner APPROVE **D2-B 范围**；具体 lease-only/固定寿命/bootstrap 等机制由 T06 单独确认，不得据此提前派实现。
+
+- [ ] **T06 — 签署 D2-B 的 lease-only 机制与用户可见取舍**
+  - **执行者**：产品 owner + 主集成者。
+  - **依赖**：T02。
+  - **允许修改**：仅 `PLAN.md` §4.3.1、必要的 §2.5/§5.F 同步修订和本任务状态；不得修改产品代码。
+  - **执行**：逐项确认 per-daemon lease-only Cookie、主站/dsh 固定 24h 且到期断连、Portal holder 独立滑动会话与普通 Open 链接、地址栏 token 清理、旧 Cookie 与 daemon 重启后重新登录、dsh 无 main lease 不给远程 src、多 daemon/多标签页/书签边界。
+  - **禁止**：不得由计划作者或实现 agent 代签；不得把 T02 的范围批准当成机制批准；任何修改不得只改签署记录而不同步设计/任务。
+  - **验证**：八项待决内容均有明确结论，并保留 per-daemon 已决定项的日期/来源及不采用稳定 RepoHash 的理由；若修改机制，PLAN/FigCraft/任务依赖和验收同步更新。
+  - **完成证据**：owner APPROVE 或签署后的修订版本、日期和决策人；完成前 T03/T15/T16 保持 BLOCKED。
 
 - [ ] **T03 — 制作认证撤销 FigCraft 源设计稿**
   - **执行者**：设计工程师/agent。
-  - **依赖**：T01、T02。
+  - **依赖**：T01、T06。
   - **允许修改**：只新增 `design/auth-revocation.figcraft`。
-  - **执行**：按 §0.4 默认通过 `figcraft-cli mcp --headless` 读写，制作 PLAN §4.1 要求的 notes、terminal expired、web-ui expired、reauth resume、narrow expired 五个画面；notes 必须区分撤销、配置不可读、普通断开和独立 429，且只有撤销主动断传输。复用 #137 现有遮罩，标明只断传输、不停实例。
+  - **执行**：按 §0.4 默认通过 `figcraft-cli mcp --headless` 读写，制作 PLAN §4.1 要求的 notes、terminal expired、web-ui expired、reauth resume、narrow expired 五个画面；notes 必须区分 token 撤销、cookie 到期、配置不可读、普通断开和独立 429，只有撤销/到期主动断传输。补充 per-daemon Cookie/audience、固定/滑动 lease、Portal 独立登录、cookie-only bootstrap 与重新登录，不以地址栏 token 自动恢复。复用 #137 现有遮罩，标明只断传输、不停实例。
   - **禁止**：不新增 Retry、不设计 iframe 内第二登录框、不改现有颜色/布局层级、不放真实 token/IP/主机名/路径/会话内容；不启动 GUI 代替 headless MCP。
   - **验证**：检查五个画面和全部决策标注存在；本任务不宣称 `info` 重开或 PNG 导出已验证。
   - **完成证据**：`.figcraft` 文件及逐画面清单，交由 T04 做重开和导出验证。
@@ -125,7 +139,7 @@
   - **执行**：逐张对照 PLAN、现有 #137 overlay 和实例存活语义；确认是否零视觉变化。
   - **禁止**：不得用 agent 自审替代用户确认；不得在评审中顺带扩大 iPadOS 范围。
   - **验证**：五个画面全部有结论，返工项闭环。
-  - **完成证据**：用户 APPROVE；此后 T22–T24 才可开始产品 UI 编码。
+  - **完成证据**：用户 APPROVE；此后 T22–T25 才可开始产品 UI 编码。
 
 ## 3. 认证核心与主站接线
 
@@ -174,6 +188,51 @@
   - **验证**：远程非空、远程空 token、loopback、撤销竞态和正常返回注销测试。
   - **完成证据**：代际附着/注销行为可直接被 T20/T21/T32 使用。
 
+- [ ] **T15 — 实现版本化签名 lease 原语与 purpose/audience 隔离**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T06、T10。
+  - **允许修改**：新增 `internal/authn/lease.go` 与 `lease_test.go`。
+  - **执行**：编码 v1、purpose（main/dsh/portal）、audience（进程 instance_id）、绝对 expiry 和 HMAC-SHA256，签名输入覆盖全部字段；以当前原始 master token 为密钥，空 token 拒绝签发和验证，常量时间比较签名，时钟可注入。签发最长 24h，验证未来 expiry 上限为 now+24h+5min；提供 per-daemon Cookie 命名辅助，不接 HTTP。
+  - **禁止**：不持久化 session、不把 token 放进 lease 明文或错误、不引入第三方 JWT/会话框架、不启动 goroutine。
+  - **验证**：fake clock 覆盖签发/重开、到期瞬间、篡改、未知版本/purpose、错 purpose/audience、token 轮换、空密钥、超过 24h+5min、时钟前后跳变、Cookie 名称合法且不同 daemon 不冲突。
+  - **完成证据**：lease 纯函数测试全绿，purpose 不可互换且错误输出无凭证。
+
+- [ ] **T28 — 生成并注入每个 app.Server 实例独立的 opaque instance_id**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T06、T13。
+  - **允许修改**：`internal/app/app.go` 的 daemon 身份接线、必要的 dsh driver/proxy 配置、`internal/portal/portal.go` 的 Config/New 身份接线和直接测试；属于 PLAN 第 4 原子变更。
+  - **执行**：每个 app.Server 构造时用 crypto/rand 生成独立 opaque instance_id（生产一进程一 Server，测试可同进程两个），注入 main auth、dsh proxy 与 Portal；Portal 注册使用同一 opaque ID，空配置生成回退只允许测试 fixture 使用，生产路径必须注入非空 ID，缺失时启动失败。重建 Server 生成新 ID，不读取持久化 server.json ID 作为 audience，不使用包级全局身份。
+  - **禁止**：不改变 Portal holder/注册清理语义，不持久化 session，不把 PID 等身份写日志，不让多个 daemon 共享 audience。
+  - **验证**：同进程 main/dsh/Portal ID 一致，两个 Server 不同，重建 Server 换新；生产缺失 ID 启动失败，测试专用回退不可进入生产；Portal 注册 ID 与所属 daemon 一致且既有 heartbeat/cleanup 测试不回归。
+  - **完成证据**：per-daemon audience 接线测试全绿，main/dsh/Portal 可使用各自 Cookie 名称。
+
+- [ ] **T16 — 主站签发并验证固定 24 小时 per-daemon main lease**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T06、T13、T15、T28。
+  - **允许修改**：`internal/app/auth_lifecycle.go`、必要的 app.go login/withAuth Cookie 段和直接测试。
+  - **执行**：POST login 与页面导航 query-token bootstrap 成功时只种 `mw_main_<instance_id>_lease`。导航判定为 GET/HEAD、非 `/api/`；Sec-Fetch-Mode 存在时必须为 navigate，缺失时要求 Accept 含 text/html。lease 固定 expiry=now+24h，并按匹配 Path 尽力清除遗留 `mw_token`；清除失败不阻断新会话。主站 cookie 认证只验证 main purpose + 当前 audience lease，不再从 Cookie 接受 master token，普通请求不续期。login GET 已登录跳转也验证 lease；旧版无 lease Cookie 要求重新登录；空 master token 路径不签发 lease；非导航 API query 认证不 Set-Cookie。
+  - **禁止**：不改变 Authorization/query master-token API 寿命，不把 main lease 种成滑动，不修改 CSRF/Origin/limiter，不处理前端地址栏。
+  - **验证**：登录/bootstrap、per-daemon Cookie 属性、`mw_token` 清除、过期/伪造/错 purpose/错 audience/旧版 Cookie、login GET/POST、空 token 不签发、配置错误 503 与无效 token 401；导航判定覆盖有/无 Sec-Fetch、navigate/no-cors、Accept html/json、API 路径和非 GET/HEAD；跨站 Origin 的 Cookie 认证 POST 在状态改变前返回 403；非导航 API query 不 Set-Cookie。
+  - **完成证据**：主站 Cookie 认证测试全绿，旧版 Cookie 不获得无期限会话。
+
+- [ ] **T17 — 为连接 registry 增加可选 expiry 与到期回调**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T11、T15。
+  - **允许修改**：`internal/authn/revocation.go`、`registry.go` 及直接测试；如需计时 seam 只新增窄测试文件。
+  - **执行**：登记时接受可选 expiry 和可注入计时器；回调先用同一注入时钟复核 expiry，未到期则按剩余时间重排，到期才发布 expired；代际变化发布 revoked，两者共用幂等回调/注销。正常断开和 Stop 必须停止计时器。master-token 连接无 expiry 时保持原撤销语义。
+  - **禁止**：不按 cookie 到期递增 authGen、不每帧读文件、不新增每连接文件 poller、不影响其他有效 lease 会话。
+  - **验证**：到期边界、提前触发重排、系统时钟前跳/回拨、撤销与到期竞态、重复回调、提前注销、Stop join、无 expiry 连接和多会话互不影响；运行核心 race。
+  - **完成证据**：expired/revoked 原因准确，连接与计时器均无泄漏。
+
+- [ ] **T18 — 查询与 Cookie 脱敏同步剥离 myworktree 凭证**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T15。
+  - **允许修改**：`internal/authq/authq.go` 与 `authq_test.go`，属于 PLAN 第 4 原子变更。
+  - **执行**：在现有 StripToken 路径同步删除 `mw_lease`，保留其他参数和原编码语义；新增共享 Cookie-header 过滤，逐 header/逐 Cookie 删除所有 `mw_` 前缀项（含 lease/mw_token），保留非 myworktree Cookie 顺序，空结果删除 header。必要时更新直接注释，不重写解析框架。
+  - **禁止**：不泄露 token/lease 到测试输出，不改变无关参数，不在上游 Director 另造一套脱敏规则。
+  - **验证**：token/lease 顺序、重复参数、分号、畸形转义、无关参数保留和既有 StripToken 用例；Cookie 多 header、混合 Cookie、空结果、大小写与 `mw_` 名称模式，非 myworktree Cookie 原样保留。
+  - **完成证据**：authq 测试全绿，所有代理可复用同一脱敏路径。
+
 ## 4. 主站长连接与 Web UI
 
 - [ ] **T20 — TTY WS 收到撤销后发送 `4401` 并完整退出**
@@ -182,7 +241,7 @@
   - **允许修改**：`internal/app/app.go` 的 TTY handler 必要段、`internal/app/tty_ws_test.go` 或新增窄 TTY auth 测试文件。
   - **执行**：成功 Upgrade 后、写 ready 前启用既有逐次写超时；`completeHandshake` 每个回放 chunk 写前检查撤销；心跳 ping/text/overflow、output notice/binary 等多写路径也在每次非撤销写前检查，保证至多一次在途写。主 select 增加撤销分支，停止输入/输出，用既有有界写超时 best-effort 发送 `4401 authentication revoked`，再走现有 defer 关闭 socket、读 goroutine 和订阅。健康可写连接发 4401，停滞对端允许写超时后异常断开。
   - **禁止**：不改其他 close code、心跳、压缩、resize、cursor、overflow、超时数值或环境变量；不使用通用底层 Close 抢先破坏健康连接的 4401；不把整段回放当作不可中断操作。
-  - **验证**：健康真实 WS 收到 4401；之后输入不到 PTY、输出不再下发；分别覆盖 ready 前、回放进行中、心跳连续写之间、notice/binary 之间和对端停滞撤销，均在检测加一个写上界内退出；其他关闭原因和正常停止回归。
+  - **验证**：健康真实 WS 收到 revoked 4401；之后输入不到 PTY、输出不再下发；分别覆盖 ready 前、回放进行中、心跳连续写之间、notice/binary 之间和对端停滞撤销，均在检测加一个写上界内退出；其他关闭原因和正常停止回归。
   - **完成证据**：目标 WS 测试和资源释放结果。
 
 - [ ] **T21 — 日志 SSE 收到撤销后发送 `auth_expired` 并结束**
@@ -191,7 +250,7 @@
   - **允许修改**：`internal/app/app.go` 的 `handleInstanceLogStream` 必要段和直接 SSE 测试。
   - **执行**：select 增加撤销分支；发送固定非敏感 `event: auth_expired`、flush、返回；不推进 cursor、不再发送日志。用 `http.ResponseController.SetWriteDeadline` 给初始帧、ping、日志和认证事件逐次设置固定 15 秒写 deadline；设置失败必须结束连接，不得忽略错误继续无限写。健康连接发送事件，停滞对端允许 deadline 后直接退出。
   - **禁止**：不把普通客户端断开、实例结束或 ReadSince 错误改成认证失效；不改 SSE 其他帧格式，不新增环境配置，不设置全局 HTTP Server 超时。
-  - **验证**：事件顺序、事件后无日志帧、普通错误语义和资源注销；分别覆盖初始写和日志写停滞，证明 handler 在固定写上界内退出。
+  - **验证**：revoked 事件顺序、事件后无日志帧、普通错误语义和资源注销；分别覆盖初始写和日志写停滞，证明 handler 在固定写上界内退出。
   - **完成证据**：直接 SSE 测试通过。
 
 - [ ] **T22 — 实现客户端幂等“认证撤销时关闭全部本地传输”原语**
@@ -211,6 +270,24 @@
   - **禁止**：其他 close code、403/5xx/network 分类不得改变；不得增加自动重试或第二登录链接；不得仅凭 429 关闭仍有授权证据的现有传输。
   - **验证**：观察多个旧 backoff 周期无新 WS/SSE；4401 不进入普通 reconnect；独立 429 的传输清理调用次数为 0；429/403/network 旧测试继续通过。
   - **完成证据**：真实源码切片测试和源码锚点检查。
+
+- [ ] **T19 — 将 cookie expiry 接入主站请求、TTY 与 SSE**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T14、T16、T17、T20、T21。
+  - **允许修改**：`internal/app/auth_lifecycle.go`、app.go 的认证上下文/TTY/SSE 必要段和直接测试；属于 PLAN 第 4 原子变更。
+  - **执行**：cookie-session 请求在 T14 代际之外附加 purpose/audience/expiry，master-token API expiry 为空；registry 到期时走既有断开路径，TTY 发送 `4401 authentication expired`，SSE 发送 `auth_expired`。每次非终止写检查同时覆盖 revoked/expired，保留 T20/T21 的写上界。
+  - **禁止**：不递增 authGen、不给 API token 强加 24h、不影响其他有效 lease、不改变 T20/T21 既有 revoked 契约。
+  - **验证**：cookie expiry 传递、master-token 无 expiry、expired/revoked 原因、短计时器主动断开、多写路径、到期与撤销竞态、注销后计时器释放。
+  - **完成证据**：主站 cookie 到期的新请求与已建连测试全绿，revoked 基线可独立回退。
+
+- [ ] **T25 — 主站浏览器改为 cookie-only bootstrap 并移除地址栏 master token**
+  - **执行者**：前端工程师/agent。
+  - **依赖**：T05、T16、T19、T23。
+  - **允许修改**：`internal/ui/static/index.html`、`internal/ui/static/framework.js` 的同源认证/bootstrap 必要段和直接 Node/Go wrapper 测试。
+  - **执行**：首次 HTML 导航已由服务端种 lease Cookie 后，用 `history.replaceState` 删除地址栏 token、保留其他 query；后续同源 API 不再添加 master Bearer，TTY WS/SSE 不再添加 `?token=`，并移除 framework.js 读取 `document.cookie.mw_token` 的旧回退。cookie 过期/轮换后的刷新只能进入重新登录，不得自动签发新 lease。
+  - **禁止**：不改变非浏览器 API 客户端语义，不读取 HttpOnly Cookie，不把 lease 写入 JS/localStorage，不改视觉布局或 iframe 跨 origin 边界。
+  - **验证**：URL 清理、其他 query 保留、API/WS/SSE 无 master token、初始 bootstrap 可用、过期刷新无自动续期、重新登录后恢复；既有 #137 login next 测试不回归。
+  - **完成证据**：真实 served-source 测试证明 master token 不再进入后续浏览器传输。
 
 - [ ] **T24 — 收尾 opencode/dsh renderer 停止与重认证恢复行为**
   - **执行者**：前端工程师/agent。
@@ -247,7 +324,7 @@
   - **允许修改**：`internal/instance/opencode_web/proxy.go`，新增 `proxy_auth_test.go` 或最小触及直接 proxy 测试。
   - **执行**：让 T14 代际贯穿请求；普通 SSE/流式响应取消；Upgrade 按 T31 结果捕获/关闭；验证 downstream 和 upstream 都退出。
   - **禁止**：不改变上游 Basic Auth token、HTML 注入、scope、Director 其他行为；不停止 opencode 进程。
-  - **验证**：真实 mock upstream 的 WS+SSE 双端关闭、正常短请求和既有 proxy 测试；T30 的四类场景（含下游停滞写）必须成为仓库内永久回归测试，而不是只存在于沙盒报告。
+  - **验证**：真实 mock upstream 的 WS+SSE 撤销双端关闭、正常短请求和既有 proxy 测试；T30 的四类场景（含下游停滞写）必须成为仓库内永久回归测试，而不是只存在于沙盒报告。
   - **完成证据**：两种连接的双端证据及无 goroutine/FD 残留。
 
 - [ ] **T33 — opencode 原实例存活与重新认证集成验收**
@@ -258,6 +335,24 @@
   - **禁止**：不验证或宣称真实 Agent 任务连续性；那属于 T83。
   - **验证**：原实例重连、旧 token 拒绝、新 token 成功、上游 Basic Auth 未随客户端 token 改动。
   - **完成证据**：通过的集成测试输出；若失败，只提交具体复现并重开 T32，T33 不得勾选。
+
+- [ ] **T27 — opencode 代理继承 cookie expiry 并接入连接登记**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T18、T19、T32。
+  - **允许修改**：`internal/instance/opencode_web/proxy.go` 的认证上下文/expiry 必要段和直接测试；属于 PLAN 第 4 原子变更。
+  - **执行**：把主站请求中的 lease expiry 传入 T32 的流式/WS 连接登记；到期取消 downstream/upstream，沿用既有双端关闭和停滞写上界。Director 调用 T18 Cookie 过滤，删除所有 `mw_` Cookie 后再转发。master-token 请求无 expiry 时保持 T32 撤销语义。
+  - **禁止**：不改变上游 Basic Auth、HTML 注入、scope 或实例生命周期，不递增 authGen，不把测试职责推给 T26。
+  - **验证**：cookie 到期与撤销分别关闭 WS/SSE 双端，T30 四类场景不回归，正常短请求与无 expiry API 不受影响；上游 Cookie 头没有任何 `mw_` 项，非 myworktree Cookie 保留。
+  - **完成证据**：opencode expiry 生产接线和测试全绿，T26 无需越权补实现。
+
+- [ ] **T26 — opencode cookie 到期与原实例恢复集成验收**
+  - **执行者**：测试工程师/agent。
+  - **依赖**：T25、T27、T33。
+  - **允许修改**：只新增/修改直接集成测试；生产失败退回 T27（或证据明确指向的 T19/T32），属于 PLAN 第 4 原子变更。
+  - **执行**：在 token 不变时以短 expiry 使 opencode cookie 会话到期，验证 downstream/upstream WS/SSE 双端退出、实例 ID/PID/port 不变；重新登录后恢复原 fixture 会话且无第二进程。
+  - **禁止**：不递增 authGen、不重启实例、不修改上游 Basic Auth，不把真实 Agent 任务连续性混入本任务。
+  - **验证**：revoked 基线与 expired 增量分别可辨，cookie 到期后无自动续期，原实例恢复。
+  - **完成证据**：通过的集成测试；失败只重开所属生产任务，T26 不勾选。
 
 - [ ] **T40 — dsh 客户端 token gate 改用共享动态来源**
   - **执行者**：后端工程师/agent。
@@ -277,13 +372,31 @@
   - **验证**：轮换后 src 不再含旧值，新 src 可通过 T40 gate；空 token 时 src 无 token且远程 gate 401；本地 src 不变。
   - **完成证据**：直接 handler/gate 组合测试，无凭证进入测试输出。
 
+- [ ] **T45 — dsh proxy 验证 per-daemon dsh lease 并保持主站 expiry**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T15、T16、T17、T18、T40、T41、T42、T43、T44。
+  - **允许修改**：`internal/app/app.go` 的 dsh info 必要段、`internal/instance/dsh_web/proxy.go`、`bridge.go` 的 lease/expiry 接线和直接测试；不改 upstreamAuth relay，属于 PLAN 第 4 原子变更。
+  - **执行**：主站依据 main lease audience/expiry 签发 dsh purpose `mw_lease`，远程 URL 不携带 token；dsh 只接受当前进程 audience，验证后种 `mw_dsh_<instance_id>_lease` 并按匹配 Path 尽力清除遗留 `mw_token`，清除失败不阻断新会话，MaxAge 取剩余寿命，随后 302 删除 query。Director 调用 T18 删除全部 `mw_` Cookie，并继续删除 `dsh-auth-*`，再注入上游 relay Cookie。dsh cookie 请求只接受 dsh purpose + 当前 audience，并把 expiry 传给 T42/T43 登记。缺少有效 main lease 时远程 `iframe_src` 省略/为空；loopback src 不变。既有 query master-token 直接 API 可按 T40 使用到撤销，但不 Set-Cookie、不能作为 iframe lease bootstrap；不新增 Bearer 支持。带 token 的 GET/HEAD 仍 302 到无 token 地址，重定向后可因无 lease 返回 401，但文档 URL 不得保留 token。
+  - **禁止**：不把主站固定会话续成新 24h，不接受 main/portal lease，不把 token/lease 转发上游或写日志，不关闭实例 listener。
+  - **验证**：同 audience/expiry、剩余 MaxAge、过期/伪造/错 purpose/错 audience、query 清理、上游没有任何 `mw_` 或浏览器 `dsh-auth-*` Cookie、非 myworktree Cookie 保留、daemon 重启后旧 lease 失效、空 token/配置错误语义；Bearer/query master API 无 main lease 时无远程 src，query-token GET/HEAD 302 的 Location 不含 token/lease且不 Set-Cookie，loopback src 不变；普通 WS/SSE/bridge 到期双端退出且 listener/实例保留。
+  - **完成证据**：dsh 新会话与 cookie 到期测试全绿，跨 origin 不续期且无凭证泄漏。
+
+- [ ] **T46 — dsh cookie 到期与原实例恢复集成验收**
+  - **执行者**：测试工程师/agent。
+  - **依赖**：T25、T44、T45。
+  - **允许修改**：只新增/修改直接集成测试；生产失败退回 T45 或对应 T40–T43，属于 PLAN 第 4 原子变更。
+  - **执行**：token 不变、短 dsh/main lease 到期时，验证普通 WS/SSE 与 bridge 双端退出，实例 ID/PID/port/listener 不变；页面无自动续期，重新登录后恢复原 fixture 会话且无第二进程。
+  - **禁止**：不通过重启 listener/实例恢复，不宣称真实 Agent 任务无感续跑，不把 revoked 基线失败混入 expired 结论。
+  - **验证**：main/dsh expiry 一致、authGen 不变、普通/bridge 两路、重认证恢复。
+  - **完成证据**：通过的集成测试；失败只重开所属生产任务，T46 不勾选。
+
 - [ ] **T42 — dsh 普通 ReverseProxy 流式与 WS 双端撤销**
   - **执行者**：后端工程师/agent。
   - **依赖**：T31、T40、T14。
   - **允许修改**：`internal/instance/dsh_web/proxy.go` 的普通代理必要段和直接测试，不处理 bridge。
   - **执行**：登记远程请求代际，按 T31 方式取消流式响应和 Upgrade 双端；loopback 不登记。
   - **禁止**：不关闭每实例 listener、不调用 closeFn/Shutdown、不触发 markProxyDead、不改上游 relay。
-  - **验证**：普通 WS+SSE 双端退出，listener 仍可接受新连接，实例状态保持 running；T30 的四类场景（含下游停滞写）成为仓库内永久回归测试。
+  - **验证**：普通 WS+SSE 撤销双端退出，listener 仍可接受新连接，实例状态保持 running；T30 的四类场景（含下游停滞写）成为仓库内永久回归测试。
   - **完成证据**：直接 proxy 测试和资源释放结果。
 
 - [ ] **T43 — dsh `muxBridge` 每条连接接入撤销**
@@ -313,40 +426,58 @@
   - **验证**：轮换后旧/新 token、非空→空、空→非空、flag/file 不同、配置失败、Cookie 刷新和现有 Portal auth 测试；启动横幅输出无 token 残留（对照 PLAN §2.2 DoD 8）。
   - **完成证据**：Portal 与主站在非空 token 稳定状态下的认证一致，空 token 的刻意差异有独立测试，logout 语义未变。
 
+- [ ] **T51 — Portal holder 签发并滑动续期 per-daemon portal lease**
+  - **执行者**：后端工程师/agent。
+  - **依赖**：T15、T28、T50。
+  - **允许修改**：`internal/portal/portal.go` 的 Cookie/auth 必要段和直接测试，不处理其他 Portal 行为。
+  - **执行**：当前 holder 登录只种 `mw_portal_<instance_id>_lease` 并按匹配 Path 尽力清除遗留 `mw_token`，清除失败不阻断登录；每次 cookie 认证成功按现有策略续 24h。cookie 校验只要求 portal purpose + 当前 audience 和有效 expiry，无请求到期后拒绝新会话。Bearer/query master-token API 保持无状态、直到撤销，不签发或续期 portal lease；Portal 根页面维持现状不消费 query token，`/api/*?token=` 不再建立浏览器 Cookie 会话，需显式 dashboard 登录；portal lease 不能用于 main/dsh 或其他 daemon。logout 清遗留 `mw_token` 与当前 portal Cookie，不得清 main/dsh/其他 daemon Cookie 或触发全局撤销。dashboard Open 链接保持无 token/lease/handoff 的普通 URL。
+  - **禁止**：不把 Portal 滑动策略扩展到主站/dsh，不新增长连接 registry、handoff 或自动 SSO，不改变 CSRF 或空 token 400/401 语义；logout 只允许增加当前 portal lease 清理，不扩展为全局长连接撤销。
+  - **验证**：fake clock 下登录、请求续期、剩余 MaxAge、无请求自然到期、篡改/错 purpose/错 audience、token 轮换、logout 清当前 portal lease/保留 main/dsh/其他 daemon Cookie、Open URL 无凭证和现有 Portal auth 测试。
+  - **完成证据**：Portal 滑动与主站/dsh 固定策略相互隔离，自然到期可复验。
+
+- [ ] **T52 — 多 daemon 与 Portal 会话隔离集成验收**
+  - **执行者**：测试工程师/agent。
+  - **依赖**：T16、T19、T27、T28、T45、T51。
+  - **允许修改**：只新增/修改 app、dsh、Portal 的直接集成测试；生产失败退回所属任务，不启动额外真实 daemon。
+  - **执行**：用两个独立 Server/Authority（相同 master token、不同 instance_id）和同主机 CookieJar 验证 A/B Cookie 共存不覆盖；A 到期只断 A，B 新请求和现有连接继续；A 重启换 audience 后旧 A lease 失效，B 不受影响。另验证 Portal 只认 holder audience、Open URL 无 token/lease/handoff、holder 迁移需登录、Portal logout/到期不影响 main/dsh/其他 daemon。
+  - **禁止**：不伪称启动了真实多进程沙盒，不引入自动 SSO，不修改生产代码，不记录 Cookie/lease 值。
+  - **验证**：purpose + audience + Cookie 名称三维隔离，现有 revoked/expired 基线不回归。
+  - **完成证据**：双 Server/Authority 与 Portal 组合测试全绿；任何失败重开所属生产任务，T52 不勾选。
+
 ## 6. 当前产品文档
 
 - [ ] **T60 — 更新 ARCHITECTURE 的认证撤销架构与边界**
   - **执行者**：文档工程师/agent。
-  - **依赖**：T13、T20、T21、T32、T33、T40–T44、T50。
+  - **依赖**：T06、T13、T15–T19、T20、T21、T25–T28、T32、T33、T40–T46、T50–T52。
   - **允许修改**：仅 `docs/ARCHITECTURE.md` 的直接相关认证/实例连接章节。
-  - **执行**：记录代际条件、原始值比较、1 秒检测与在途写投递上界、ready/回放/SSE 写 deadline、错误不断旧连接和新会话 503、loopback（含本机反代）、代理双端关闭、进程/listener 保留、重认证、空 token 入口差异及 `-auth` 新语义。主站 TTY/SSE/login 部分随 PLAN 第 2 原子变更，代理/Portal 部分随第 3 原子变更。
-  - **禁止**：不改写历史章节事实，不宣称 D2 自然到期或 issue 的登出偏差已解决，不把整体全局 HTTP 超时治理纳入本任务。
+  - **执行**：记录代际条件、原始值比较、1 秒检测与在途写投递上界、ready/回放/SSE 写 deadline、错误不断旧连接和新会话 503、loopback（含本机反代）、代理双端关闭、进程/listener 保留、重认证、空 token 入口差异、`-auth` 新语义，以及 per-daemon lease-only Cookie、同主机 Cookie 罐中的 purpose/audience/名称隔离、固定/滑动策略、跨 origin 同 audience/expiry、Portal 独立 dashboard、服务端到期计时、SameSite/Origin 防护和 Cookie 增长边界；纠正“不同 origin 即 Cookie 不可达”的旧说明。主站撤销随 PLAN 第 2 原子变更，代理/Portal 随第 3，cookie lease 随第 4。
+  - **禁止**：不改写历史章节事实，不在 cookie 验收未完成时提前宣称 D2-B 已解决，不宣称 issue 的登出偏差已解决，不把整体全局 HTTP 超时治理纳入本任务。
   - **验证**：与代码和 PLAN 状态矩阵逐项一致；主站第 2 变更单独 revert 后不留下它所不包含的代理协议声明。
   - **完成证据**：文档 diff 和一致性核对。
 
 - [ ] **T61 — 更新 API 的 4401、SSE event 与 dsh gate 契约**
   - **执行者**：文档工程师/agent。
-  - **依赖**：T13、T20、T21、T40、T41。
+  - **依赖**：T06、T13、T15–T19、T20、T21、T25、T28、T40、T41、T45、T46、T51、T52。
   - **允许修改**：仅 `docs/API.md` 直接相关端点。
-  - **执行**：记录 TTY close code/reason、日志 SSE `auth_expired`，两者均是健康可写连接的 best-effort 通知；记录旧凭证 401、POST login 配置错误 503、dsh/Portal 配置错误 503、dsh 空 token 401、动态 gate 和重连方式。主站协议随 PLAN 第 2 原子变更，dsh/Portal 部分随第 3 原子变更。
+  - **执行**：记录 TTY 4401 revoked/expired、日志 SSE `auth_expired`，两者均是健康可写连接的 best-effort 通知；记录旧凭证/过期/错 audience lease 401、POST login 配置错误 503、dsh/Portal 配置错误 503、dsh 空 token 401、per-daemon lease-only Cookie、无 main lease 时无远程 iframe src、一次性 `mw_lease`、固定/滑动寿命、cookie/master-token 差异、显式 token 书签、多标签页、Portal 普通 Open 链接、非导航 API 不 Set-Cookie 及 dsh/Portal master-token API 边界。主站撤销随 PLAN 第 2 原子变更，dsh/Portal 动态 token 随第 3，cookie 协议随第 4。
   - **禁止**：不改变其他 WS/SSE 帧和 API 契约描述。
   - **验证**：协议字段、状态码和 best-effort 边界与实现完全一致；第 2 变更不含尚未实现的代理文档。
   - **完成证据**：API diff 和协议核对。
 
 - [ ] **T62 — 同步中英文 README 的 hot auth reload 行为变更**
   - **执行者**：文档工程师/agent。
-  - **依赖**：T13、T20、T32、T33、T40、T41、T42、T43、T44、T50。
+  - **依赖**：T06、T13、T19、T20、T25–T28、T32、T33、T40–T46、T50–T52。
   - **允许修改**：`README.md`、`README.zh-CN.md` 的现有认证热加载说明；`internal/cli/cli.go` 中 `-auth` flag 帮助/直接注释及必要 `cli_test.go`。不得改 CLI 配置写盘行为。
-  - **执行**：明确轮换会断开远程活跃页面，需要重新登录；实例进程不停止，可连接原实例；主站保持只读 `auth.json`，dsh/Portal 不再接受显式 `-auth` 覆盖，该 flag 只保留 opencode 上游进程凭证用途；空 token 只放行主站，dsh/Portal 继续 fail-closed。同步 CLI flag 帮助和直接注释，不再把 `-auth` 描述为通用 remote-access 覆盖。
+  - **执行**：明确轮换或 cookie 到期会断开远程活跃页面，需要重新登录；实例进程不停止，可连接原实例；主站保持只读 `auth.json`，dsh/Portal 不再接受显式 `-auth` 覆盖，该 flag 只保留 opencode 上游进程凭证用途；空 token 只放行主站，dsh/Portal 继续 fail-closed。说明 per-daemon lease-only Cookie、固定/滑动寿命、地址栏 token 清理、显式 token 书签、多标签页、多 daemon、daemon 重启和 Portal 独立登录，master-token API 不受 cookie 到期影响；提示 set-auth 使用强 token 降低 HMAC 离线猜测风险。同步 CLI flag 帮助和直接注释，不再把 `-auth` 描述为通用 remote-access 覆盖。
   - **禁止**：不顺带修正无关文档，不写真实命令输出或 token。
-  - **验证**：中英文语义一致，原“`--auth` override takes precedence”客户端语义不得残留；`go test ./internal/cli/` 通过且 CLI 配置写盘不变；该汇总文档和 CLI 说明随 PLAN 第 3 原子变更，不在主站单独变更中提前宣称代理完成。
+  - **验证**：中英文语义一致，原“`--auth` override takes precedence”客户端语义不得残留；`go test ./internal/cli/` 通过且 CLI 配置写盘不变；动态 token/CLI 说明随 PLAN 第 3 原子变更，cookie 说明随第 4，不提前宣称后续行为完成。
   - **完成证据**：双语文档 diff、CLI 帮助 diff 和针对性测试。
 
 - [ ] **T63 — 添加准确边界的 CHANGELOG 条目**
   - **执行者**：主集成者或文档工程师。
-  - **依赖**：全部实现任务、T02。
+  - **依赖**：T06、全部实现任务、T02。
   - **允许修改**：`CHANGELOG.md` 当前 Unreleased。
-  - **执行**：说明撤销范围、4401/SSE 契约、重认证恢复、进程保留、POST login 配置错误 401→503、`-auth` 客户端覆盖移除、dsh/Portal 空 token fail-closed，以及 D2 自然到期和 issue 登出的未覆盖/补充范围。
+  - **执行**：说明撤销范围、4401 revoked/expired 与 SSE 契约、重认证恢复、进程保留、POST login 配置错误 401→503、`-auth` 客户端覆盖移除、dsh/Portal 空 token fail-closed、D2-B per-daemon lease-only Cookie/cookie-only bootstrap/自然到期断连、旧版 Cookie 与 daemon 重启后重新登录、显式 token 书签、多标签页、多 daemon 和 Portal 独立登录边界，以及 issue 登出的未覆盖范围。建议升级时重启全部旧 daemon，说明混跑可能反复要求登录；Portal 根页面 query 行为不变，但 `/api/*?token=` 不再建立浏览器会话。cookie 条目随 PLAN 第 4 原子变更。
   - **禁止**：不得写“所有认证寿命问题均已解决”；测试数量没有实际统计就不写。
   - **验证**：条目只描述实际已验证行为。
   - **完成证据**：CHANGELOG diff 与 VALIDATION 一致。
@@ -355,7 +486,7 @@
 
 - [ ] **T70 — 执行全部针对性 Go/Node 验证和认证核心 race**
   - **执行者**：验证工程师/agent；主集成者登记 VALIDATION。
-  - **依赖**：T10–T50 所有适用实现任务。
+  - **依赖**：T10–T52 所有适用实现任务。
   - **允许修改**：无生产修改；失败只报告并回到所属任务。主集成者可创建/更新 `VALIDATION.md`。
   - **执行**：按 PLAN §6.2 运行 gofmt、核心 test/race、受影响包和直接 Node 套件；检查没有跳过被声称为 PASS 的测试。
   - **禁止**：不并行重复重型测试、不对同一失败无条件重跑、不为让测试绿而改断言。
@@ -365,8 +496,8 @@
 - [ ] **T71 — 校验最终 UI、FigCraft、PNG 与冻结边界一致**
   - **执行者**：设计/前端验证工程师。
   - **依赖**：T05、T24、T70。
-  - **允许修改**：无产品代码修改；仅允许按最终 `.figcraft` 源文件重新生成五张交付 PNG。发现内容偏差回到 T03/T04 或 T22–T24。
-  - **执行**：按 §0.4 对最终源文件再次执行 `figcraft-cli info` 重开检查和实际 `render` / `export`；逐画面对照最终 DOM/行为，检查五张 PNG 是最终版本；核对 notes 四态（含独立 429 不断连）、桌面、窄屏、opencode、dsh 和无 Retry/无第二登录框。
+  - **允许修改**：无产品代码修改；仅允许按最终 `.figcraft` 源文件重新生成五张交付 PNG。发现内容偏差回到 T03/T04 或 T22–T25。
+  - **执行**：按 §0.4 对最终源文件再次执行 `figcraft-cli info` 重开检查和实际 `render` / `export`；逐画面对照最终 DOM/行为，检查五张 PNG 是最终版本；核对 notes 五态、per-daemon Cookie/audience、固定/滑动 lease、Portal 独立登录、cookie-only bootstrap、桌面、窄屏、opencode、dsh 和无 Retry/无第二登录框。
   - **禁止**：不启动额外浏览器或默认启动 GUI，不修改冻结 iPadOS 文件，不以源码阅读或 `info` 替代实际导出。
   - **验证**：实际源文件、`info`/`render`/`export` 结果和 Node 结果支持每个画面；不以设计稿替代行为测试。
   - **完成证据**：最终 `info` 重开与五张导出验证、设计一致性矩阵和零视觉偏差/已批准偏差记录。
@@ -375,7 +506,7 @@
   - **执行者**：主集成者 + 产品 owner。
   - **依赖**：T70、T71。
   - **允许修改**：独立沙盒资源和 VALIDATION 的脱敏记录；主工作区无产品修改。
-  - **执行**：取得用户对沙盒临时 token 轮换的明确授权；记录独立 worktree/二进制/配置根/端口/日志/owner/清理命令。Linux 用 `XDG_CONFIG_HOME`、macOS 用 `HOME` 重定向 `os.UserConfigDir()`，并记录 tags 与 Portal 注册目录随之下移属预期。启动前由 owner 预置 0600 临时测试 `auth.json`，避免隐式生成写入；书面记录与“默认复用既有 token”规则的例外。哈希并记录真实 auth.json 的 mtime/长度/哈希基线，不展示内容。
+  - **执行**：取得用户对沙盒临时 token 轮换的明确授权；记录独立 worktree/二进制/配置根/端口/日志/owner/清理命令。Linux 用 `XDG_CONFIG_HOME`、macOS 用 `HOME` 重定向 `os.UserConfigDir()`，并记录 tags 与 Portal 注册目录随之下移属预期。启动前由 owner 预置 0600 临时测试 `auth.json`，避免隐式生成写入；书面记录与“默认复用既有 token”规则的例外。为 cookie 验收，只在沙盒 worktree 临时加入短寿命 lease 测试入口，TTL 取 5–15 秒并记录实际值，复用生产签发/验证/计时路径，不提交、不进入生产二进制；脱敏 patch 归档到外部证据目录，VALIDATION 只记录相对路径或哈希。哈希并记录真实 auth.json 的 mtime/长度/哈希基线，不展示内容。
   - **禁止**：未获授权不得继续 T81–T83；不得对真实配置执行 regen/set/clear，不用 `-auth`，不让 token 进 argv。
   - **验证**：沙盒与生产路径、端口和二进制完全分离；资源预算为一个 daemon、最多一个受控浏览器。
   - **完成证据**：授权记录和脱敏基线；无授权则 BLOCKED。
@@ -384,26 +515,26 @@
   - **执行者**：端到端验证工程师。
   - **依赖**：T80。
   - **允许修改**：仅沙盒临时配置/日志；不得改产品代码，失败回到所属任务。VALIDATION 由主集成者根据核实后的报告更新。
-  - **执行**：非 loopback 打开两个 PTY session 和 SSE；临时配置根轮换为非空新 token；验证 4401、auth_expired、旧输入/API 401、多个退避周期无重连；另验配置读失败旧连接继续、新会话及 `POST /login` 503，而无效 token login 仍 401。
-  - **禁止**：不触碰真实 token，不启动第二个 daemon/浏览器，不把网络偶发失败冒充撤销 PASS。
-  - **验证**：所有证据对应明确时间线，以及检测上界加合理调度与至多一次在途写的终止上界；健康连接通知和停滞连接异常断开分别记录。
+  - **执行**：非 loopback 打开两个 PTY session 和 SSE；临时配置根轮换为非空新 token；验证 revoked 4401、auth_expired、旧输入/API 401、多个退避周期无重连。再用沙盒短寿命 main lease、保持 token 不变，验证新请求 401、TTY expired 4401/SSE 终止、地址栏 token 已清除、刷新无自动续期，重新登录后恢复。另在同一任务内先完整停止再重启同一 daemon，验证新 audience 使旧 lease 失效并需重新登录。最后验配置读失败旧连接继续、新会话及 `POST /login` 503，而无效 token login 仍 401。
+  - **禁止**：不触碰真实 token，不并发启动第二个 daemon/浏览器，不把网络偶发失败冒充撤销 PASS；仅允许同一任务串行停止并重启同一沙盒 daemon，且复用同一临时配置根。
+  - **验证**：所有证据对应明确时间线，以及检测上界加合理调度与至多一次在途写的终止上界；健康连接通知和停滞连接异常断开分别记录。cookie 到期时 authGen 不变，短寿命测试入口未进入交付 diff；无 Sec-Fetch 的导航兼容由 T16 单测覆盖，T81 不重复伪造浏览器头。
   - **完成证据**：主站端到端矩阵、未验证项和自有资源清理结果。
 
-- [ ] **T82 — 沙盒验收 opencode/dsh 双端撤销及原实例重认证**
+- [ ] **T82 — 沙盒验收 opencode/dsh 双端撤销/到期及原实例重认证**
   - **执行者**：端到端验证工程师。
-  - **依赖**：T80；与 T81/T83 串行，不重叠浏览器/daemon。
+  - **依赖**：T80。
   - **允许修改**：仅沙盒临时资源；生产失败退回对应实现任务。VALIDATION 由主集成者根据核实后的报告更新。
-  - **执行**：记录实例 ID/PID/port；撤销普通 opencode/dsh WS/SSE 和 dsh bridge；验证进程/listener 保留、页面无重连风暴；新 token 重新登录，恢复原会话历史且无第二进程。
-  - **禁止**：不安装新 opencode/dsh，不通过重启实例完成“恢复”，不输出 iframe token URL。
-  - **验证**：重连前后身份逐项一致，dsh src 和 gate 都使用新 token。
-  - **完成证据**：两种 Web kind 的撤销/恢复矩阵和清理结果。
+  - **执行**：记录实例 ID/PID/port；撤销普通 opencode/dsh WS/SSE 和 dsh bridge；验证进程/listener 保留、页面无重连风暴；新 token 重新登录，恢复原会话历史且无第二进程。再用短寿命 lease 验证 cookie 自然到期双端退出、dsh 与所属主站 audience/expiry 完全相同、普通请求不续期，重新登录仍复用原实例。另以不记录 Cookie 值的方式确认所属 daemon lease 会发往同主机 dsh 端口且 purpose/audience 不可互换；多 daemon 与 Portal 组合由 T52 覆盖，本沙盒不启动额外 daemon/Portal。
+  - **禁止**：不安装新 opencode/dsh，不通过重启实例完成“恢复”，不输出含 token 或 lease 的 iframe URL；与 T81/T83 串行，不重叠浏览器/daemon。
+  - **验证**：重连前后身份逐项一致，dsh src 只含 dsh lease 且不含 master token；撤销/到期双端证据、同 expiry、Cookie 跨端口/purpose 隔离、上游无 `mw_` Cookie 和短寿命 patch 归档记录完整。
+  - **完成证据**：两种 Web kind 的撤销/到期/恢复矩阵、Cookie 跨端口 purpose 证据和清理结果。
 
 - [ ] **T83 — 独立记录上游运行任务在断链后的连续性**
   - **执行者**：端到端验证工程师。
-  - **依赖**：T80；与 T81/T82 串行，使用环境已有上游。
+  - **依赖**：T80。
   - **允许修改**：仅沙盒临时资源；VALIDATION 由主集成者根据核实后的报告更新。
   - **执行**：分别观察 opencode/dsh 正在执行的任务在代理断链和重认证后是继续、暂停、取消还是无法判定；与 PID 存活结论分开。
-  - **禁止**：环境缺上游时不得安装；不得为了制造 PASS 修改上游；不得用进程存活替代任务连续性。
+  - **禁止**：环境缺上游时不得安装；不得为了制造 PASS 修改上游；不得用进程存活替代任务连续性；与 T81/T82 串行，使用环境已有上游。
   - **验证**：每个上游独立给 PASS/FAIL/INCONCLUSIVE 和依据。
   - **完成证据**：上游行为记录；INCONCLUSIVE 也算本调查任务完成，但不得关闭对应行为缺口。
 
@@ -431,17 +562,17 @@
   - **执行者**：独立审查工程师/agent + 主集成者复核。
   - **依赖**：T60–T63、T85、T84。
   - **允许修改**：无；发现问题退回所属任务。
-  - **执行**：逐文件审查最终 diff；扫描 token 及片段、Bearer、API key、私钥、私网 IP、主机名、账户名、用户路径、邮箱/手机号和浏览器/PTY 证据；对照 T01 基线确认冻结 iPadOS 文件零变化。
+  - **执行**：逐文件审查最终 diff；扫描 token 及片段、Bearer、API key、lease、签名材料、私钥、私网 IP、主机名、账户名、用户路径、邮箱/手机号和浏览器/PTY 证据；对照 T01 基线确认冻结 iPadOS 文件零变化。
   - **禁止**：不为了清理历史而 rebase/amend/filter-branch；不扫描后把真实敏感值复制进报告。
   - **验证**：实际文件范围不超出 PLAN；设计 `.figcraft`/PNG/VALIDATION 同样检查；提交前还需对 staged diff 重复检查。
   - **完成证据**：0 未解决敏感命中、范围清单和冻结核对；任何未决项阻止 T91。
 
 - [ ] **T91 — 按计划追踪矩阵完成最终收口并更新状态**
   - **执行者**：主集成者。
-  - **依赖**：T01–T90 所有适用任务完成，D2 补充范围若存在也已完成。
+  - **依赖**：T01–T90 所有适用任务完成，D2-B 的全部 lease/到期/浏览器验收已完成。
   - **允许修改**：`PLAN.md`、本 `TASK.md`、`VALIDATION.md` 的状态和最终摘要；不得修改产品行为。
-  - **执行**：逐项核对 §9 追踪矩阵；确认 DoD、设计、实现、文档、验证、清理和隐私均有证据；写明未验证项、D1 的 issue 登出范围偏差和 D2 对 issue 关闭的影响；对本次状态文档 diff 再做一次文件范围与隐私的窄检查，不得引入敏感信息或改变既有验证结论。
-  - **禁止**：不能用“任务已勾选”替代证据；D1 的登出偏差和 D2-A 的自然到期缺口不得被宣称为已完成；T80 未授权或 T84 未清理不得完成。
+  - **执行**：逐项核对 §9 追踪矩阵；确认 DoD、设计、实现、文档、验证、清理和隐私均有证据；写明未验证项、D1 的 issue 登出范围偏差和 D2-B cookie 验收结果；对本次状态文档 diff 再做一次文件范围与隐私的窄检查，不得引入敏感信息或改变既有验证结论。
+  - **禁止**：不能用“任务已勾选”替代证据；D1 的登出偏差不得被宣称为已完成；任何 lease、cookie-only、到期连接、跨 origin 或短寿命浏览器验收缺失都不得完成；T80 未授权或 T84 未清理不得完成。
   - **验证**：PLAN 每一节都能指向任务和 VALIDATION 证据，所有适用任务状态一致。
   - **完成证据**：最终摘要明确“PLAN 选定范围完成”及 D2/issue 边界；存在 BLOCKED、缺失证据或未满足 PLAN §6.4 时不得勾选 T91。
 
@@ -449,32 +580,34 @@
 
 | PLAN 条目 | 拥有任务 | 最终证据 |
 |---|---|---|
-| §0.1 所有远程长连接与旧实例恢复 | T20/T21、T32/T33、T42–T44、T81/T82 | 协议测试 + 沙盒身份对比 |
-| §0.2 / §4.2–4.3 自然到期与登出边界 | T01、T02、T63、T91 | D1/D2 决策与准确完成声明 |
-| §1 现状问题 | T10–T50 | 各通道实际 diff，无仅靠文档宣称 |
+| §0.1 所有远程长连接与旧实例恢复 | T19–T21、T26/T27、T32/T33、T42–T46、T81/T82 | 撤销/到期协议测试 + 沙盒身份对比 |
+| §0.2 / §4.2–4.3 自然到期与登出边界 | T01、T02、T06、T15–T19、T25–T28、T45、T46、T51、T52、T63、T91 | D1/D2-B 决策、lease 实现与准确完成声明 |
+| §1 现状问题 | T10–T52 | 各通道实际 diff，无仅靠文档宣称 |
 | §2.1 状态矩阵 | T01、T10、T13、T40、T50、T70 | 纯状态、入口和错误测试 |
 | §2.2 撤销 DoD 1–4 | T10–T14、T20/T21、T70 | 单发布源、检测/投递上界、ready/回放/SSE 阻塞写和 I/O 边界 |
 | §2.2 撤销 DoD 5–8 | T11、T20/T21、T30/T31、T90 | 4401/event、竞态、隐私 |
 | §2.3 实例存活与重认证 | T33、T41、T44、T82、T83 | PID/port/listener/历史与上游行为分列 |
-| §2.4 客户端 DoD | T22–T24、T71、T81/T82 | 多 session、无重连风暴、设计矩阵 |
+| §2.4 客户端 DoD | T22–T25、T71、T81/T82 | 多 session、无重连风暴、cookie-only bootstrap、设计矩阵 |
+| §2.5 / §4.3 / §5.F Cookie 自然到期 | T02、T06、T15–T19、T25–T28、T41、T45、T46、T51、T52、T70、T80–T82、T91 | lease/purpose/audience、固定/滑动、多 daemon、Portal、重启与短寿命浏览器证据 |
 | §3.1 文件范围 | 各任务允许文件、T90 | 最终文件清单 |
 | §3.2 非目标 | 各任务禁止项、T90 | diff 审查和冻结核对 |
 | §4.1 FigCraft/PNG | T03–T05、T24、T71 | `info` 重开、实际 `render` / `export` 五张 PNG、用户 APPROVE |
 | §4.2 D1 | T01、T91 | owner 决策 |
+| §4.3 D2-B | T02、T06、T91 | owner 范围选择、机制签署与 cookie 完成约束 |
 | §5.A 认证核心 | T10–T14 | 核心/race/Shutdown 测试 |
 | §5.B 主站 TTY/SSE | T20/T21 | 真实 WS/SSE 测试 |
 | §5.C1 hijack 实证 | T30 | 沙盒源码与输出 |
-| §5.C2 opencode | T31–T33、T82 | 双端关闭与原实例恢复 |
-| §5.C3 dsh | T40–T44、T82 | gate/src、普通/bridge、listener 保留 |
-| §5.C4 Portal | T50 | 动态来源、CSRF/logout 回归 |
-| §5.D Web UI | T22–T24 | served-source Node 测试 |
+| §5.C2 opencode | T26/T27、T31–T33、T82 | 撤销/到期双端关闭与原实例恢复 |
+| §5.C3 dsh | T40–T46、T82 | gate/src/lease、普通/bridge、listener 保留 |
+| §5.C4 Portal | T50–T52 | 动态来源、per-daemon 滑动 lease、普通 Open、CSRF/logout 与多 daemon 回归 |
+| §5.D Web UI | T22–T25 | served-source Node 测试、cookie-only bootstrap |
 | §5.E 当前文档 | T60–T63 | 文档 diff 与实现一致 |
 | §6.1 自动验证矩阵 | 各实现测试、T70 | VALIDATION targeted 表 |
 | §6.2 针对性命令 | T70 | 实际命令和退出码 |
 | §6.3 沙盒 | T80–T84 | 授权、端到端、上游行为和清理 |
 | §6.4 停止条件 | T85、T90、T91 | 最终门禁与收口摘要 |
-| §7 原子交付/隐私 | 全局派单规则、T60–T63、T90/T91 | 主站/代理文档分批、最终 diff、提交前 staged 复查要求 |
-| §8 风险登记 | T11、T20、T30–T44、T70–T90 | 每个风险对应测试或明确残余 |
+| §7 原子交付/隐私 | 全局派单规则、T60–T63、T90/T91 | 主站/代理/cookie 文档分批、最终 diff、提交前 staged 复查要求 |
+| §8 风险登记 | T11、T15–T28、T30–T46、T51、T52、T70–T90 | 每个撤销/到期/lease/多 daemon 风险对应测试或明确残余 |
 
 ## 10. 完成判定
 
@@ -484,7 +617,7 @@
 2. T05 用户设计确认、T85 最终全仓门禁、T84 沙盒清理和 T90 隐私/冻结审计均完成；
 3. 所有返工已回到拥有该行为的任务，并重新通过其最小验证和最终门禁；
 4. 没有遗留自有 daemon、浏览器、监听端口、临时 token 材料或未归属 worktree；
-5. D1/D2 的结论与 issue 状态一致：登出偏差明确保留；D2-A 明确保留自然到期缺口，D2-B 的补充计划和任务亦已全部完成；
+5. D1/D2-B 的结论与 issue 状态一致：登出偏差明确保留；cookie 自然到期的新请求、已建连、跨 origin、多 daemon、滑动续期、重启隔离、Portal 边界和真实浏览器验收均完成；
 6. 最终交付说明实际改动、实际验证、未验证项、进程/实例保留结论和上游任务连续性的独立结论。
 
-**当前 T01 已完成；其余任务、设计、实现和验证均未开始。**
+**当前 T01/T02 已完成；其余任务、设计、实现和验证均未开始。**
