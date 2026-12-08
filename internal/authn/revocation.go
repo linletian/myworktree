@@ -14,10 +14,10 @@
 //     only records that the most recent load failed, so callers can answer
 //     503 instead of 401 (PLAN §2.1 "读取或解析失败" row).
 //
-// This file currently covers the snapshot / generation state machine only:
-// no goroutines, no timers, no HTTP and no connection registration. The
-// registry and revocation notification live in the same type once T11 adds
-// them; the 1-second poller arrives in T12 as a caller of Refresh.
+// This file covers the snapshot / generation state machine and the generation
+// bump that publishes a revocation: no goroutines, no timers, no HTTP. The
+// connection ledger and the non-blocking revoke fan-out sit in registry.go on
+// this same type; the 1-second poller arrives in T12 as a caller of Refresh.
 package authn
 
 import (
@@ -130,6 +130,12 @@ type ApplyResult struct {
 	// meaningful when OK is true, and is false on a failed load because no
 	// value was observed.
 	Empty bool
+
+	// RevokedConns is the number of registrations detached and notified by this
+	// apply, i.e. the size of the revocation fan-out. It is 0 unless Bumped is
+	// true, and it is a count only — never a token, a peer address or a
+	// connection payload (arbitration F5).
+	RevokedConns int
 }
 
 // state is the mutable core, kept as a plain value so the transition itself
@@ -191,15 +197,24 @@ func applyLoadResult(prev state, raw string, loadErr error) (state, ApplyResult)
 	return next, res
 }
 
-// Revocation is the daemon-level token snapshot and authGen holder.
+// Revocation is the daemon-level token snapshot, authGen holder and connection
+// registry.
 //
 // It is safe for concurrent use: the loader runs outside the mutex so no
-// file I/O happens under the lock, while the transition and the snapshot read
-// are serialised inside it. That is also the exclusion domain T11 uses to
-// make "register and re-check generation" atomic. It starts no goroutines.
+// file I/O happens under the lock, while the transition, the snapshot read, the
+// generation comparison performed by Register and the revocation detach/selection
+// are serialised inside it — one exclusion domain, so "revoke then register an
+// old generation" can only ever be answered as a refusal (§2.2 第 7 条). Only
+// the detach/selection happens inside the lock; the fan-out, i.e. invoking the
+// revoke hooks, runs after the lock is dropped. It starts no goroutines; the
+// 1-second poller that calls Refresh arrives in T12.
 type Revocation struct {
 	mu    sync.RWMutex
 	state state
+
+	// conns is the connection ledger guarded by mu. It is usable at its zero
+	// value; see registry in registry.go.
+	conns registry
 }
 
 // New returns an authority with no baseline yet, i.e. the zero state: no
@@ -213,6 +228,13 @@ func New() *Revocation {
 //
 // The returned ApplyResult is exactly what applyLoadResult computed for the
 // state that was current when the transition was applied.
+//
+// When the apply bumps the generation, Refresh is also the single atomic
+// revocation publisher (T11, PLAN §5.A 第 4 条): the registrations of every
+// older generation are detached inside the same critical section that wrote the
+// new generation, so no connection of a revoked generation can register in
+// between, and the collected hooks are invoked only after the lock is dropped
+// (§2.2 第 6 条). An initialization or an unchanged value publishes nothing.
 func (r *Revocation) Refresh(load Loader) ApplyResult {
 	var (
 		raw     string
@@ -225,9 +247,18 @@ func (r *Revocation) Refresh(load Loader) ApplyResult {
 	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	next, res := applyLoadResult(r.state, raw, loadErr)
 	r.state = next
+	var revoked []*Registration
+	if res.Bumped {
+		revoked = r.conns.revokeBeforeLocked(res.Gen)
+		res.RevokedConns = len(revoked)
+	}
+	r.mu.Unlock()
+
+	// Outside the mutex: hooks may close channels or cancel contexts, and must
+	// not block (see RevokeHook).
+	r.publishRevocation(revoked)
 	return res
 }
 

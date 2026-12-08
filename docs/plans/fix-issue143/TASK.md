@@ -2,7 +2,7 @@
 
 > **配套计划**：[PLAN.md](PLAN.md)  
 > **日期**：2026-12-07；**最近修订**：2026-12-08（终审修订）<br>
-> **状态**：T01–T06 与 T10 已完成，其余任务未开始；本清单本身不代表任何产品行为已实现<br>
+> **状态**：T01–T06、T10、T11 已完成，其余任务未开始；本清单本身不代表任何产品行为已实现<br>
 > **目标**：把 PLAN 的每一项决策、实现、设计、验证、隐私和收尾要求拆成可独立派发的窄任务。所有适用任务完成且证据经主集成者核实后，才能完成 PLAN 当前选定范围。
 
 ## 0. 派单与完成规则
@@ -157,7 +157,7 @@
   - **完成证据**：纯状态测试全绿，测试中无真实用户配置路径。
   - **状态（2026-12-08，主集成者登记）**：builder（studio2207/Qwen3.8-Flash-Next-oQ4e-mtp）完成实现；tester 同模型独立复跑全绿；双评审（muse-spark-1.3-contributor / MiniMax-M3.1-Flash）首 APPROVE；仲裁（kimi-cn/k3.1-pro）判定 F1/F3/F7 修复、F2/F5 defer 至 T11/T12 卡（已写入承接条目）、F6 驳回；builder 修复后 delta 双 APPROVE（ConfigLoader 接线测试使 M20/M21 变异体转被杀，假红 M24 消除）。最终 44 例（10 顶层+34 子）全绿、race/build/gofmt/vet 干净、真实 auth.json strace 零打开。证据与登记口径见 [VALIDATION.md](VALIDATION.md) T10 节。
 
-- [ ] **T11 — 实现连接登记、注销和原子撤销发布**
+- [x] **T11 — 实现连接登记、注销和原子撤销发布**
   - **执行者**：后端工程师/agent。
   - **依赖**：T10。
   - **允许修改**：仅限 T10 两个文件中新增 registry/notification 逻辑与测试；如必须拆文件，只允许 `internal/authn/registry.go` 和对应测试。
@@ -165,7 +165,7 @@
   - **禁止**：不在回调中等待网络、调用实例 Stop、写 WS close frame 或持有全局锁执行外部代码。
   - **验证**：覆盖登记前/中/后撤销、重复注销、重复撤销、多连接和空连接；运行核心测试。
   - **完成证据**：竞态矩阵通过，无 close panic 和登记泄漏。
-  - **承接 T10 defer（仲裁 F2/F5，2026-12-08）**：本任务的竞态矩阵须以真实并发 `-race` 用例构成有效 race 证据（T10 现有 `-race` 为串行套件）；引入消费者/日志面时须把“日志与错误输出不得含 token 或其片段、不得 `%v` 打印 `Snapshot`（如需摘要用不含 token 的表示）”列为验收项。
+  - **状态（2026-12-08，主集成者登记）**：builder（studio2207 首节点）完成实现；tester 同模型独立复跑 PASS（60 RUN、4 真实并发 race 用例、0 DATA RACE、无 time.Sleep flaky 设计）；评审1 APPROVE、评审2 REQUEST_CHANGES（竞态护栏灵敏度 80% 假绿 + nil 崩溃等 7 项）；仲裁裁定 G1/G3/G4/G5/H1/H2 修复、G2/G6/H3/H4 defer 至 T13/T14 卡（已写入承接条目）、G7 驳回；修复轮后 delta 双 APPROVE（评审2 实测三种 TOCTOU 变异 100% 检出、原码 0 假红，SHA256 判据证明 delta 恰为裁定落点）。收口 nit D1 由 builder 修复、主线程核验。最终 60 RUN 全绿、整仓 race 22 包 ok。证据与登记口径见 [VALIDATION.md](VALIDATION.md) T11 节。
 
 - [ ] **T12 — 实现单轮询器及 Start/Stop 生命周期**
   - **执行者**：后端工程师/agent。
@@ -185,6 +185,7 @@
   - **禁止**：本任务不处理 TTY/SSE 协议关闭、不改 dsh checkToken、Portal 或 UI；不得让 `-auth` 开始覆盖主站客户端认证。
   - **验证**：现有 auth/login 测试和新增来源/错误/Shutdown 测试；新增 POST login 配置错误 503、无效 token 401，以及 flag/file 不同、flag 非空文件为空的启动测试；确认 loopback、Origin、限流、Cookie 和 redirect 不变。
   - **完成证据**：`go test ./internal/app/` 通过，实际 diff 不含传输协议或 CLI 帮助改动。
+  - **承接 T11 defer（仲裁 G2/G6/H3/H4，2026-12-08）**：① `Registration.Revoked()` 对 nil 句柄无守卫（registry.go:107），本任务/ T14 引入生产调用方时评估补 `if rg == nil { return false }` 并补测试（Register 拒绝路径契约返回 nil 句柄，调用方不得忽略 err）；② 诊断/日志消费 `ApplyResult` 时注意 `Err` 字段可被 `%+v` 展开——日志面不得让 loader 错误内嵌 token（authn 包内无打印面，风险在消费侧），必要时在 T13 的错误路径做白名单脱敏；③ 逐次撤销数量以 `ApplyResult.RevokedConns` 为准，`RegistryStats.Published` 为累计 gauge 且在单次 fan-out 内瞬态滞后；④ `ErrFutureGeneration` 硬拒绝语义保持：不得 clamp 到当前代际，映射为不可重试的内部错误（5xx/内部日志），多源 authority 出现时另立设计。
 
 - [ ] **T14 — 给远程请求绑定代际并提供撤销上下文**
   - **执行者**：后端工程师/agent。
@@ -194,6 +195,7 @@
   - **禁止**：本任务不包装 hijack、不改 TTY/SSE 关闭码；不得让撤销后旧代际请求继续注册成功。
   - **验证**：远程非空、远程空 token、loopback、撤销竞态和正常返回注销测试。
   - **完成证据**：代际附着/注销行为可直接被 T20/T21/T32 使用。
+  - **承接 T11 defer（仲裁 G2/G6/H4，2026-12-08）**：接线 `Register` 时调用方必须检查错误；nil `Registration` 句柄上调用 `Revoked()` 当前会 panic（T11 仲裁裁定 defer），本任务在确定 nil 语义（守卫或调用方纪律）并补测试后才可引入生产路径；不得把 future-generation 拒绝 clamp 或降级为可重试。
 
 - [ ] **T15 — 实现版本化签名 lease 原语与 purpose/audience 隔离**
   - **执行者**：后端工程师/agent。
@@ -627,4 +629,4 @@
 5. D1/D2-B 的结论与 issue 状态一致：登出偏差明确保留；cookie 自然到期的新请求、已建连、跨 origin、多 daemon、滑动续期、重启隔离、Portal 边界和真实浏览器验收均完成；
 6. 最终交付说明实际改动、实际验证、未验证项、进程/实例保留结论和上游任务连续性的独立结论。
 
-**当前 T01–T06 与 T10 已完成；T11 起的实现和全部验证均未开始。**
+**当前 T01–T06、T10、T11 已完成；T12 起的实现和后续验证均未开始。**

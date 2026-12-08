@@ -24,3 +24,20 @@
   - 环境注意：默认 `~/.cache/go-build` 在本会话沙盒只读，`go vet/test` 需 `GOCACHE` 指向可写目录（后续 T70 沿用）。
 - **未验证项**：T11–T14（登记/通知/轮询/lease）、§2.2 第 2–7 条、全仓 `go test ./...`（T10 为无导入方的新包，`go build ./...` 通过，按最小验证原则不扩大）、真实 token 轮换（未获专项授权，PLAN §6.3）。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）APPROVE（1 minor+6 INFO）→ delta APPROVE（M20/M21 必杀条件清除）。仲裁（kimi-cn/k3.1-pro）：F1/F3/F7 本轮修，F2/F5 defer，F4 登记口径，F6 驳回。
+
+## T11 — 连接登记、注销和原子撤销发布（2026-12-08）
+
+- **基线/冻结对象**：`ec68602`；修改 `internal/authn/revocation.go`（+40/−9：Refresh 的 Bumped 分支锁内 `revokeBeforeLocked`、锁外 `publishRevocation`；`ApplyResult.RevokedConns` 计数；注释同步）、新增 `internal/authn/registry.go`（304 行）与 `internal/authn/registry_test.go`（修复后 1004 行）。无其他改动。
+- **实现摘要**：`Register` 同互斥域先拒后存（`ErrStaleGeneration`/`ErrFutureGeneration`/`ErrNoCloseHook`，撤销后旧代际登记立即失败）；`unregisterLocked` 指针比对幂等注销；`revokeBeforeLocked` 单-shot 摘除 + `publishRevocation` 锁外单次扇出（panic 只计数不打印）；`RegistryStats/LiveRegistrations` 无 token 摘要。
+- **验证命令与结果**（builder、tester、两位评审三方独立复跑，`-count=1`）：
+  - `gofmt -l internal/authn` 空；`go vet`、`go build ./...` 通过；
+  - `go test ./internal/authn/ -count=1` → **60 RUN（26 顶层 + 34 子）全绿**（T10 44 + 新增 16）；
+  - `go test -race ./internal/authn/ -count=1` → ok（修复轮后 ~6.2s，因 G1 提高轮数）；整仓 `go test -race ./...` 22 包 ok、0 DATA RACE（评审2 独立复跑）；
+  - 竞态矩阵：4 个真实并发 `TestRace*`（多 goroutine、barrier/WaitGroup、无 sleep）+ 1 个改名后的串行性质检查（G4）。
+- **G1 灵敏度证据（评审2 独立复算 + builder 自测一致）**：`rounds=20000` 下"代际比较移出互斥域"三种 TOCTOU 变异形态（a-i/a-iv/a-iv′）均 100% 检出（不带 race 20/20、带 race 6/6），原码 0 假红。**登记口径**：该护栏为统计灵敏度证据（`sync.RWMutex` 写者优先下纯黑盒确定性构造不可得），非确定性断言。
+- **变异测试证据**（评审2，overlay 编译期替换、仓库零改动）：16 功能变异体 14 杀 / 2 存活者经独立证明为等价变异体（属主守卫、curGen 记录）；2 中性重构预期存活（扇出顺序假红检验通过）；回调持锁变异体以死锁被杀。修复轮后 a-i/a-iv/a-iv′ 全部转被杀。
+- **评审发现与处置**（评审1 F1–F5、评审2 F1–F7 → 仲裁 G/H 编号）：本轮修 G1（rounds=20000）、G3(b)（删空测试改真名+零值句柄断言）、G4（去 Race 前缀）、G5（Registered 绝对值链）、H1/H2（注释自洽）；**defer** G2（nil `Revoked()` 守卫→T13/T14 卡）、G6（`ApplyResult.Err` 消费面→T13/T14 F5 清单）、H3（Published 瞬态口径→T13）、H4（ErrFutureGeneration 语义→T13/T14）；驳回 G7（白盒耦合为常规 in-package 实践）。收口 nit D1（`120 times`→`20000 times` 注释）由 builder 修复、主线程核验（残留 grep 0、整包重跑全绿）。
+- **登记口径变更**：`go test -race -run TestRace` 子集为 **4/4 PASS**（G4 改名后）；改名用例仍在整包 26 顶层中全绿。
+- **隐私证据**：token 全为显式假值；`Snapshot` 全仓从未被格式化打印；`internal/authn` 无任何 `fmt.Print/log.`；真实 auth.json 未被触碰。
+- **未验证项**：T12 轮询器生命周期与多调用方 last-writer-wins 收口、T13/T14 接线（nil 句柄语义与 ErrFutureGeneration 映射在该处定调）、时延上界（PLAN §6.3 需专项授权沙盒）。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES（1 MEDIUM+2 LOW+4 INFO）→ delta **APPROVE**（a-i/a-iv/a-iv′ 100% 检出、SHA256 判据证明 delta 范围恰为裁定落点）。仲裁（kimi-cn/k3.1-pro）逐条裁定如上。
