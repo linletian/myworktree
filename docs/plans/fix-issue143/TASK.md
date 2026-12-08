@@ -2,7 +2,7 @@
 
 > **配套计划**：[PLAN.md](PLAN.md)  
 > **日期**：2026-12-07；**最近修订**：2026-12-08（终审修订）<br>
-> **状态**：T01/T02/T06/T03 已完成，其余任务未开始；本清单本身不代表任何产品行为已实现<br>
+> **状态**：T01–T06 全部完成，其余任务未开始；本清单本身不代表任何产品行为已实现<br>
 > **目标**：把 PLAN 的每一项决策、实现、设计、验证、隐私和收尾要求拆成可独立派发的窄任务。所有适用任务完成且证据经主集成者核实后，才能完成 PLAN 当前选定范围。
 
 ## 0. 派单与完成规则
@@ -125,7 +125,7 @@
   - **完成证据**：`.figcraft` 文件及逐画面清单，交由 T04 做重开和导出验证。
   - **状态（2026-12-08，主集成者登记）**：设计 agent（kimi-cn/k3.1-pro）经 headless `run --strict` 新增 `design/auth-revocation.figcraft`（25,756 字节，ZIP 容器含 document.json/thumbnail.png）；五画面与关键标注（五态、双 4401 reason、`auth_expired`、独立 429、per-daemon Cookie/audience、固定/滑动 24h、cookie-only bootstrap、只断连接不停实例）经主线程解包抽查确认存在；Retry 仅以「No Retry」注记出现，敏感扫描 0 命中；`info` 自检 205 nodes、missingFonts 空。`info` 重开与 PNG 导出留给 T04，未宣称已验证。
 
-- [ ] **T04 — 执行 FigCraft `info` 重开检查并实际导出五张 PNG**
+- [x] **T04 — 执行 FigCraft `info` 重开检查并实际导出五张 PNG**
   - **执行者**：设计工程师/agent。
   - **依赖**：T03。
   - **允许修改**：只新增/更新 `design/auth-revocation.figcraft` 的为通过重开检查或导出所必需的修正，以及 PLAN §4.1 指定的五张 PNG。
@@ -133,8 +133,9 @@
   - **禁止**：工具不可用或重开失败时不得手写“已通过”；不得安装新设计依赖、启动浏览器替代导出或默认启动 GUI；不得为项目路径另改 Flatpak override。
   - **验证**：记录实际工具、命令、退出码、`info` 重开结果、五张 PNG 文件和尺寸；读写根路径在证据中脱敏，检查无敏感信息。
   - **完成证据**：`info` 重开检查 PASS 和五张真实 `render` / `export` PNG；任一缺失则 BLOCKED，不进入 T05。
+  - **状态（2026-12-08，主集成者登记）**：设计 agent（kimi-cn/k3.1-pro）`info` 重开 PASS（1 页 205 nodes、五画面 ID 2/79/100/157/189、missingFonts 空、源文件 SHA-256 与 T03 产物一致、`git diff --exit-code` 确认零修改），`export --format png --scale 1` 实际产出五张非空 PNG：notes-decisions 1400×1800/301,483B、scene-terminal-expired 1440×1020/44,238B、scene-web-ui-expired 1600×1220/74,289B、scene-reauth-resume 1440×990/108,782B、scene-narrow-expired 390×1020/30,659B。主线程目视抽验 notes/terminal/narrow 三张与 §4.1 要求一致。遗留观察：notes 图头「APPROVED BASELINE df33142」为设计时基线，随提交推进存在漂移，T05 一并裁定。
 
-- [ ] **T05 — 用户确认设计并关闭 UI 编码门禁**
+- [x] **T05 — 用户确认设计并关闭 UI 编码门禁**
   - **执行者**：产品 owner + 主集成者。
   - **依赖**：T04。
   - **允许修改**：仅 PLAN 的设计确认记录；需要视觉返工时回到 T03/T04。
@@ -142,6 +143,7 @@
   - **禁止**：不得用 agent 自审替代用户确认；不得在评审中顺带扩大 iPadOS 范围。
   - **验证**：五个画面全部有结论，返工项闭环。
   - **完成证据**：用户 APPROVE；此后 T22–T25 才可开始产品 UI 编码。
+  - **状态（2026-12-08，主集成者登记）**：owner 集中问询中对五张 PNG 选择 **APPROVE 全部**；notes 图头基线快照文字裁定接受不改；设计确认记录落盘 PLAN §4.1.1，UI 编码门禁开启。
 
 ## 3. 认证核心与主站接线
 
@@ -622,4 +624,4 @@
 5. D1/D2-B 的结论与 issue 状态一致：登出偏差明确保留；cookie 自然到期的新请求、已建连、跨 origin、多 daemon、滑动续期、重启隔离、Portal 边界和真实浏览器验收均完成；
 6. 最终交付说明实际改动、实际验证、未验证项、进程/实例保留结论和上游任务连续性的独立结论。
 
-**当前 T01/T02/T06/T03 已完成；其余任务、设计导出、实现和验证均未开始。**
+**当前 T01–T06（含设计确认）已完成；实现和验证均未开始。**

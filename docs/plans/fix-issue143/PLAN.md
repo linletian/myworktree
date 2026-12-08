@@ -177,6 +177,12 @@
 - 交付前至少用 `figcraft-cli info` 重新打开并检查源文件；本次有视觉输出，必须实际执行 `render` / `export` 验证五张 PNG。工具不可用或重开失败则标记未完成，不得手写“已验证”；
 - 设计评审若确认零视觉变化，实现不得借设计稿顺手调整 #137 的颜色、位置、文案或冻结的响应式规则。
 
+### 4.1.1 设计确认记录（T05）
+
+- **决策**：产品 owner 于 2026-12-08 逐张确认五张导出 PNG（notes-decisions、scene-terminal-expired、scene-web-ui-expired、scene-reauth-resume、scene-narrow-expired），结论为 **APPROVE**，T22–T24 的 Web UI 编码门禁自此开启。
+- **证据**：`figcraft-cli info` 重开检查 PASS（1 页 205 nodes、五画面、missingFonts 空）与五张实际导出 PNG（尺寸/字节见 TASK.md T04 状态）；源文件导出前后零修改。
+- **已裁定观察**：notes 图头「APPROVED BASELINE df33142」为设计时签署基线快照，owner 确认接受，不随提交漂移；实现不得据此改写其他基线记录。
+
 ### 4.2 D1：撤销语义签署
 
 默认采用以下口径，Phase 0 评审需明确确认：
@@ -451,8 +457,8 @@ T60/T61 必须按主站、代理和 cookie 行为拆分交付批次；主集成�
 - [x] D1 撤销语义确认（2026-12-07 owner APPROVE，见 §4.2.1）
 - [x] D2-B cookie 自然到期纳入计划（2026-12-07 owner 确认范围，见 §4.3）
 - [x] D2-B 机制级取舍 owner 签署（2026-12-08 owner 八项全批，见 §4.3.1）
-- [ ] `design/auth-revocation.figcraft` 与五张 PNG 完成并评审
-- [ ] FigCraft `info` 重开与 `render` / `export` 验证有实际证据
+- [x] `design/auth-revocation.figcraft` 与五张 PNG 完成并评审（2026-12-08 owner APPROVE，见 §4.1.1）
+- [x] FigCraft `info` 重开与 `render` / `export` 验证有实际证据（见 TASK.md T04 状态）
 
 ### 实现与验收
 
