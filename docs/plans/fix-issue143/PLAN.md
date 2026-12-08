@@ -207,13 +207,13 @@
 - **安全边界**：不得再以“请求 Cookie 不含到期时刻”为由依赖浏览器行为，也不得只靠客户端 timer；浏览器地址栏 master token 自动续期路径必须关闭，dsh 不得跨 origin 续长主站会话。
 - **完成约束**：cookie 的新请求拒绝、已建连主动断开、跨 origin 同 audience/expiry、多 daemon 隔离、重启旧 lease 失效、短寿命沙盒验收全部完成前，不得宣称 D2-B 或 issue #143 的 cookie 验收完成。
 
-### 4.3.1 D2-B 机制签署记录（T06，待确认）
+### 4.3.1 D2-B 机制签署记录（T06，已签署）
 
-> **状态：8 项 PENDING，1 项已决定。** owner 的“加入计划内”只批准范围，不等于批准以下其余产品/架构取舍。T03 设计以及 T15/T16 等实现必须等待本门禁；不得把计划作者的选择登记成 owner APPROVE。
+> **状态：2026-12-08 owner 会话签署，八项全部 APPROVE、无修改。** T03 设计与 T15/T16 等实现自本记录起解锁；下述各项即实施权威口径。
 
 **已决定（2026-12-07，owner 对话指令）**：每个 myworktree 进程独立 session，采用进程生命周期 audience；daemon 重启与 Portal holder 迁移后重新登录是接受的代价。稳定 `RepoHash` 只隔离仓库，无法区分同仓库多进程，且会保留重启会话，因此不作为替代。若未来改选稳定 per-install audience，必须另开语义变更。
 
-请 owner 对其余取舍逐项确认：
+以下八项经 owner 于 2026-12-08 集中问询逐项批准（按原文、无修改）：
 
 1. 浏览器改为 **lease-only、per-daemon Cookie**，以进程 `instance_id` 为 audience 并加入 Cookie 名称，清除且不再种 `mw_token`，使 Cookie 泄漏不直接暴露永久 master token，且不同 daemon 不互相覆盖；
 2. 主站/dsh 固定 24 小时，活跃使用不续期，到期时运行中的终端/Web UI 连接也会断开并要求重新登录；
@@ -224,7 +224,7 @@
 7. lease 无状态；接受同 daemon 多标签页 Cookie 替换与旧连接按原 expiry 断开的已知行为；
 8. Portal 采用当前 holder 的独立滑动 lease，Open 链接不代签、不自动 SSO，目标 daemon 按需登录；holder 迁移需重新登录 Portal，Portal logout/到期不影响其他 daemon。
 
-owner 可批准全部、修改某项或要求替代机制。任何修改先回写 §2.5/§5.F、FigCraft 和任务卡，再解除对应依赖。
+任何一项需要改变，都先修订本计划和验收矩阵，不由实现者自行猜测；八项若未来修改任一项，先回写 §2.5/§5.F、FigCraft 和任务卡，再解除对应依赖。
 
 ## 5. 实施步骤
 
@@ -450,7 +450,7 @@ T60/T61 必须按主站、代理和 cookie 行为拆分交付批次；主集成�
 
 - [x] D1 撤销语义确认（2026-12-07 owner APPROVE，见 §4.2.1）
 - [x] D2-B cookie 自然到期纳入计划（2026-12-07 owner 确认范围，见 §4.3）
-- [ ] D2-B 机制级取舍 owner 签署（T06，见 §4.3.1）
+- [x] D2-B 机制级取舍 owner 签署（2026-12-08 owner 八项全批，见 §4.3.1）
 - [ ] `design/auth-revocation.figcraft` 与五张 PNG 完成并评审
 - [ ] FigCraft `info` 重开与 `render` / `export` 验证有实际证据
 
