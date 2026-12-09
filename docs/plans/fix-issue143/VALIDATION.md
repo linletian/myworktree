@@ -66,3 +66,15 @@
 - **隐私证据**：真实 auth.json 全程只读（strace 实证写模式 0 次）、零输出（503 分支零日志、`[authn]` 行仅 gen/counts）；staged 扫描 0 命中。
 - **未验证项**：T14 代际绑定/撤销上下文、T40/T50 dsh/Portal 接线、全仓 race、真实沙盒轮换（T80–T84 专项授权 BLOCKED）。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）APPROVE（R2-01..05）→ delta APPROVE。仲裁（kimi-cn/k3.1-pro）：M1/M2/M3①/M5/M6/M7 提交前修，M4 defer，收口微修经主线程核验。
+
+## T14 — 给远程请求绑定代际并提供撤销上下文（2026-12-10）
+
+- **基线/冻结对象**：`31bb75b`；修改 `internal/app/app.go`（+19/−3）+ `internal/app/auth_lifecycle.go`（+246/−7）+ 新增 `auth_lifecycle_test.go` 增量 +1076/−0（纯增量，基线 921 行零改写）。TASK.md +1 行范围注记。生产代码经 SHA/mtime/numstat 三重核验零差量。
+- **实现摘要**：withAuth 经 `authRefreshRemoteGate`（单次 `Snapshot` 原子同取 token+gen）后以 `authBindAndServeRemote` 绑定当前代际（`Register(gen, hook)`，hook=close+once 非阻塞），defer 对称注销；空 token 放行同样绑定、loopback 与 `/login`/`/api/csrf-token` passthrough 不绑定（TASK.md 范围注记）；`AuthRevoked/AuthRevokeNotify/AuthGeneration` 访问器向 handler 暴露与网络 context 可区分的撤销通知；ErrStale→401/302 拒绝（不 clamp 不重试）、ErrFuture→500 不可重试；nil 句柄语义=方案 a（reg==nil 即已撤销态，`Revoked()` 永不在 nil 接收者调用——G2 承接）；internal/authn 零改动。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；`go test ./internal/app/` **326 RUN（322 PASS + 4 既有 SKIP）/ 0 FAIL**；`go test -race` ok（0 DATA RACE）；竞态用例单独 `-race -count=20` 20/20。
+- **变异证据（评审2 overlay，仓库零改动）**：18 变异体 16 杀（含删 defer 注销、unbind 误 close、ErrStale clamp、notify 用 ctx.Done、loopback 误绑定、stale 拒后继续服务等）；返工轮新增同源不变量用例后 **(d) token/gen 两次分离读 与 (t) withAuth 两次刷新 分别取值 两变异在 idle 各 20/20 被不变式违规判红**（红点 :1892/:1984）；负载（16 burner）下 (d) 19/20、(t) 20/20。**段归属更正（评审2 R3-01，分段隔离实验实证）**：S1/S2 承重"逐调用精确 bump+台账单值+同源复核+工作量活性门"（调度无关）；**S3 承重 (d)**（并发闸门同代际诚实见证窗口）；**S4 承重 (t)**（端到端 retroactive 台账）。
+- **登记口径（仲裁终裁 A）**："20/20 为重复实证，非全调度数学保证；负载检出率为已知限制；不得宣称所有负载/调度下变异必杀"。活性门经三轮"无轮换"变异实验证明不可能空转放行（V1/V2/V3 确定性判红）；测试侧 credential→gen 回溯台账经 builder 自证不 sound 已撤回（:1700-1712 记录）。
+- **评审与仲裁处置（两轮 REQUEST_CHANGES→修复→收口）**：轮1 评审2 REQUEST_CHANGES（同源护栏缺口）；轮2 评审2 REQUEST_CHANGES（新用例活性门调度依赖 + 既有竞态用例断言实现未承诺的"瞬时两面一致"致 `-race` 门 40% 失败）。仲裁终裁：Q1 修（请求驱动 rotator+工作量活性门；**拒绝**"纯完成调用数"与"rotate-in-gate"两形态——前者掩盖无轮换、后者使撕裂配对凑不齐）、Q2 修（有界等待弱性质断言——PLAN §2.2.6 要求锁外回调、从未承诺瞬时一致，属修正假红非改 DoD；其余不变式保留）、Q3 defer；**拒绝授权生产 seam**。终轮 delta 双 APPROVE（评审2 复算：假红归零、活性门非空转三重证明、弱断言 soundness 逐条推演、(c)/(e) 仍杀）。
+- **隐私证据**：真实 auth.json 全程未触碰（mtime/size/sha256 三轮一致）；失败输出仅代际/计数/凭证索引，无完整凭证值；测试凭证全合成。
+- **未验证项**：T20/T21/T32 对绑定形状的消费、hijack 路径 context 生命周期（卡面明示不包装）、真实 token 轮换沙盒（T80–T84 专项授权 BLOCKED）。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES ×2 → 修复后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）两轮裁定 + 终裁 A。

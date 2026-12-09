@@ -2,7 +2,7 @@
 
 > **配套计划**：[PLAN.md](PLAN.md)  
 > **日期**：2026-12-07；**最近修订**：2026-12-08（终审修订）<br>
-> **状态**：T01–T06、T10–T13 已完成，其余任务未开始；本清单本身不代表任何产品行为已实现<br>
+> **状态**：T01–T06、T10–T14 已完成，其余任务未开始；本清单本身不代表任何产品行为已实现<br>
 > **目标**：把 PLAN 的每一项决策、实现、设计、验证、隐私和收尾要求拆成可独立派发的窄任务。所有适用任务完成且证据经主集成者核实后，才能完成 PLAN 当前选定范围。
 
 ## 0. 派单与完成规则
@@ -187,14 +187,16 @@
   - **完成证据**：`go test ./internal/app/` 通过，实际 diff 不含传输协议或 CLI 帮助改动。
   - **状态（2026-12-09，主集成者登记）**：builder（studio2207 首节点）完成接线（New 初始 Refresh/Start 唯一 Poller/Shutdown join、withAuth/login/validateSecurity 走中心、POST login 401→503 显式变更、validateSecurity 用中心初始 token）；tester 同模型独立复跑 PASS（314 RUN 全绿、strace 实证真实 auth.json 只读零写入）；双评审 APPROVE；仲裁裁定 M1/M2/M7（Start 失败路径回滚闭包+两用例）、M3①（nil authLoader 时 poller no-op，消除手搭测试 server 的真实配置后台读放大）、M5/M6 提交前修，M4（二次 Start 泄漏 listener，基线既有缺陷）defer 另立 Start 重入/listener 生命周期卡；返工后 delta 双 APPROVE，收口微修补齐三条回滚分支守护用例（m1b/m1c 确定性转杀）。最终 319 RUN 全绿、race 干净；`internal/authn` 与 dsh/Portal/opencode 上游路径零改动。承接①–④与 T12 hook 检查项按登记口径处置（详见 [VALIDATION.md](VALIDATION.md) T13 节）。
 
-- [ ] **T14 — 给远程请求绑定代际并提供撤销上下文**
+- [x] **T14 — 给远程请求绑定代际并提供撤销上下文**
   - **执行者**：后端工程师/agent。
   - **依赖**：T13。
   - **允许修改**：`internal/app/auth_lifecycle.go`、必要的 `app.go` 调用点和直接测试。
+  - **范围注记（仲裁 N5，2026-12-10）**：`/login` 与 `/api/csrf-token` 为认证前公共 passthrough，不绑定/登记，以保留重新登录自救及最小 registry 面（app.go 提前放行路径不绑定；测试已钉住）。
   - **执行**：认证成功的远程请求绑定当前代际并在返回时注销；空 token 放行也绑定；loopback 不绑定；向 handler 暴露可区分的撤销通知，而不是只有普通网络 context。
   - **禁止**：本任务不包装 hijack、不改 TTY/SSE 关闭码；不得让撤销后旧代际请求继续注册成功。
   - **验证**：远程非空、远程空 token、loopback、撤销竞态和正常返回注销测试。
   - **完成证据**：代际附着/注销行为可直接被 T20/T21/T32 使用。
+  - **状态（2026-12-10，主集成者登记）**：builder（studio2207 首节点）完成绑定/注销/撤销通知（nil 语义方案 a，internal/authn 零改动）；tester 同模型独立复跑 PASS（325 RUN 全绿）；双评审两轮 REQUEST_CHANGES 均为测试质量项（同源护栏缺口、新用例活性门调度依赖、既有竞态用例假红），仲裁两轮裁定后 builder 仅改测试文件修复；终轮 delta 双 APPROVE（评审2：假红归零、活性门非空转三重证明、弱断言 soundness 逐条推演）。**登记口径（仲裁终裁 A）**：S1/S2 承重精确 bump+台账+同源复核+工作量活性门（调度无关），S3 承重 (d)、S4 承重 (t)；"(d)/(t) idle 各 20/20 转杀"为重复实证非数学保证；负载检出率 (d) 19/20、(t) 20/20 为已知限制；不得宣称所有负载/调度下变异必杀；生产 seam 确定性承重经裁定拒绝授权。最终 326 RUN 全绿、race 干净（竞态用例 -count=20 0 失败）。证据见 [VALIDATION.md](VALIDATION.md) T14 节。
   - **承接 T11 defer（仲裁 G2/G6/H4，2026-12-08）**：接线 `Register` 时调用方必须检查错误；nil `Registration` 句柄上调用 `Revoked()` 当前会 panic（T11 仲裁裁定 defer），本任务在确定 nil 语义（守卫或调用方纪律）并补测试后才可引入生产路径；不得把 future-generation 拒绝 clamp 或降级为可重试。
 
 - [ ] **T15 — 实现版本化签名 lease 原语与 purpose/audience 隔离**
@@ -630,4 +632,4 @@
 5. D1/D2-B 的结论与 issue 状态一致：登出偏差明确保留；cookie 自然到期的新请求、已建连、跨 origin、多 daemon、滑动续期、重启隔离、Portal 边界和真实浏览器验收均完成；
 6. 最终交付说明实际改动、实际验证、未验证项、进程/实例保留结论和上游任务连续性的独立结论。
 
-**当前 T01–T06、T10–T13 已完成；T14 起的实现和后续验证均未开始。**
+**当前 T01–T06、T10–T14 已完成；T15 起的实现和后续验证均未开始。**

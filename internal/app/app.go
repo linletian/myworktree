@@ -5075,13 +5075,23 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 		// same-origin, then the /login + csrf-token passthrough, then the gate.
 		// Status codes preserved: load failure 503 (unknown ≠ invalid), empty
 		// token = remote gate off (§2.1 空 token 行), mismatch = 429/401/redirect.
-		current, ok := s.authRefreshForRequest()
+		//
+		// T14 §5.B 第 2 条: the same snapshot also supplies the GENERATION this
+		// request binds to, so the credential it was gated on and the ledger
+		// entry it registers live or die together. Both paths that pass the gate
+		// bind — the token match below AND the empty-token pass-through, so a
+		// later set-auth revokes connections established while the gate was off.
+		// The loopback bypass above and the /login + csrf-token passthrough bind
+		// nothing. authBindAndServeRemote unregisters on the way out, and maps a
+		// bind refusal (revoked generation / future generation) to a rejection
+		// instead of serving it (§2.2 第 7 条, 仲裁 H4).
+		current, gen, ok := s.authRefreshRemoteGate()
 		if !ok {
 			http.Error(w, "auth config unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		if authn.IsTokenEmpty(current) {
-			next.ServeHTTP(w, r)
+			s.authBindAndServeRemote(w, r, gen, next)
 			return
 		}
 		token := extractAuthToken(r)
@@ -5123,7 +5133,13 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 				Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
 			})
 		}
-		next.ServeHTTP(w, r)
+		// Authenticated remote request: bind the generation this token was gated
+		// on, serve, and detach again when the handler returns (§5.B 第 2 条).
+		// Long-lived handlers (TTY, log SSE) read the revocation context off the
+		// request they are handed — app.AuthRevokeNotify / app.AuthRevoked —
+		// which is deliberately NOT r.Context(), so they can tell a revocation
+		// apart from the peer going away.
+		s.authBindAndServeRemote(w, r, gen, next)
 	})
 }
 

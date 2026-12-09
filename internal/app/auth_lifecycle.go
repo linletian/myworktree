@@ -3,7 +3,9 @@ package app
 // auth_lifecycle.go — T13: the main site's authentication decisions are made
 // by the daemon-wide authentication centre (internal/authn) instead of each
 // call site reading auth.json on its own (PLAN §2.1 状态矩阵, §4.2 第 4/7/8
-// 条, §5.B 第 1/2/7 条, §5.A 第 6/7 条).
+// 条, §5.B 第 1/2/7 条, §5.A 第 6/7 条); T14 adds the per-request generation
+// binding and the revocation context handlers select on (§5.B 第 2 条, §2.2
+// 第 7 条).
 //
 // What lives here, and what deliberately does NOT:
 //
@@ -25,11 +27,22 @@ package app
 //     loaded empty token keeps the remote gate off (§2.1 空 token 行); a token
 //     mismatch keeps 401 / 429 / redirect. The one intentional change is
 //     POST /login's config-error classification, 401 → 503 (§4.2 第 4 条).
-//   - No registrations yet: T13 binds no connection to a generation, so
-//     Revocation.Register is not called from here (T14 does that). Nothing in
-//     this file may therefore assume a registration handle, and the
-//     ErrFutureGeneration / nil-handle hardening (arbitration G2/H4) has no
-//     call site yet — recorded as "未触发" rather than silently skipped.
+//   - T14 request binding (bottom of this file): a remote request that passed
+//     the token gate registers its generation in the ledger and detaches it
+//     again when it returns (§5.B 第 2 条). An EMPTY-token pass-through binds
+//     exactly like an authenticated one — that is what lets a later set-auth
+//     revoke connections established while the gate was off — while the
+//     loopback bypass and the /login + csrf-token passthrough bind nothing. A
+//     refused registration is never clamped and never retried (arbitration H4):
+//     ErrStaleGeneration means "already revoked", so the request is rejected
+//     outright, and ErrFutureGeneration means a caller handed this authority a
+//     generation it never published, i.e. an internal, non-retryable 500.
+//   - Nil-handle discipline (arbitration G2, option a — no internal/authn
+//     change): a refused Register hands back no handle, and calling
+//     Registration.Revoked() on a nil receiver panics, so the wiring here keeps
+//     the handle inside authRequestBinding, exposes only a non-nil one to
+//     handlers, and treats nil as the already-rejected/revoked state. The
+//     accessors below guard that case instead of forwarding to nil.
 //
 // Token discipline: no function here formats, stores or logs a token. The one
 // print surface is the poller event hook (authPollEventLog), which renders
@@ -39,9 +52,19 @@ package app
 // either: config's error text embeds the absolute path of auth.json, which
 // carries the account name (AGENTS.md §9), and the per-request 503 path must
 // not spam the log anyway (§6.1 行「错误不连续刷敏感日志」 — the poller's
-// debounced edge events are the reporting channel).
+// debounced edge events are the reporting channel). The bind-refusal line
+// added by T14 is the second print surface and carries a generation number plus
+// authn's own error text, which names generations and nothing else; a refused
+// stale generation is NOT logged at all, because the bump that made it stale is
+// already reported by the poller event and this path runs per request.
 
 import (
+	"context"
+	"errors"
+	"net/http"
+	"net/url"
+	"sync"
+
 	"myworktree/internal/authn"
 )
 
@@ -240,4 +263,220 @@ func (s *Server) authPollerStats() (authn.PollStats, bool) {
 		return authn.PollStats{}, false
 	}
 	return s.authPoller.Stats(), true
+}
+
+// ---------------------------------------------------------------------------
+// T14 — per-request generation binding and revocation context (§5.B 第 2 条)
+// ---------------------------------------------------------------------------
+
+// authRequestCtxKey is the unexported context key under which a bound remote
+// request carries its revocation context. Unexported on purpose: no other
+// package can collide with it, and nothing outside this file mints a binding.
+type authRequestCtxKey struct{}
+
+// authRequestBinding is the per-request revocation context of ONE remote
+// request that passed the token gate.
+//
+// It owns the two things T20 (TTY), T21 (log SSE) and T32 (proxy) need to tell
+// a revocation apart from an ordinary network disconnect:
+//
+//   - revoked: closed exactly once, either by the authority's revoke hook or by
+//     a refused bind. It is NOT the request context: r.Context().Done() still
+//     only reports the peer going away, so a handler that selects on both can
+//     distinguish "revoked" from "the client dropped" (§5.B 第 2/3 条).
+//   - reg: the registry handle that makes the unregister symmetric. It is nil
+//     exactly when Register refused, and the nil case is the rejected state
+//     (arbitration G2, option a): Registration.Revoked() panics on a nil
+//     receiver, so the guard lives here, in the single place that reads it, and
+//     a nil handle is reported as revoked rather than ever being dereferenced.
+//
+// The fields are written before the binding is published into a request context
+// and never mutated afterwards, so readers that obtained the binding through a
+// *http.Request need no synchronisation beyond that publication.
+type authRequestBinding struct {
+	gen     uint64
+	revoked chan struct{}
+	once    sync.Once
+	reg     *authn.Registration
+}
+
+// notifyRevoked closes the notification channel exactly once. It is the
+// RevokeHook handed to the ledger: non-blocking (close never waits), idempotent
+// (sync.Once, so an extra call from any teardown path is a no-op), and free of
+// any token, address or payload — it closes over the channel and nothing else.
+func (b *authRequestBinding) notifyRevoked() {
+	b.once.Do(func() { close(b.revoked) })
+}
+
+// authBindingFromRequest returns the binding of r, or nil when r carries none
+// (loopback bypass, /login and csrf-token passthrough, or a request that never
+// went through the gate).
+func authBindingFromRequest(r *http.Request) *authRequestBinding {
+	if r == nil {
+		return nil
+	}
+	b, _ := r.Context().Value(authRequestCtxKey{}).(*authRequestBinding)
+	return b
+}
+
+// AuthRevoked reports whether this request's authentication generation has been
+// revoked, i.e. whether the handler must stop serving and tear itself down.
+//
+// The states are exhaustive and each one is pinned by a test:
+//
+//   - no binding (loopback bypass, /login, a request that never passed the
+//     gate): false — nothing was ever bound, so nothing was revoked;
+//   - binding with a nil handle (Register refused, arbitration G2 option a):
+//     true — a refused bind IS the rejected state;
+//   - live handle: the ledger's own answer;
+//   - revoked handle: true, and it stays true after the request's own
+//     Unregister, so a late close is never mistaken for a normal one.
+func AuthRevoked(r *http.Request) bool {
+	b := authBindingFromRequest(r)
+	if b == nil {
+		return false
+	}
+	if b.reg == nil {
+		return true
+	}
+	return b.reg.Revoked()
+}
+
+// AuthRevokeNotify returns the channel that is closed when this request's
+// generation is revoked. It is the distinguishable revocation signal §5.B 第 2
+// 条 asks for: separate from r.Context(), so a handler can tell a revocation
+// from a network disconnect.
+//
+// nil means "this request is not bound" (loopback /login-class paths): nil is
+// inert in a select, which is the correct answer for a transport the authority
+// deliberately does not revoke. A refused bind returns an ALREADY CLOSED channel
+// (nil-handle semantics, G2), so the handler branch fires instead of waiting
+// forever on a registration that does not exist. After a normal Unregister of a
+// request that was never revoked the channel stays open and can never fire,
+// because the ledger no longer holds the entry.
+func AuthRevokeNotify(r *http.Request) <-chan struct{} {
+	b := authBindingFromRequest(r)
+	if b == nil {
+		return nil
+	}
+	return b.revoked
+}
+
+// AuthGeneration returns the generation this request authenticated at and
+// whether it is bound in the ledger right now. It is the token-free handle
+// T32-style code logs and compares instead of any credential.
+//
+// bound=false covers both "never bound" (gen 0) and "bind refused" (gen is then
+// the generation the bind attempted, so the refusal stays diagnosable).
+func AuthGeneration(r *http.Request) (gen uint64, bound bool) {
+	b := authBindingFromRequest(r)
+	if b == nil {
+		return 0, false
+	}
+	if b.reg == nil {
+		return b.gen, false
+	}
+	return b.reg.Gen(), true
+}
+
+// authRefreshRemoteGate is authRefreshForRequest plus the generation the
+// request must bind to (§5.B 第 2 条). ok=false means "unknown" and the caller
+// answers 503 exactly as before.
+//
+// The token and the generation come from ONE Snapshot read, so the generation a
+// request binds is the generation its token was compared against — which is
+// what makes a bump landing after this read a genuine race to be refused by
+// Register rather than a mismatch between credential and ledger entry.
+func (s *Server) authRefreshRemoteGate() (token string, gen uint64, ok bool) {
+	rev := s.authAuthority()
+	res := rev.Refresh(s.tokenLoader())
+	if !res.OK {
+		return "", 0, false
+	}
+	snap := rev.Snapshot()
+	return snap.Token, snap.AuthGen, true
+}
+
+// authBindRemoteRequest attaches gen to the ledger and hands back a request
+// whose context carries the revocation context for it (§5.B 第 2 条).
+//
+// The generation read and this Register call leave a window in which the
+// authority may have bumped — that window is the §2.2 第 7 条 race, and
+// authn answers it inside its own critical section with ErrStaleGeneration. This
+// function neither clamps the generation nor retries the registration (仲裁 H4);
+// it returns the error for authBindAndServeRemote to map, after marking the
+// binding revoked so a nil handle is never an ambiguous "maybe bound" state.
+func (s *Server) authBindRemoteRequest(r *http.Request, gen uint64) (*http.Request, error) {
+	b := &authRequestBinding{gen: gen, revoked: make(chan struct{})}
+	// The hook closes over b and nothing else: it cannot see or print a token,
+	// and it still reaches the notification channel when Register succeeded and
+	// the revocation lands before b.reg is published below.
+	reg, err := s.authAuthority().Register(gen, b.notifyRevoked)
+	b.reg = reg
+	if err != nil {
+		b.notifyRevoked()
+	}
+	return r.WithContext(context.WithValue(r.Context(), authRequestCtxKey{}, b)), err
+}
+
+// authUnbindRequest is the symmetric counterpart of authBindRemoteRequest
+// (§5.A 第 5 条): it detaches the registration when the request returns. It is
+// safe on any request — unbound requests carry no binding, a nil handle is a
+// documented no-op, and a handle a revocation already detached detaches to
+// false — so every return path of the request may call it, repeatedly.
+//
+// It never closes the notification channel: only a revocation closes it, which
+// is what keeps "unregistered normally" distinguishable from "revoked".
+func (s *Server) authUnbindRequest(r *http.Request) {
+	b := authBindingFromRequest(r)
+	if b == nil {
+		return
+	}
+	b.reg.Unregister() // nil handle: authn's documented no-op
+}
+
+// authBindAndServeRemote serves a remote request that has PASSED the token
+// gate: bind its generation, serve it with the bound request, unregister it on
+// the way out. It is the single call site shape for both authenticated paths of
+// withAuth — the non-empty token match and the empty-token pass-through — so
+// neither can forget the bind or the unregister (§5.B 第 2 条).
+//
+// Refusals are mapped here and nowhere else:
+//
+//   - ErrStaleGeneration: the generation was revoked between the snapshot and
+//     this bind, so letting the request continue would be exactly the "旧代际
+//     继续以旧凭证访问" the card forbids. Rejected outright, with the close
+//     notification already set — 401 for API clients, and the existing login
+//     redirect for browsers, matching the mismatch path so no browser sees a
+//     new raw 401 page. No clamp, no re-register, no limiter bookkeeping (the
+//     client's token was in fact correct).
+//   - ErrFutureGeneration anything else: the caller supplied a generation this
+//     authority never published, i.e. an internal wiring bug and not a client
+//     credential problem. 500, non-retryable, logged once with generations only
+//     (authn's error text names generations and nothing else, 仲裁 G6).
+func (s *Server) authBindAndServeRemote(w http.ResponseWriter, r *http.Request, gen uint64, next http.Handler) {
+	bound, err := s.authBindRemoteRequest(r, gen)
+	if err != nil {
+		// Nothing entered the ledger, so there is nothing to unregister: the
+		// binding returned here is already marked revoked and owns no handle.
+		if errors.Is(err, authn.ErrStaleGeneration) {
+			if isAPIClient(r) {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			redirectURL := "/login"
+			if r.URL != nil && r.URL.Path != "/" {
+				redirectURL = "/login?next=" + url.QueryEscape(r.URL.Path)
+			}
+			http.Redirect(w, r, redirectURL, http.StatusFound)
+			return
+		}
+		if s.logger != nil {
+			s.logger.Printf("[authn] remote request bind refused at gen %d (internal, not retryable): %v", gen, err)
+		}
+		http.Error(w, "auth state error", http.StatusInternalServerError)
+		return
+	}
+	defer s.authUnbindRequest(bound)
+	next.ServeHTTP(w, bound)
 }

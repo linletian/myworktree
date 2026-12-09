@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -9,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -918,4 +921,1077 @@ func TestStartRollsBackPollerWhenListenAddrResolutionFails(t *testing.T) {
 		t.Fatal("Start must fail while resolving the persisted listen port from a directory")
 	}
 	assertPollerRolledBack(t, srv, "resolveRepoListenAddr branch (app.go:690)")
+}
+
+// ---------------------------------------------------------------------------
+// T14 — generation binding and the revocation context (§5.B 第 2 条, §2.2 第 7
+// 条). Every case below reports generations, counts and channel states only;
+// tokens never reach an assertion message (assertToken above is the only token
+// comparison and it prints lengths).
+// ---------------------------------------------------------------------------
+
+// requireClosed fails (test goroutine only) unless ch is closed within 2s. A
+// bounded wait, never a bare sleep: the close is caused by the action the test
+// just took, so a miss is a product bug, not a scheduling habit.
+func requireClosed(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("%s: revoke channel still open after 2s", what)
+	}
+}
+
+// requireOpen fails if ch is already closed. A nil channel takes the default
+// branch, which is the correct reading of "not bound": inert, never revoked.
+func requireOpen(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+		t.Fatalf("%s: revoke channel is closed, want open", what)
+	default:
+	}
+}
+
+// captureBoundHandler records the request it is served with — the bound request
+// withAuth hands a handler — and answers 200.
+type captureBoundHandler struct {
+	mu     sync.Mutex
+	bound  *http.Request
+	served int
+}
+
+func (c *captureBoundHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	c.bound = r
+	c.served++
+	c.mu.Unlock()
+	w.WriteHeader(http.StatusOK)
+}
+
+func (c *captureBoundHandler) request() *http.Request {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.bound
+}
+
+func (c *captureBoundHandler) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.served
+}
+
+// TestWithAuthBindsRemoteTokenMatchAndUnregistersOnReturn pins the ordinary
+// remote path of §5.B 第 2 条: the request that passed the gate is bound to the
+// generation its token was compared against, the ledger holds exactly one entry
+// while the handler runs, and the handler's return detaches it again — with no
+// false revocation report afterwards, and with a notification channel that is
+// NOT the network context (the "可区分的撤销通知" of the card).
+func TestWithAuthBindsRemoteTokenMatchAndUnregistersOnReturn(t *testing.T) {
+	srv := newAuthLifecycleServer(t)
+	srv.authLoader = func() (string, error) { return authTokAlpha, nil }
+	if res := srv.authInitialize(); !res.OK || !res.Initialized {
+		t.Fatalf("baseline required: ok=%v initialized=%v", res.OK, res.Initialized)
+	}
+	wantGen := srv.AuthnCenter().Snapshot().AuthGen
+
+	var (
+		genDuring     uint64
+		boundDuring   bool
+		revokedDuring bool
+		liveDuring    int
+		notifyDuring  <-chan struct{}
+		netDoneDuring <-chan struct{}
+	)
+	seen := &captureBoundHandler{}
+	h := srv.withAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		genDuring, boundDuring = AuthGeneration(r)
+		revokedDuring = AuthRevoked(r)
+		notifyDuring = AuthRevokeNotify(r)
+		netDoneDuring = r.Context().Done()
+		liveDuring = int(srv.AuthnCenter().LiveRegistrations())
+		requireOpen(t, notifyDuring, "freshly bound request")
+		seen.ServeHTTP(w, r)
+	}))
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, remoteRequest(http.MethodGet, "/test", authTokAlpha))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("the centre token = %d, want 200", rec.Code)
+	}
+	if genDuring != wantGen || !boundDuring {
+		t.Fatalf("bound gen=%d bound=%v, want gen=%d bound", genDuring, boundDuring, wantGen)
+	}
+	if revokedDuring {
+		t.Fatal("a freshly bound, unrevoked request must not report revoked")
+	}
+	if liveDuring != 1 {
+		t.Fatalf("the ledger must hold exactly this one request during the handler, live=%d", liveDuring)
+	}
+	if notifyDuring == netDoneDuring {
+		t.Fatal("the revoke channel must be distinguishable from r.Context().Done()")
+	}
+
+	bound := seen.request()
+	if b := authBindingFromRequest(bound); b == nil || b.reg == nil {
+		t.Fatal("a served remote request must own a live binding with a handle")
+	}
+	// Symmetric unregister on return: terminal ledger state, no leak.
+	if live := srv.AuthnCenter().LiveRegistrations(); live != 0 {
+		t.Fatalf("the request must detach itself on return, live=%d", live)
+	}
+	if st := srv.AuthnCenter().RegistryStats(); st.Registered != 1 || st.Published != 0 || st.Panics != 0 {
+		t.Fatalf("ledger accounting after one clean request: registered=%d published=%d panics=%d", st.Registered, st.Published, st.Panics)
+	}
+	// Detached but never revoked stays SAFE-NEUTRAL: the channel stays open and
+	// can never fire again, because the ledger no longer holds the entry — so a
+	// later revoke of the generation cannot double-notify a finished request.
+	if AuthRevoked(bound) {
+		t.Fatal("an unregistered, never-revoked request must not report revoked")
+	}
+	requireOpen(t, AuthRevokeNotify(bound), "unregistered request")
+	if res := srv.AuthnCenter().Refresh(func() (string, error) { return authTokBravo, nil }); !res.Bumped || res.RevokedConns != 0 {
+		t.Fatalf("a bump after the request is gone must notify nothing: bumped=%v gen=%d revokedConns=%d", res.Bumped, res.Gen, res.RevokedConns)
+	}
+	requireOpen(t, AuthRevokeNotify(bound), "request detached before the bump")
+	if st := srv.AuthnCenter().RegistryStats(); st.Registered != 1 || st.Published != 0 {
+		t.Fatalf("a bump with an empty ledger changes no counters: registered=%d published=%d", st.Registered, st.Published)
+	}
+	// Unregister is idempotent (T11) and the accessor surface survives it.
+	if b := authBindingFromRequest(bound); b.reg.Unregister() {
+		t.Fatal("the second unregister must report false")
+	}
+	srv.authUnbindRequest(bound) // repeated teardown must not panic
+	if live := srv.AuthnCenter().LiveRegistrations(); live != 0 {
+		t.Fatalf("repeated unbind must not resurrect or leak, live=%d", live)
+	}
+}
+
+// TestWithAuthEmptyTokenPassThroughBindsAndSetAuthRevokesIt is the second half
+// of §5.B 第 2 条: 空 token 放行也绑定. A remote request that got in while the
+// gate was off is still bound, so the moment an operator runs set-auth the
+// connection is revoked — the whole purpose of binding the pass-through. The
+// handler blocks so the revocation provably lands WHILE the request is live.
+func TestWithAuthEmptyTokenPassThroughBindsAndSetAuthRevokesIt(t *testing.T) {
+	srv := newAuthLifecycleServer(t)
+	var loaded atomic.Value
+	loaded.Store("")
+	srv.authLoader = func() (string, error) { return loaded.Load().(string), nil }
+	if res := srv.authInitialize(); !res.OK || !res.Initialized {
+		t.Fatalf("an empty token must still baseline the authority: ok=%v initialized=%v", res.OK, res.Initialized)
+	}
+	wantGen := srv.AuthnCenter().Snapshot().AuthGen
+
+	var (
+		bound          *http.Request
+		genDuring      uint64
+		boundDuring    bool
+		liveDuring     int
+		revokedAtServe bool
+	)
+	inside := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+
+	h := srv.withAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bound = r
+		genDuring, boundDuring = AuthGeneration(r)
+		liveDuring = int(srv.AuthnCenter().LiveRegistrations())
+		close(inside)
+		<-release
+		revokedAtServe = AuthRevoked(r)
+		w.WriteHeader(http.StatusOK)
+	}))
+	go func() {
+		defer close(done)
+		h.ServeHTTP(httptest.NewRecorder(), remoteRequest(http.MethodGet, "/stream/logs", ""))
+	}()
+
+	<-inside
+	if genDuring != wantGen || !boundDuring {
+		t.Fatalf("empty-token pass-through must bind the current generation: gen=%d bound=%v", genDuring, boundDuring)
+	}
+	if liveDuring != 1 {
+		t.Fatalf("the pass-through must occupy the ledger while live, live=%d", liveDuring)
+	}
+	if authBindingFromRequest(bound) == nil {
+		t.Fatal("an empty-token pass-through must carry a binding")
+	}
+
+	// `mw config set-auth` from another process, as the poller would see it.
+	loaded.Store(authTokBravo)
+	if res := srv.AuthnCenter().Refresh(srv.tokenLoader()); !res.Bumped || res.RevokedConns != 1 {
+		t.Fatalf("set-auth must bump and revoke the pass-through: bumped=%v revokedConns=%d", res.Bumped, res.RevokedConns)
+	}
+	requireClosed(t, AuthRevokeNotify(bound), "empty-token request after set-auth")
+	if !AuthRevoked(bound) {
+		t.Fatal("the revoked pass-through must report revoked")
+	}
+
+	close(release)
+	<-done
+	if !revokedAtServe {
+		t.Fatal("the handler must observe the revocation before it returns")
+	}
+	// After the revoke the entry is already detached by the authority, so the
+	// request's own unregister is the documented false, and the channel stays
+	// closed — a late teardown never erases the revocation.
+	b := authBindingFromRequest(bound)
+	if b.reg != nil && b.reg.Unregister() {
+		t.Fatal("unregister after a revoke must report false (the authority detached it first)")
+	}
+	if live := srv.AuthnCenter().LiveRegistrations(); live != 0 {
+		t.Fatalf("no leak after revoke + return, live=%d", live)
+	}
+	if st := srv.AuthnCenter().RegistryStats(); st.Registered != 1 || st.Published != 1 || st.Panics != 0 {
+		t.Fatalf("ledger accounting after one revoked request: registered=%d published=%d panics=%d", st.Registered, st.Published, st.Panics)
+	}
+	requireClosed(t, AuthRevokeNotify(bound), "revoked channel after unbind")
+}
+
+// TestWithAuthBindsNothingOnLoopbackPassthroughAndRejections pins the negative
+// side of the bind rule: the loopback bypass and the /login + csrf-token
+// passthrough bind nothing, and neither does any request the gate rejected
+// (unknown → 503, mismatch → 401). Only authenticated remote requests may
+// occupy the ledger (§5.B 第 2 条).
+func TestWithAuthBindsNothingOnLoopbackPassthroughAndRejections(t *testing.T) {
+	srv := newAuthLifecycleServer(t)
+	srv.authLoader = func() (string, error) { return authTokAlpha, nil }
+	if res := srv.authInitialize(); !res.OK {
+		t.Fatalf("baseline required: ok=%v", res.OK)
+	}
+
+	var seen *captureBoundHandler
+	serve := func(req *http.Request) int {
+		t.Helper()
+		seen = &captureBoundHandler{}
+		rec := httptest.NewRecorder()
+		srv.withAuth(seen).ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// loopback bypass: served, and unbound.
+	loop := httptest.NewRequest(http.MethodGet, "/test", nil)
+	loop.RemoteAddr = "127.0.0.1:5555"
+	if code := serve(loop); code != http.StatusOK {
+		t.Fatalf("loopback = %d, want 200", code)
+	}
+	if b := authBindingFromRequest(seen.request()); b != nil {
+		t.Fatal("the loopback bypass must not bind a generation")
+	}
+	if AuthRevokeNotify(seen.request()) != nil {
+		t.Fatal("an unbound request must carry a nil (inert) revoke channel")
+	}
+	if g, ok := AuthGeneration(seen.request()); ok || g != 0 {
+		t.Fatalf("an unbound request reports gen=%d bound=%v, want 0 false", g, ok)
+	}
+	if AuthRevoked(seen.request()) {
+		t.Fatal("an unbound loopback request is not revoked")
+	}
+
+	// /login and /api/csrf-token passthrough: served remotely, still unbound.
+	for _, target := range []string{"/login", "/api/csrf-token"} {
+		if code := serve(remoteRequest(http.MethodGet, target, "")); code != http.StatusOK {
+			t.Fatalf("%s = %d, want 200", target, code)
+		}
+		if authBindingFromRequest(seen.request()) != nil {
+			t.Fatalf("%s passthrough must not bind a generation", target)
+		}
+	}
+
+	// Unknown token source → 503, wrong token → 401: rejected, so unbound.
+	srv.authLoader = func() (string, error) { return "", errAuthLoaderInjected }
+	if code := serve(remoteRequest(http.MethodGet, "/test", authTokAlpha)); code != http.StatusServiceUnavailable {
+		t.Fatalf("unknown = %d, want 503", code)
+	}
+	srv.authLoader = func() (string, error) { return authTokAlpha, nil }
+	if code := serve(remoteRequest(http.MethodGet, "/test", authTokBravo)); code != http.StatusUnauthorized {
+		t.Fatalf("mismatch = %d, want 401", code)
+	}
+
+	if got := srv.AuthnCenter().LiveRegistrations(); got != 0 {
+		t.Fatalf("none of these paths may occupy the ledger, live=%d", got)
+	}
+	if st := srv.AuthnCenter().RegistryStats(); st.Registered != 0 || st.Published != 0 {
+		t.Fatalf("the unbound paths must register nothing: registered=%d published=%d", st.Registered, st.Published)
+	}
+}
+
+// TestBindRefusalMapsToRejectionAndNilHandleIsRevoked pins the arbitration
+// carry-over on this card (G2 nil semantics option a, H4 no clamp / no retry)
+// and the status mapping of §2.2 第 7 条. Generations only, no tokens.
+func TestBindRefusalMapsToRejectionAndNilHandleIsRevoked(t *testing.T) {
+	srv := newAuthLifecycleServer(t)
+	out := &lockedLogBuffer{}
+	srv.logger = log.New(out, "", 0)
+	srv.authLoader = func() (string, error) { return authTokAlpha, nil }
+	if res := srv.authInitialize(); !res.OK || !res.Initialized {
+		t.Fatalf("baseline required: ok=%v initialized=%v", res.OK, res.Initialized)
+	}
+	// Two bumps, so the stale generation is a non-zero number and the
+	// AuthGeneration assertion below cannot be satisfied by accident.
+	for _, tok := range []string{authTokBravo, authTokCharlie} {
+		if res := srv.AuthnCenter().Refresh(func() (string, error) { return tok, nil }); !res.Bumped {
+			t.Fatalf("expected a bump to gen %d: bumped=%v gen=%d revokedConns=%d", res.Gen, res.Bumped, res.Gen, res.RevokedConns)
+		}
+	}
+	cur := srv.AuthnCenter().Snapshot().AuthGen
+	if cur != 2 {
+		t.Fatalf("two bumps must leave gen 2, got %d", cur)
+	}
+	staleGen, futureGen := uint64(1), cur+7
+
+	// (a) a stale bind: refused, no handle, and the binding IS the revoked state.
+	bound, err := srv.authBindRemoteRequest(remoteRequest(http.MethodGet, "/test", authTokCharlie), staleGen)
+	if !errors.Is(err, authn.ErrStaleGeneration) {
+		t.Fatalf("stale bind err = %v, want ErrStaleGeneration", err)
+	}
+	if b := authBindingFromRequest(bound); b == nil || b.reg != nil {
+		t.Fatal("a refused bind must carry a binding with a nil handle")
+	}
+	if g, ok := AuthGeneration(bound); ok || g != staleGen {
+		t.Fatalf("refused bind reports gen=%d bound=%v, want the attempted gen %d unbound", g, ok, staleGen)
+	}
+	if !AuthRevoked(bound) {
+		t.Fatal("a nil handle (refused bind) is the revoked state (G2 option a)")
+	}
+	requireClosed(t, AuthRevokeNotify(bound), "refused-bind revoke channel")
+	srv.authUnbindRequest(bound) // unregistering a refusal must not panic
+	if live := srv.AuthnCenter().LiveRegistrations(); live != 0 {
+		t.Fatalf("a refused bind never entered the ledger, live=%d", live)
+	}
+
+	// (b) the stale refusal at the HTTP boundary: the old credential may not
+	// keep being served. API client 401, browser the existing login redirect.
+	seen := &captureBoundHandler{}
+	rec := httptest.NewRecorder()
+	srv.authBindAndServeRemote(rec, remoteRequest(http.MethodGet, "/test", authTokCharlie), staleGen, seen)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("stale bind for an api client = %d, want 401", rec.Code)
+	}
+	browserReq := remoteRequest(http.MethodGet, "/test", authTokCharlie)
+	browserReq.Header.Set("Accept", "text/html")
+	rec = httptest.NewRecorder()
+	srv.authBindAndServeRemote(rec, browserReq, staleGen, seen)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("stale bind for a browser = %d, want the login redirect", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "/login?next=%2Ftest" {
+		t.Fatalf("browser refusal redirect = %q, want the existing next-carrying shape", loc)
+	}
+	if got := seen.count(); got != 0 {
+		t.Fatalf("a refused bind must never reach the handler, served=%d", got)
+	}
+	if st := srv.AuthnCenter().RegistryStats(); st.Registered != 0 || st.Published != 0 || st.Live != 0 {
+		t.Fatalf("refusals must not touch the ledger: %+v", st)
+	}
+
+	// (c) a future generation is an internal bug: 500, non-retryable, logged
+	// token-free, and never clamped down to the live generation.
+	rec = httptest.NewRecorder()
+	srv.authBindAndServeRemote(rec, remoteRequest(http.MethodGet, "/test", authTokCharlie), futureGen, seen)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("future bind = %d, want 500 (H4: refuse, do not clamp)", rec.Code)
+	}
+	if got := seen.count(); got != 0 {
+		t.Fatalf("a future-generation request must never be served, served=%d", got)
+	}
+	logged := out.String()
+	if !strings.Contains(logged, "bind refused") || !strings.Contains(logged, "not retryable") {
+		t.Fatalf("the internal refusal must be logged once as non-retryable; log=%q", logged)
+	}
+	// No hardcoded generation: the line must name the generation THIS test asked
+	// to be refused, and must carry none of the four synthetic credentials (§2.2
+	// 第 8 条).
+	wantGenField := fmt.Sprintf("gen %d", futureGen)
+	if !strings.Contains(logged, wantGenField) {
+		t.Fatalf("the log must name the rejected generation %q; log=%q", wantGenField, logged)
+	}
+	for _, forbidden := range []string{authTokAlpha, authTokBravo, authTokCharlie, authTokFlag} {
+		if strings.Contains(logged, forbidden) {
+			t.Fatal("the bind-refusal log must carry no token")
+		}
+	}
+	if st := srv.AuthnCenter().RegistryStats(); st.Registered != 0 || st.Live != 0 {
+		t.Fatalf("a refused future bind must enter nothing: %+v", st)
+	}
+
+	// (d) nil / unbound accessor robustness (the G2 guard lives in one place).
+	if AuthRevoked(nil) {
+		t.Fatal("nil request is not revoked")
+	}
+	if AuthRevokeNotify(nil) != nil {
+		t.Fatal("nil request has no revoke channel")
+	}
+	if g, ok := AuthGeneration(nil); ok || g != 0 {
+		t.Fatalf("nil request reports gen=%d bound=%v, want 0 false", g, ok)
+	}
+	srv.authUnbindRequest(nil)
+	plain := httptest.NewRequest(http.MethodGet, "/x", nil)
+	if authBindingFromRequest(plain) != nil || AuthRevoked(plain) || AuthRevokeNotify(plain) != nil {
+		t.Fatal("a request that never passed the gate carries no binding")
+	}
+}
+
+// TestRevokeChannelSemanticsAcrossRevokeAndUnbind pins the channel contract by
+// itself, without HTTP in the way: revoke closes it and the close survives the
+// request's own unregister; a normal unregister of a live request must NOT make
+// it report revoked; and registering afterwards at a revoked generation fails.
+func TestRevokeChannelSemanticsAcrossRevokeAndUnbind(t *testing.T) {
+	srv := newAuthLifecycleServer(t)
+	srv.authLoader = func() (string, error) { return authTokAlpha, nil }
+	srv.authInitialize()
+
+	// Live → unregistered: open and silent, forever.
+	live, err := srv.authBindRemoteRequest(remoteRequest(http.MethodGet, "/test", authTokAlpha), srv.AuthnCenter().Snapshot().AuthGen)
+	if err != nil {
+		t.Fatalf("binding the live generation: %v", err)
+	}
+	requireOpen(t, AuthRevokeNotify(live), "live request")
+	srv.authUnbindRequest(live)
+	requireOpen(t, AuthRevokeNotify(live), "unregistered request")
+	if AuthRevoked(live) {
+		t.Fatal("unregistering must not look like a revocation")
+	}
+
+	// Bound → revoked → unregistered: closed stays closed.
+	bound, err := srv.authBindRemoteRequest(remoteRequest(http.MethodGet, "/test", authTokBravo), srv.AuthnCenter().Snapshot().AuthGen)
+	if err != nil {
+		t.Fatalf("binding after the pass-through: %v", err)
+	}
+	gen := srv.AuthnCenter().Snapshot().AuthGen
+	if res := srv.AuthnCenter().Refresh(func() (string, error) { return authTokCharlie, nil }); !res.Bumped || res.RevokedConns != 1 {
+		t.Fatalf("the bump must revoke exactly the bound request: bumped=%v gen=%d revokedConns=%d", res.Bumped, res.Gen, res.RevokedConns)
+	}
+	requireClosed(t, AuthRevokeNotify(bound), "revoked request")
+	if !AuthRevoked(bound) {
+		t.Fatal("a revoked request must report revoked")
+	}
+	srv.authUnbindRequest(bound)
+	requireClosed(t, AuthRevokeNotify(bound), "revoked channel after unregister")
+	if !AuthRevoked(bound) {
+		t.Fatal("the revocation survives the request's own unregister")
+	}
+	if st := srv.AuthnCenter().RegistryStats(); st.Published != 1 || st.Panics != 0 {
+		t.Fatalf("exactly one non-panicking notification: %+v", st)
+	}
+
+	// Post-revoke, the revoked generation can no longer bind at all (§2.2 第 7 条).
+	old, err := srv.authBindRemoteRequest(remoteRequest(http.MethodGet, "/test", authTokCharlie), gen)
+	if !errors.Is(err, authn.ErrStaleGeneration) {
+		t.Fatalf("binding the revoked gen %d = %v, want ErrStaleGeneration", gen, err)
+	}
+	if !AuthRevoked(old) || !isClosedChan(AuthRevokeNotify(old)) {
+		t.Fatal("a refused bind is revoked-and-notified by definition")
+	}
+	if live := srv.AuthnCenter().LiveRegistrations(); live != 0 {
+		t.Fatalf("no registration survives this test, live=%d", live)
+	}
+}
+
+// isClosedChan reports a closed channel without failing, for assertions made
+// inside a handler goroutine (where t.Fatalf must not run).
+func isClosedChan(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// TestRaceWithAuthAgainstRevocationNeverLeavesABoundRequest is the 撤销竞态 of
+// §2.2 第 7 条 at the request layer, in T11's style: barriers and WaitGroups,
+// no test sleeps. Eight remote requests run through the real withAuth while a
+// revoker bumps the generation three times, so the snapshot-read-vs-Register
+// window is hit by construction. Every accepted handler holds its request open
+// until the revoker is joined, and authBindAndServeRemote arms its unregister
+// BEFORE ServeHTTP, so a request that is still inside its handler is still in
+// the ledger — which is where the 不漏断 check runs, and why it is exact rather
+// than lucky (checked after the join it would be false: a request that finished
+// early is legitimately unrevoked at an old generation). The invariants, EVERY
+// round:
+//
+//   - the ledger is empty once everyone joined (对称注销, no leak);
+//   - exactly one ledger entry was accepted per SERVED request, and every client
+//     got exactly one outcome (served or refused — a bind refusal registers
+//     nothing and must never be served);
+//   - inside a live handler, across a bracket whose two generation reads both
+//     still say "unmoved": unrevoked, and its channel open; as soon as the
+//     bracket shows the generation moved: revoked, and the channel closed within
+//     a bound;
+//   - a bind can never sit ahead of the authority, and a closed channel always
+//     implies revoked;
+//   - a revocation never produces a 500 at this call site (the generation bound
+//     comes from the authority's own snapshot, so it can be stale, never ahead).
+//
+// The bracket is what keeps this free of false reds: PLAN §2.2 第 6 条 / §5.A
+// 第 4 条 require the revoke hooks to run OUTSIDE the authority mutex, so
+// Registration.Revoked() is set a moment BEFORE the hook closes the channel, and
+// a bump can land between two adjacent reads. Generations only grow, so "both
+// bracket reads still equal the bound generation" is a statement about the whole
+// window — an instantaneous "revoked ⇒ channel closed" check is not, and is
+// therefore never asserted.
+func TestRaceWithAuthAgainstRevocationNeverLeavesABoundRequest(t *testing.T) {
+	const (
+		rounds      = 100
+		clients     = 8
+		revokeBound = 2 * time.Second
+	)
+	tokens := []string{authTokAlpha, authTokBravo, authTokCharlie}
+
+	srv := newAuthLifecycleServer(t)
+	var live atomic.Value
+	live.Store(tokens[0])
+	srv.authLoader = func() (string, error) { return live.Load().(string), nil }
+	if res := srv.authInitialize(); !res.OK || !res.Initialized {
+		t.Fatalf("baseline required: ok=%v initialized=%v", res.OK, res.Initialized)
+	}
+
+	var (
+		mu         sync.Mutex
+		captured   []*http.Request
+		violations []string
+		served     atomic.Int64
+		rejected   atomic.Int64
+		unexpected atomic.Int64
+		badCode    atomic.Int64
+	)
+	// violation records a broken invariant from a handler goroutine; t.Fatalf must
+	// not run there, so the test goroutine reports it after the join.
+	violation := func(format string, args ...any) {
+		mu.Lock()
+		violations = append(violations, fmt.Sprintf(format, args...))
+		mu.Unlock()
+	}
+	// handlerFor builds the withAuth chain for one round, holding every ACCEPTED
+	// request open until the revoker of that round is joined.
+	handlerFor := func(release <-chan struct{}) http.Handler {
+		return srv.withAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b := authBindingFromRequest(r)
+			if b == nil || b.reg == nil {
+				violation("a served remote request must be bound with a handle")
+				return
+			}
+			genAtBind := b.reg.Gen()
+			mu.Lock()
+			captured = append(captured, r)
+			mu.Unlock()
+			served.Add(1)
+			<-release
+
+			// Bracket the observation window with two monotone generation reads and
+			// keep the revoked/closed reads inside it.
+			genBefore := srv.AuthnCenter().Snapshot().AuthGen
+			revokedMid := AuthRevoked(r)
+			closedMid := isClosedChan(AuthRevokeNotify(r))
+			genAfter := srv.AuthnCenter().Snapshot().AuthGen
+
+			switch {
+			case genAtBind > genAfter:
+				violation("bound at gen %d, ahead of the authority's %d", genAtBind, genAfter)
+			case genAtBind < genBefore || revokedMid:
+				// The generation moved past us while we were still bound, or the
+				// ledger already says revoked: revoked must hold immediately (the
+				// unregister runs after this handler), and the notification must
+				// arrive within the bound — never an instantaneous channel check,
+				// because the hook runs outside the mutex (§2.2 第 6 条).
+				if !AuthRevoked(r) {
+					violation("live across the bump %d->%d yet reports unrevoked", genAtBind, genBefore)
+				}
+				select {
+				case <-AuthRevokeNotify(r):
+				case <-time.After(revokeBound):
+					violation("revoked across the bump %d->%d but the channel stayed open for %s", genAtBind, genBefore, revokeBound)
+				}
+			case genBefore == genAtBind && genAfter == genAtBind:
+				// No bump anywhere across the bracket ⇒ never detached ⇒ unrevoked
+				// and still open. This is the only window in which the "open" half
+				// may be asserted at all.
+				if revokedMid || closedMid {
+					violation("revoked=%v closed=%v while gen %d never moved across the bracket %d..%d", revokedMid, closedMid, genAtBind, genBefore, genAfter)
+				}
+			}
+			// One-directional corollary, sound at any instant: a closed channel
+			// means the hook already ran, and the detach it follows is permanent.
+			if isClosedChan(AuthRevokeNotify(r)) && !AuthRevoked(r) {
+				violation("channel closed at gen %d while the handle reports unrevoked", genAtBind)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+	}
+
+	for round := 0; round < rounds; round++ {
+		release := make(chan struct{})
+		h := handlerFor(release)
+		var inFlight, revoker sync.WaitGroup
+		start := make(chan struct{})
+		regBefore := srv.AuthnCenter().RegistryStats().Registered
+
+		for i := 0; i < clients; i++ {
+			inFlight.Add(1)
+			go func() {
+				defer inFlight.Done()
+				<-start
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, remoteRequest(http.MethodGet, "/test", live.Load().(string)))
+				switch rec.Code {
+				case http.StatusOK:
+				case http.StatusUnauthorized, http.StatusTooManyRequests:
+					rejected.Add(1)
+				default:
+					unexpected.Add(1)
+					badCode.Store(int64(rec.Code))
+				}
+			}()
+		}
+		// The revoker bumps while the registrars are in flight: this is the
+		// interleave the card asks for, not a joined-up approximation of it.
+		revoker.Add(1)
+		go func() {
+			defer revoker.Done()
+			<-start
+			for k := 0; k < 3; k++ {
+				live.Store(tokens[(round+k+1)%len(tokens)])
+				if _, _, ok := srv.authRefreshRemoteGate(); !ok {
+					t.Errorf("round %d: the revoker's refresh must succeed", round)
+				}
+			}
+		}()
+
+		close(start)
+		revoker.Wait()
+		close(release)
+		inFlight.Wait()
+
+		finalGen := srv.AuthnCenter().Snapshot().AuthGen
+		servedNow := int(served.Swap(0))
+		mu.Lock()
+		roundCaptures := captured
+		captured = nil
+		mu.Unlock()
+
+		// Every serve captured exactly one request, and every captured request
+		// is a ledger entry the ledger accepted in this round: refusals register
+		// nothing, so the two counters must be equal, not merely correlated.
+		if len(roundCaptures) != servedNow {
+			t.Fatalf("round %d: %d captures for %d served requests", round, len(roundCaptures), servedNow)
+		}
+		if got := srv.AuthnCenter().RegistryStats().Registered - regBefore; got != uint64(servedNow) {
+			t.Fatalf("round %d: the ledger accepted %d registrations for %d served requests", round, got, servedNow)
+		}
+		for _, r := range roundCaptures {
+			b := authBindingFromRequest(r)
+			if b == nil || b.reg == nil {
+				t.Fatalf("round %d: a served remote request must be bound with a handle", round)
+			}
+			// A bind can never sit ahead of the authority (generations only grow),
+			// and the two faces of the signal must agree once everyone joined —
+			// every publish completed before this join, so the equality is exact
+			// here and only here.
+			if gen := b.reg.Gen(); gen > finalGen {
+				t.Fatalf("round %d: served at gen %d, ahead of the authority's %d", round, gen, finalGen)
+			}
+			if AuthRevoked(r) != isClosedChan(AuthRevokeNotify(r)) {
+				t.Fatalf("round %d: revoked=%v but the channel disagrees, gen %d", round, AuthRevoked(r), b.reg.Gen())
+			}
+		}
+		if len(violations) != 0 {
+			first := violations[0]
+			n := len(violations)
+			violations = nil
+			t.Fatalf("round %d: %d in-handler binding violations, first: %s", round, n, first)
+		}
+
+		if got := unexpected.Load(); got != 0 {
+			t.Fatalf("round %d: %d requests got the wrong status (last %d); a revoked generation must be refused, an ahead one is impossible here", round, got, badCode.Load())
+		}
+		unexpected.Store(0)
+		rejectedNow := int(rejected.Swap(0))
+		// One request, one outcome: served or refused, never silently dropped.
+		if servedNow+rejectedNow != clients {
+			t.Fatalf("round %d: %d served + %d refused != %d clients", round, servedNow, rejectedNow, clients)
+		}
+
+		if got := srv.AuthnCenter().LiveRegistrations(); got != 0 {
+			t.Fatalf("round %d: %d bindings leaked past the join", round, got)
+		}
+		if st := srv.AuthnCenter().RegistryStats(); st.Panics != 0 {
+			t.Fatalf("round %d: a revoke hook panicked, panics=%d", round, st.Panics)
+		}
+	}
+}
+
+// TestRefreshRemoteGateTokenAndGenerationAreOneSnapshot pins the invariant the
+// whole T14 binding rests on, and which nothing else here proves: the token the
+// main-site gate compares against and the generation the request binds to are
+// read from ONE authority snapshot, so they can never be torn apart. Because a
+// generation bumps exactly when the raw token changes, "generation → credential"
+// is a function: one generation can never map to two different credentials, and
+// an unadvanced generation implies an unchanged credential (§2.2 第 7 条's
+// precondition). Failure output names generations, counters and synthetic
+// credential indexes only — never a credential value (§2.2 第 8 条; the
+// credentials here are labels "cred-<n>" and only <n> is ever printed).
+//
+// Four segments, in increasing exposure to concurrency:
+//
+//   - S1 deterministic spine: no concurrency, the loader hands over a fresh
+//     credential every call, so the gate MUST bump exactly one generation per
+//     call; the ledger stays single-valued and the returned pair is re-checked
+//     against the authority. Scheduler-free: this is where a gate that takes its
+//     generation from the wrong source dies without any race at all.
+//   - S2 ack spine: the rotator advances only when asked, and the round is
+//     joined on its install counter before the gate is called. Single actor
+//     again, so the credential the rotator installed is provably the one the
+//     gate must return, at prevGen+1. Liveness is workload-decided here: N acked
+//     rotations and exactly N generation steps, no wall-clock, no threshold.
+//   - S3 concurrent gate (carries mutation (d)): six goroutines post rotation
+//     requests and call the gate, recording every returned pair and re-checking
+//     it against the authority, so a bump landing between the token read and the
+//     generation read shows up as a torn pair.
+//   - S4 concurrent gate through withAuth (carries mutation (t)): the same
+//     property from behind the gate — a request served at the authority's current
+//     generation must carry that generation's credential. A gate that refreshes
+//     twice, comparing the token of the first and binding the generation of the
+//     second, serves exactly that contradiction.
+//
+// The rotator is request-driven on purpose. A free-spinning rotator starves when
+// the machine is busy, which made the old liveness gate (a count of observed
+// generations) red on correct code and thinned the S3/S4 interleaves; now
+// rotation progress is a function of gate work, and the gates below are counts
+// of work the test itself performed.
+func TestRefreshRemoteGateTokenAndGenerationAreOneSnapshot(t *testing.T) {
+	const (
+		spineCalls = 64
+		ackSpine   = 64
+		// Four readers over 15000 calls keeps the total interleaving volume high
+		// while letting each generation live long enough that an honest observation
+		// of the same generation exists: a torn pair is only provable when the
+		// generation it names was also read honestly. Ten concurrent readers mint a
+		// generation every microsecond and the witness window disappears.
+		gateRoutines = 4
+		gateCalls    = 15000
+		e2eRoutines  = 6
+		e2eCalls     = 700
+		ackBound     = 10 * time.Second
+	)
+	const credPrefix = "cred-"
+
+	var (
+		mu         sync.Mutex
+		byGen      = map[uint64]uint64{}
+		violations []string
+	)
+	violation := func(format string, args ...any) {
+		mu.Lock()
+		violations = append(violations, fmt.Sprintf(format, args...))
+		mu.Unlock()
+	}
+	var issued atomic.Uint64
+	cred := func() string { return credPrefix + strconv.FormatUint(issued.Add(1), 10) }
+	credIndex := func(tok string) (uint64, bool) {
+		if !strings.HasPrefix(tok, credPrefix) {
+			return 0, false
+		}
+		n, err := strconv.ParseUint(strings.TrimPrefix(tok, credPrefix), 10, 64)
+		return n, err == nil
+	}
+	// record installs gen→credential-index: one generation carries exactly one
+	// credential, because a generation is minted by exactly one applied raw value
+	// and never re-minted (T10's state machine). The message is built under the
+	// lock and reported after it is dropped: mu is not reentrant and violation
+	// takes it too.
+	//
+	// There is deliberately no credential→generation ledger here. Over a mutable
+	// token source that direction is NOT sound: the loader runs outside the
+	// authority lock, so a refresh that read an older value can be applied after a
+	// newer one and lift that older credential onto a fresh generation. Pristine
+	// code does that routinely, and a ledger keyed by credential would report it
+	// as a torn read.
+	record := func(who string, gen uint64, idx uint64) {
+		var msg string
+		mu.Lock()
+		if prev, seen := byGen[gen]; seen && prev != idx {
+			msg = fmt.Sprintf("%s: gen %d maps to credential #%d and #%d (torn token/generation)", who, gen, prev, idx)
+		}
+		byGen[gen] = idx
+		mu.Unlock()
+		if msg != "" {
+			violation("%s", msg)
+		}
+	}
+	pollViolations := func(when string) {
+		t.Helper()
+		mu.Lock()
+		n := len(violations)
+		first := ""
+		if n != 0 {
+			first = violations[0]
+		}
+		violations = nil
+		mu.Unlock()
+		if n != 0 {
+			t.Fatalf("%s: %d invariant violations, first: %s", when, n, first)
+		}
+	}
+
+	srv := newAuthLifecycleServer(t)
+	var live atomic.Value
+	first := cred()
+	live.Store(first)
+	srv.authLoader = func() (string, error) { return live.Load().(string), nil }
+	if res := srv.authInitialize(); !res.OK || !res.Initialized {
+		t.Fatalf("the baseline must be established before any segment: ok=%v initialized=%v", res.OK, res.Initialized)
+	}
+	idx0, ok := credIndex(first)
+	if !ok {
+		t.Fatal("the baseline credential must be inside the synthetic index space")
+	}
+	record("baseline", 0, idx0)
+
+	// recheck is the same-source judgment: while the authority still sits at the
+	// generation the gate returned, it must still hold the credential the gate
+	// returned with it. The pair is read in one Snapshot.
+	recheck := func(who string, gen uint64, idx uint64) {
+		snap := srv.AuthnCenter().Snapshot()
+		if snap.AuthGen != gen {
+			return
+		}
+		want, known := credIndex(snap.Token)
+		if !known {
+			violation("%s: the authority holds a credential outside the synthetic space at gen %d", who, gen)
+			return
+		}
+		if want != idx {
+			violation("%s: returned gen %d with credential #%d while gen %d holds #%d (torn read)", who, gen, idx, gen, want)
+		}
+	}
+
+	// The request-driven rotator: it advances the credential only when the gate
+	// side asks, bumps the install counter, and is joined on it.
+	req := make(chan struct{}, 512)
+	var posted, installed atomic.Int64
+	quit := make(chan struct{})
+	rotDone := make(chan struct{})
+	go func() {
+		defer close(rotDone)
+		for {
+			select {
+			case <-quit:
+				return
+			case <-req:
+				live.Store(cred())
+				installed.Add(1)
+			}
+		}
+	}()
+	// post asks for one rotation; a full queue means the rotator already has a
+	// backlog, so the caller proceeds — rotations are already in flight.
+	post := func() {
+		select {
+		case req <- struct{}{}:
+			posted.Add(1)
+		default:
+		}
+	}
+	// waitInstalled joins on installed rotations. Count-based, so machine load
+	// changes only how long it takes, never whether it can pass.
+	waitInstalled := func(n int64, who string) {
+		deadline := time.Now().Add(ackBound)
+		for installed.Load() < n {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: rotator installed %d rotations, want %d — no rotation, no proof", who, installed.Load(), n)
+			}
+			runtime.Gosched()
+		}
+	}
+
+	// S1 — deterministic spine.
+	start := srv.AuthnCenter().Snapshot().AuthGen
+	for k := 0; k < spineCalls; k++ {
+		live.Store(cred())
+		tok, gen, ok := srv.authRefreshRemoteGate()
+		if !ok {
+			t.Fatalf("S1 call %d reported an unknown token source", k)
+		}
+		idx, known := credIndex(tok)
+		if !known {
+			t.Fatalf("S1 call %d returned a credential outside the synthetic space (len %d)", k, len(tok))
+		}
+		record("S1", gen, idx)
+		recheck("S1", gen, idx)
+		// A fresh credential every call means exactly one generation per call.
+		if want := start + uint64(k+1); gen != want {
+			t.Fatalf("S1 call %d: gen=%d, want exactly %d (one bump per changed credential)", k, gen, want)
+		}
+	}
+	if end := srv.AuthnCenter().Snapshot().AuthGen; end != start+spineCalls {
+		t.Fatalf("S1 spine advanced %d generations, want %d", end-start, spineCalls)
+	}
+	pollViolations("S1 deterministic spine")
+
+	// S2 — ack spine: one rotation, joined, then the gate must return exactly the
+	// credential that was installed, one generation further.
+	for k := 0; k < ackSpine; k++ {
+		before := installed.Load()
+		select {
+		case req <- struct{}{}:
+			posted.Add(1)
+		case <-time.After(ackBound):
+			t.Fatalf("S2 round %d: the rotator stopped consuming rotation requests", k)
+		}
+		waitInstalled(before+1, fmt.Sprintf("S2 round %d", k))
+		wantTok := live.Load().(string)
+		wantIdx, known := credIndex(wantTok)
+		if !known {
+			t.Fatalf("S2 round %d: the installed credential is outside the synthetic space", k)
+		}
+		tok, gen, ok := srv.authRefreshRemoteGate()
+		if !ok {
+			t.Fatalf("S2 round %d: the gate reported an unknown token source", k)
+		}
+		if tok != wantTok {
+			t.Fatalf("S2 round %d: the gate returned a different credential than the one installed (lens %d vs %d)", k, len(tok), len(wantTok))
+		}
+		if want := start + uint64(spineCalls+k+1); gen != want {
+			t.Fatalf("S2 round %d: gen=%d, want exactly %d", k, gen, want)
+		}
+		record("S2", gen, wantIdx)
+		recheck("S2", gen, wantIdx)
+	}
+	pollViolations("S2 ack spine")
+
+	// S3 — concurrent gate: the interleave mutation (d) is caught here.
+	var wg sync.WaitGroup
+	s3Start := make(chan struct{})
+	for i := 0; i < gateRoutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-s3Start
+			for k := 0; k < gateCalls; k++ {
+				post()
+				tok, gen, ok := srv.authRefreshRemoteGate()
+				if !ok {
+					violation("S3 call %d reported an unknown token source", k)
+					return
+				}
+				idx, known := credIndex(tok)
+				if !known {
+					violation("S3 call %d returned a credential outside the synthetic space (len %d)", k, len(tok))
+					return
+				}
+				record("S3", gen, idx)
+				recheck("S3", gen, idx)
+			}
+		}()
+	}
+	close(s3Start)
+	wg.Wait()
+	waitInstalled(posted.Load(), "S3")
+	pollViolations("S3 concurrent gate")
+
+	// S4 — the same property behind withAuth: the credential of a served request
+	// must belong to the generation it bound. Each client first asks the gate for
+	// the (credential, generation) pair the authority actually holds, records that
+	// truth pair, and then sends exactly that credential through withAuth. The
+	// handler records the credential it was served with against the generation it
+	// bound, so a gate that compares one snapshot and binds another leaves the same
+	// credential recorded at two generations — retroactive, and therefore still red
+	// long after the generations have moved on.
+	var served, refused, unexpected atomic.Int64
+	h := srv.withAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		genBound, bound := AuthGeneration(r)
+		if !bound {
+			violation("a served remote request must be bound to a generation")
+			return
+		}
+		got, ok1 := credIndex(extractAuthToken(r))
+		if !ok1 {
+			violation("served at gen %d with a credential outside the synthetic space", genBound)
+			return
+		}
+		// Retroactive ledger: this credential was just served at this generation.
+		record("S4", genBound, got)
+		// The credential on the request and the generation it bound are immutable
+		// after the bind, so comparing them against one atomic Snapshot is exact
+		// whenever the authority has not moved on since.
+		snap := srv.AuthnCenter().Snapshot()
+		if snap.AuthGen == genBound {
+			want, ok2 := credIndex(snap.Token)
+			if !ok2 {
+				violation("the authority holds a credential outside the synthetic space at gen %d", genBound)
+			} else if got != want {
+				violation("served at the current gen %d with credential #%d while the authority holds #%d", genBound, got, want)
+			}
+		}
+		served.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	s4Start := make(chan struct{})
+	for i := 0; i < e2eRoutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-s4Start
+			// One source address per goroutine: the failure limiter is per-IP.
+			src := fmt.Sprintf("192.168.7.%d:12345", 10+i)
+			for k := 0; k < e2eCalls; k++ {
+				post()
+				// Truth pair first: whatever the authority says it holds right now is
+				// both the credential the request carries and the generation it must
+				// bind to.
+				tok, genT, okT := srv.authRefreshRemoteGate()
+				if !okT {
+					violation("S4 call %d: the truth refresh reported an unknown token source", k)
+					return
+				}
+				idxT, known := credIndex(tok)
+				if !known {
+					violation("S4 call %d: the truth credential is outside the synthetic space", k)
+					return
+				}
+				record("S4-truth", genT, idxT)
+				rq := remoteRequest(http.MethodGet, "/test", tok)
+				rq.RemoteAddr = src
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, rq)
+				switch rec.Code {
+				case http.StatusOK:
+				case http.StatusUnauthorized, http.StatusTooManyRequests:
+					refused.Add(1)
+				default:
+					unexpected.Add(1)
+					violation("request %d from %s got status %d", k, src, rec.Code)
+				}
+			}
+		}()
+	}
+	close(s4Start)
+	wg.Wait()
+	// Drain before retiring the rotator: posts still queued must be installed,
+	// otherwise the join below could never reach equality and the segment would
+	// report its own teardown as a product failure.
+	waitInstalled(posted.Load(), "S4")
+	close(quit)
+	<-rotDone
+	if got := served.Load(); got == 0 {
+		t.Fatalf("S4 served nothing (refused=%d): the check proved nothing", refused.Load())
+	}
+	if got := unexpected.Load(); got != 0 {
+		t.Fatalf("S4: %d requests got a status outside 200/401/429", got)
+	}
+	pollViolations("S4 concurrent gate through withAuth")
+
+	if got := srv.AuthnCenter().LiveRegistrations(); got != 0 {
+		t.Fatalf("every segment must leave the ledger empty, live=%d", got)
+	}
+	mu.Lock()
+	gensSeen := len(byGen)
+	mu.Unlock()
+	// Workload-decided floor: S1 and S2 alone account for spineCalls+ackSpine
+	// distinct generations, each produced by one gate call the test made itself.
+	if min := uint64(spineCalls + ackSpine); uint64(gensSeen) < min {
+		t.Fatalf("the ledger holds %d generations, the spine produced %d", gensSeen, min)
+	}
 }
