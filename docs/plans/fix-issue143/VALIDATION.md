@@ -41,3 +41,16 @@
 - **隐私证据**：token 全为显式假值；`Snapshot` 全仓从未被格式化打印；`internal/authn` 无任何 `fmt.Print/log.`；真实 auth.json 未被触碰。
 - **未验证项**：T12 轮询器生命周期与多调用方 last-writer-wins 收口、T13/T14 接线（nil 句柄语义与 ErrFutureGeneration 映射在该处定调）、时延上界（PLAN §6.3 需专项授权沙盒）。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES（1 MEDIUM+2 LOW+4 INFO）→ delta **APPROVE**（a-i/a-iv/a-iv′ 100% 检出、SHA256 判据证明 delta 范围恰为裁定落点）。仲裁（kimi-cn/k3.1-pro）逐条裁定如上。
+
+## T12 — 单轮询器及 Start/Stop 生命周期（2026-12-09）
+
+- **基线/冻结对象**：`194fa82`；修改 `internal/authn/revocation.go`（+11/−1：私有 `pollerBound` 槽位由既有 mu 守护，类型级"一 authority 一 poller"强制）、新增 `internal/authn/poller.go`（修复后 719 行）与 `internal/authn/poller_test.go`（修复后 24 顶层用例）。无其他改动。
+- **实现摘要**：独立 `Poller` 类型持 `*Revocation`+`Loader`（生命周期状态不入 Revocation）；默认 1s/可压缩周期/手动 tickSource 时钟接缝；Stop 三分支幂等 join；错误边沿去抖（连续失败仅计数）；事件经 `PollEvent/PollStats/SetEventHook` 无 token 摘要面；撤销发布复用 T11 路径。
+- **验证命令与结果**（builder、tester、两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；`go test ./internal/authn/` **83 RUN（49 顶层+34 子）全绿**；`go test -race` ok（~6.8s）；整仓 `go test ./...`/`-race ./...` 22 包 ok 0 DATA RACE；`-count=3`/`-race -count=2`/`-shuffle`×3 无 flake。
+- **关键证据**：`TestDetectsExternalRotationWithoutAnyAPIRequest`（全程零 Refresh，`loads==Ticks` 钉死归因）；`TestNoPollerIsStartedPerConnection`（100 连接仅 1 goroutine/1 ticker/1 load）；Stop 后 loads 冻结 + ticker 恰停 1 次 + NumGoroutine 回 baseline；并发 `Refresh`×tick race 用例收口 T10 defer F2（AuthGen==loads−1 与交错顺序无关）。
+- **评审与仲裁处置**：评审1 APPROVE（F1–F3 info/low）；评审2 REQUEST_CHANGES（F1 MEDIUM：事件 hook 调 Stop 自死锁并永久占死槽位 + F2/F3 LOW + 4 覆盖缺口）。仲裁裁定：K1 选 a（SetEventHook/PollEvent 硬契约文档——"hook 不得调同一 poller 的 Stop（自 join 死锁+槽位永久泄漏）/不得等待/必须快返回"，§2.2 第 6 条延伸至 PollEvent hook；不做 Stop 自 join 布尔标记——无法区分自调用与并发外部 Stop）、K2（独立 `tickOn` 闩锁使 panic 后 `TickInFlight` 必为 false；"panic 不算完成"判据保留）、K3①（Start 复位 InError/ConsecutiveErrors，累计计数跨重启保留并文档化）、K4(b)（tickTaken 后置复检标注 defence-in-depth）、K5/K6（补并发 Start 原子性与 join 窗口槽位占用用例）；L1（newTicker panic seam 楔子，生产不可达）defer 另立测试-seam 加固项、K7-INFO1 defer T70 观察（已写入承接条目）、K7-INFO2/3/4 与 L2 驳回。
+- **变异回归（评审2 独立复算 + builder 自测）**：修复轮后 f3w/f1 确定性转杀；收口微修后 **f3 亦确定性转杀**（测试侧惊群+持锁让位设计，`-count=1` 下 5/5 首波即杀、pristine 10/10 无假红）；c/cwc 为仲裁已接受残余（代码注释记录）；a/b1/b2/d/e/f2 全部仍被杀且检出面扩大。
+- **登记口径**：hook 内调同一 poller 的 Stop 的死锁**运行时守卫按裁定不做**（永久残余，文档契约正面覆盖）——已作为 T13 接线前硬性检查项写入 T13 卡；f3 护栏灵敏度经收口微修达确定性检出。
+- **隐私证据**：PollEvent/PollStats 无 token/Err 字段；`%+v` 全片段扫描含 12 字符前缀；真实 auth.json 全程仅查元数据未读未改。
+- **未验证项**：T13 Server.Start/Shutdown 接线、生产 1s 长时漂移、永久阻塞 Loader（设计为接线 bug）、PLAN §6.3 真实 token 轮换（需专项授权）。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → delta **APPROVE**（上轮 11 探针全量回归：K2/K3 修复探针实测转绿；13 变异体处置与裁定一致）。仲裁（kimi-cn/k3.1-pro）逐条裁定如上。

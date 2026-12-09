@@ -17,7 +17,8 @@
 // This file covers the snapshot / generation state machine and the generation
 // bump that publishes a revocation: no goroutines, no timers, no HTTP. The
 // connection ledger and the non-blocking revoke fan-out sit in registry.go on
-// this same type; the 1-second poller arrives in T12 as a caller of Refresh.
+// this same type; the 1-second poller lives in poller.go (T12) and is only ever
+// a caller of Refresh, never a second publisher of revocations.
 package authn
 
 import (
@@ -215,6 +216,15 @@ type Revocation struct {
 	// conns is the connection ledger guarded by mu. It is usable at its zero
 	// value; see registry in registry.go.
 	conns registry
+
+	// pollerBound reports whether exactly one Poller currently owns this
+	// authority's single background-polling slot. Guarded by mu, so the "one
+	// daemon, one poller" bound of §2.2 第 2/4 条 is enforced inside the same
+	// exclusion domain the generations live in rather than by caller discipline.
+	// It is set and cleared only by claimPollerSlot/releasePollerSlot in
+	// poller.go (T12) and adds no behaviour to the snapshot or registry
+	// semantics above.
+	pollerBound bool
 }
 
 // New returns an authority with no baseline yet, i.e. the zero state: no
