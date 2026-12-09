@@ -78,3 +78,15 @@
 - **隐私证据**：真实 auth.json 全程未触碰（mtime/size/sha256 三轮一致）；失败输出仅代际/计数/凭证索引，无完整凭证值；测试凭证全合成。
 - **未验证项**：T20/T21/T32 对绑定形状的消费、hijack 路径 context 生命周期（卡面明示不包装）、真实 token 轮换沙盒（T80–T84 专项授权 BLOCKED）。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES ×2 → 修复后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）两轮裁定 + 终裁 A。
+
+## T15 — 版本化签名 lease 原语与 purpose/audience 隔离（2026-12-10）
+
+- **基线/冻结对象**：`ff33cb4`；新增 `internal/authn/lease.go` 与 `lease_test.go`（15 顶层 lease 用例；整包 98 RUN = 64 顶层 + 34 旧子例）。无其他改动；既有文件零触碰。
+- **实现摘要**：`v1.<purpose>.<audience>.<expiry>.<signature>` 五段编码（base64url Strict 无 padding，Cookie 值安全）；签名输入 `v1.purpose.audience.expiry` 覆盖全部字段含 version；HMAC-SHA256 以原始 master token 为密钥；`hmac.Equal` 常量时间比较（单点）；`Clock` 注入签发与验证；无宽限（now>=expiry 即过期、无记忆）；MaxLeaseTTL=24h、验证 horizon now+24h+5min；purpose 枚举 main/dsh/portal、audience 注入（T28 生成真实值）；`CookieName` = `mw_<purpose>_<audience>_lease`（audience 字符集 [A-Za-z0-9_-] 1..128B）；`sealLease` 测试 seam（绕过 mint 上限、被验证 horizon 兜住）；11 个 sentinel 错误。无 HTTP/goroutine/session 持久化/第三方框架/新依赖。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；`go test ./internal/authn/` **98 RUN 全绿（64 顶层 + 34 子）**；`go test -race` ok（~6.8s）；`-count=5` 抖动抽验 ok。
+- **变异证据**：评审1 节点轮 + 评审2（节点2）26 变异体（20 杀/6 存活）→ 返工后 26 变异体 **24 杀 / 2 构造性或等价存活**（f1 `hmac.Equal`→`==` 语义完全等价、j3 负值守卫被数字守卫吸收为等价变异体）。j1（数字守卫移除）/g1（去 Strict）/k1/o1（错误分类漂移）/j3 定向转杀全部钉在目标断言行。
+- **评审与仲裁处置（两评审事实冲突→仲裁实证裁决）**：评审1 主张"`+` 形必签名失败不可绕过"被评审2 探针**证伪**（leaseSigningString 由解析值 FormatInt 重建——"规范体签名+线缆 `+`"可验证通过）；仲裁独立探针实证（`v1.main.<aud>.+EPOCH.<规范签名>` → err=nil）裁定 **J1 代码显式拒**（数字守卫+ErrLeaseMalformed+篡改行；文档修正路线被否）。评审2 另发现 :52-54 "回拨不能复活过期 lease" 为假断言（回拨可复活——无状态验证必然语义），裁定文档改写+跨 expiry 回拨用例钉死（PLAN 无需改：绝对 expiry 仍是签名组成部分非滑动续期；T17 卡已要求回拨复核，该语义供 T17 验证）。J1–J6 提交前修，J7 静态登记；返工后 delta 双 APPROVE。
+- **登记口径（静态确认项与残余）**：① `hmac.Equal` 的常量时间性质依赖 stdlib（`crypto/hmac.Equal` ≡ `subtle.ConstantTimeCompare(...)==1`，长度不等即 0），与 `==` 语义完全等价、无可测差异——变异 f1 构造性存活，登记为静态确认项非覆盖缺口；② 时钟回拨可让曾被拒 lease 重新有效为**已钉死的真实语义**（无状态验证；T17 服务端到期计时按卡面要求做回拨复核/重排，不受此影响）；③ lease_test.go:423 的 `v<0` 守卫经数字守卫后不可达（等价防御，保留）；④ 真实 token 强度与离线猜测残余见 PLAN §8。
+- **隐私证据**：真实 master token 全值/首尾 4、8 字符/全部 21 个 12 字符子串命中 0；assertNoCredential 含全值+前/中/尾窗（收口微修补中段窗，防越界守卫枚举验证 0..70 无 panic）；lease 原文零回显（:623 改 len）；真实 auth.json 未触碰（两新文件零 os. 访问）。
+- **未验证项**：T16+ 消费方（Set-Cookie/bootstrap/代理脱敏）、T17 服务端到期计时接线、T28 instance_id 生成、T45/T51 多 daemon Cookie 罐、真实沙盒短 TTL 端到端（T80–T84 专项授权 BLOCKED）、生产时钟回拨真实概率。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE（接受其论证被证伪并确认完整修复）；评审2（opencode-go-openai/minimax-m3.1-flash，节点2 技术切换后首战）REQUEST_CHANGES（R2-01..08）→ 修复后 **APPROVE**（26/26 变异复跑、落点逐字核对、探针无自身错误）。仲裁（kimi-cn/k3.1-pro）J1–J7 逐条实证裁定。

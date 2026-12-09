@@ -2,7 +2,7 @@
 
 > **配套计划**：[PLAN.md](PLAN.md)  
 > **日期**：2026-12-07；**最近修订**：2026-12-08（终审修订）<br>
-> **状态**：T01–T06、T10–T14 已完成，其余任务未开始；本清单本身不代表任何产品行为已实现<br>
+> **状态**：T01–T06、T10–T15 已完成，其余任务未开始；本清单本身不代表任何产品行为已实现<br>
 > **目标**：把 PLAN 的每一项决策、实现、设计、验证、隐私和收尾要求拆成可独立派发的窄任务。所有适用任务完成且证据经主集成者核实后，才能完成 PLAN 当前选定范围。
 
 ## 0. 派单与完成规则
@@ -199,7 +199,7 @@
   - **状态（2026-12-10，主集成者登记）**：builder（studio2207 首节点）完成绑定/注销/撤销通知（nil 语义方案 a，internal/authn 零改动）；tester 同模型独立复跑 PASS（325 RUN 全绿）；双评审两轮 REQUEST_CHANGES 均为测试质量项（同源护栏缺口、新用例活性门调度依赖、既有竞态用例假红），仲裁两轮裁定后 builder 仅改测试文件修复；终轮 delta 双 APPROVE（评审2：假红归零、活性门非空转三重证明、弱断言 soundness 逐条推演）。**登记口径（仲裁终裁 A）**：S1/S2 承重精确 bump+台账+同源复核+工作量活性门（调度无关），S3 承重 (d)、S4 承重 (t)；"(d)/(t) idle 各 20/20 转杀"为重复实证非数学保证；负载检出率 (d) 19/20、(t) 20/20 为已知限制；不得宣称所有负载/调度下变异必杀；生产 seam 确定性承重经裁定拒绝授权。最终 326 RUN 全绿、race 干净（竞态用例 -count=20 0 失败）。证据见 [VALIDATION.md](VALIDATION.md) T14 节。
   - **承接 T11 defer（仲裁 G2/G6/H4，2026-12-08）**：接线 `Register` 时调用方必须检查错误；nil `Registration` 句柄上调用 `Revoked()` 当前会 panic（T11 仲裁裁定 defer），本任务在确定 nil 语义（守卫或调用方纪律）并补测试后才可引入生产路径；不得把 future-generation 拒绝 clamp 或降级为可重试。
 
-- [ ] **T15 — 实现版本化签名 lease 原语与 purpose/audience 隔离**
+- [x] **T15 — 实现版本化签名 lease 原语与 purpose/audience 隔离**
   - **执行者**：后端工程师/agent。
   - **依赖**：T06、T10。
   - **允许修改**：新增 `internal/authn/lease.go` 与 `lease_test.go`。
@@ -207,6 +207,7 @@
   - **禁止**：不持久化 session、不把 token 放进 lease 明文或错误、不引入第三方 JWT/会话框架、不启动 goroutine。
   - **验证**：fake clock 覆盖签发/重开、到期瞬间、篡改、未知版本/purpose、错 purpose/audience、token 轮换、空密钥、超过 24h+5min、时钟前后跳变、Cookie 名称合法且不同 daemon 不冲突。
   - **完成证据**：lease 纯函数测试全绿，purpose 不可互换且错误输出无凭证。
+  - **状态（2026-12-10，主集成者登记）**：builder（studio2207 首节点）完成原语（五段编码/HMAC 全字段覆盖/空 token 三路拒绝/常量时间比较/Clock 注入/无宽限/24h+horizon 上界/Cookie 命名/sealLease seam）；tester 同模型独立复跑 PASS（97 RUN 全绿）；评审1 APPROVE、评审2（节点2，首节点技术失败后 chain 切换）REQUEST_CHANGES——其中 R2-01 **证伪评审1 的"`+` 形必签名失败"论证**（leaseSigningString 由解析值重建，规范体签名+线缆 `+` 可通过）；仲裁独立探针实证后裁定 J1 代码数字守卫+篡改行、J2 want-error 列+尾填充位别名行、J3 回拨语义改写+跨 expiry 回拨用例、J4–J6 文档/测试卫生，J7 静态登记；返工后 delta 双 APPROVE（26/26 变异复跑：24 杀/2 构造性或等价存活）。**登记口径**：hmac.Equal 常量时间为静态确认项；时钟回拨可复活过期 lease 为已钉死的真实语义（T17 按卡面回拨复核）；lease_test.go:423 v<0 守卫为等价防御。最终 98 RUN 全绿、race 干净、真实 token 全窗口命中 0。证据见 [VALIDATION.md](VALIDATION.md) T15 节。
 
 - [ ] **T28 — 生成并注入每个 app.Server 实例独立的 opaque instance_id**
   - **执行者**：后端工程师/agent。
@@ -632,4 +633,4 @@
 5. D1/D2-B 的结论与 issue 状态一致：登出偏差明确保留；cookie 自然到期的新请求、已建连、跨 origin、多 daemon、滑动续期、重启隔离、Portal 边界和真实浏览器验收均完成；
 6. 最终交付说明实际改动、实际验证、未验证项、进程/实例保留结论和上游任务连续性的独立结论。
 
-**当前 T01–T06、T10–T14 已完成；T15 起的实现和后续验证均未开始。**
+**当前 T01–T06、T10–T15 已完成；T16 及之后的实现和后续验证均未开始。**
