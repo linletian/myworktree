@@ -2,7 +2,7 @@
 
 > **配套计划**：[PLAN.md](PLAN.md)  
 > **日期**：2026-12-07；**最近修订**：2026-12-08（终审修订）<br>
-> **状态**：T01–T06、T10–T12 已完成，其余任务未开始；本清单本身不代表任何产品行为已实现<br>
+> **状态**：T01–T06、T10–T13 已完成，其余任务未开始；本清单本身不代表任何产品行为已实现<br>
 > **目标**：把 PLAN 的每一项决策、实现、设计、验证、隐私和收尾要求拆成可独立派发的窄任务。所有适用任务完成且证据经主集成者核实后，才能完成 PLAN 当前选定范围。
 
 ## 0. 派单与完成规则
@@ -177,7 +177,7 @@
   - **完成证据**：轮询和 race 结果，生命周期边界明确。
   - **状态（2026-12-09，主集成者登记）**：builder（studio2207 首节点）完成实现；tester 同模型独立复跑 PASS（76 RUN、无请求检测/Stop join/无泄漏逐项实证）；评审1 APPROVE、评审2 REQUEST_CHANGES（hook 调 Stop 自死锁占死槽位 MEDIUM 等）；仲裁裁定 K1 选 a（文档硬契约，不做运行时守卫——已作为 T13 接线前硬性检查项）、K2 独立闩锁、K3① 复位错误闩锁、K4(b)、K5/K6 补用例；修复轮后 delta 双 APPROVE（83 RUN 全绿、f3/f3w/f1 变异确定性转杀、c/cwc 为已裁定残余、11 探针回归全绿）。收口微修（f3 惊群让位设计）经主线程核验。L1（newTicker panic seam 楔子）defer 为 authn 测试-seam 加固项（生产不可达，见 VALIDATION T12 节）。最终 83 RUN 全绿、race/build/gofmt/vet 干净。证据见 [VALIDATION.md](VALIDATION.md) T12 节。
 
-- [ ] **T13 — 将主站认证和登录接入统一认证中心**
+- [x] **T13 — 将主站认证和登录接入统一认证中心**
   - **执行者**：后端工程师/agent。
   - **依赖**：T12。
   - **允许修改**：`internal/app/app.go`，可新增 `internal/app/auth_lifecycle.go` 与 `auth_lifecycle_test.go`；只接 `Server` 字段、New/Start/Shutdown、withAuth、login 和 validateSecurity。
@@ -185,8 +185,7 @@
   - **禁止**：本任务不处理 TTY/SSE 协议关闭、不改 dsh checkToken、Portal 或 UI；不得让 `-auth` 开始覆盖主站客户端认证。
   - **验证**：现有 auth/login 测试和新增来源/错误/Shutdown 测试；新增 POST login 配置错误 503、无效 token 401，以及 flag/file 不同、flag 非空文件为空的启动测试；确认 loopback、Origin、限流、Cookie 和 redirect 不变。
   - **完成证据**：`go test ./internal/app/` 通过，实际 diff 不含传输协议或 CLI 帮助改动。
-  - **承接 T11 defer（仲裁 G2/G6/H3/H4，2026-12-08）**：① `Registration.Revoked()` 对 nil 句柄无守卫（registry.go:107），本任务/ T14 引入生产调用方时评估补 `if rg == nil { return false }` 并补测试（Register 拒绝路径契约返回 nil 句柄，调用方不得忽略 err）；② 诊断/日志消费 `ApplyResult` 时注意 `Err` 字段可被 `%+v` 展开——日志面不得让 loader 错误内嵌 token（authn 包内无打印面，风险在消费侧），必要时在 T13 的错误路径做白名单脱敏；③ 逐次撤销数量以 `ApplyResult.RevokedConns` 为准，`RegistryStats.Published` 为累计 gauge 且在单次 fan-out 内瞬态滞后；④ `ErrFutureGeneration` 硬拒绝语义保持：不得 clamp 到当前代际，映射为不可重试的内部错误（5xx/内部日志），多源 authority 出现时另立设计。
-  - **承接 T12 硬性检查项（仲裁 K1，2026-12-09）**：接线 PollEvent 事件日志前必须复核：事件 hook **不得调用同一 poller 的 Stop**（自 join 死锁且槽位永久泄漏，poller.go 类型文档逐字写明）、不得等待 poller/网络/Manager.Stop、必须快速非阻塞返回——该禁令是 T12 交付的"外部轮换检测"能力的生命线，接线时不得省略复核。
+  - **状态（2026-12-09，主集成者登记）**：builder（studio2207 首节点）完成接线（New 初始 Refresh/Start 唯一 Poller/Shutdown join、withAuth/login/validateSecurity 走中心、POST login 401→503 显式变更、validateSecurity 用中心初始 token）；tester 同模型独立复跑 PASS（314 RUN 全绿、strace 实证真实 auth.json 只读零写入）；双评审 APPROVE；仲裁裁定 M1/M2/M7（Start 失败路径回滚闭包+两用例）、M3①（nil authLoader 时 poller no-op，消除手搭测试 server 的真实配置后台读放大）、M5/M6 提交前修，M4（二次 Start 泄漏 listener，基线既有缺陷）defer 另立 Start 重入/listener 生命周期卡；返工后 delta 双 APPROVE，收口微修补齐三条回滚分支守护用例（m1b/m1c 确定性转杀）。最终 319 RUN 全绿、race 干净；`internal/authn` 与 dsh/Portal/opencode 上游路径零改动。承接①–④与 T12 hook 检查项按登记口径处置（详见 [VALIDATION.md](VALIDATION.md) T13 节）。
 
 - [ ] **T14 — 给远程请求绑定代际并提供撤销上下文**
   - **执行者**：后端工程师/agent。
@@ -631,4 +630,4 @@
 5. D1/D2-B 的结论与 issue 状态一致：登出偏差明确保留；cookie 自然到期的新请求、已建连、跨 origin、多 daemon、滑动续期、重启隔离、Portal 边界和真实浏览器验收均完成；
 6. 最终交付说明实际改动、实际验证、未验证项、进程/实例保留结论和上游任务连续性的独立结论。
 
-**当前 T01–T06、T10–T12 已完成；T13 起的实现和后续验证均未开始。**
+**当前 T01–T06、T10–T13 已完成；T14 起的实现和后续验证均未开始。**

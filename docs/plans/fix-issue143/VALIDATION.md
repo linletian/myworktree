@@ -54,3 +54,15 @@
 - **隐私证据**：PollEvent/PollStats 无 token/Err 字段；`%+v` 全片段扫描含 12 字符前缀；真实 auth.json 全程仅查元数据未读未改。
 - **未验证项**：T13 Server.Start/Shutdown 接线、生产 1s 长时漂移、永久阻塞 Loader（设计为接线 bug）、PLAN §6.3 真实 token 轮换（需专项授权）。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → delta **APPROVE**（上轮 11 探针全量回归：K2/K3 修复探针实测转绿；13 变异体处置与裁定一致）。仲裁（kimi-cn/k3.1-pro）逐条裁定如上。
+
+## T13 — 主站认证和登录接入统一认证中心（2026-12-09）
+
+- **基线/冻结对象**：`3038554`；修改 `internal/app/app.go`（+133/−16）+ 新增 `internal/app/auth_lifecycle.go` 与 `auth_lifecycle_test.go`（本任务累计新增 34 用例）。无其他改动；`internal/authn`、dsh/Portal/opencode 上游凭证路径、CLI 写盘零改动。
+- **实现摘要**：Server 增认证中心句柄（供 T40/T50 共享）；New() 建中心 + ConfigLoader 初始 Refresh（失败仅 token-free 日志、不 fatal）；Start 在 validateSecurity 之后、bind 之前启动唯一 Poller（默认 1s，SetEventHook 仅 `PollEvent.String()` token-free 日志）；Shutdown 最先停止并 join（幂等）；withAuth/POST login/GET login 全部改走中心（读失败 503、空 token 放行、mismatch 401、429/Cookie/redirect 不变）；POST /login config 错误 **401→503**（显式行为变更）；validateSecurity 用中心初始客户端 token（文件空/不可读不被 flag 掩盖，非 loopback 启动失败且不残留 socket）；`cfg.AuthToken` 仅保留 opencode 上游凭证用途。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；`go test ./internal/app/` **319 RUN（315 PASS + 4 既有 SKIP）/ 0 FAIL**；`go test -race ./internal/app/` ok（~27–43s 视负载）；`go test ./internal/authn/ ./internal/config/` ok。
+- **假绿攻击证据（评审2，overlay 13 变异 + 11 探针）**：login 503/401 拆分、flag 不可掩盖、unknown≠invalid、poller 检轮换（无请求轮换 gen 0→1，对照组停 poller 后 gen 不动）、Shutdown join 全部有真实杀死能力；返工后 e2/f2/m1a/m1d/m3/m3b 全杀；收口微修后 **m1b/m1c 确定性转杀**（各 3/3）；无假红（pristine 多次全绿）。
+- **评审与仲裁处置**：评审1 APPROVE（R1–R4）→ delta APPROVE；评审2 APPROVE（R2-01..05）→ delta APPROVE（13 变异处置与裁定一致、封闭性源码走查成立、M3① 三重证据 + strace 取证回归基线）。仲裁裁定：M1/M2/M7（Start 失败路径唯一回滚点闭包 `stopPollerOnErr` 接 bind 前三处失败 + rogue-poller/坏地址用例）、M3①（startAuthPoller 对 nil authLoader no-op，废止回落——消除既有手搭测试 server 的真实 auth.json 后台轮询放大；生产 New 恒设 loader）、M5/M6 注释随修；**M4 defer**（二次 Start 泄漏 listener 为基线既有缺陷 → 另立 Start 重入/listener 生命周期卡，不顺手修）；收口微修补 m1b/m1c 守护用例（主线程核验）。
+- **登记口径与残余**：① 既有测试 `TestWithAuth_NonLoopbackRequiresToken`（app_test.go:976，唯一未 SetPathForTest 的 New 调用者）仍读真实 auth.json **2 次**（基线 1 次；poller 连续后台读已归零；只读、零写入、真实文件 mtime/size/sha256 全程未变）——TestMain 级全包隔离属"允许改既有测试文件"的跟进卡，非本批门槛；② hook 禁令（不得调 Stop/等待/慢调用）已作为 T13 卡硬性检查项登记；③ `time.Sleep` 型取证用例增加 ~2.9s 包耗时（评审2 判定可接受）。
+- **隐私证据**：真实 auth.json 全程只读（strace 实证写模式 0 次）、零输出（503 分支零日志、`[authn]` 行仅 gen/counts）；staged 扫描 0 命中。
+- **未验证项**：T14 代际绑定/撤销上下文、T40/T50 dsh/Portal 接线、全仓 race、真实沙盒轮换（T80–T84 专项授权 BLOCKED）。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）APPROVE（R2-01..05）→ delta APPROVE。仲裁（kimi-cn/k3.1-pro）：M1/M2/M3①/M5/M6/M7 提交前修，M4 defer，收口微修经主线程核验。

@@ -29,6 +29,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"myworktree/internal/authn"
 	"myworktree/internal/config"
 	"myworktree/internal/framework"
 	"myworktree/internal/gitx"
@@ -120,6 +121,27 @@ type Server struct {
 	// the real setter.
 	setPanicOnFault func(bool) bool
 	authMu          sync.Mutex
+	// authRev is the daemon-wide authentication authority (T13): the single
+	// client-token truth, authGen holder and connection ledger of this daemon
+	// (internal/authn). withAuth and POST /login gate through it, validateSecurity
+	// uses its initial client token, and Start/Shutdown own the single poller
+	// that feeds it. Exported through AuthnCenter so dsh (T40) and Portal (T50)
+	// share THIS source instead of keeping drifting copies; this task wires
+	// neither. The dsh proxy / dsh iframe src / opencode upstream keep reading
+	// cfg.AuthToken — that is the upstream process credential (§4.2 第 7 条),
+	// not a client gate, and untouched here.
+	authRev    *authn.Revocation
+	authPoller *authn.Poller
+	// authLoader and authPollInterval are the construction-time seams of the
+	// authority and its poller: production gets authn.ConfigLoader and
+	// authn.DefaultPollInterval (1s), tests inject a loader and a compressed
+	// period. Both are written before the server serves and never mutated
+	// afterwards, so the poller goroutine and the request path read them freely.
+	authLoader       authn.Loader
+	authPollInterval time.Duration
+	// authLifeMu guards only the lazy creation and the lookup of the two
+	// handles above; the poller's Start/Stop joins run outside it.
+	authLifeMu sync.Mutex
 	// authFails is keyed by client IP; authFailsNextSweep is the wall-clock
 	// instant at which the next piggybacked eviction of closed windows is
 	// due (see sweepExpiredAuthFailsLocked). Both are guarded by authMu, and
@@ -336,6 +358,9 @@ func New(cfg Config, logger *log.Logger) (*Server, error) {
 		WorktreesDir: cfg.WorktreesDir,
 		Store:        st,
 	}
+	// T13 rework M6: this load feeds LogBufferBytes ONLY — it is NOT an
+	// authentication decision. Every client-token gate (withAuth, /login,
+	// validateSecurity) goes through the authn centre, never through here.
 	globalCfg, _ := config.Load()
 	isSecure := cfg.TLSCert != "" && cfg.TLSKey != ""
 	// Dedicated kind registry per server: registering into framework.Default
@@ -417,11 +442,30 @@ func New(cfg Config, logger *log.Logger) (*Server, error) {
 		// cannot silently change the cadence of a running daemon's evidence.
 		runtimeHealth:   newRuntimeHealth(logger),
 		setPanicOnFault: debug.SetPanicOnFault,
-		authFails:       map[string]authFail{},
-		viewportDebug:   newViewportDebugStore(),
-		isSecure:        isSecure,
+		// T13: the unified authentication centre. Created here (NOT in Start) so
+		// every client-token decision from the first request onward reads one
+		// source; the initial Refresh below establishes the authGen baseline
+		// AND the initial client token validateSecurity answers with.
+		authRev:          authn.New(),
+		authLoader:       authn.ConfigLoader(),
+		authPollInterval: authn.DefaultPollInterval,
+		authFails:        map[string]authFail{},
+		viewportDebug:    newViewportDebugStore(),
+		isSecure:         isSecure,
 	}
 	s.registerAPIs(mux)
+	// T13 §5.B 第 1 条: the ONE initial refresh of the authentication centre,
+	// through authn.ConfigLoader. It sets the baseline and the initial client
+	// token (the auth.json successfully-loaded value) that validateSecurity
+	// requires for a non-loopback listener — a flag-only `--auth` can no longer
+	// mask an empty or unreadable file. A failed load is NOT fatal at this
+	// point: the authority stays unbaselined, remote requests answer 503 and a
+	// non-loopback Start fails in validateSecurity. The line is token-free and
+	// path-free: config's own error text embeds auth.json's absolute path,
+	// which carries the account name (AGENTS.md §9).
+	if res := s.authInitialize(); !res.OK {
+		logger.Printf("[authn] initial token load failed; remote requests answer 503 and non-loopback startup is refused until auth.json loads")
+	}
 	if err := ui.Register(mux, filepath.Base(filepath.Clean(s.root)), func(r *http.Request) bool {
 		return !isLoopbackRequest(r)
 	}); err != nil {
@@ -595,6 +639,27 @@ func (s *Server) Start() (string, error) {
 	if err := s.validateSecurity(); err != nil {
 		return "", err
 	}
+	// T13 §5.A 第 6 条 / §2.2 第 2 条: the daemon's ONE token poller
+	// (default 1s, authn.ConfigLoader — and only when this server actually has a
+	// loader, see startAuthPoller) starts here, BEFORE any listener is bound, so
+	// a refused start (the authority's single poller slot already held by another
+	// poller — a wiring bug with no sane fallback) fails without leaving a socket
+	// behind.
+	if err := s.startAuthPoller(); err != nil {
+		return "", err
+	}
+	// T13 rework M1/M7: from this line to the bound listener every failure
+	// return MUST roll the poller back, otherwise a Start that failed on
+	// mkdir / listen address resolution / bind would leave the daemon's only
+	// revocation detector running on a half-built server — goroutine, poller
+	// slot and log surface all orphaned, and Shutdown may never be reached
+	// because the caller treats Start's error as "nothing happened". One single
+	// rollback point, so a future branch cannot forget it by omission alone; the
+	// join semantics live in authn.Poller.Stop (T12).
+	stopPollerOnErr := func(err error) (string, error) {
+		s.stopAuthPoller()
+		return "", err
+	}
 	// Issue #130: resolve the fault switch, arm the goroutine that calls
 	// Start(), and log the resolved setting once. What this call does NOT
 	// arm is the accept loop or any connection: `Serve` runs on a goroutine
@@ -606,7 +671,7 @@ func (s *Server) Start() (string, error) {
 	// below — on BOTH listeners.
 	s.applyPanicOnFault()
 	if err := os.MkdirAll(s.dataDir, 0o755); err != nil {
-		return "", err
+		return stopPollerOnErr(err) // M1: poller already runs — roll it back
 	}
 	s.retireLegacyReasonixOnStartup() // issue #160 one-time retirement; must precede the reconcile below
 	if n, err := s.instanceMgr.ReconcileRunningOnStartup(); err != nil {
@@ -622,7 +687,7 @@ func (s *Server) Start() (string, error) {
 
 	listenAddr, err := resolveRepoListenAddr(s.cfg.ListenAddr, s.dataDir, s.logger)
 	if err != nil {
-		return "", err
+		return stopPollerOnErr(err) // M1: the poller runs already — roll it back
 	}
 	s.cfg.ListenAddr = listenAddr
 	ln, err := net.Listen("tcp", s.cfg.ListenAddr)
@@ -637,7 +702,11 @@ func (s *Server) Start() (string, error) {
 		}
 	}
 	if err != nil {
-		return "", err
+		// M1/M7: the bind failed — the last rollback point. After `s.ln = ln`
+		// Start only logs (portal, Serve) and never returns an error, which is
+		// what makes "every failure between the poller start and the bound
+		// listener rolls the poller back" a checkable property.
+		return stopPollerOnErr(err)
 	}
 	s.ln = ln
 
@@ -759,6 +828,13 @@ func waitForServer(port int, timeout time.Duration) error {
 }
 
 func (s *Server) Shutdown() {
+	// T13 §5.A 第 6 条: stop and JOIN the authentication poller FIRST, on the
+	// same contract as the samplers below — Shutdown returning is the proof
+	// that no tick, no goroutine and no held poller slot survives it. First,
+	// because its event hook logs: a tick writing into a log the process is
+	// closing is exactly the leak this ordering removes. Idempotent, so a
+	// double Shutdown is free.
+	s.stopAuthPoller()
 	if s.portal != nil {
 		s.portal.Stop()
 	}
@@ -856,8 +932,23 @@ func (s *Server) validateSecurity() error {
 		// We'll validate after Listen in later iteration.
 		return nil
 	}
-	if !isLoopbackHost(host) && strings.TrimSpace(s.cfg.AuthToken) == "" {
-		return errors.New("--auth is required when listening on a non-loopback address")
+	if !isLoopbackHost(host) {
+		// T13 §5.B 第 7 条 / §2.1 显式 -auth 新语义: the non-loopback safety
+		// check is answered by the authentication centre's INITIAL client token
+		// — the value auth.json loaded successfully at New() — and no longer by
+		// s.cfg.AuthToken. So a non-empty `--auth` cannot mask an empty or
+		// unreadable auth.json and expose an unauthenticated main site: an empty
+		// load, or no successful load at all, refuses the listener. cfg.AuthToken
+		// keeps its other role untouched — it stays the opencode upstream
+		// process credential (and cli.go's resolveGlobalAuthToken write
+		// behaviour is unchanged).
+		token, ok := s.authClientToken()
+		if !ok {
+			return errors.New("auth token unavailable: auth.json could not be read at startup, and a non-loopback address requires it")
+		}
+		if strings.TrimSpace(token) == "" {
+			return errors.New("auth token required: auth.json holds no token, and --auth no longer substitutes for it on a non-loopback address")
+		}
 	}
 	if (s.cfg.TLSCert == "") != (s.cfg.TLSKey == "") {
 		return errors.New("--tls-cert and --tls-key must be provided together")
@@ -950,8 +1041,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		token := extractAuthToken(r)
 		if token != "" {
-			cfg, _ := config.Load()
-			if cfg != nil && token == cfg.AuthToken {
+			// T13: the address-bar-token auto-redirect gates through the same
+			// centre as withAuth and POST /login. A failed load is "unknown", so
+			// it never matches: the form is served (the previous behaviour of a
+			// swallowed config.Load error), and no session is minted from a
+			// token nobody could confirm (§2.1 读取失败行).
+			if current, ok := s.authRefreshForRequest(); ok && token == current {
 				http.Redirect(w, r, "/", http.StatusFound)
 				return
 			}
@@ -1100,8 +1195,21 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		token := strings.TrimSpace(r.FormValue("token"))
-		cfg, err := config.Load()
-		if err != nil || token != cfg.AuthToken {
+		// T13 §4.2 第 4 条 / §5.B 第 1 条 — EXPLICIT behaviour change, the one
+		// status code this task alters: a config/centre read failure used to be
+		// reported as 401 next to a wrong token, and is now 503, because "we
+		// could not load auth.json" is not "your credential is invalid" (§2.1
+		// 读取失败行). A wrong token still answers the pinned 401 body, and the
+		// success path still sets mw_token and redirects (login_page_test.go is
+		// the tripwire for both). The failure is not logged: config's error text
+		// embeds auth.json's absolute path (AGENTS.md §9) and this endpoint is
+		// unauthenticated, so it is a log-spam surface.
+		current, ok := s.authRefreshForRequest()
+		if !ok {
+			http.Error(w, "auth config unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if token != current {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -4958,17 +5066,26 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		cfg, err := config.Load()
-		if err != nil {
+		// T13 §5.B 第 1/2 条: the request-level refresh is RETAINED (the main
+		// site's hot-reload behaviour) but it now runs through the unified
+		// authentication centre, so this call site no longer decides a gate from
+		// its own config.Load — the centre's snapshot is the only client-token
+		// truth, and a change observed here also bumps authGen and feeds T14's
+		// revocation fan-out. Order preserved exactly: loopback bypass, then
+		// same-origin, then the /login + csrf-token passthrough, then the gate.
+		// Status codes preserved: load failure 503 (unknown ≠ invalid), empty
+		// token = remote gate off (§2.1 空 token 行), mismatch = 429/401/redirect.
+		current, ok := s.authRefreshForRequest()
+		if !ok {
 			http.Error(w, "auth config unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		if strings.TrimSpace(cfg.AuthToken) == "" {
+		if authn.IsTokenEmpty(current) {
 			next.ServeHTTP(w, r)
 			return
 		}
 		token := extractAuthToken(r)
-		if token != cfg.AuthToken {
+		if token != current {
 			if !s.allowAuthAttempt(clientIP(r.RemoteAddr)) {
 				http.Error(w, "too many unauthorized attempts", http.StatusTooManyRequests)
 				return
