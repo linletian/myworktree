@@ -230,7 +230,7 @@
   - **完成证据**：主站 Cookie 认证测试全绿，旧版 Cookie 不获得无期限会话。
   - **状态（2026-12-10，主集成者登记）**：builder（studio2207 首节点）完成签发/验证（`authIssueMainLease`/`authMainLeaseValid`/`isPageNavigation`/`authLeaseClock` 生产 nil seam；withAuth 改"显式 token 优先→无显式仅 main lease cookie"，删除 `extractAuthToken` 的 mw_token Cookie 分支）；tester 同模型独立复跑 PASS（4/4 overlay 变异 killed、恒等对照 exit 0）；双评审均 APPROVE（评审1 全 info；评审2 6 变异全杀 + 边界探针 + F1–F4）；仲裁裁定：F1 VALID 登记放行（legacy `mw_token` 清除为 PLAN 授权语义，但同主机 Portal 会话被迫重登为过渡期行为回退，T51 承接权威 Cookie 名 `mw_portal_<instance_id>_lease` 后重验）、F2 VALID 观察（跨站顶层 GET + ?token= 可种 lease，属条款 10 保留语义，Sec-Fetch-Site 收紧另立）、F3 VALID 字面边界登记（裸 `/api` 判为导航并有测试钉死）、F4 本批修（7 处测试失败输出改 names/count only，断言零改动，主线程核验）。最终 app+authn 全绿、app race 干净。证据见 [VALIDATION.md](VALIDATION.md) T16 节。
 
-- [ ] **T17 — 为连接 registry 增加可选 expiry 与到期回调**
+- [x] **T17 — 为连接 registry 增加可选 expiry 与到期回调**
   - **执行者**：后端工程师/agent。
   - **依赖**：T11、T15。
   - **允许修改**：`internal/authn/revocation.go`、`registry.go` 及直接测试；如需计时 seam 只新增窄测试文件。
@@ -238,6 +238,8 @@
   - **禁止**：不按 cookie 到期递增 authGen、不每帧读文件、不新增每连接文件 poller、不影响其他有效 lease 会话。
   - **验证**：到期边界、提前触发重排、系统时钟前跳/回拨、撤销与到期竞态、重复回调、提前注销、Stop join、无 expiry 连接和多会话互不影响；运行核心 race。
   - **完成证据**：expired/revoked 原因准确，连接与计时器均无泄漏。
+  - **状态（2026-12-10，主集成者登记）**：builder（studio2207 首节点）完成 `RegisterExpiring`/每连接一次性 timer 注入 factory/到期复核重排/expired 与 revoked 分离原因/共用幂等 detach；tester 同模型独立复跑 PASS（5/5 变异 killed）；双评审独立同判 REQUEST_CHANGES——**CRITICAL：`newSystemTimer` 建后从不消费 `t.C`，生产到期回调永不触发**（N8 死缝变异全绿存活，评审2 AfterFunc 修复形态已验证）+ race 假红错窗 + 两处假绿测试；仲裁裁定 C1–C4+L1 本批必修、L2（持锁调注入时钟 panic 永锁）defer、F6 驳回、I1 可选。返工：AfterFunc(delay,fire)（armed 期零驻留 goroutine）、race 用例改按 `Reason()` 统计终局+有界等待（生产 Published/Panics/Expired 账务零变更）、生产缝正控正测、双分支竞态、两条契约测试，并顺手修复另一处真间歇 calls 错窗。delta 双 APPROVE（评审2：N8b/N9/N10/N11 全转杀、目标 race 连续 5 次+全包 5/5+6×负载 60×全绿）。主线程合并前 3 次 race 确认全绿。最终 authn 82 PASS、race 干净。证据见 [VALIDATION.md](VALIDATION.md) T17 节。
+  - **承接（T19/T20，2026-12-10）**：`newWithTiming` 保持 unexported，T19 接线需自备时钟 knob；`Stop()` 不触发 hook（文档契约：shutdown 既非 revoke 也非 expire，transport 拆除归各自 owner）；调用方须用 `Reason()/CloseReason()` 区分 revoked/expired（`Revoked()` 对 expired 为 false）；R1 残余：hook 自连接用例 20ms/40ms 计时边距在高停滞下可 flake（100×+60× 未复现）。
 
 - [ ] **T18 — 查询与 Cookie 脱敏同步剥离 myworktree 凭证**
   - **执行者**：后端工程师/agent。

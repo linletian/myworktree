@@ -15,10 +15,11 @@
 //     503 instead of 401 (PLAN §2.1 "读取或解析失败" row).
 //
 // This file covers the snapshot / generation state machine and the generation
-// bump that publishes a revocation: no goroutines, no timers, no HTTP. The
-// connection ledger and the non-blocking revoke fan-out sit in registry.go on
-// this same type; the 1-second poller lives in poller.go (T12) and is only ever
-// a caller of Refresh, never a second publisher of revocations.
+// bump that publishes a revocation: no goroutines, no HTTP. The connection
+// ledger, the non-blocking revoke fan-out and the optional per-connection expiry
+// timer with its injected clock/timer seams sit in registry.go on this same
+// type; the 1-second poller lives in poller.go (T12) and is only ever a caller
+// of Refresh, never a second publisher of revocations.
 package authn
 
 import (
