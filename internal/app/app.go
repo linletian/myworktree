@@ -73,6 +73,22 @@ type Server struct {
 	serverRev string
 	isSecure  bool
 
+	// daemonID is this Server instance's opaque per-process identifier — the
+	// lease audience of PLAN §2.5 第 1/3 条 and §4.3.1 第 1 条 (T28). It is
+	// minted ONCE in New() from crypto/rand and never rewritten, so it is
+	// stable for the lifetime of THIS Server and different for every other
+	// Server in the same process or in a later process. It is not a secret,
+	// not a credential, and carries no PID / hostname / timestamp: the
+	// persistent repo-level ID in server.json (serverConfig.InstanceID) is a
+	// different identifier and is deliberately NOT reused here, because a
+	// stable per-repo ID would survive a restart and therefore could not
+	// retire the previous process's leases. The same value is the audience
+	// for main auth (this field), the dsh reverse proxy (ProxyConfig
+	// .DaemonInstanceID) and the Portal (portal.Config.InstanceID), so the
+	// three subsystems mint mw_main_/mw_dsh_/mw_portal_<daemonID>_lease
+	// Cookies for one and the same audience (authn.CookieName).
+	daemonID string
+
 	portal  *portal.Portal
 	httpSrv *http.Server
 
@@ -314,11 +330,23 @@ func numericPort(p string) bool {
 // auth.go — so the mandatory myworktree token gate layers on top of
 // dsh's own auth rather than replacing it). TLS mirrors the main
 // certificate so an https page never embeds a mixed-content iframe.
-func dshProxyConfig(cfg Config, isSecure bool) dsh_web.ProxyConfig {
+//
+// daemonInstanceID is the owning daemon's opaque audience (T28): the
+// proxy inherits it so its future dsh-purpose lease and its
+// `mw_dsh_<audience>_lease` Cookie belong to THIS daemon and never to
+// another one (§4.3.1 第 6 条). It is passed in by New() from the one
+// value the Server minted — this function never invents or derives an
+// identity of its own, and it does not validate it: the producer owns
+// that guarantee (authn's audience charset rules are enforced where the
+// lease is minted).
+func dshProxyConfig(cfg Config, isSecure bool, daemonInstanceID string) dsh_web.ProxyConfig {
 	pc := dsh_web.ProxyConfig{
 		BindHost: "127.0.0.1",
 		TLSCert:  cfg.TLSCert,
 		TLSKey:   cfg.TLSKey,
+		// The daemon audience travels with the proxy config, which the
+		// proxy snapshots in ProxyStarterFn (proxy.go).
+		DaemonInstanceID: daemonInstanceID,
 	}
 	host, _, err := net.SplitHostPort(cfg.ListenAddr)
 	if err != nil || !isLoopbackHost(host) {
@@ -339,9 +367,114 @@ func dshProxyConfig(cfg Config, isSecure bool) dsh_web.ProxyConfig {
 	return pc
 }
 
+// newDaemonInstanceID mints the opaque per-process instance_id that is the
+// lease audience of every cookie this daemon issues (T28, PLAN §2.5 第 1/3
+// 条, §4.3.1 第 1 条, §5.F 第 1 条).
+//
+// 32 bytes from crypto/rand, hex-encoded: 64 characters drawn from
+// [0-9a-f], which is inside the Cookie-name-safe set authn requires of an
+// audience (authn.validateAudience, [A-Za-z0-9_-], 1..128 bytes), so the
+// same string appears verbatim in `mw_<purpose>_<audience>_lease` and inside
+// the signed lease.
+//
+// There is NO fallback. A crypto/rand failure returns an error and the
+// caller refuses to start: a daemon that runs under an invented, empty or
+// reused audience would mint leases that another process could present, which
+// is exactly the isolation PLAN §2.5 第 4 条 promises. The same reasoning
+// forbids deriving the value from anything stable or identifiable — not the
+// persistent server.json ID (it survives a restart), not the PID, not a
+// package-level global (two Servers in one process must differ).
+func newDaemonInstanceID() (string, error) {
+	return newDaemonInstanceIDFrom(rand.Reader)
+}
+
+// newDaemonInstanceIDFrom is the reader seam above: production always comes
+// through newDaemonInstanceID (crypto/rand), while the test of the
+// fail-closed branch injects a reader that fails — swapping crypto/rand's own
+// global Reader would poison every parallel test in this package.
+func newDaemonInstanceIDFrom(r io.Reader) (string, error) {
+	buf := make([]byte, 32)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return "", fmt.Errorf("app: generate daemon instance id: %w", err)
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+// DaemonInstanceID returns this Server's opaque per-process audience (T28).
+// It is the single value main auth, the dsh reverse proxy and the Portal
+// mint their `mw_<purpose>_<audience>_lease` Cookies for (authn.CookieName),
+// so a caller outside this package — the dsh driver's lease path, a Portal
+// lease path — can prove it is speaking for the same process without reaching
+// into Server state. It is empty ONLY on a Server that was never built by
+// New() (a hand-assembled test fixture); New() mints it or fails, and every
+// consumer refuses an empty audience before it signs anything.
+func (s *Server) DaemonInstanceID() string { return s.daemonID }
+
+// errDaemonInstanceIDMissing is Start's fail-closed answer when a Portal is
+// asked for but this Server has no audience (T28). Static text: no token, no
+// path, no PID (AGENTS.md §9).
+var errDaemonInstanceIDMissing = errors.New("daemon instance id is empty")
+
+// portalConfig assembles the Portal settings of THIS daemon, including the
+// identity that ties the Dashboard registration to the lease audience
+// (`InstanceID`, T28): the registration row and the holder's
+// `mw_portal_<audience>_lease` therefore name the same process, and a Portal
+// that migrated to another daemon presents a different ID and has to log in
+// again (§2.5 第 11 条, §4.3.1 第 8 条). The identity is read from this
+// Server only — never generated here, never taken from server.json.
+//
+// Everything else is the pre-existing shape (bind host, registry dir, repo
+// attribution); a failing os.UserConfigDir still degrades to the same
+// warn-and-empty-base behaviour it had before this extraction.
+func (s *Server) portalConfig(instancePort int) (portal.Config, error) {
+	if s.daemonID == "" {
+		return portal.Config{}, errDaemonInstanceIDMissing
+	}
+	base, err := os.UserConfigDir()
+	if err != nil {
+		s.logger.Printf("[portal] warning: UserConfigDir failed: %v", err)
+		base = ""
+	}
+	return portal.Config{
+		PortalPort:   s.cfg.PortalPort,
+		InstancePort: instancePort,
+		Host:         "0.0.0.0",
+		AuthToken:    s.cfg.AuthToken,
+		RegistryDir:  filepath.Join(base, "myworktree", "portal"),
+		DataDir:      s.dataDir,
+		RepoName:     filepath.Base(filepath.Clean(s.root)),
+		RepoHash:     gitx.HashPath(s.root),
+		WorktreePath: s.root,
+		InstanceID:   s.daemonID,
+	}, nil
+}
+
+// New builds a daemon Server and mints its per-process lease audience.
+//
+// The mint is injected through newServerWithMint so the fail-closed branch
+// (no audience → no Server) has a direct test without touching crypto/rand's
+// global Reader, which would break this package's parallel tests. Production
+// always passes newDaemonInstanceID (crypto/rand).
 func New(cfg Config, logger *log.Logger) (*Server, error) {
+	return newServerWithMint(cfg, logger, newDaemonInstanceID)
+}
+
+func newServerWithMint(cfg Config, logger *log.Logger, mint func() (string, error)) (*Server, error) {
 	if logger == nil {
 		return nil, errors.New("logger is required")
+	}
+	// T28: the daemon's per-process identity, minted before anything that
+	// could consume it. This is the production entry point and it is
+	// fail-closed: no ID, no Server — the error is returned verbatim so the
+	// caller sees the mint's own failure. The value is then handed to the
+	// three consumers of the same audience — main auth (Server.daemonID,
+	// below), the dsh reverse proxy (dshProxyConfig) and the Portal
+	// (portalConfig in Start) — so main/dsh/portal Cookies of one daemon
+	// share one audience and two Servers, in this or any later process,
+	// never do.
+	daemonID, err := mint()
+	if err != nil {
+		return nil, err
 	}
 	root, err := gitx.GitRoot(".")
 	if err != nil {
@@ -384,7 +517,7 @@ func New(cfg Config, logger *log.Logger) (*Server, error) {
 	}
 	dshScope := dsh_web.NewScopeTracker()
 	dshDrv.Tracker = dshScope
-	dshDrv.Proxy = dshProxyConfig(cfg, isSecure)
+	dshDrv.Proxy = dshProxyConfig(cfg, isSecure, daemonID)
 	dshDrv.ProxyStarter = dshDrv.ProxyStarterFn()
 	// Foreign-activity advisory over the shared sessions pool (dsh
 	// single-writer boundary, see
@@ -420,6 +553,7 @@ func New(cfg Config, logger *log.Logger) (*Server, error) {
 		root:        root,
 		dataDir:     dataDir,
 		serverRev:   computeServerRevision(),
+		daemonID:    daemonID,
 		store:       st,
 		worktreeMgr: worktreeMgr,
 		instanceMgr: instanceMgr,
@@ -711,30 +845,31 @@ func (s *Server) Start() (string, error) {
 	s.ln = ln
 
 	if s.cfg.PortalPort > 0 {
-		base, err := os.UserConfigDir()
-		if err != nil {
-			s.logger.Printf("[portal] warning: UserConfigDir failed: %v", err)
-			base = ""
-		}
 		instancePort := 0
 		if tcpAddr, ok := s.ln.Addr().(*net.TCPAddr); ok {
 			instancePort = tcpAddr.Port
 		}
-		cfg := portal.Config{
-			PortalPort:   s.cfg.PortalPort,
-			InstancePort: instancePort,
-			Host:         "0.0.0.0",
-			AuthToken:    s.cfg.AuthToken,
-			RegistryDir:  filepath.Join(base, "myworktree", "portal"),
-			DataDir:      s.dataDir,
-			RepoName:     filepath.Base(filepath.Clean(s.root)),
-			RepoHash:     gitx.HashPath(s.root),
-			WorktreePath: s.root,
-		}
-		s.portal = portal.New(cfg)
-		if err := s.portal.Start(); err != nil {
-			s.logger.Printf("[portal] warning: portal.Start failed: %v", err)
+		// T28: the Portal registers under THIS daemon's audience, and the
+		// empty case is refused instead of being handed to portal.New. The
+		// warn-and-drop shape is the pre-existing one — a Portal that cannot
+		// start must not take the daemon's main listener down with it, and
+		// registration / heartbeat / cleanup semantics are untouched here.
+		cfg, cfgErr := s.portalConfig(instancePort)
+		if cfgErr != nil {
+			s.logger.Printf("[portal] warning: portal start refused: %v", cfgErr)
 			s.portal = nil
+		} else if p, err := portal.New(cfg); err != nil {
+			s.logger.Printf("[portal] warning: portal.New failed: %v", err)
+			s.portal = nil
+		} else {
+			// Same assignment order as before T28: the handle is published
+			// first and dropped only if Start fails, so Shutdown sees exactly
+			// what it saw before.
+			s.portal = p
+			if err := p.Start(); err != nil {
+				s.logger.Printf("[portal] warning: portal.Start failed: %v", err)
+				s.portal = nil
+			}
 		}
 	}
 

@@ -62,10 +62,31 @@ type Config struct {
 	RepoName     string
 	RepoHash     string
 	WorktreePath string
+	// InstanceID is the opaque instance_id of the daemon that owns this
+	// Portal — the process identity T28 mints in app.New and the lease
+	// audience of PLAN §2.5 第 1/3/11 条 and §4.3.1 第 8 条. It is the name
+	// of this Portal's registration file, the instance_id the Dashboard
+	// shows, and the audience of the holder's `mw_portal_<InstanceID>_lease`
+	// Cookie, so the Dashboard entry and the dashboard session name the same
+	// process: a Portal that migrated to another daemon has a different ID
+	// and must log in again. It is NOT generated here — the owning daemon is
+	// the single producer of that identity (§4.3.1 第 1 条: no per-subsystem
+	// identity), and an empty value is refused by New rather than invented
+	// (a generated fallback would let a Portal register under an audience no
+	// main/dsh lease can ever match).
+	InstanceID string
 }
 
 type Portal struct {
-	cfg        Config
+	cfg Config
+	// instanceID is cfg.InstanceID verbatim (T28): the owning daemon's opaque
+	// audience. New refuses an empty one, so every registration file, every
+	// Dashboard row and every portal lease of this holder are named by the
+	// same process identity the daemon minted. Nothing here generates or
+	// rewrites it — the previous generator baked the PID, a nanosecond
+	// timestamp and a random suffix into the ID, which made the Portal's
+	// identity a per-subsystem secret no lease audience could agree with;
+	// the audience must come from the process that owns the leases.
 	instanceID string
 	mu         sync.Mutex
 	srv        *http.Server
@@ -158,10 +179,24 @@ type portalStatus struct {
 	UpdatedAt  string `json:"updated_at"`
 }
 
-func New(cfg Config) *Portal {
-	return &Portal{
+// errMissingInstanceID is the fail-closed answer of New when the caller does
+// not inject the owning daemon's instance_id (T28). A Portal with no audience
+// would register a file named ".json", show up on the Dashboard under an empty
+// ID and mint an `mw_portal__lease` Cookie that belongs to no process — i.e.
+// the exact cross-process ambiguity PLAN §4.3.1 第 8 条 closes. The message is
+// static: it echoes no token, no path and no PID.
+var errMissingInstanceID = errors.New("portal: instance id is required (inject the owning daemon's instance_id)")
+
+func New(cfg Config) (*Portal, error) {
+	// The blank check, not just the empty one: a whitespace ID would pass a
+	// `!= ""` test and then fail every authn audience validation, so the
+	// caller would get a 500 far from the wiring mistake this guards.
+	if strings.TrimSpace(cfg.InstanceID) == "" {
+		return nil, errMissingInstanceID
+	}
+	p := &Portal{
 		cfg:        cfg,
-		instanceID: generateInstanceID(),
+		instanceID: cfg.InstanceID,
 		done:       make(chan struct{}),
 		ready:      make(chan struct{}),
 		csrfState:  newCSRFState(),
@@ -170,17 +205,18 @@ func New(cfg Config) *Portal {
 		// override: production always gets defaultHeartbeatInterval.
 		heartbeatInterval: defaultHeartbeatInterval,
 	}
-}
-
-func generateInstanceID() string {
-	pid := os.Getpid()
-	timestamp := time.Now().UnixNano()
-	randBytes := make([]byte, 4)
-	cryptorand.Read(randBytes)
-	return fmt.Sprintf("%d-%d-%s", pid, timestamp, hex.EncodeToString(randBytes))
+	return p, nil
 }
 
 func (p *Portal) Start() error {
+	// Fail-closed on a missing audience even for a hand-assembled Portal
+	// (New above is the normal entry and already refuses it): registration,
+	// heartbeat and cleanup semantics are unchanged by T28, but none of them
+	// may run under an empty instance_id, because an empty one would name a
+	// registration file no lease can ever be addressed to.
+	if p.instanceID == "" {
+		return errMissingInstanceID
+	}
 	// The registration file is this daemon's only claim on the Dashboard list,
 	// so the FIRST write reports its own failure: the heartbeat self-heal that
 	// is supposed to recover a vanished registration does not exist yet at this

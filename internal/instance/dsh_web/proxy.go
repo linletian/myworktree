@@ -76,6 +76,20 @@ type ProxyConfig struct {
 	// content for https pages). Empty = plain HTTP.
 	TLSCert string
 	TLSKey  string
+	// DaemonInstanceID is the opaque instance_id of the myworktree process
+	// that owns this proxy (T28, PLAN §2.5 第 1/3 条, §4.3.1 第 1/6 条): the
+	// lease audience every dsh-purpose cookie minted for this proxy belongs
+	// to, i.e. the `<audience>` of `mw_dsh_<audience>_lease`. It comes from
+	// app.New's single per-process mint — never from the upstream dsh
+	// process, never from the persistent server.json ID, and never from
+	// proxyHandler.instanceID, which names the dsh-web *instance* (a
+	// framework instance inside this daemon), not the daemon.
+	//
+	// This task only carries the value to the handler (`ph.cfg`), where the
+	// dsh lease path (T27) reads it; nothing here validates it, so the
+	// existing fixture-driven proxies keep working, and authn rejects an
+	// empty audience long before a lease could be signed with it.
+	DaemonInstanceID string
 }
 
 // maxScopeBodyBytes caps the RPC body read for scope observation. dsh
@@ -102,6 +116,17 @@ func (d *Driver) ProxyStarterFn() func(h *Handle, upstreamHost, upstreamPort str
 	}
 }
 
+// observeProxyHandler is the narrow, nil-by-default observation seam of T28
+// F3: startProxyListener hands the handler it has just built to the observer
+// before binding it, so a test can assert that the REAL startup path copied
+// ProxyConfig — DaemonInstanceID included — into the handler instead of
+// trusting a fixture that assembles one by hand. Production never assigns it,
+// so the only cost on the startup path is one nil check; no config value is
+// read, logged or judged. This is NOT an identity gate: an empty or unset
+// audience still starts (the authority on the audience is the minting daemon
+// plus authn's own validation when a lease is signed).
+var observeProxyHandler func(*proxyHandler)
+
 func startProxyListener(h *Handle, cfg ProxyConfig, upstreamHost, upstreamPort string, tracker *ScopeTracker, logger *log.Logger) (string, string, func(), error) {
 	ln, err := net.Listen("tcp", net.JoinHostPort(cfg.BindHost, "0"))
 	if err != nil {
@@ -123,6 +148,10 @@ func startProxyListener(h *Handle, cfg ProxyConfig, upstreamHost, upstreamPort s
 		// would hit the per-request hot path twice.
 		auth:   h.upstreamAuthRelay(),
 		logger: logger,
+	}
+	// Narrow observation seam (T28 F3) — see observeProxyHandler above.
+	if observeProxyHandler != nil {
+		observeProxyHandler(ph)
 	}
 	h.mu.Lock()
 	remoteCapable := h.blob.RemoteCapable
@@ -178,10 +207,15 @@ type proxyHandler struct {
 	upstreamHost string
 	upstreamPort string
 	worktree     string
-	instanceID   string
-	cfg          ProxyConfig
-	tracker      *ScopeTracker
-	h            *Handle
+	// instanceID is the dsh-web FRAMEWORK instance this proxy fronts (the
+	// per-worktree instance of the framework registry). It is NOT the daemon
+	// lease audience — that is cfg.DaemonInstanceID (T28): one daemon fronts
+	// many dsh instances, and a lease audience must identify the process, not
+	// the instance.
+	instanceID string
+	cfg        ProxyConfig
+	tracker    *ScopeTracker
+	h          *Handle
 	// auth is the shared upstream auth relay owned by the Handle
 	// (driver.go). nil on legacy upstreams built outside Spawn (tests);
 	// every use is nil-guarded and Enabled()-gated.

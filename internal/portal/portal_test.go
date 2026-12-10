@@ -3,8 +3,10 @@ package portal
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,26 +25,122 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"myworktree/internal/authn"
 )
 
-func TestGenerateInstanceID(t *testing.T) {
-	id1 := generateInstanceID()
-	id2 := generateInstanceID()
+// === T28: the ONLY empty-config identity fallback in this package ===
+//
+// Production portal.New REFUSES an empty Config.InstanceID: the audience of
+// mw_portal_<audience>_lease is minted once per myworktree process in
+// app.New (PLAN §2.5 第 1/3 条, §4.3.1 第 1/8 条), and a Portal that invented
+// its own identity would register a Dashboard row no main/dsh lease could
+// ever agree with. These helpers are the documented, test-only fallback that
+// TASK T28 allows — they live in a _test.go file on purpose, so no production
+// path lazily generates an identity.
 
-	if id1 == "" {
-		t.Fatal("generateInstanceID returned empty string")
+// fixturePortalID mints one opaque fixture audience in the same shape
+// production uses (crypto/rand, hex-encoded, Cookie-name safe). Every call
+// returns a different value, which is what lets the pre-existing cleanup and
+// heartbeat tests keep running many Portals against one registry directory.
+func fixturePortalID() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		// Test fixture only: a failing crypto/rand is a broken machine here,
+		// and the honest reaction in a test is to stop, not to substitute an
+		// identity — substituting one is exactly what production refuses to
+		// do (see TestNewRefusesMissingInstanceID).
+		panic("portal test fixture: crypto/rand failed")
 	}
-	if id1 == id2 {
-		t.Fatal("generateInstanceID returned same ID twice")
+	return hex.EncodeToString(b)
+}
+
+// newTestPortal builds a fixture Portal, injecting a fresh fixture audience
+// when the fixture did not name one. It calls the production New, so the
+// fail-closed rule below is exercised by every one of these fixtures too.
+func newTestPortal(cfg Config) *Portal {
+	if cfg.InstanceID == "" {
+		cfg.InstanceID = fixturePortalID()
+	}
+	p, err := New(cfg)
+	if err != nil {
+		panic("portal test fixture: " + err.Error())
+	}
+	return p
+}
+
+// TestNewRefusesMissingInstanceID pins the production fail-closed entry of
+// T28: no audience, no Portal — and no registration file, no heartbeat loop,
+// no Dashboard row.
+func TestNewRefusesMissingInstanceID(t *testing.T) {
+	for name, cfg := range map[string]Config{
+		"empty":       {PortalPort: 12345, RegistryDir: t.TempDir()},
+		"blank":       {PortalPort: 12345, RegistryDir: t.TempDir(), InstanceID: "   "},
+		"only spaces": {PortalPort: 12345, RegistryDir: t.TempDir(), InstanceID: "\t \n"},
+	} {
+		p, err := New(cfg)
+		if !errors.Is(err, errMissingInstanceID) {
+			t.Fatalf("%s: New err = %v, want errMissingInstanceID", name, err)
+		}
+		if p != nil {
+			t.Fatalf("%s: New returned a non-nil Portal with an empty instance id", name)
+		}
 	}
 
-	for i, c := range id1 {
-		if c == '-' {
-			continue
-		}
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			t.Fatalf("instanceID contains invalid character %c at position %d", c, i)
-		}
+	// A hand-assembled Portal (no New, so no validation happened) must still
+	// refuse to Start under an empty audience: the guard is on the entry that
+	// actually touches the registry.
+	bare := &Portal{cfg: Config{PortalPort: 12345, RegistryDir: t.TempDir()}, done: make(chan struct{}), ready: make(chan struct{}), csrfState: newCSRFState()}
+	if err := bare.Start(); !errors.Is(err, errMissingInstanceID) {
+		t.Fatalf("bare Portal Start err = %v, want errMissingInstanceID", err)
+	}
+}
+
+// TestRegistrationInstanceIDIsTheDaemonAudience pins the T28 requirement that
+// the Dashboard registration names the OWNING DAEMON: the injected ID is the
+// registration file name and the registration's instance_id, unchanged.
+func TestRegistrationInstanceIDIsTheDaemonAudience(t *testing.T) {
+	tmpDir := t.TempDir()
+	audience := fixturePortalID()
+
+	p := newTestPortal(Config{
+		PortalPort:   12345,
+		InstancePort: 54321,
+		Host:         "localhost",
+		AuthToken:    "test-token",
+		RegistryDir:  tmpDir,
+		RepoName:     "test-repo",
+		RepoHash:     "abc123",
+		WorktreePath: "/path/to/test-worktree",
+		InstanceID:   audience,
+	})
+	if p.instanceID != audience {
+		t.Fatalf("Portal identity = %q, want the injected daemon audience", p.instanceID)
+	}
+	if err := p.writeRegistration(); err != nil {
+		t.Fatalf("writeRegistration: %v", err)
+	}
+
+	regFile := filepath.Join(tmpDir, audience+".json")
+	data, err := os.ReadFile(regFile)
+	if err != nil {
+		t.Fatalf("read %s: %v", filepath.Base(regFile), err)
+	}
+	var reg registration
+	if err := json.Unmarshal(data, &reg); err != nil {
+		t.Fatalf("unmarshal registration: %v", err)
+	}
+	if reg.InstanceID != audience {
+		t.Fatalf("registration instance_id = %q, want the daemon audience", reg.InstanceID)
+	}
+	// The audience must stay Cookie-name safe, or mw_portal_<audience>_lease
+	// could not be minted for it (§2.5 第 3 条).
+	name, err := authn.CookieName(authn.PurposePortal, audience)
+	if err != nil {
+		t.Fatalf("authn.CookieName(portal, daemon audience): %v", err)
+	}
+	if want := "mw_portal_" + audience + "_lease"; name != want {
+		t.Fatalf("portal cookie name = %q, want %q", name, want)
 	}
 }
 
@@ -60,7 +158,7 @@ func TestRegistrationFileWriteRead(t *testing.T) {
 		WorktreePath: "/path/to/test-worktree",
 	}
 
-	p := New(cfg)
+	p := newTestPortal(cfg)
 	if err := p.writeRegistration(); err != nil {
 		t.Fatalf("writeRegistration: %v", err)
 	}
@@ -101,7 +199,7 @@ func TestRegistrationFileWriteRead(t *testing.T) {
 
 func TestIsPortalHolder(t *testing.T) {
 	cfg := Config{PortalPort: 12345}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 
 	if p.isPortalHolder() {
 		t.Fatal("new Portal should not be a portal holder")
@@ -243,7 +341,7 @@ func TestPortalStructFields(t *testing.T) {
 		RepoHash:    "abc123",
 	}
 
-	p := New(cfg)
+	p := newTestPortal(cfg)
 
 	if p.cfg.PortalPort != 12345 {
 		t.Fatalf("expected PortalPort 12345, got %d", p.cfg.PortalPort)
@@ -261,7 +359,7 @@ func TestPortalStructFields(t *testing.T) {
 
 func TestPortalCloseOnce(t *testing.T) {
 	cfg := Config{PortalPort: 12345}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 
 	p.Stop()
 	p.Stop()
@@ -309,7 +407,7 @@ func TestRegistration_NoAuthTokenInFile(t *testing.T) {
 		RepoHash:    "abc123",
 	}
 
-	p := New(cfg)
+	p := newTestPortal(cfg)
 	if err := p.writeRegistration(); err != nil {
 		t.Fatalf("writeRegistration: %v", err)
 	}
@@ -347,7 +445,7 @@ func TestCSRFState_MaxCapacity(t *testing.T) {
 
 func TestPortalMuConcurrentAccess(t *testing.T) {
 	cfg := Config{PortalPort: 12345}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 10; i++ {
@@ -377,7 +475,7 @@ func TestGetTailscaleServeStatus_AlreadyConfigured(t *testing.T) {
 	}
 
 	cfg := Config{PortalPort: 12345}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 
 	status, err := p.getTailscaleServeStatus()
 	if err != nil {
@@ -397,7 +495,7 @@ func TestGetTailscaleServeStatus_WrongPort(t *testing.T) {
 	}
 
 	cfg := Config{PortalPort: 12345}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 
 	status, err := p.getTailscaleServeStatus()
 	if err != nil {
@@ -417,7 +515,7 @@ func TestGetTailscaleServeStatus_NotConfigured(t *testing.T) {
 	}
 
 	cfg := Config{PortalPort: 12345}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 
 	status, err := p.getTailscaleServeStatus()
 	if err != nil {
@@ -437,7 +535,7 @@ func TestGetTailscaleServeStatus_NoTCPKey(t *testing.T) {
 	}
 
 	cfg := Config{PortalPort: 12345}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 
 	status, err := p.getTailscaleServeStatus()
 	if err != nil {
@@ -457,7 +555,7 @@ func TestGetTailscaleServeStatus_JSONParseFailure(t *testing.T) {
 	}
 
 	cfg := Config{PortalPort: 12345}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 
 	_, err := p.getTailscaleServeStatus()
 	if err == nil {
@@ -482,7 +580,7 @@ func TestGetTailscaleServeStatus_TailscaleNotFound(t *testing.T) {
 	}
 
 	cfg := Config{PortalPort: 12345}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 
 	_, err := p.getTailscaleServeStatus()
 	if err == nil {
@@ -507,7 +605,7 @@ func TestGetTailscaleServeStatus_ExitError(t *testing.T) {
 	}
 
 	cfg := Config{PortalPort: 12345}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 
 	status, err := p.getTailscaleServeStatus()
 	if err != nil {
@@ -532,7 +630,7 @@ func TestRepairTailscaleServe_AlreadyCorrect(t *testing.T) {
 	}
 
 	cfg := Config{PortalPort: 12345}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 	p.repairTailscaleServe(12345)
 
 	if actionCalled {
@@ -551,7 +649,7 @@ func TestRepairTailscaleServe_PointsToWrongPort(t *testing.T) {
 	}
 
 	cfg := Config{PortalPort: 12345}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 	p.repairTailscaleServe(9999)
 
 	if len(actions) != 2 {
@@ -576,7 +674,7 @@ func TestRepairTailscaleServe_NotConfigured(t *testing.T) {
 	}
 
 	cfg := Config{PortalPort: 12345}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 	p.repairTailscaleServe(0)
 
 	if len(actions) != 1 {
@@ -601,7 +699,7 @@ func TestRepairTailscaleServe_StopFailsDoesNotStart(t *testing.T) {
 	}
 
 	cfg := Config{PortalPort: 12345}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 	p.repairTailscaleServe(9999)
 
 	if len(actions) != 1 {
@@ -631,7 +729,7 @@ func TestEnsureTailscaleServe_AllowsRepairWhenCalled(t *testing.T) {
 	}
 
 	cfg := Config{PortalPort: 12345}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 
 	p.mu.Lock()
 	p.ln = &net.TCPListener{}
@@ -666,7 +764,7 @@ func TestCleanupStaleTailscaleServe_AlreadyCorrect(t *testing.T) {
 	}
 
 	cfg := Config{PortalPort: 12345}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 	p.cleanupStaleTailscaleServe()
 
 	if actionCalled {
@@ -676,7 +774,7 @@ func TestCleanupStaleTailscaleServe_AlreadyCorrect(t *testing.T) {
 
 func TestTailscaleServeLoop_IgnoresNonHolder(t *testing.T) {
 	cfg := Config{PortalPort: 12345}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 
 	p.wg.Add(1)
 	go func() {
@@ -1245,7 +1343,7 @@ func TestPortalPortContention(t *testing.T) {
 				RepoName:    "test-repo",
 				RepoHash:    fmt.Sprintf("hash%d", idx),
 			}
-			p := New(cfg)
+			p := newTestPortal(cfg)
 			p.Start()
 			ready <- struct{}{}
 
@@ -1281,7 +1379,7 @@ func TestConcurrentRegistryReadWrite(t *testing.T) {
 		RepoName:    "test-repo",
 		RepoHash:    "abc123",
 	}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 	p.writeRegistration()
 
 	var wg sync.WaitGroup
@@ -1308,7 +1406,7 @@ func TestConcurrentRegistryReadWrite(t *testing.T) {
 				RepoName:    "test-repo",
 				RepoHash:    fmt.Sprintf("concurrent%d", id),
 			}
-			p := New(cfg)
+			p := newTestPortal(cfg)
 			p.writeRegistration()
 		}(i)
 	}
@@ -1326,7 +1424,7 @@ func TestCleanupDuringGoroutines(t *testing.T) {
 		RepoName:    "test-repo",
 		RepoHash:    "xyz789",
 	}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 	p.writeRegistration()
 
 	deadInstanceIDs := make([]string, 10)
@@ -1339,7 +1437,7 @@ func TestCleanupDuringGoroutines(t *testing.T) {
 			RepoName:    "test-repo",
 			RepoHash:    fmt.Sprintf("dead%d", i),
 		}
-		pp := New(cfg)
+		pp := newTestPortal(cfg)
 		deadInstanceIDs[i] = pp.instanceID
 		reg := registration{
 			InstanceID: pp.instanceID,
@@ -1383,7 +1481,7 @@ func TestStopAndClaimerLoopConcurrent(t *testing.T) {
 		RepoName:    "test-repo",
 		RepoHash:    "stop123",
 	}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 	p.Start()
 
 	var wg sync.WaitGroup
@@ -1407,7 +1505,7 @@ func TestRegistryDirDeletionRecovery(t *testing.T) {
 		RepoName:    "test-repo",
 		RepoHash:    "recovery123",
 	}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 	if err := p.writeRegistration(); err != nil {
 		t.Fatalf("writeRegistration: %v", err)
 	}
@@ -1440,7 +1538,7 @@ func TestHandleAuth_EmptyTokenReturns400(t *testing.T) {
 		AuthToken:   "",
 		RegistryDir: t.TempDir(),
 	}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 
 	req := httptest.NewRequest("POST", "/api/auth", strings.NewReader(`{"token":"","csrf_token":"test"}`))
 	req.Header.Set("Content-Type", "application/json")
@@ -1464,7 +1562,7 @@ func TestHandleLogout_CSRFValidation(t *testing.T) {
 		AuthToken:   "test-token",
 		RegistryDir: t.TempDir(),
 	}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 
 	csrfRec := httptest.NewRecorder()
 	p.handleCSRFToken(csrfRec, httptest.NewRequest("GET", "/api/csrf-token", nil))
@@ -1541,7 +1639,7 @@ func TestEndToEndAuthFlow(t *testing.T) {
 		RepoName:    "test-repo",
 		RepoHash:    "e2e123",
 	}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1691,7 +1789,7 @@ func TestLogPrefixVerification(t *testing.T) {
 		RepoName:    "test-repo",
 		RepoHash:    "log123",
 	}
-	p := New(cfg)
+	p := newTestPortal(cfg)
 	p.writeRegistration()
 	p.writePortalStatus()
 	p.cleanupStaleTailscaleServe()
@@ -1708,7 +1806,7 @@ func TestLogPrefixVerification(t *testing.T) {
 // cookie, exactly like the daemon's withAuth, so portal embeds and
 // future routes authenticate via the cookie alone.
 func TestPortalWithAuthSyncsCookie(t *testing.T) {
-	p := New(Config{
+	p := newTestPortal(Config{
 		PortalPort: 12345,
 		Host:       "localhost",
 		AuthToken:  "test-token",
@@ -1972,7 +2070,7 @@ func TestDecideRegistrationCleanup_NoPortNeverRemoved(t *testing.T) {
 
 func TestCleanupStaleRegistrations_MatrixAndRemovalLogs(t *testing.T) {
 	tmpDir := t.TempDir()
-	p := New(Config{
+	p := newTestPortal(Config{
 		PortalPort:  12352,
 		Host:        "localhost",
 		AuthToken:   "test-token",
@@ -2146,7 +2244,7 @@ func TestCleanupStaleRegistrations_MatrixAndRemovalLogs(t *testing.T) {
 // (ticker + Start); that is TestHeartbeatLoopPeriodicallyRewritesRegistrationFile.
 func TestHeartbeatSelfHealsRegistrationFile(t *testing.T) {
 	tmpDir := t.TempDir()
-	p := New(Config{
+	p := newTestPortal(Config{
 		PortalPort:   12353,
 		InstancePort: 54321,
 		Host:         "localhost",
@@ -2223,7 +2321,7 @@ func TestHeartbeatSelfHealsRegistrationFile(t *testing.T) {
 // The heartbeat goroutine must exit promptly when the portal stops, so
 // Stop() never blocks on a dangling writer.
 func TestHeartbeatLoopExitsOnDone(t *testing.T) {
-	p := New(Config{PortalPort: 12354, RegistryDir: t.TempDir()})
+	p := newTestPortal(Config{PortalPort: 12354, RegistryDir: t.TempDir()})
 
 	p.wg.Add(1)
 	// The interval is passed in, exactly as Start() does: the value is read in
@@ -2262,7 +2360,7 @@ func TestHeartbeatLoopPeriodicallyRewritesRegistrationFile(t *testing.T) {
 	// unlink; non-holder: registration unlink only).
 	portalPort := openPort(t)
 
-	p := New(Config{
+	p := newTestPortal(Config{
 		PortalPort:   portalPort,
 		InstancePort: 54321,
 		Host:         "localhost",
@@ -2356,7 +2454,7 @@ func TestHeartbeatLoopPeriodicallyRewritesRegistrationFile(t *testing.T) {
 func TestStopRemovesRegistrationAfterHeartbeatExit(t *testing.T) {
 	for round := 0; round < 200; round++ {
 		tmpDir := t.TempDir()
-		p := New(Config{
+		p := newTestPortal(Config{
 			PortalPort:   12360,
 			InstancePort: 54321,
 			Host:         "localhost",
@@ -2614,7 +2712,7 @@ func TestHeartbeatLoopLogsRegistrationWriteFailures(t *testing.T) {
 	restore := captureLog(w)
 	defer restore()
 
-	p := New(Config{
+	p := newTestPortal(Config{
 		PortalPort:   openPort(t),
 		InstancePort: closedPort(t),
 		Host:         "localhost",
@@ -2685,7 +2783,7 @@ func TestHeartbeatLoopStaysSilentWhileWritesSucceed(t *testing.T) {
 	restore := captureLog(w)
 	defer restore()
 
-	p := New(Config{
+	p := newTestPortal(Config{
 		PortalPort:   openPort(t),
 		InstancePort: closedPort(t),
 		Host:         "localhost",
@@ -2730,7 +2828,7 @@ func TestStartLogsInitialRegistrationWriteFailure(t *testing.T) {
 	restore := captureLog(w)
 	defer restore()
 
-	p := New(Config{
+	p := newTestPortal(Config{
 		PortalPort:   openPort(t),
 		InstancePort: closedPort(t),
 		Host:         "localhost",
@@ -2782,7 +2880,7 @@ func TestCell5DeletionThenHeartbeatRestores(t *testing.T) {
 	portalPort := openPort(t)
 	instancePort := closedPort(t)
 
-	b := New(Config{
+	b := newTestPortal(Config{
 		PortalPort:   portalPort,
 		InstancePort: instancePort,
 		Host:         "localhost",
@@ -2842,7 +2940,7 @@ func TestCell5DeletionThenHeartbeatRestores(t *testing.T) {
 	// The peer cleaner: never started, so it contributes a sweep and nothing
 	// else — no heartbeat of its own, no portal port, no registration of its own
 	// in this directory.
-	a := New(Config{RegistryDir: tmpDir})
+	a := newTestPortal(Config{RegistryDir: tmpDir})
 
 	// Sabotage, then sweep. The tampered file stands for a clock step forward or
 	// a skipped tick landing the live owner in cell 5: PID alive (this test

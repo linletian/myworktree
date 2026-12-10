@@ -3,6 +3,8 @@ package dsh_web
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log"
@@ -18,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"myworktree/internal/authn"
 	"myworktree/internal/framework"
 )
 
@@ -1165,4 +1168,130 @@ func TestProxyAuthRelaySlowExchange(t *testing.T) {
 	if rec := getViaProxy(t, ph, "/api/ok"); rec.Code != http.StatusOK {
 		t.Fatalf("post-heal status = %d, want 200 (retry recovers)", rec.Code)
 	}
+}
+
+// === T28: the daemon audience travels with the proxy config ===
+//
+// The dsh proxy has TWO identities and they must never be confused:
+// proxyHandler.instanceID names the dsh-web FRAMEWORK instance inside this
+// daemon, while ProxyConfig.DaemonInstanceID names the myworktree PROCESS that
+// owns the lease audience (mw_dsh_<audience>_lease, PLAN §2.5 第 3 条).
+// dsh_web mints nothing: it carries whatever app.New minted.
+
+// fixtureDaemonID is the test-only stand-in for app.New's mint (TASK T28:
+// the generation fallback lives in _test.go files only).
+func fixtureDaemonID(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatalf("fixture daemon id: %v", err)
+	}
+	return hex.EncodeToString(b)
+}
+
+func TestProxyConfigCarriesDaemonAudienceIntoHandler(t *testing.T) {
+	audience := fixtureDaemonID(t)
+	ph, _, _, _ := newProxyFixture(t, ProxyConfig{
+		BindHost:         "127.0.0.1",
+		DaemonInstanceID: audience,
+	}, "/wt")
+
+	if ph.cfg.DaemonInstanceID != audience {
+		t.Fatalf("proxy audience = %q, want the injected daemon id", ph.cfg.DaemonInstanceID)
+	}
+	if ph.instanceID == ph.cfg.DaemonInstanceID {
+		t.Fatal("the framework instance id and the daemon audience are the same value; they name different things")
+	}
+
+	name, err := authn.CookieName(authn.PurposeDsh, ph.cfg.DaemonInstanceID)
+	if err != nil {
+		t.Fatalf("authn.CookieName(dsh, daemon audience): %v", err)
+	}
+	if want := "mw_dsh_" + audience + "_lease"; name != want {
+		t.Fatalf("dsh cookie name = %q, want %q", name, want)
+	}
+
+	// Another daemon's audience yields another, non-colliding name — the
+	// per-daemon cookie coexistence of §2.5 第 3/13 条.
+	other, err := authn.CookieName(authn.PurposeDsh, fixtureDaemonID(t))
+	if err != nil {
+		t.Fatalf("authn.CookieName(dsh, other daemon): %v", err)
+	}
+	if other == name {
+		t.Fatal("two daemons derived the same dsh cookie name")
+	}
+}
+
+// TestProxyStarterSnapshotStillServesWithAudience pins that T28's new field
+// changed no proxy behaviour: a listener started through ProxyStarterFn with an
+// audience-bearing config still binds and still proxies, and a fixture without
+// an audience still starts — dsh_web deliberately adds no identity gate here,
+// because the driver fixtures in integration_test.go / integration_remote_test.go
+// (off-limits to this task) build ProxyConfig without one, and the authority on
+// the audience is the minting daemon plus authn's own validation.
+func TestProxyStarterSnapshotStillServesWithAudience(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("up"))
+	}))
+	t.Cleanup(upstream.Close)
+	u, _, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+
+	audience := fixtureDaemonID(t)
+	drv := &Driver{
+		DataDir: t.TempDir(),
+		Tracker: NewScopeTracker(),
+	}
+	drv.Proxy = ProxyConfig{BindHost: "127.0.0.1", DaemonInstanceID: audience}
+	starter := drv.ProxyStarterFn()
+
+	h := &Handle{instanceID: "inst-aud", cwd: t.TempDir()}
+	// F3: the narrow observation seam (proxy.go observeProxyHandler) lets this
+	// test read the handler the REAL startup path built, so the assertion is
+	// about the production copy of ProxyConfig and not about a fixture-built
+	// handler. Restored immediately — the package's other tests must not see
+	// the hook.
+	var seen *proxyHandler
+	origObserver := observeProxyHandler
+	observeProxyHandler = func(ph *proxyHandler) { seen = ph }
+	defer func() { observeProxyHandler = origObserver }()
+
+	host, port, closeFn, err := starter(h, u, portOf(t, upstream.URL))
+	if err != nil {
+		t.Fatalf("starter: %v", err)
+	}
+	defer closeFn()
+	if host != "127.0.0.1" || port == "" || port == "0" {
+		t.Fatalf("proxy bound %s:%s", host, port)
+	}
+
+	if seen == nil {
+		t.Fatal("startProxyListener never built a handler for the observer")
+	}
+	if seen.cfg.DaemonInstanceID != audience {
+		t.Fatalf("started handler audience = %q, want the injected daemon id", seen.cfg.DaemonInstanceID)
+	}
+	if seen.instanceID != "inst-aud" {
+		t.Fatalf("started handler framework instance id = %q, want the Handle's instance id", seen.instanceID)
+	}
+	if seen.instanceID == seen.cfg.DaemonInstanceID {
+		t.Fatal("the framework instance id leaked into the daemon audience slot")
+	}
+
+	resp, err := http.Get("http://" + net.JoinHostPort(host, port) + "/")
+	if err != nil {
+		t.Fatalf("GET through the started listener: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "up" {
+		t.Fatalf("proxied through the audience-bearing listener: status %d body %q", resp.StatusCode, body)
+	}
+
+	// The audience-less fixture keeps starting: no new gate in this package.
+	h2 := &Handle{instanceID: "inst-bare", cwd: t.TempDir()}
+	_, _, closeBare, err := startProxyListener(h2, ProxyConfig{BindHost: "127.0.0.1"}, u, portOf(t, upstream.URL), NewScopeTracker(), nil)
+	if err != nil {
+		t.Fatalf("audience-less fixture listener must still start: %v", err)
+	}
+	closeBare()
 }

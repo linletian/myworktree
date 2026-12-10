@@ -209,7 +209,7 @@
   - **完成证据**：lease 纯函数测试全绿，purpose 不可互换且错误输出无凭证。
   - **状态（2026-12-10，主集成者登记）**：builder（studio2207 首节点）完成原语（五段编码/HMAC 全字段覆盖/空 token 三路拒绝/常量时间比较/Clock 注入/无宽限/24h+horizon 上界/Cookie 命名/sealLease seam）；tester 同模型独立复跑 PASS（97 RUN 全绿）；评审1 APPROVE、评审2（节点2，首节点技术失败后 chain 切换）REQUEST_CHANGES——其中 R2-01 **证伪评审1 的"`+` 形必签名失败"论证**（leaseSigningString 由解析值重建，规范体签名+线缆 `+` 可通过）；仲裁独立探针实证后裁定 J1 代码数字守卫+篡改行、J2 want-error 列+尾填充位别名行、J3 回拨语义改写+跨 expiry 回拨用例、J4–J6 文档/测试卫生，J7 静态登记；返工后 delta 双 APPROVE（26/26 变异复跑：24 杀/2 构造性或等价存活）。**登记口径**：hmac.Equal 常量时间为静态确认项；时钟回拨可复活过期 lease 为已钉死的真实语义（T17 按卡面回拨复核）；lease_test.go:423 v<0 守卫为等价防御。最终 98 RUN 全绿、race 干净、真实 token 全窗口命中 0。证据见 [VALIDATION.md](VALIDATION.md) T15 节。
 
-- [ ] **T28 — 生成并注入每个 app.Server 实例独立的 opaque instance_id**
+- [x] **T28 — 生成并注入每个 app.Server 实例独立的 opaque instance_id**
   - **执行者**：后端工程师/agent。
   - **依赖**：T06、T13。
   - **允许修改**：`internal/app/app.go` 的 daemon 身份接线、必要的 dsh driver/proxy 配置、`internal/portal/portal.go` 的 Config/New 身份接线和直接测试；属于 PLAN 第 4 原子变更。
@@ -217,6 +217,8 @@
   - **禁止**：不改变 Portal holder/注册清理语义，不持久化 session，不把 PID 等身份写日志，不让多个 daemon 共享 audience。
   - **验证**：同进程 main/dsh/Portal ID 一致，两个 Server 不同，重建 Server 换新；生产缺失 ID 启动失败，测试专用回退不可进入生产；Portal 注册 ID 与所属 daemon 一致且既有 heartbeat/cleanup 测试不回归。
   - **完成证据**：per-daemon audience 接线测试全绿，main/dsh/Portal 可使用各自 Cookie 名称。
+  - **状态（2026-12-10，主集成者登记）**：builder（studio2207 首节点）完成生成与三路注入（New 内 crypto/rand 32B→hex64、newDaemonInstanceIDFrom seam、New fail-closed、portal.New 改 `(*Portal,error)`、删 PID+时间戳 audience 生成器）；tester 同模型独立复跑 PASS（6/6 overlay 变异 killed）；首轮评审1 APPROVE、评审2 REQUEST_CHANGES（F1–F8：New 级/Start→Portal 链/dsh 运行期投递三点无测试证据，变异 R2-M1/M2/M6 存活 + F4 弱断言假红 + F8 helper 泄漏）；仲裁裁定 F1/F2/F3/F4/F8 VALID、F5（Start 守卫 `==""` vs TrimSpace）/F6（InstanceID 文件名字符集）INVALID 驳回、F7 定因 tester 控制命令构造错误（`-overlay=/dev/null`）；返工补 seam+用例后三项变异转杀、tester delta PASS、delta 双 APPROVE（评审2 另杀 D7/D8 证明观测断言作用于真实 handler 活对象）；收口 nit N1 注释数字修正。最终三包全绿（app 328 PASS+4 既有 SKIP / dsh_web 128 / portal 82）、app race 干净、4 高风险用例 -count=20 无失败。证据见 [VALIDATION.md](VALIDATION.md) T28 节。
+  - **承接（T27，2026-12-10，评审1 F2/评审2 OBS-3 登记为设计交接）**：dsh_web `startProxyListener`/`ProxyStarterFn` 不做空 audience 门（integration_test/integration_remote_test 夹具在禁改清单，构造无该字段的 ProxyConfig）；T27 签发 dsh lease 时必须自检非空 audience，权威由 app.New mint + authn audience 校验兜底。`observeProxyHandler` 生产测试观测 seam 按 T12-L1 口径登记 seam 加固项。
 
 - [ ] **T16 — 主站签发并验证固定 24 小时 per-daemon main lease**
   - **执行者**：后端工程师/agent。

@@ -35,7 +35,13 @@ func newIsolatedTestServerWithDsh(t *testing.T, st store.State) (*Server, store.
 	dshDrv := &dsh_web.Driver{DataDir: dataDir}
 	dshScope := dsh_web.NewScopeTracker()
 	dshDrv.Tracker = dshScope
-	dshDrv.Proxy = dshProxyConfig(Config{ListenAddr: "127.0.0.1:0"}, false)
+	// T28: the fixture mirrors app.New's production wiring — the dsh proxy
+	// carries the daemon's audience. This fixture is hand-assembled, so it
+	// injects its own fixture ID (the test-only fallback lives in
+	// instance_id_test.go); the real mint is covered by
+	// TestDaemonInstanceIDIsOneAudienceForThreeConsumers through New.
+	daemonID := testDaemonInstanceID(t)
+	dshDrv.Proxy = dshProxyConfig(Config{ListenAddr: "127.0.0.1:0"}, false, daemonID)
 	dshDrv.ProxyStarter = dshDrv.ProxyStarterFn()
 	reg.Register(dshDrv)
 	m := framework.NewManager(reg, fs, log.New(os.Stderr, "", 0))
@@ -46,6 +52,7 @@ func newIsolatedTestServerWithDsh(t *testing.T, st store.State) (*Server, store.
 		logger:      log.New(os.Stderr, "", 0),
 		dataDir:     dataDir,
 		root:        dataDir,
+		daemonID:    daemonID,
 		store:       fs,
 		instanceMgr: m,
 		dshDrv:      dshDrv,
