@@ -297,7 +297,7 @@
   - **状态（2026-12-10/11，主集成者登记）**：builder（studio2207 首节点）完成三入口接线（onclose 4401 首判 return 跳 backoff、SSE auth_expired 先 es.close() 再入口、API 401 复用 showConnectionFailure 唯一分类点）+ 独立 429 仅 latch/停轮询/限流文案（传输清理 0 次）+ T22 承接②落地（loadLog/输入 POST 首行闩卫，#137 遮罩挡点击之上加结构保证）；tester 同模型独立复跑 PASS（7/7 变异 killed）；首轮双评审均 APPROVE（评审2 为 minimax-cn 节点技术失败后链切换至 opencode-go-openai/minimax-m3.1-flash；其 9 变异全捕获 + 边界探针 7/7）；仲裁裁定 F1/F3 测试卫生修（indexOf -1 假阳性锚点加 includes 守卫、删两处死语句，M2 转杀自证 3 FAIL）、F2 INVALID 驳回（401 后 429 覆盖文案为基线既有 showAuthExpired(status===429) 行为，PLAN §2.4 明确保留 #137 语义，登记后续项）。最终 node 16/16+8/8、internal/ui 68 RUN 全绿。证据见 [VALIDATION.md](VALIDATION.md) T23 节。
   - **范围注记（评审2 探针，2026-12-11）**：401 后再来 429 会把已撤销标题重贴为"Too many failed attempts"（清理不重入）——基线既有分类行为，PLAN §2.4 保留，属后续独立项。
 
-- [ ] **T19 — 将 cookie expiry 接入主站请求、TTY 与 SSE**
+- [x] **T19 — 将 cookie expiry 接入主站请求、TTY 与 SSE**
   - **执行者**：后端工程师/agent。
   - **依赖**：T14、T16、T17、T20、T21。
   - **允许修改**：`internal/app/auth_lifecycle.go`、app.go 的认证上下文/TTY/SSE 必要段和直接测试；属于 PLAN 第 4 原子变更。
@@ -305,6 +305,7 @@
   - **禁止**：不递增 authGen、不给 API token 强加 24h、不影响其他有效 lease、不改变 T20/T21 既有 revoked 契约。
   - **验证**：cookie expiry 传递、master-token 无 expiry、expired/revoked 原因、短计时器主动断开、多写路径、到期与撤销竞态、注销后计时器释放。
   - **完成证据**：主站 cookie 到期的新请求与已建连测试全绿，revoked 基线可独立回退。
+  - **状态（2026-12-11，主集成者登记）**：builder（studio2207 首节点）完成 AuthContext（purpose/audience/expiry）+ withAuth cookie 分支经 ctx 绑定（零 expiry→Register、非零→RegisterExpiring，master/空 token 零上下文逐字保留）+ TTY closeRevoked 从 ledger 取 reason 发 `4401 authentication expired|revoked`（单一写点、闩位与写上界未动）+ SSE 沿用 T21 固定字面量帧（不按 reason 区分，PLAN 条款 6 单事件名，注释注明）；tester 同模型独立复跑（10 判据全绿、4/4 变异 killed；暴露 vet unreachable → 修）；评审1 APPROVE（全 info）、评审2（opencode-go-openai/minimax-m3.1-flash，minimax-cn 节点技术失败后链切换）REQUEST_CHANGES（F1 假红窗口 + F2 覆盖缺口）；仲裁裁定 F1 VALID 必修（RegistryStats 计数不得作通道关闭后首次同步点——publishExpiry 先 runHooks 后 bump，探针 P7/P8/P6 逐行实证；收口改注册级事实+带 deadline 等值轮询，生产与 registry 账务零改动，与 T17 C2 先例一致）、F2 INVALID（withAuth 直链已覆盖 cookie expiry 传递，P1 树外探针独立验证生产接线正确且 M5 下转杀，不强补单链测试）。delta 双 APPROVE（评审2 P9 复测：修复前→后 26000 轮假红 >0→0；M1–M6 全杀；目标三用例 -race -count=30 无 flake）。最终 app+authn 全绿、race 干净。证据见 [VALIDATION.md](VALIDATION.md) T19 节。
 
 - [ ] **T25 — 主站浏览器改为 cookie-only bootstrap 并移除地址栏 master token**
   - **执行者**：前端工程师/agent。

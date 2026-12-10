@@ -300,12 +300,76 @@ type authRequestBinding struct {
 	revoked chan struct{}
 	once    sync.Once
 	reg     *authn.Registration
+
+	// ac is T19's authentication context (PLAN §5.F 第 3 条): purpose/audience/
+	// expiry for a cookie-session request, the zero value for a master-token or
+	// empty-token pass-through, whose lifetime stays bounded by authGen alone.
+	// Written before the binding is published, never mutated afterwards — the
+	// same discipline as the fields above — so a handler holding the request
+	// needs no synchronisation to read it.
+	ac AuthContext
+}
+
+// AuthContext is the request-scoped authentication context of a request that
+// passed the remote gate (PLAN §5.F 第 3 条, §2.5 第 6 条).
+//
+// It distinguishes the two credentials the main site accepts, which is the
+// whole point of the type:
+//
+//   - a cookie-session request authenticated with a signed main lease: the
+//     purpose, the process audience and the lease's absolute expiry, exactly
+//     what authn.VerifyLease vouched for and nothing else;
+//   - a master-token API request (Bearer or query) or the empty-token
+//     pass-through: CookieSession false and Expiry zero, i.e. no lease
+//     lifetime is invented for a credential that never had one — such a
+//     session is retired by an authGen revocation only, never by a 24h clock
+//     (§2.5 第 4 条, T19 禁止项 "不给 API token 强加 24h").
+//
+// The zero value is therefore a meaningful, correct context, and no field ever
+// carries a token, a lease value or a signature (§2.2 第 8 条).
+type AuthContext struct {
+	// CookieSession is true only when the request authenticated with a valid
+	// per-daemon lease cookie.
+	CookieSession bool
+
+	// Purpose is the lease purpose (main for the main site) of a cookie
+	// session, and empty for a master-token request.
+	Purpose authn.Purpose
+
+	// Audience is the process instance_id the lease was minted for, and empty
+	// for a master-token request.
+	Audience string
+
+	// Expiry is the lease's absolute expiry, or the zero value when the
+	// request carries no lease.
+	Expiry time.Time
+}
+
+// terminalReason reports why this binding is over, or ReasonNone while it is
+// still live. A refused bind (nil handle, arbitration G2 option a) answers
+// ReasonRevoked, so the T20 close reason it produces stays exactly the
+// pre-T19 literal: nothing about a revocation moved.
+func (b *authRequestBinding) terminalReason() authn.DisconnectReason {
+	if b == nil {
+		return authn.ReasonNone
+	}
+	if b.reg == nil {
+		return authn.ReasonRevoked
+	}
+	return b.reg.Reason()
 }
 
 // notifyRevoked closes the notification channel exactly once. It is the
-// RevokeHook handed to the ledger: non-blocking (close never waits), idempotent
-// (sync.Once, so an extra call from any teardown path is a no-op), and free of
-// any token, address or payload — it closes over the channel and nothing else.
+// RevokeHook handed to the ledger for BOTH terminal reasons: a generation
+// revocation (T11) and an expiry deadline (T17/T19) publish through the same
+// authn.runHooks, so one hook and one latch serve both — the structural reason
+// "expired and revoked at the same instant" notifies exactly once (§5.F 第 4
+// 条 "到期与撤销共用幂等断开"). The contract is unchanged: non-blocking (close
+// never waits), idempotent (sync.Once, so an extra call from any teardown path
+// is a no-op), and free of any token, address or payload — it closes over the
+// channel and nothing else. The REASON is deliberately not carried here: the
+// handler asks the ledger (terminalReason above) when it wakes up, so whichever
+// path won the race is the reason that reaches the wire.
 func (b *authRequestBinding) notifyRevoked() {
 	b.once.Do(func() { close(b.revoked) })
 }
@@ -381,6 +445,52 @@ func AuthGeneration(r *http.Request) (gen uint64, bound bool) {
 	return b.reg.Gen(), true
 }
 
+// AuthRequestContext returns the authentication context of a bound request and
+// whether it carries one at all (PLAN §5.F 第 3 条).
+//
+// The states are exhaustive:
+//
+//   - unbound request (loopback bypass, /login, never gated): zero context,
+//     false — no credential was ever accepted, so there is nothing to report;
+//   - cookie-session request: CookieSession true with the purpose, audience and
+//     absolute expiry the lease verification vouched for;
+//   - master-token or empty-token pass-through: bound true with the ZERO
+//     context — Expiry is deliberately zero, because such a credential has no
+//     lease lifetime and must not acquire one (§2.5 第 4 条).
+func AuthRequestContext(r *http.Request) (AuthContext, bool) {
+	b := authBindingFromRequest(r)
+	if b == nil {
+		return AuthContext{}, false
+	}
+	return b.ac, true
+}
+
+// AuthTerminalReason returns the reason the authority ended this request's
+// session, and whether it has ended it (PLAN §5.F 第 4 条, §2.5 第 6 条). It
+// is how a transport tells "revoked" from "expired" while both still ride the
+// ONE notification channel: the channel says stop, this says why.
+//
+//   - unbound request: (ReasonNone, false) — nothing was ever bound;
+//   - live binding: (ReasonNone, false) until the authority decides;
+//   - revoked binding: (ReasonRevoked, true), including a refused bind, so the
+//     T20 wording for a refused bind is unchanged;
+//   - expired binding: (ReasonExpired, true) — and Revoked() stays false for
+//     it, which is the observable proof an expiry never borrows the revoked
+//     reason (§2.2 第 5 条).
+//
+// The read is one RLock pass on the ledger and never touches a file, a lease or
+// a token (§2.2 第 4 条). It is safe from any handler goroutine: the binding's
+// handle is published by the binding goroutine before that goroutine serves the
+// request, so a reason can never be read from an unpublished handle.
+func AuthTerminalReason(r *http.Request) (authn.DisconnectReason, bool) {
+	b := authBindingFromRequest(r)
+	if b == nil {
+		return authn.ReasonNone, false
+	}
+	reason := b.terminalReason()
+	return reason, reason != authn.ReasonNone
+}
+
 // authRefreshRemoteGate is authRefreshForRequest plus the generation the
 // request must bind to (§5.B 第 2 条). ok=false means "unknown" and the caller
 // answers 503 exactly as before.
@@ -400,7 +510,8 @@ func (s *Server) authRefreshRemoteGate() (token string, gen uint64, ok bool) {
 }
 
 // authBindRemoteRequest attaches gen to the ledger and hands back a request
-// whose context carries the revocation context for it (§5.B 第 2 条).
+// whose context carries the revocation context for it (§5.B 第 2 条). This is
+// the MASTER-TOKEN shape: no expiry, no timer, retired by authGen alone.
 //
 // The generation read and this Register call leave a window in which the
 // authority may have bumped — that window is the §2.2 第 7 条 race, and
@@ -409,11 +520,39 @@ func (s *Server) authRefreshRemoteGate() (token string, gen uint64, ok bool) {
 // it returns the error for authBindAndServeRemote to map, after marking the
 // binding revoked so a nil handle is never an ambiguous "maybe bound" state.
 func (s *Server) authBindRemoteRequest(r *http.Request, gen uint64) (*http.Request, error) {
-	b := &authRequestBinding{gen: gen, revoked: make(chan struct{})}
+	return s.authBindRemoteRequestContext(r, gen, AuthContext{})
+}
+
+// authBindRemoteRequestContext is the single bind body behind both credentials
+// (PLAN §5.F 第 3/4 条). The ONLY thing an authentication context changes is
+// which ledger entry point the session enters through:
+//
+//   - zero expiry (master token, empty-token pass-through): plain Register —
+//     bit-for-bit the T14 behaviour, no clock read, no timer (§2.5 第 4 条);
+//   - a lease expiry (cookie session): RegisterExpiring, so the registry arms
+//     exactly one server-side timer for the lease's fixed deadline and the
+//     session ends at that deadline even with no traffic and an unchanged
+//     master token (§5.F 第 4 条).
+//
+// Neither entry point bumps authGen — authGen moves only when a Refresh changes
+// the token — so a cookie expiring never revokes another session's still-valid
+// lease (§2.5 第 6 条, T19 禁止项). The generation comparison, the hook and the
+// nil-handle discipline are shared verbatim, which is why both reasons travel
+// through the same notification channel and the same idempotent detach.
+func (s *Server) authBindRemoteRequestContext(r *http.Request, gen uint64, ac AuthContext) (*http.Request, error) {
+	b := &authRequestBinding{gen: gen, revoked: make(chan struct{}), ac: ac}
 	// The hook closes over b and nothing else: it cannot see or print a token,
 	// and it still reaches the notification channel when Register succeeded and
 	// the revocation lands before b.reg is published below.
-	reg, err := s.authAuthority().Register(gen, b.notifyRevoked)
+	var (
+		reg *authn.Registration
+		err error
+	)
+	if ac.Expiry.IsZero() {
+		reg, err = s.authAuthority().Register(gen, b.notifyRevoked)
+	} else {
+		reg, err = s.authAuthority().RegisterExpiring(gen, ac.Expiry, b.notifyRevoked)
+	}
 	b.reg = reg
 	if err != nil {
 		b.notifyRevoked()
@@ -457,7 +596,19 @@ func (s *Server) authUnbindRequest(r *http.Request) {
 //     credential problem. 500, non-retryable, logged once with generations only
 //     (authn's error text names generations and nothing else, 仲裁 G6).
 func (s *Server) authBindAndServeRemote(w http.ResponseWriter, r *http.Request, gen uint64, next http.Handler) {
-	bound, err := s.authBindRemoteRequest(r, gen)
+	s.authBindAndServeRemoteContext(w, r, gen, AuthContext{}, next)
+}
+
+// authBindAndServeRemoteContext is authBindAndServeRemote with T19's
+// authentication context (§5.F 第 3/4 条): a cookie-session request arrives here
+// carrying the lease it authenticated with, and the bind behind it therefore
+// enters the ledger through RegisterExpiring so the deadline is enforced
+// server-side; a master-token request arrives with the zero context and takes
+// the plain bind, exactly as before. Every other rule — the refusal mapping, the
+// unregister-on-the-way-out, the browser redirect shape — is the same code, so
+// the two credentials cannot drift.
+func (s *Server) authBindAndServeRemoteContext(w http.ResponseWriter, r *http.Request, gen uint64, ac AuthContext, next http.Handler) {
+	bound, err := s.authBindRemoteRequestContext(r, gen, ac)
 	if err != nil {
 		// Nothing entered the ledger, so there is nothing to unregister: the
 		// binding returned here is already marked revoked and owns no handle.
@@ -607,19 +758,60 @@ func (s *Server) authRequestCarriesMainLease(r *http.Request) bool {
 // returned or logged: they are static authn strings, and this runs per
 // request; the caller maps false onto the existing re-login shape.
 func (s *Server) authMainLeaseValid(r *http.Request, masterToken string) bool {
+	_, ok := s.authMainLeaseContext(r, masterToken)
+	return ok
+}
+
+// authMainLeaseContext is authMainLeaseValid with the claims it vouched for
+// (PLAN §5.F 第 3 条, T19 第 1 条): ONE VerifyLease call, whose purpose,
+// audience and absolute expiry become the request's authentication context and
+// the expiry the ledger arms its timer from. ok=false is exactly the false of
+// authMainLeaseValid — empty token, no cookie-name-safe audience, absent
+// cookie, malformed, forged, wrong purpose, wrong audience, rotated token,
+// reached expiry or beyond the horizon — and the caller then binds nothing,
+// because the request is rejected on the existing re-login path.
+//
+// T16's issuance and verification semantics are untouched: this function adds
+// no check, no second read and no new clock; it stops discarding the claims
+// the same verification already produced.
+func (s *Server) authMainLeaseContext(r *http.Request, masterToken string) (AuthContext, bool) {
 	if authn.IsTokenEmpty(masterToken) {
-		return false
+		return AuthContext{}, false
 	}
 	name, ok := s.mainLeaseCookieName()
 	if !ok {
-		return false
+		return AuthContext{}, false
 	}
 	c, err := r.Cookie(name)
 	if err != nil || c.Value == "" {
-		return false
+		return AuthContext{}, false
 	}
-	_, err = authn.VerifyLease(masterToken, c.Value, authn.PurposeMain, s.daemonID, s.authLeaseClock)
-	return err == nil
+	claims, err := authn.VerifyLease(masterToken, c.Value, authn.PurposeMain, s.daemonID, s.authLeaseClock)
+	if err != nil {
+		return AuthContext{}, false
+	}
+	return AuthContext{
+		CookieSession: true,
+		Purpose:       claims.Purpose,
+		Audience:      claims.Audience,
+		Expiry:        claims.Expiry,
+	}, true
+}
+
+// authCloseReason is the fixed, token-free WS close reason for this request's
+// terminal authority decision (PLAN §2.2 第 5 条, §2.5 第 6 条): "authentication
+// revoked" for a generation bump, "authentication expired" for a lease deadline,
+// and the revoked literal as the fallback for a refused bind and for any state
+// where no reason was recorded. The fallback is deliberate: T20's wire contract
+// for a revoked or refused session stays the byte-exact pre-T19 frame, and only
+// a genuine ReasonExpired changes the wording.
+func authCloseReason(r *http.Request) string {
+	if reason, terminated := AuthTerminalReason(r); terminated {
+		if cr := reason.CloseReason(); cr != "" {
+			return cr
+		}
+	}
+	return ttyAuthRevokedReason
 }
 
 // isPageNavigation is the fixed page-navigation ruling of PLAN §5.F 第 2 条,

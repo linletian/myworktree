@@ -3533,9 +3533,13 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 	}
 	// Issue #143 T20 (PLAN §5.B 第 3 条): the revocation signal for THIS
 	// connection. AuthRevokeNotify is the channel the authentication centre
-	// closes when the generation this request bound at is revoked (T14), and
-	// it is deliberately NOT r.Context(), so a revoked teardown and a peer
-	// that simply went away stay distinguishable. nil means unbound (a
+	// closes when the generation this request bound at is revoked (T14) AND,
+	// since T19, when the lease expiry it bound with elapses (T17's expiry timer
+	// publishes through the same hook and the same latch): one non-blocking read
+	// therefore covers BOTH terminal reasons at every write, with no extra write
+	// bound and no moved latch position (§5.F 第 4 条). It is deliberately NOT
+	// r.Context(), so an authority teardown (revoked or expired) and a peer that
+	// simply went away stay distinguishable. nil means unbound (a
 	// loopback request, or one that never passed the gate) and is inert in
 	// every select and every revokedNow() below — the correct answer for a
 	// connection the authority does not revoke. revokedNow() is a
@@ -3557,8 +3561,20 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 	// bounded write and then the abnormal close the defers already produce
 	// (§2.2 第 3 条). Nothing calls the bare conn.Close ahead of this frame
 	// (§5.B 第 5 条) — the deferred Close below is the ordinary teardown.
+	//
+	// T19 (§2.2 第 5 条, §2.5 第 6 条): the REASON is read from the ledger at
+	// the moment of the close, so a revoked session still writes the byte-exact
+	// "authentication revoked" frame of T20 while a cookie whose lease deadline
+	// the registry reached writes "authentication expired" — same code, one
+	// frame, one latch, two honest reasons. The reason comes from the authority,
+	// never from a guess at the call site: whichever path detached the entry
+	// owns the reason, so the two can never both fire.
 	closeRevoked := func() {
-		_ = conn.WriteClose(ws.CloseMessage(ttyCloseAuthRevoked, ttyAuthRevokedReason))
+		reason := authCloseReason(r)
+		if s.logger != nil {
+			s.logger.Printf("[tty] auth teardown id=%s reason=%s", id, reason)
+		}
+		_ = conn.WriteClose(ws.CloseMessage(ttyCloseAuthRevoked, reason))
 	}
 	clientHandle, resizeUpdates, err := s.newTTYClientHandle(id)
 	if err != nil {
@@ -5058,8 +5074,10 @@ func (s *Server) handleInstanceLogStream(w http.ResponseWriter, r *http.Request)
 
 	// Issue #143 T21 (PLAN §5.B 第 4 条, §2.2 第 3/5 条): the revocation
 	// signal for THIS stream. AuthRevokeNotify is the channel the authentication
-	// centre closes when the generation this request bound at is revoked (T14),
-	// and it is deliberately NOT r.Context() — that still only says "the peer
+	// centre closes when the generation this request bound at is revoked (T14)
+	// AND, since T19, when the lease expiry it bound with elapses (T17's timer
+	// publishes through the same hook, §5.F 第 4 条), and it is deliberately NOT
+	// r.Context() — that still only says "the peer
 	// went away", so an auth_expired teardown and an ordinary client disconnect
 	// stay distinguishable (§5.B 第 4 条 禁止项). nil means unbound (loopback,
 	// or a request that never passed the gate) and is inert in every select and
@@ -5083,6 +5101,13 @@ func (s *Server) handleInstanceLogStream(w http.ResponseWriter, r *http.Request)
 	// released when that deadline bites (§2.2 第 3 条). A failure to arm the
 	// deadline ends the connection without the frame rather than risking an
 	// unbounded write.
+	//
+	// T19 note: the frame text stays T21's fixed literal for BOTH reasons.
+	// PLAN §2.2 第 5 条 and §2.5 第 6 条 spell the SSE contract as one event
+	// name — `event: auth_expired` — with no revoked/expired split, unlike the
+	// TTY close reason; the reason stays server-side (the ledger, and the log
+	// line the TTY teardown writes) rather than branching the wire format the
+	// client already parses.
 	sendAuthExpired := func() {
 		if err := armSSEWriteDeadline(w); err != nil {
 			return
@@ -5525,13 +5550,30 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 			http.Redirect(w, r, redirectURL, http.StatusFound)
 		}
 		token := extractAuthToken(r)
+		// T19 §5.F 第 3 条: the credential that passed also decides the request's
+		// authentication context. A master-token match (and the empty-token
+		// pass-through above) keeps the ZERO context — no purpose, no audience,
+		// no expiry — because an API token is bounded by authGen alone and must
+		// not acquire a 24h lifetime it never had (§2.5 第 4 条). A cookie-session
+		// request carries the purpose/audience/expiry its lease verification just
+		// vouched for, and §5.F 第 4 条 then arms a server-side deadline for it.
+		ac := AuthContext{}
 		switch {
 		case token != "" && token == current:
 			s.resetAuthAttempts(clientIP(r.RemoteAddr))
 			if r.URL.Query().Get("token") != "" && isPageNavigation(r) {
 				s.authIssueMainLease(w, r, current)
 			}
-		case token == "" && s.authMainLeaseValid(r, current):
+		case token == "":
+			leaseCtx, lok := s.authMainLeaseContext(r, current)
+			if !lok {
+				// Same shape as the old `token == "" && !valid` fall-through: the
+				// expired / forged / wrong-purpose / wrong-audience / post-rotation /
+				// legacy-mw_token-only cookie all take the existing re-login path.
+				reject()
+				return
+			}
+			ac = leaseCtx
 			s.resetAuthAttempts(clientIP(r.RemoteAddr))
 		default:
 			reject()
@@ -5542,8 +5584,11 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 		// Long-lived handlers (TTY, log SSE) read the revocation context off the
 		// request they are handed — app.AuthRevokeNotify / app.AuthRevoked —
 		// which is deliberately NOT r.Context(), so they can tell a revocation
-		// apart from the peer going away.
-		s.authBindAndServeRemote(w, r, gen, next)
+		// apart from the peer going away. Since T19 the bind also carries the
+		// lease expiry of a cookie session, so the SAME channel and the SAME
+		// teardown report an expiry, with app.AuthTerminalReason telling the two
+		// reasons apart (§5.F 第 4 条, §2.5 第 6 条).
+		s.authBindAndServeRemoteContext(w, r, gen, ac, next)
 	})
 }
 
