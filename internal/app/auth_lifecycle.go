@@ -63,7 +63,9 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
+	"time"
 
 	"myworktree/internal/authn"
 )
@@ -479,4 +481,166 @@ func (s *Server) authBindAndServeRemote(w http.ResponseWriter, r *http.Request, 
 	}
 	defer s.authUnbindRequest(bound)
 	next.ServeHTTP(w, bound)
+}
+
+// ---------------------------------------------------------------------------
+// T16 — per-daemon main lease: issuance, verification, navigation ruling
+// (PLAN §5.F 第 2 条, §2.5 第 2/3/4/5/6/10/12 条, §4.3.1 八项 1/2/5)
+// ---------------------------------------------------------------------------
+
+// legacyTokenCookie is the pre-T16 browser cookie that used to carry the raw
+// master token (§2.5 第 3 条). It is never set again; every successful main
+// lease mint clears it on the matching Path as a best-effort cleanup, and a
+// cleanup failure can never block the new session because the clear is a
+// plain header write with no server state behind it.
+const legacyTokenCookie = "mw_token"
+
+// authLeaseNow reads the injected lease clock (T15 authn.Clock seam, Server
+// field authLeaseClock): production stays on the real clock, tests inject a
+// fake to pin the fixed 24h expiry and its exact boundary (§5.F 第 2 条).
+func (s *Server) authLeaseNow() time.Time {
+	if s.authLeaseClock != nil {
+		return s.authLeaseClock()
+	}
+	return time.Now()
+}
+
+// mainLeaseCookieName resolves mw_main_<instance_id>_lease for THIS process
+// audience (authn.CookieName, §2.5 第 3 条). ok=false means the server has
+// no cookie-name-safe audience — a hand-assembled fixture without the T28
+// daemonID — so it can neither mint nor look up a main lease.
+func (s *Server) mainLeaseCookieName() (string, bool) {
+	name, err := authn.CookieName(authn.PurposeMain, s.daemonID)
+	if err != nil {
+		return "", false
+	}
+	return name, true
+}
+
+// cookieIsSecure mirrors the pre-existing Secure rule of this package's
+// cookies verbatim: TLS in-process, or the reverse proxy said https.
+func cookieIsSecure(r *http.Request) bool {
+	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
+}
+
+// authIssueMainLease mints the fixed now+24h main lease of PLAN §5.F 第 2 条
+// for the current master token and writes exactly two Set-Cookie headers:
+// the per-daemon lease cookie (HttpOnly, SameSite=Lax, Secure per the
+// existing rule, Path=/, MaxAge = remaining lifetime) and the Max-Age=0
+// deletion of the legacy mw_token on the same Path.
+//
+// Refusal branches, none of which touches the caller's redirect or status:
+//   - empty master token — no lease is ever minted and no cookie is written
+//     at all (§5.F 第 2 条, authn 空 token 拒绝);
+//   - no cookie-name-safe audience (hand-assembled fixture) — logged once
+//     with authn's static error text, no token, no cookie.
+//
+// A mint failure never echoes the token or the lease (§5.F 第 1 条).
+func (s *Server) authIssueMainLease(w http.ResponseWriter, r *http.Request, masterToken string) bool {
+	if authn.IsTokenEmpty(masterToken) {
+		return false
+	}
+	name, ok := s.mainLeaseCookieName()
+	if !ok {
+		if s.logger != nil {
+			s.logger.Printf("[authn] main lease mint refused: audience is not cookie-name safe (T28 daemonID missing)")
+		}
+		return false
+	}
+	now := s.authLeaseNow()
+	lease, err := authn.IssueLease(masterToken, authn.PurposeMain, s.daemonID, authn.MaxLeaseTTL, func() time.Time { return now })
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Printf("[authn] main lease mint refused: %v", err)
+		}
+		return false
+	}
+	// MaxAge = remaining lifetime. The lease expiry is wholeSecond(now+24h),
+	// so against the same whole-second floor of now the remainder is exact;
+	// the lease never slides — this call mints, ordinary requests never
+	// re-issue (§2.5 第 2 条).
+	maxAge := int(now.Add(authn.MaxLeaseTTL).Unix() - now.Unix())
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    lease,
+		Path:     "/",
+		MaxAge:   maxAge,
+		SameSite: http.SameSiteLaxMode,
+		HttpOnly: true,
+		Secure:   cookieIsSecure(r),
+	})
+	// Best-effort legacy clear (§5.F 第 2 条): same host, same Path,
+	// Max-Age=0. Go renders MaxAge<0 on the wire as Max-Age=0.
+	http.SetCookie(w, &http.Cookie{
+		Name:     legacyTokenCookie,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		SameSite: http.SameSiteLaxMode,
+		HttpOnly: true,
+		Secure:   cookieIsSecure(r),
+	})
+	return true
+}
+
+// authRequestCarriesMainLease is the cheap cookie-presence pre-check that
+// lets GET /login consult the centre ONLY when there is something to verify:
+// a request without a lease cookie never triggers a token load there, which
+// is exactly the pre-T16 shape of that branch (no ?token= → no refresh).
+func (s *Server) authRequestCarriesMainLease(r *http.Request) bool {
+	name, ok := s.mainLeaseCookieName()
+	if !ok {
+		return false
+	}
+	c, err := r.Cookie(name)
+	return err == nil && c.Value != ""
+}
+
+// authMainLeaseValid answers the only cookie question the main site asks
+// after T16: does this request carry a main-purpose lease signed by the
+// CURRENT master token for THIS process audience (§2.5 第 4 条)? The check
+// runs authn.VerifyLease — constant-time signature comparison, absolute
+// expiry on the injected clock, horizon cap — so expired, forged, tampered,
+// wrong purpose, wrong audience and post-rotation leases all answer false,
+// and the legacy mw_token cookie is not even consulted: it is never migrated
+// and requires a re-login (§5.F 第 2 条). Errors are deliberately not
+// returned or logged: they are static authn strings, and this runs per
+// request; the caller maps false onto the existing re-login shape.
+func (s *Server) authMainLeaseValid(r *http.Request, masterToken string) bool {
+	if authn.IsTokenEmpty(masterToken) {
+		return false
+	}
+	name, ok := s.mainLeaseCookieName()
+	if !ok {
+		return false
+	}
+	c, err := r.Cookie(name)
+	if err != nil || c.Value == "" {
+		return false
+	}
+	_, err = authn.VerifyLease(masterToken, c.Value, authn.PurposeMain, s.daemonID, s.authLeaseClock)
+	return err == nil
+}
+
+// isPageNavigation is the fixed page-navigation ruling of PLAN §5.F 第 2 条,
+// used ONLY to decide whether a successful query-token authentication may
+// bootstrap a cookie — never to decide authentication itself:
+//   - GET/HEAD only;
+//   - paths under /api/ are never page navigations;
+//   - if Sec-Fetch-Mode is present it MUST be "navigate" (no-cors/cors and
+//     every other mode are refused);
+//   - only when that header is absent does Accept containing text/html
+//     qualify the request. Sec-Fetch is never relied on alone, and its
+//     absence never opens the door by itself either.
+func isPageNavigation(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	if r.URL == nil || strings.HasPrefix(r.URL.Path, "/api/") {
+		return false
+	}
+	if mode := r.Header.Get("Sec-Fetch-Mode"); mode != "" {
+		return strings.EqualFold(mode, "navigate")
+	}
+	return strings.Contains(r.Header.Get("Accept"), "text/html")
 }

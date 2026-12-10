@@ -155,6 +155,12 @@ type Server struct {
 	// afterwards, so the poller goroutine and the request path read them freely.
 	authLoader       authn.Loader
 	authPollInterval time.Duration
+	// authLeaseClock is the T16 injectable clock seam over the T15 authn.Clock
+	// for main-lease minting and verification (§5.F 第 2 条): production leaves
+	// it nil (real clock, fixed now+24h expiry), tests inject a fake to pin
+	// the expiry and its exact boundary. Written before the server serves and
+	// never mutated afterwards — the same discipline as authLoader above.
+	authLeaseClock authn.Clock
 	// authLifeMu guards only the lazy creation and the lookup of the two
 	// handles above; the poller's Start/Stop joins run outside it.
 	authLifeMu sync.Mutex
@@ -1174,14 +1180,15 @@ func (s *Server) handleMain(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		token := extractAuthToken(r)
-		if token != "" {
-			// T13: the address-bar-token auto-redirect gates through the same
-			// centre as withAuth and POST /login. A failed load is "unknown", so
-			// it never matches: the form is served (the previous behaviour of a
-			// swallowed config.Load error), and no session is minted from a
-			// token nobody could confirm (§2.1 读取失败行).
-			if current, ok := s.authRefreshForRequest(); ok && token == current {
+		// T16 §5.F 第 2 条: the "already logged in" auto-redirect of GET /login
+		// validates the main LEASE — a carried master token (query, Authorization
+		// or the legacy mw_token cookie) no longer implies an existing browser
+		// session and must never auto-redirect without a valid lease. The centre
+		// is consulted ONLY when a lease cookie is present, keeping the pre-T16
+		// no-credential-no-load shape, and a failed load stays "unknown" and
+		// serves the form (§2.1 读取失败行).
+		if s.authRequestCarriesMainLease(r) {
+			if current, ok := s.authRefreshForRequest(); ok && s.authMainLeaseValid(r, current) {
 				http.Redirect(w, r, "/", http.StatusFound)
 				return
 			}
@@ -1352,18 +1359,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		if nextURL == "" || !isValidRedirectPath(nextURL) {
 			nextURL = "/"
 		}
-		cookie := &http.Cookie{
-			Name:     "mw_token",
-			Value:    token,
-			Path:     "/",
-			MaxAge:   86400,
-			SameSite: http.SameSiteLaxMode,
-			HttpOnly: true,
-		}
-		if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
-			cookie.Secure = true
-		}
-		http.SetCookie(w, cookie)
+		// T16 §5.F 第 2 条: a successful login plants ONLY the per-daemon
+		// mw_main_<instance_id>_lease (fixed now+24h, non-sliding) and the
+		// Max-Age=0 clear of the legacy mw_token — it never stores the master
+		// token in a cookie again (§2.5 第 3 条). An empty master token mints
+		// no lease (§5.F 第 2 条); both branches keep the redirect untouched,
+		// and no mint failure or clean-up failure blocks the new session.
+		s.authIssueMainLease(w, r, current)
 		http.Redirect(w, r, nextURL, http.StatusFound)
 		return
 	}
@@ -5229,8 +5231,22 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 			s.authBindAndServeRemote(w, r, gen, next)
 			return
 		}
-		token := extractAuthToken(r)
-		if token != current {
+		// T16 §5.F 第 2 条 / §2.5 第 4 条: the browser cookie credential is now
+		// the signed main lease ONLY — the cookie never carries the master token
+		// any more, so extractAuthToken returns explicit credentials (Bearer or
+		// query token) and nothing else. The decision is:
+		//   - explicit token: matched → serve; a PAGE NAVIGATION carrying ?token=
+		//     bootstraps the per-daemon lease cookie (isPageNavigation is the
+		//     fixed ruling of §5.F 第 2 条; non-navigation API query auth never
+		//     Set-Cookie, and a Bearer header never does either);
+		//   - no explicit token: a valid main-purpose lease for THIS audience
+		//     passes; anything else — expired, forged, wrong purpose, wrong
+		//     audience, post-rotation, or the legacy mw_token-only cookie, which
+		//     is not migrated — takes the existing re-login path. Ordinary
+		//     requests never re-mint, so the lease never slides (§2.5 第 2 条).
+		// Limiter, 401-for-API/302-for-browser and bind shapes are preserved
+		// verbatim; only the credential they decide on changed.
+		reject := func() {
 			if !s.allowAuthAttempt(clientIP(r.RemoteAddr)) {
 				http.Error(w, "too many unauthorized attempts", http.StatusTooManyRequests)
 				return
@@ -5244,29 +5260,19 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 				redirectURL = "/login?next=" + url.QueryEscape(r.URL.Path)
 			}
 			http.Redirect(w, r, redirectURL, http.StatusFound)
-			return
 		}
-		s.resetAuthAttempts(clientIP(r.RemoteAddr))
-		// Sync the address-bar token into the session cookie (remote
-		// access / portal pattern). Same-origin iframes (opencode
-		// /__opencode/) navigate with relative URLs that carry
-		// no query, so they can only authenticate via the cookie — the
-		// server must hand it out. Refreshing it on every page
-		// navigation that carries ?token= also makes auth-token
-		// rotation self-heal without a re-login. (The token is never
-		// appended to iframe URLs, so embedded documents never see it in
-		// location.search; both reverse proxies additionally strip any
-		// stray token before forwarding upstream.)
-		if r.URL.Query().Get("token") != "" {
-			http.SetCookie(w, &http.Cookie{
-				Name:     "mw_token",
-				Value:    token,
-				Path:     "/",
-				MaxAge:   86400,
-				SameSite: http.SameSiteLaxMode,
-				HttpOnly: true,
-				Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
-			})
+		token := extractAuthToken(r)
+		switch {
+		case token != "" && token == current:
+			s.resetAuthAttempts(clientIP(r.RemoteAddr))
+			if r.URL.Query().Get("token") != "" && isPageNavigation(r) {
+				s.authIssueMainLease(w, r, current)
+			}
+		case token == "" && s.authMainLeaseValid(r, current):
+			s.resetAuthAttempts(clientIP(r.RemoteAddr))
+		default:
+			reject()
+			return
 		}
 		// Authenticated remote request: bind the generation this token was gated
 		// on, serve, and detach again when the handler returns (§5.B 第 2 条).
@@ -5299,17 +5305,18 @@ func isValidRedirectPath(path string) bool {
 	return true
 }
 
+// extractAuthToken returns the EXPLICIT master token of a request — the
+// Authorization Bearer or the ?token= query value — and nothing else. Since
+// T16 it never consults cookies: the browser credential is the signed main
+// lease, verified separately through authMainLeaseValid, and the master
+// token is no longer stored in mw_token (§2.5 第 3/4 条, §5.F 第 2 条).
+// Authorization/query master-token APIs keep their old lifetime until
+// revocation (§5.F 第 2 条 禁止项).
 func extractAuthToken(r *http.Request) string {
 	if token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")); token != "" {
 		return token
 	}
-	if token := strings.TrimSpace(r.URL.Query().Get("token")); token != "" {
-		return token
-	}
-	if cookie, err := r.Cookie("mw_token"); err == nil {
-		return strings.TrimSpace(cookie.Value)
-	}
-	return ""
+	return strings.TrimSpace(r.URL.Query().Get("token"))
 }
 
 func (s *Server) withServerRevision(next http.Handler) http.Handler {

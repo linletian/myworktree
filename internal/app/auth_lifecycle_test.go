@@ -219,9 +219,10 @@ func TestLoginPostSplitsConfigError503FromBadToken401(t *testing.T) {
 		}
 	})
 
-	t.Run("good token still 302 with cookie", func(t *testing.T) {
+	t.Run("good token still 302 with lease cookie", func(t *testing.T) {
 		authTestConfigFile(t, authTokAlpha)
 		srv := newAuthLifecycleServer(t)
+		srv.daemonID = t16Audience
 
 		rec := httptest.NewRecorder()
 		srv.handleLogin(rec, loginPost(authTokAlpha))
@@ -231,13 +232,27 @@ func TestLoginPostSplitsConfigError503FromBadToken401(t *testing.T) {
 		if loc := rec.Header().Get("Location"); loc != "/worktrees" {
 			t.Fatalf("redirect target = %q, want /worktrees", loc)
 		}
+		// T16 §5.F 第 2 条: the successful login mints the per-daemon main
+		// lease and clears the legacy mw_token — the master token itself is
+		// never in a cookie again (§2.5 第 3 条).
 		var minted string
+		var legacyCleared bool
 		for _, c := range rec.Result().Cookies() {
-			if c.Name == "mw_token" {
+			switch c.Name {
+			case "mw_main_" + t16Audience + "_lease":
 				minted = c.Value
+			case "mw_token":
+				legacyCleared = c.Value == "" && c.MaxAge <= 0
+			default:
+				t.Fatalf("unexpected cookie %q on a successful login", c.Name)
 			}
 		}
-		assertToken(t, minted, authTokAlpha, "successful login must set mw_token")
+		if minted == "" || !strings.HasPrefix(minted, "v1.main."+t16Audience+".") {
+			t.Fatal("successful login must mint a v1 main lease for this audience")
+		}
+		if !legacyCleared {
+			t.Fatal("a successful login must clear the legacy mw_token cookie")
+		}
 	})
 
 	t.Run("empty token file keeps the pre-existing accept and the flag never overrides", func(t *testing.T) {
@@ -381,29 +396,47 @@ func TestWithAuthGatesThroughCentre(t *testing.T) {
 
 	t.Run("cookie session and rate limit survive", func(t *testing.T) {
 		authTestConfigFile(t, authTokAlpha)
-		_, h := newHandler(t, nil)
+		srv, h := newHandler(t, nil)
+		srv.daemonID = t16Audience
 
-		cookieReq := remoteRequest(http.MethodGet, "/test", "")
-		cookieReq.Header.Set("Cookie", "foo=bar; mw_token="+authTokAlpha+"; baz=qux")
+		// T16: the legacy mw_token cookie no longer authenticates — re-login.
+		legacyReq := remoteRequest(http.MethodGet, "/test", "")
+		legacyReq.Header.Set("Cookie", "foo=bar; mw_token="+authTokAlpha+"; baz=qux")
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, cookieReq)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("cookie session = %d, want 200", rec.Code)
+		h.ServeHTTP(rec, legacyReq)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("legacy mw_token cookie = %d, want 401 (not migrated, re-login)", rec.Code)
 		}
 
-		urlTokenReq := remoteRequest(http.MethodGet, "/?token="+authTokAlpha, "")
+		// The navigation bootstrap mints the lease the cookie session runs on.
+		bootstrapReq := remoteRequest(http.MethodGet, "/?token="+authTokAlpha, "")
+		bootstrapReq.Header.Set("Accept", "text/html")
+		bootstrapReq.Header.Set("Sec-Fetch-Mode", "navigate")
 		rec = httptest.NewRecorder()
-		h.ServeHTTP(rec, urlTokenReq)
+		h.ServeHTTP(rec, bootstrapReq)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("address-bar token = %d, want 200", rec.Code)
+			t.Fatalf("address-bar token navigation = %d, want 200", rec.Code)
 		}
-		var synced string
+		var lease string
 		for _, c := range rec.Result().Cookies() {
-			if c.Name == "mw_token" {
-				synced = c.Value
+			if c.Name == "mw_main_"+t16Audience+"_lease" {
+				lease = c.Value
 			}
 		}
-		assertToken(t, synced, authTokAlpha, "the address-bar token must still sync into mw_token")
+		if lease == "" {
+			t.Fatal("the address-bar token navigation must mint the main lease cookie")
+		}
+
+		cookieReq := remoteRequest(http.MethodGet, "/test", "")
+		cookieReq.Header.Set("Cookie", "foo=bar; mw_main_"+t16Audience+"_lease="+lease+"; baz=qux")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, cookieReq)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("lease cookie session = %d, want 200", rec.Code)
+		}
+		if cookies := rec.Result().Cookies(); len(cookies) != 0 {
+			t.Fatalf("an ordinary authenticated request must not re-mint the lease (non-sliding §2.5 第 2 条), got %d cookies", len(cookies))
+		}
 
 		// authFailLimit consecutive failures from one IP tip the limiter (20/min).
 		var last int

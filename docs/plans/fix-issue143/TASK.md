@@ -220,7 +220,7 @@
   - **状态（2026-12-10，主集成者登记）**：builder（studio2207 首节点）完成生成与三路注入（New 内 crypto/rand 32B→hex64、newDaemonInstanceIDFrom seam、New fail-closed、portal.New 改 `(*Portal,error)`、删 PID+时间戳 audience 生成器）；tester 同模型独立复跑 PASS（6/6 overlay 变异 killed）；首轮评审1 APPROVE、评审2 REQUEST_CHANGES（F1–F8：New 级/Start→Portal 链/dsh 运行期投递三点无测试证据，变异 R2-M1/M2/M6 存活 + F4 弱断言假红 + F8 helper 泄漏）；仲裁裁定 F1/F2/F3/F4/F8 VALID、F5（Start 守卫 `==""` vs TrimSpace）/F6（InstanceID 文件名字符集）INVALID 驳回、F7 定因 tester 控制命令构造错误（`-overlay=/dev/null`）；返工补 seam+用例后三项变异转杀、tester delta PASS、delta 双 APPROVE（评审2 另杀 D7/D8 证明观测断言作用于真实 handler 活对象）；收口 nit N1 注释数字修正。最终三包全绿（app 328 PASS+4 既有 SKIP / dsh_web 128 / portal 82）、app race 干净、4 高风险用例 -count=20 无失败。证据见 [VALIDATION.md](VALIDATION.md) T28 节。
   - **承接（T27，2026-12-10，评审1 F2/评审2 OBS-3 登记为设计交接）**：dsh_web `startProxyListener`/`ProxyStarterFn` 不做空 audience 门（integration_test/integration_remote_test 夹具在禁改清单，构造无该字段的 ProxyConfig）；T27 签发 dsh lease 时必须自检非空 audience，权威由 app.New mint + authn audience 校验兜底。`observeProxyHandler` 生产测试观测 seam 按 T12-L1 口径登记 seam 加固项。
 
-- [ ] **T16 — 主站签发并验证固定 24 小时 per-daemon main lease**
+- [x] **T16 — 主站签发并验证固定 24 小时 per-daemon main lease**
   - **执行者**：后端工程师/agent。
   - **依赖**：T06、T13、T15、T28。
   - **允许修改**：`internal/app/auth_lifecycle.go`、必要的 app.go login/withAuth Cookie 段和直接测试。
@@ -228,6 +228,7 @@
   - **禁止**：不改变 Authorization/query master-token API 寿命，不把 main lease 种成滑动，不修改 CSRF/Origin/limiter，不处理前端地址栏。
   - **验证**：登录/bootstrap、per-daemon Cookie 属性、`mw_token` 清除、过期/伪造/错 purpose/错 audience/旧版 Cookie、login GET/POST、空 token 不签发、配置错误 503 与无效 token 401；导航判定覆盖有/无 Sec-Fetch、navigate/no-cors、Accept html/json、API 路径和非 GET/HEAD；跨站 Origin 的 Cookie 认证 POST 在状态改变前返回 403；非导航 API query 不 Set-Cookie。
   - **完成证据**：主站 Cookie 认证测试全绿，旧版 Cookie 不获得无期限会话。
+  - **状态（2026-12-10，主集成者登记）**：builder（studio2207 首节点）完成签发/验证（`authIssueMainLease`/`authMainLeaseValid`/`isPageNavigation`/`authLeaseClock` 生产 nil seam；withAuth 改"显式 token 优先→无显式仅 main lease cookie"，删除 `extractAuthToken` 的 mw_token Cookie 分支）；tester 同模型独立复跑 PASS（4/4 overlay 变异 killed、恒等对照 exit 0）；双评审均 APPROVE（评审1 全 info；评审2 6 变异全杀 + 边界探针 + F1–F4）；仲裁裁定：F1 VALID 登记放行（legacy `mw_token` 清除为 PLAN 授权语义，但同主机 Portal 会话被迫重登为过渡期行为回退，T51 承接权威 Cookie 名 `mw_portal_<instance_id>_lease` 后重验）、F2 VALID 观察（跨站顶层 GET + ?token= 可种 lease，属条款 10 保留语义，Sec-Fetch-Site 收紧另立）、F3 VALID 字面边界登记（裸 `/api` 判为导航并有测试钉死）、F4 本批修（7 处测试失败输出改 names/count only，断言零改动，主线程核验）。最终 app+authn 全绿、app race 干净。证据见 [VALIDATION.md](VALIDATION.md) T16 节。
 
 - [ ] **T17 — 为连接 registry 增加可选 expiry 与到期回调**
   - **执行者**：后端工程师/agent。
