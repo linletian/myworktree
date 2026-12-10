@@ -275,7 +275,7 @@
   - **完成证据**：直接 SSE 测试通过。
   - **状态（2026-12-10，主集成者登记）**：builder（studio2207 首节点）完成独立撤销分支（不骑 r.Context()）、四类写逐次 arm 固定 15s（含认证帧）、arm 失败一律结束、ping 写错误路径收敛（帧格式不变）、固定字面量 `event: auth_expired\ndata: authentication revoked`；tester 同模型独立复跑 PASS（8 变异 7 杀，暴露主 select 分支未独立判别→补 <400ms 判别门，删主分支变异实测 1.0008s FAIL）；首轮双评审 APPROVE（评审1 F1 读窗口 LOW；评审2 flush 不可观测假绿 M1 + 注释精度）；仲裁裁定：F1 驳回（PLAN §5.B.4 未要求读后写前检查，§2.2.3 允许至多一次在途写，日志先于 auth 帧不违反契约）、F2 假绿必修（两 fixture Flush() 计数+撤销前后恰增 1，M1 转杀自证）、F3/F4 注释修正、F5 接受零修复（<400ms 为判别力所在，实测 5.5ms，不得放宽）。收口仅测试+注释，生产逻辑零改动。最终 app 整包/race 全绿、12 RUN LogStream 全 PASS。证据见 [VALIDATION.md](VALIDATION.md) T21 节。
 
-- [ ] **T22 — 实现客户端幂等“认证撤销时关闭全部本地传输”原语**
+- [x] **T22 — 实现客户端幂等“认证撤销时关闭全部本地传输”原语**
   - **执行者**：前端工程师/agent。
   - **依赖**：T05。
   - **允许修改**：`internal/ui/static/index.html` 的认证/terminal teardown 相关段；新增一个窄 Node 测试文件或扩充 `connection_overlay_auth.test.mjs`。新增 Node 文件时，只允许同步新增/更新直接 Go 测试 wrapper，确保 `go test ./internal/ui/` 会执行它。
@@ -283,6 +283,8 @@
   - **禁止**：本任务不接 4401/SSE 事件、不改视觉样式、不复制第二套 teardown、不直接访问跨 origin iframe；不得为了 clear 闭包局部变量而重构 `connectTTY`。
   - **验证**：从真实 served source 切片，证明调用顺序、多 session、重复调用、无递归 onclose，以及闭包局部定时器到期后被 latch/入口守卫拦截。
   - **完成证据**：Node 目标测试通过，设计稿无视觉漂移。
+  - **状态（2026-12-10，主集成者登记）**：builder（studio2207 首节点）完成 `teardownAllTransportsOnAuthRevoke` 幂等入口（latch→stopAuthPolling→逐 session disconnectTTY+clearAuthTeardownSessionTimers→#137 遮罩）+ session 可达 timer 清单 + 闭包局部定时器闩卫拦截（不重构 connectTTY）；tester 同模型独立复跑 PASS（6/6 变异 killed、切片路径敏感性已核实）；评审1 APPROVE、评审2 REQUEST_CHANGES（3 LOW/INFO）；仲裁裁定 F1–F4 VALID——F1 假绿必修（test 7 增 guard 前缀四类新建传输语句 0 次断言+主构造 guard 后存在性，D2-A/D2-B 转杀自证）、F2 注释改写（停止闩两写入者单向）、F3 边界注释+T23 承接（生产不改）、F4 T23 承接。delta 双 APPROVE（评审2 独立复杀 D2-A–F 6/6 + go wrapper 同敏感 + 全量 481/481）。最终 node 9/9+7/7、internal/ui 全绿、go wrapper Skip 语义成立。证据见 [VALIDATION.md](VALIDATION.md) T22 节。
+  - **承接（T23，2026-12-10，仲裁 F3/F4）**：① T23 接线三入口（4401/SSE auth_expired/API 401）时必须断言"重复触发只清理一次"，不得以 T22 自身全绿作为接线证据；② 撤销后才激活的 session 不被一次性快照循环覆盖，仅靠 connectTTY/startSSE 首行闩卫保护——T23 须验证真实可达的 loadLog（无闩卫，可再发一次带死凭证 GET）/输入路径并处置；③ 入口当前无生产调用方（预期）。
 
 - [ ] **T23 — 接线 `4401`、SSE `auth_expired` 和 API 401，禁止认证重连**
   - **执行者**：前端工程师/agent。

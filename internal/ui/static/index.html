@@ -3397,9 +3397,12 @@
         //         the login link there would be a dead end. It keeps the
         //         reachability copy.
         function showAuthExpired(throttled) {
-            // Single writer of the stop latch; only a fresh page load (which
-            // rebuilds window.state) resets it. No other overlay state may
-            // clear it — see showConnectionLost/hideConnectionOverlay.
+            // One of the stop latch's two writers: this overlay classifier,
+            // and teardownAllTransportsOnAuthRevoke further below. Both only
+            // ever set it to true and never to false, so the latch is one-way
+            // whichever of them gets there first, and the only reset is a
+            // fresh page load rebuilding window.state. No other overlay state
+            // may clear it — see showConnectionLost/hideConnectionOverlay.
             state.authExpired = true;
             const overlay = document.getElementById("connection-overlay");
             if (overlay) {
@@ -3461,6 +3464,131 @@
                 return;
             }
             showConnectionLost();
+        }
+
+        // ---- auth-revoke transport teardown (issue #143 T22) ------------
+        // The client-side primitive: ONE idempotent entry that shuts every
+        // local transport down once the credential is proven dead. T23 wires
+        // the triggers to it (TTY close 4401, SSE auth_expired, API 401);
+        // this card owns only the entry, its order and its guards.
+        //
+        // Fixed order, because every later step is only safe after the
+        // earlier one:
+        //   1. LATCH. state.authExpired is the same sticky #137 flag every
+        //      dial path already reads — refresh, the visibilitychange
+        //      restart, connectTTY, startSSE, startMonitorAlertsPolling and,
+        //      through window.state, both renderers' scope polls — so after
+        //      this line no new poll and no new socket can be created.
+        //   2. STOP THE POLLERS with the existing stopAuthPolling, so the 2s
+        //      tick stops reconnecting, refitting and re-fetching.
+        //   3. TEAR DOWN EVERY TERMINAL SESSION — the active tab and every
+        //      hidden one — through the existing disconnectTTY, never a
+        //      second copy of it. disconnectTTY detaches onclose BEFORE it
+        //      closes the socket, so this cannot recurse back into onclose
+        //      and therefore cannot arm a backoff reconnect from here; it
+        //      closes the EventSource, which a raw EventSource otherwise
+        //      does not do (it would reconnect by itself), and clears the
+        //      session-reachable reconnect / liveness / state-check / send /
+        //      trailing-resize timers.
+        //   4. SHOW THE EXISTING OVERLAY via showAuthExpired — same #137
+        //      markup, copy and token-free login action, no new visuals.
+        //
+        // Idempotency rides a second latch, state.authTransportsTornDown.
+        // It cannot ride authExpired alone: the #137 poll path may already
+        // have latched the credential while the transports were still open,
+        // and in that case the teardown still has to run once. A repeat call
+        // returns false without touching a socket, a timer or the overlay a
+        // second time, and the teardown itself is not recursive because
+        // disconnectTTY removes the callbacks a teardown would re-enter.
+        //
+        // Closure-local timers this entry deliberately does NOT clear, per
+        // PLAN 5.D.2 — clearing them would mean restructuring connectTTY:
+        //   * connectTimeout — connectTTY's 10s open guard;
+        //   * handshakeTimeout — connectTTY's 5s ready guard, and the
+        //     deferred 500ms startSSE scheduled from inside its arm;
+        //   * the 100ms ttyStateCheckInterval's deferred 50ms connectTTY;
+        //   * startSSE's anonymous es.onerror retry at 2000ms.
+        // Each is neutralised by the latch plus the dial entry guards
+        // instead: a deferred callback can only RE-dial through connectTTY or
+        // startSSE, and both bail out at their first line once the latch is
+        // set; the two connectTTY timeout arms themselves only call
+        // updateStatus and ws.close, and their session.ttySocket === ws
+        // identity check fails anyway because step 3 nulls ttySocket. The
+        // inventory and the functional proof live in
+        // testdata/auth_revoke_teardown.test.mjs.
+        function terminalSessionsForAuthTeardown() {
+            // Same session authority as reconnectRunningTerminalSessions and
+            // reconcileTerminalSessions: the renderer owns the live sessions
+            // when it is present, the legacy in-page map is the fallback.
+            const r = window.__ptyRenderer;
+            if (r && typeof r.allSessions === "function") return r.allSessions();
+            return Object.values(terminalSessions);
+        }
+
+        function clearAuthTeardownSessionTimers(session) {
+            if (!session) return;
+            // disconnectTTY owns the reconnect, liveness, state-check, send
+            // and trailing-resize timers. The fields below are the ones it
+            // does not reach, and every one of them would otherwise still
+            // touch the network against a dead credential:
+            //   * _inputFlushTimer / _inputBuffer — kinds/pty.js buffers
+            //     keystrokes here, not in termInputBuffer, and its POST fires
+            //     40ms after the last keystroke;
+            //   * the iOS IME reconcile and failsafe timers, which flush
+            //     composed input the same way;
+            //   * loadLogController — an in-flight log replay, i.e. a fetch
+            //     carrying the dead credential. loadLog's own finally only
+            //     nulls the controller it created, so nulling here is safe.
+            if (session._inputFlushTimer) {
+                clearTimeout(session._inputFlushTimer);
+                session._inputFlushTimer = null;
+            }
+            session._inputBuffer = "";
+            if (session.iosImeReconcileTimer) {
+                clearTimeout(session.iosImeReconcileTimer);
+                session.iosImeReconcileTimer = null;
+            }
+            if (session.iosImeFailsafeTimer) {
+                clearTimeout(session.iosImeFailsafeTimer);
+                session.iosImeFailsafeTimer = null;
+            }
+            if (session.loadLogController) {
+                session.loadLogController.abort();
+                session.loadLogController = null;
+            }
+        }
+
+        function teardownAllTransportsOnAuthRevoke() {
+            // Step 1, before anything else: the latch. Everything after this
+            // point is cleanup, and every dial path in the page already reads
+            // this flag at its first line.
+            state.authExpired = true;
+            // Step 1b: the once-only latch for the cleanup itself. It is a
+            // per-PAGE snapshot, not a per-session one: it fires once against
+            // the session set that exists at revoke time. A session activated
+            // AFTER the revoke — a tab opened later, a renderer creating a new
+            // session — is never seen by this loop, and is protected only by
+            // the two dial guards: connectTTY and startSSE both bail at their
+            // first line on the latch above. Such a session is born with
+            // ttySocket null and ttyState IDLE, so it holds no transport to
+            // tear down; how its own loadLog/input paths are to be handled
+            // once the credential is dead is T23's call, not recorded here as
+            // settled.
+            if (state.authTransportsTornDown === true) return false;
+            state.authTransportsTornDown = true;
+            // Step 2.
+            stopAuthPolling();
+            // Step 3, every session, hidden tabs included.
+            for (const session of terminalSessionsForAuthTeardown()) {
+                disconnectTTY(session);
+                clearAuthTeardownSessionTimers(session);
+            }
+            // Step 4: the existing #137 overlay. Not throttled — this is a
+            // revoked or expired credential, not a rate-limited one. It
+            // re-sets the latch and re-runs stopAuthPolling, both no-ops
+            // here by construction.
+            showAuthExpired(false);
+            return true;
         }
 
         async function refresh() {

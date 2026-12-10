@@ -162,3 +162,15 @@
 - **隐私证据**：测试凭证全合成（authTokAlpha/authTokBravo）；diff 无真实 token/IP/主机名；真实 auth.json mtime/size/sha256 全程未变（tester+评审2 双复核）。
 - **未验证项**：HTTP/2/反代真实链路、真机浏览器 EventSource 行为、>15s 真实网络写停滞（net.Pipe 模拟）、cookie 到期路径（T19）、4401/auth_expired 前端消费（T22/T23）。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE**；评审2（minimax-cn/MiniMax-M3.1-Flash）**APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F5 逐条裁定。
+
+## T22 — 客户端幂等撤销 teardown 原语（2026-12-10）
+
+- **基线/冻结对象**：`724c7d8`；修改 `internal/ui/static/index.html`（返工后 +131/−3，纯注释与新增脚本段，生产语句零改动）+ 新增 `internal/ui/testdata/auth_revoke_teardown.test.mjs`（9 例切片测试）+ `internal/ui/auth_revoke_teardown_test.go`（Go wrapper，node 缺失时 Skip）。
+- **实现摘要**：`teardownAllTransportsOnAuthRevoke()` 幂等入口——顺序 `state.authExpired=true`（闩）→ `authTransportsTornDown` 一次性闩 → `stopAuthPolling()` → 遍历 `terminalSessionsForAuthTeardown()`（renderer `allSessions()` 否则 legacy map，与 `reconnectRunningTerminalSessions` 同权威）调既有 `disconnectTTY` + `clearAuthTeardownSessionTimers`（`_inputFlushTimer`/`_inputBuffer`/`iosImeReconcileTimer`/`iosImeFailsafeTimer`/`loadLogController.abort`，即 disconnectTTY 触不到的字段）→ `showAuthExpired(false)`（复用 #137 遮罩）；重复调用返回 false 零副作用；onclose 先摘后关无递归。闭包局部定时器（connectTimeout/handshakeTimeout/startSSE 匿名 retry/ttyStateCheck→connectTTY）靠 connectTTY/startSSE 首行闩卫拦截，不重构函数。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑）：`go test ./internal/ui` ok（顶层 63 PASS）；`node --test` T22 套件 9/9、#137 套件 7/7、两套同跑 16/16、internal/ui 全部 23 个 .mjs **481/481**；go wrapper 真执行 .mjs（stdout 含 node 9 行 ✔；node 缺失 Skip 语义成立）；gofmt/vet/build 干净。
+- **变异证据**：tester A（删幂等闩）/B（删 session 循环）/C（闩移 stopPolling 后）/D2（破防守卫）killed + F（disconnectTTY onclose 顺序）反证切片真实 + E 恒等；返工后 F1 判别力：D2-A（connectTTY guard 前插 `new WebSocket`）→8/1、D2-B（startSSE 前插 `new EventSource`）→6/3；评审2 独立复杀 D2-A–F 6/6（含 D2-C `fetch(`/D2-D `api(`/D2-E 后移/D2-F 删构造触发非空判）+ 恒等 9/9 + go wrapper 路径同敏感（副本变异 FAIL）；评审2 36 变异 32 杀、4 存活中 C9 被 #137 既有套件真杀。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE（全 info）；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES（3 LOW/INFO，自评可降级）→ 仲裁（kimi-cn/k3.1-pro）裁定 F1–F4 全 VALID：**F1 假绿必修**（原 test 7 锚点仅约束 guard 位置未约束 guard 前无新建传输——闩卫前 `new WebSocket` 正是守卫生效前拨号，违反卡面"到期后不会重建传输"；收口 test 7 增 guard 前缀四类语句 0 次断言+主构造 guard 后存在性防空转）；**F2 注释失真**（"Single writer of the stop latch" 已不实，改两写入者单向置 true）；**F3 边界注释+T23 承接，本批不改生产**（一次性快照闩只覆盖撤销时刻 session 集合；新 session 出生 ttySocket:null/ttyState:IDLE 故探针 READY 态属人工注入非生产缺陷；loadLog 无闩卫真实可达性由 T23 验证处置）；**F4 T23 承接**（入口无调用点属 T22 明示禁止项；T23 不得以 T22 全绿作接线证据）。窄返工后 delta 双 APPROVE（生产语句零改动：去注释行 diff 为 0）。
+- **登记口径与残余**：① F1 断言为纯文本匹配，guard 前注释含 "fetch("/"api(" 会假红（当前 0 命中，message 自解释）；② 撤销后新建 session 的 loadLog/input 路径归属仅在代码注释+本卡承接行，T23 执行者须读 T22 承接；③ pty.js `_inputBuffer`/`termInputBuffer` 双工厂字段漂移由 clear 兜底未统一（既有，范围外）；④ 切片+stub 未证真实浏览器行为（本卡无 UI 变更，未起浏览器）。
+- **隐私证据**：三文件 0 命中（仅合成 `?token=stale`/token=null）；无 token/IP/主机名。
+- **未验证项**：真实浏览器 4401/SSE 触发与端到端（T23 接线 + T80–T84 沙盒）；多 renderer 并发；T23 接线。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → 窄返工后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F4 逐条裁定。
