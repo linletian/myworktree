@@ -352,7 +352,7 @@
   - **状态（2026-12-11，主集成者登记）**：builder（studio2207 首节点）完成 `internal/authn/http.go`（344 行 `RevocableResponseWriter`：Header/WriteHeader/Write/Flush/Hijack/ReadFrom/Unwrap 透传、`CloseHijacked` 幂等、撤销先到当场 Close 不起 goroutine、conn 先到起 1 parked watcher select revoked/ctx.Done；消费 T14 revoked 通道形状而非二次 Register——remote gate 已占一条账本条目）+ `http_test.go`（970 行 13 新测试，真实 TCP listener）。tester 同模型独立复跑（4/4 变异 killed；暴露"撤销先于 hijack 同步 Close"分支未钉死→补 closeGID 同步性判据，B 变异 5/5 转杀）；首轮评审1 APPROVE、评审2 REQUEST_CHANGES（F1 select 随机性丢撤销——探针 200 轮 106 轮静默丢弃、F2 ctx.Done 分支零覆盖、F3 二次 Hijack 覆盖首 conn、F4 nil-ctx 组合静默禁用）；仲裁裁定 F1–F4 全 VALID 并指定修法。返工+补测后 delta 双 APPROVE（评审2：P1 200/200、M1b 仓内护栏新增用例首轮即 FAIL、M1/M10 双向钉住"撤销必关/正常取消不关"、P3/P5/P7/P8 全 PASS、矩阵 M1–M10 全杀）。最终 authn 94+ PASS、race 干净。证据见 [VALIDATION.md](VALIDATION.md) T31 节。
   - **承接（T32/T42，2026-12-11）**：① 接入时确认 remote 请求已绑定（loopback revoked=nil 透明）；② "0 goroutine 残留"断言须按"每成功 hijack 1 parked watcher、随请求退出"口径计数；③ ctx 生命周期契约（ctx 须活到 hijacked conn 用完）现仅 godoc，接入前如需测试钉住须补；④ ReadFrom 无 ResponseController 支持时回落 io.Copy 的真实链路分支待 T32 验证。
 
-- [ ] **T32 — opencode 代理接入流式与 WS 双端撤销**
+- [x] **T32 — opencode 代理接入流式与 WS 双端撤销**
   - **执行者**：后端工程师/agent。
   - **依赖**：T14、T31。
   - **允许修改**：`internal/instance/opencode_web/proxy.go`，新增 `proxy_auth_test.go` 或最小触及直接 proxy 测试。
@@ -360,6 +360,7 @@
   - **禁止**：不改变上游 Basic Auth token、HTML 注入、scope、Director 其他行为；不停止 opencode 进程。
   - **验证**：真实 mock upstream 的 WS+SSE 撤销双端关闭、正常短请求和既有 proxy 测试；T30 的四类场景（含下游停滞写）必须成为仓库内永久回归测试，而不是只存在于沙盒报告。
   - **完成证据**：两种连接的双端证据及无 goroutine/FD 残留。
+  - **状态（2026-12-11，主集成者登记）**：builder（studio2207 首节点）完成 proxy.go 窄桥（ProxyAuth/SetAuthBridge atomic.Pointer、revoke→派生 ctx cancel 前传、Upgrade hijack 包 T31 RevocableResponseWriter、Basic Auth/HTML 注入/scope/Director 零触碰）+ app.go 桥安装（opencodeProxyAuth 于 registerAPIs /__opencode/ 前，唯一生产调用点、无包级 init——卡片清单外的集成安装点由主集成者明确扩约）+ proxy_auth_test.go（1268 行 12 测试，真实 TCP mock upstream）+ opencode_auth_bridge_test.go（356 行 4 测试）；T30 十场景中①②③④⑤⑥⑧⑨⑩ 进仓（⑦ 归 T21/T42）。tester 同模型独立复跑 PASS（A–D 4/4 killed）；首轮评审1 APPROVE、评审2 REQUEST_CHANGES（R2-01 MEDIUM 看门狗停止臂无护栏 M3b 绿灯存活）；仲裁 R2-01 阻断、R2-02/R2-05/F-1 随批、R2-03/R2-04 驳回。收口轮（R2-01 回基线用例、R2-02 AST 守卫按导入路径+符号名、R2-05 EOF 判终止、F-1 注释）后评审2 再报 2 个新 MEDIUM（R2-06 失败路径挂死 2m、R2-07 HTML 注入共存用例被误删 M8 存活）→ 二次收口（真 defer c.Close 先于 up.Close、HTML 用例以真实 TCP 恢复）→ delta 双 APPROVE（评审2：21 PASS、M2–M9 全杀、M5/M7 由 48–120s 挂死变 3.00s 干净 FAIL、AST 守卫与规则表一致）。最终三包全绿、race 干净。证据见 [VALIDATION.md](VALIDATION.md) T32 节。
 
 - [ ] **T33 — opencode 原实例存活与重新认证集成验收**
   - **执行者**：测试工程师/agent。

@@ -1097,6 +1097,31 @@ func (s *Server) validateSecurity() error {
 	return nil
 }
 
+// opencodeProxyAuth is the T32 authentication bridge handed to the opencode-web
+// reverse proxy (PLAN §5.C.2 第 1/2 条): it reads ONLY what the request already
+// carries after it passed withAuth — app.AuthRevokeNotify plus
+// app.AuthRequestContext — and translates nothing. It registers no connection,
+// polls nothing and holds no credential: the authority stays in the T14/T19
+// bind behind it (T31 承接 ①).
+//
+// It reads the request alone, never *Server, so it is stateless and a second
+// Server in the same process installs an equivalent resolver — no "last server
+// wins" ambiguity across the bridge.
+//
+// An unbound request (loopback bypass, /login, gate-off pass-through) yields
+// the ZERO ProxyAuth: a nil RevokeNotify is inert in the proxy's select and
+// takes the untouched pre-T32 path, so the transparent semantics of those
+// requests are unchanged.
+func opencodeProxyAuth(r *http.Request) opencode_web.ProxyAuth {
+	ac, _ := AuthRequestContext(r)
+	return opencode_web.ProxyAuth{
+		RevokeNotify: AuthRevokeNotify(r),
+		Purpose:      string(ac.Purpose),
+		Audience:     ac.Audience,
+		Expiry:       ac.Expiry,
+	}
+}
+
 func (s *Server) registerAPIs(mux *http.ServeMux) {
 	mux.HandleFunc("/api/worktrees", s.handleWorktrees)
 	mux.HandleFunc("/api/worktrees/unmanaged", s.handleWorktreesUnmanaged)
@@ -1144,6 +1169,13 @@ func (s *Server) registerAPIs(mux *http.ServeMux) {
 	// The handler extracts <id>, looks up the instance, reads host:port
 	// from the kind blob, and proxies <rest> to the opencode server with
 	// Basic auth injection and ?directory=<worktree> for API paths.
+	//
+	// T32: the bridge goes in at the SAME mount step, before the handler can
+	// ever serve, and on every Server construction (NOT a package init, so a
+	// build with no authority mounted is not silently left bridged to some
+	// other server's state). SetAuthBridge is the proxy's single install seam
+	// and this is its only production call site.
+	opencode_web.SetAuthBridge(opencodeProxyAuth)
 	mux.Handle("/__opencode/", http.StripPrefix("/__opencode", opencode_web.ProxyHandler(s.instanceMgr, s.cfg.AuthToken, s.ocScope)))
 }
 

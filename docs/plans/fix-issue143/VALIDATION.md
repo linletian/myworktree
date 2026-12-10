@@ -250,3 +250,14 @@
 - **隐私证据**：两文件无 token/sk-/Bearer/私网 IP/路径（仅 127.0.0.1）；auth.json mtime/size/sha256 全程未变（评审2 复核）。
 - **未验证项**：T32/T42 生产接线、TLS/h2 链路、T80–T84 沙盒。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES ×2 → 收口后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F5 逐条裁定。
+
+## T32 — opencode 代理流式与 WS 双端撤销（2026-12-11）
+
+- **基线/冻结对象**：`98b4f01`；修改 `internal/instance/opencode_web/proxy.go`（+106/−1：ProxyAuth/SetAuthBridge 窄桥 atomic.Pointer 同 SetPublishers 形状、revoke→派生 ctx cancel 前传（父 ctx 不动、defer cancel）、Upgrade hijack 路径包 T31 `RevocableResponseWriter`、proxyAuthOf 注释修正）+ `internal/app/app.go`（+32：`opencodeProxyAuth` 桥安装于 registerAPIs 的 `/__opencode/` mount 前一行——卡片允许清单外的集成安装点由主集成者明确扩约；New→newServerWithMint→registerAPIs 唯一生产调用链、无包级 init）+ 新增 `proxy_auth_test.go`（1268 行 12 测试，真实 TCP mock upstream）与 `opencode_auth_bridge_test.go`（356 行 4 测试）。Basic Auth/HTML 注入/scope/Director 行为零改动；绑定所有权：代理未二次 Register/RegisterExpiring（T19 已在 withAuth 完成），桥只透传 purpose/audience/expiry 不决策。
+- **T30 十场景对齐**：①②③④⑤⑥⑧⑨⑩ 进仓为永久回归（⑤ 缺口负断言=仅 cancel 后 1.5s 不返回；⑥ 撤销+停滞→handler 5ms 返回 upstream reset；③ goroutines 4→4/fds 8→8 按"每 hijack 1 parked watcher"口径；⑧ raw-TCP upstream EOF；⑨ no-cancel 控制组；⑩ AST 守卫按导入路径+符号名识别 NewRecorder/NewServer，别名/dot-import 走私均被杀）；⑦ 归 T21/T42。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；三包全绿（opencode_web 4s/app 32s/authn 4s）；`-race` 两包 ok 0 DATA RACE；`-run 'Proxy|OpenCode' -v` 21 PASS。
+- **变异证据**：tester A–D 4/4 killed（删桥安装/删 cancel 前传/删 wrapper 包装/伪造未绑定 revoked）+ E 恒等；评审2 独立矩阵三轮累计 M1–M9 全杀（含 M3b 停止臂、M6a–f AST 走私、M5/M7 app 包挂死、M8 HTML 跳过、M8b CSP 丢弃、M9 Basic Auth 改变）+ M0 恒等；收口对照：M5/M7 在 app 包由 48–120s httptest blocked+panic 变 3.00s 干净 FAIL。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES ×2 → 二次收口后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）裁定：R2-01 VALID 阻断（停止臂 `case <-ctx.Done():` 无护栏，M3b 删臂全包绿、独立 E6 暴露 4 goroutine 泄漏——补"绑定请求正常结束从不撤销→回基线"用例）；R2-02 VALID（禁 Recorder 自检改 go/ast 符号名，不无差别禁既有非流式 Recorder 用例）；R2-05 VALID/INFO（流存活断言改 EOF/非超时错误判终止、控制臂跨多 tick 验证新帧）；F-1 VALID/INFO（注释 drift 删除）；R2-03/R2-04 INVALID 驳回（安装顺序注释已表达真实不变量；defer 与 t.Cleanup 执行顺序分析成立）。评审2 delta 轮另报 R2-06/R2-07（本轮测试改动引入：失败路径挂死、HTML 共存用例误删）——builder 二次收口修复，评审2 复核 APPROVE。
+- **登记口径与残余**：① dsh/Portal 代理同场景归 T42；② 租约到期端到端已核 registry publishExpiry 与撤销同通道但无端到端用例；③ TLS/h2、真机 101 隧道、撤销×上游主动断开极端交错未实测；④ 既有 flake `TestRuntimeHealthStopJoinsAndIsSticky`（基线）建议单独立项。
+- **隐私证据**：无真实 token（合成 upstream-secret/alpha-token）；auth.json sha256/mtime 未变；go.mod/go.sum 零改动。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE ×3；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES ×2 → **APPROVE**。仲裁（kimi-cn/k3.1-pro）R2-01–R2-05+F-1 逐条裁定。
