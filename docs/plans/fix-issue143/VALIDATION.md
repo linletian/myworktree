@@ -151,3 +151,14 @@
 - **隐私证据**：测试凭证全合成（authTokAlpha/authTokBravo）；diff 无真实 token/IP/主机名/账户名；真实 auth.json mtime/size/sha256 全程未变（评审2 复核）。
 - **未验证项**：真机/浏览器侧 4401 wire 到达（T80–T84 沙盒专项）；replay 预算耗尽×撤销、compress cap 路径×撤销、实例停止→重连×撤销；真实 auth.json 轮换。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）REQUEST_CHANGES → delta **APPROVE**；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → delta **APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F6 逐条裁定。
+
+## T21 — 日志 SSE 撤销后发送 auth_expired 并结束（2026-12-10）
+
+- **基线/冻结对象**：`0ec731a`；修改 `internal/app/app.go`（+101/−5：`sseWriteDeadline=15s`+`armSSEWriteDeadline`、`handleInstanceLogStream` 撤销分支/逐写 arm/`revokedNow` 检查、`sendAuthExpired` 固定字面量帧、ping 写错误收敛）+ `instance_log_test.go`（fixture 补 SetWriteDeadline 记录与 flush 计数）+ 新增 `logstream_auth_test.go`（8 顶层测试，裸字面量断言）。TTY/帧格式/env/全局超时/T14 零改动。
+- **实现摘要**：主 select 独立 `<-revokeNotify` 分支（不骑 r.Context()）；`sendAuthExpired()` 一次写 `event: auth_expired\ndata: authentication revoked\n\n`（字面量）+flush+return，不推进 cursor、不再读/写日志；四类写（初始/ping/日志/认证）各自先 arm 固定 15s `ResponseController.SetWriteDeadline`，失败一律结束（fail-closed）；tick 分支 read 与 write 前各一次撤销检查；ping `_, _ =` 改检查返回（帧格式不变，停滞对端不再靠 ping pin handler）；撤销连接仍先 200+text/event-stream 头（卡面如此，HTTP 状态不区分认证失效留给 T23 客户端分类）。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；`go test ./internal/app` ok（34s）；`go test -race` ok；`-run TestLogStream -v` 12 RUN（8 顶层）全 PASS；`-race -count=3` ok；主分支时序实测 ~5.5ms（×5 无 flake）。
+- **变异证据**：tester A 删主分支 SURVIVED（ticker 兜底 ≤1 tick）→ 补 <400ms 判别门后 A2/M2 实测 1.0008s FAIL；B（15s→1h）×3 killed（上界夹逼成立）；B2/C/C2/D/F killed；评审2 独立矩阵 M2/M3/M4init/M4all/M7/M8 全杀 + M5 恒等 exit 0 + M6（阈值放宽 2s 则 M2 存活，证明 400ms 恰为判别点）；评审2 边界探针 5/5（撤销×实例结束/客户端断开并发、双客户端隔离、撤销后无 ping/读数冻结、flush 真实发生 1→2）。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE（F1 读窗口 LOW）；评审2（minimax-cn/MiniMax-M3.1-Flash）APPROVE（flush 不可观测假绿 M1 + F2–F5）。仲裁（kimi-cn/k3.1-pro）裁定：**F1 INVALID**（PLAN §5.B.4 未要求 ReadSince 后写前检查；§2.2.3 允许至多一次在途写；日志先于 auth 帧不违反"事件后无日志"）；**F2 VALID 假绿必修**（两 fixture `Flush()` 空实现致"flush 后返回"不可观测——flush 为卡面字面要求；收口：受锁计数+撤销前后恰增 1 断言，M1 删生产 flush 转杀自证 `flush count = 2 … want exactly 3`）；**F3/F4 VALID 注释**（"at most one frame" 措辞改为 ticker 竞争窗口口径；arm 失败分支前提注明）；**F5 VALID 零修复**（<400ms 为主分支判别门不得放宽，实际重复 flake 再独立处理）。收口仅测试+注释，生产逻辑零改动（grep 非注释 diff 为空自证）。
+- **隐私证据**：测试凭证全合成（authTokAlpha/authTokBravo）；diff 无真实 token/IP/主机名；真实 auth.json mtime/size/sha256 全程未变（tester+评审2 双复核）。
+- **未验证项**：HTTP/2/反代真实链路、真机浏览器 EventSource 行为、>15s 真实网络写停滞（net.Pipe 模拟）、cookie 到期路径（T19）、4401/auth_expired 前端消费（T22/T23）。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE**；评审2（minimax-cn/MiniMax-M3.1-Flash）**APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F5 逐条裁定。

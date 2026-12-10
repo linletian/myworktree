@@ -265,7 +265,7 @@
   - **完成证据**：目标 WS 测试和资源释放结果。
   - **状态（2026-12-10，主集成者登记）**：builder（studio2207 首节点）完成 19 检测点（18 写前闩+主 select 分支）、arm 先于撤销检查与 ready（返工轮仲裁 F1 修复生产缺陷：pre-ready 4401 无写期限可 pin handler）、4401 裸字面量 socket 级断言、StalledPeer 确定性停读重写；tester 同模型独立复跑 PASS（D1/D2/B4/G/H/F killed；暴露字面量判据缺口→补裸字面量断言）；首轮双评审 REQUEST_CHANGES（评审1 F1 major 生产 arm 顺序缺陷；评审2 M3/M3b/M5/M7 变异存活假绿）；仲裁裁定 F1–F5 必修、F6 范围注记。返工后 delta 双 APPROVE（评审2 变异矩阵 D1–D4/N3/N6/N7/N8 全杀、StalledPeer ×20、AfterReady ×40、7 例 ×10 无 flake）。事故披露：builder 返工时误跑 `git checkout -- app.go` 回退后 21 锚点脚本重施（sha 校验 restored_identical；主线程核验 diff +212/−24、闩 18/17 站点不变、评审1 全文重读确认无漂移）。收口 L1 泄漏界改字节口径。最终 app 7 例 TTY auth 全绿+整包/race 全绿。证据见 [VALIDATION.md](VALIDATION.md) T20 节。
 
-- [ ] **T21 — 日志 SSE 收到撤销后发送 `auth_expired` 并结束**
+- [x] **T21 — 日志 SSE 收到撤销后发送 `auth_expired` 并结束**
   - **执行者**：后端工程师/agent。
   - **依赖**：T14。
   - **允许修改**：`internal/app/app.go` 的 `handleInstanceLogStream` 必要段和直接 SSE 测试。
@@ -273,6 +273,7 @@
   - **禁止**：不把普通客户端断开、实例结束或 ReadSince 错误改成认证失效；不改 SSE 其他帧格式，不新增环境配置，不设置全局 HTTP Server 超时。
   - **验证**：revoked 事件顺序、事件后无日志帧、普通错误语义和资源注销；分别覆盖初始写和日志写停滞，证明 handler 在固定写上界内退出。
   - **完成证据**：直接 SSE 测试通过。
+  - **状态（2026-12-10，主集成者登记）**：builder（studio2207 首节点）完成独立撤销分支（不骑 r.Context()）、四类写逐次 arm 固定 15s（含认证帧）、arm 失败一律结束、ping 写错误路径收敛（帧格式不变）、固定字面量 `event: auth_expired\ndata: authentication revoked`；tester 同模型独立复跑 PASS（8 变异 7 杀，暴露主 select 分支未独立判别→补 <400ms 判别门，删主分支变异实测 1.0008s FAIL）；首轮双评审 APPROVE（评审1 F1 读窗口 LOW；评审2 flush 不可观测假绿 M1 + 注释精度）；仲裁裁定：F1 驳回（PLAN §5.B.4 未要求读后写前检查，§2.2.3 允许至多一次在途写，日志先于 auth 帧不违反契约）、F2 假绿必修（两 fixture Flush() 计数+撤销前后恰增 1，M1 转杀自证）、F3/F4 注释修正、F5 接受零修复（<400ms 为判别力所在，实测 5.5ms，不得放宽）。收口仅测试+注释，生产逻辑零改动。最终 app 整包/race 全绿、12 RUN LogStream 全 PASS。证据见 [VALIDATION.md](VALIDATION.md) T21 节。
 
 - [ ] **T22 — 实现客户端幂等“认证撤销时关闭全部本地传输”原语**
   - **执行者**：前端工程师/agent。

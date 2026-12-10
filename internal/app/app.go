@@ -4961,6 +4961,36 @@ func (s *Server) handleInstanceLog(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, body)
 }
 
+// sseWriteDeadline is the FIXED per-write deadline of the log SSE endpoint
+// (issue #143 T21, PLAN §5.B 第 4 条, §2.2 第 3 条). It is a constant on
+// purpose: unlike the TTY's ttyWriteTimeout() there is deliberately no
+// environment variable and no global http.Server timeout behind it. Every
+// write on this endpoint arms it again, so the bound is per frame and the
+// stream may live forever while no single write may block forever.
+const sseWriteDeadline = 15 * time.Second
+
+// armSSEWriteDeadline arms the fixed deadline for the NEXT write on w.
+//
+// A failure ends the connection — it is never ignored. An error here means
+// the ResponseWriter no longer exposes a deadline, which in production means
+// the underlying connection is gone (or was hijacked), i.e. the write that
+// would follow could block unbounded; returning is the only honest answer.
+// A healthy peer never observes this path: the real server's ResponseWriter
+// always supports SetWriteDeadline.
+//
+// Premise of that last sentence (arbitration F4): the middleware chain in
+// front of this handler passes the server's ResponseWriter through, so the
+// controller reaches the real connection. Any wrapper added later MUST either
+// implement SetWriteDeadline itself or expose Unwrap() http.ResponseWriter —
+// http.ResponseController walks nothing else. A wrapper that does neither makes
+// every SSE request end immediately without a single frame; that is the
+// established behaviour of this endpoint (fail closed, never stream without a
+// bound), so such a wrapper would break streaming visibly on the first request
+// instead of silently unbounding it.
+func armSSEWriteDeadline(w http.ResponseWriter) error {
+	return http.NewResponseController(w).SetWriteDeadline(time.Now().Add(sseWriteDeadline))
+}
+
 func (s *Server) handleInstanceLogStream(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -5026,6 +5056,55 @@ func (s *Server) handleInstanceLogStream(w http.ResponseWriter, r *http.Request)
 	cleanupSSE := s.instanceMgr.RegisterSSEConnection(id)
 	defer cleanupSSE()
 
+	// Issue #143 T21 (PLAN §5.B 第 4 条, §2.2 第 3/5 条): the revocation
+	// signal for THIS stream. AuthRevokeNotify is the channel the authentication
+	// centre closes when the generation this request bound at is revoked (T14),
+	// and it is deliberately NOT r.Context() — that still only says "the peer
+	// went away", so an auth_expired teardown and an ordinary client disconnect
+	// stay distinguishable (§5.B 第 4 条 禁止项). nil means unbound (loopback,
+	// or a request that never passed the gate) and is inert in every select and
+	// every revokedNow() below. revokedNow() is a non-blocking latch read: no
+	// timer, no goroutine, no ledger call, no auth.json read (§2.2 第 4 条).
+	revokeNotify := AuthRevokeNotify(r)
+	revokedNow := func() bool {
+		select {
+		case <-revokeNotify:
+			return true
+		default:
+			return false
+		}
+	}
+	// sendAuthExpired emits the fixed non-sensitive frame and flushes it, then
+	// the handler returns — the cursor is never advanced past this point and no
+	// further log frame is ever written on this connection. The frame carries a
+	// literal event name and a literal reason and nothing else: no token, no
+	// lease, no instance payload (§2.2 第 5/8 条). It is best-effort under the
+	// deadline armed for it: a healthy peer receives it, a stalled peer is
+	// released when that deadline bites (§2.2 第 3 条). A failure to arm the
+	// deadline ends the connection without the frame rather than risking an
+	// unbounded write.
+	sendAuthExpired := func() {
+		if err := armSSEWriteDeadline(w); err != nil {
+			return
+		}
+		if _, err := io.WriteString(w, "event: auth_expired\ndata: authentication revoked\n\n"); err != nil {
+			return
+		}
+		flusher.Flush()
+	}
+
+	// Every write on this endpoint — initial frame, ping, log frame, auth
+	// frame — is preceded by its own 15 s deadline and its own revocation
+	// check. When a revocation races a ticker iteration, that iteration may
+	// still deliver at most one ordinary log/ping frame; the auth_expired frame
+	// follows it, and after the authentication event no frame may follow at all.
+	if revokedNow() {
+		sendAuthExpired()
+		return
+	}
+	if err := armSSEWriteDeadline(w); err != nil {
+		return
+	}
 	if err := writeSSELogEventWithPreamble(w, initial, next, preamble); err != nil {
 		return
 	}
@@ -5036,15 +5115,35 @@ func (s *Server) handleInstanceLogStream(w http.ResponseWriter, r *http.Request)
 	cursor := next
 	for {
 		select {
+		case <-revokeNotify:
+			// Revocation. Independent branch by design (§5.B 第 4 条): the
+			// teardown must not ride on r.Context(), and the ordinary exits
+			// below (peer disconnect, ReadSince error) must not be recast as
+			// an authentication failure. Nothing is read, no cursor moves.
+			sendAuthExpired()
+			return
 		case <-r.Context().Done():
 			return
 		case <-ticker.C:
+			// A revocation that races this iteration may still let this one
+			// ordinary log/ping frame be delivered, because the check sits ahead
+			// of both the read and the write; the auth_expired frame follows on
+			// the next iteration and after it no frame may follow at all.
+			if revokedNow() {
+				sendAuthExpired()
+				return
+			}
 			chunk, n, err := s.instanceMgr.ReadSince(id, cursor, 64*1024)
 			if err != nil {
 				return
 			}
+			if err := armSSEWriteDeadline(w); err != nil {
+				return
+			}
 			if chunk == "" {
-				_, _ = io.WriteString(w, ": ping\n\n")
+				if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+					return
+				}
 				flusher.Flush()
 				continue
 			}
