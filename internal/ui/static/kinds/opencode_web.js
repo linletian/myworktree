@@ -372,6 +372,15 @@ class OpencodeWebRenderer {
 
         const tick = async () => {
             if (abort.aborted) return;
+            // Issue #143 T24: the credential is proven dead. This loop uses a
+            // bare fetch AND its success branch navigates the iframe (the
+            // renderer's "auto-recovery dial"), so once the latch is set it
+            // must do neither: no request charged against the per-IP auth
+            // limiter, no new iframe navigation against a dead session. Same
+            // stop signal #137 put on the scope poll below. The only recovery
+            // is the full page load after a re-login, whose fresh activate()
+            // builds a fresh iframe and a fresh poll.
+            if (window.state && window.state.authExpired === true) return;
             if (Date.now() - startedAt > TIMEOUT_MS) {
                 const inst = window.state && window.state.instances
                     ? window.state.instances.find(i => i.id === id)
@@ -387,6 +396,11 @@ class OpencodeWebRenderer {
             try {
                 const resp = await fetch('/api/instances/opencode?id=' + encodeURIComponent(id));
                 if (abort.aborted) return;
+                // T24 rework F1: the revoke can land WHILE this request is in
+                // flight. What comes back is a dial instruction (frame.src =
+                // data.iframe_src), so the latch is re-asked after the await
+                // and before any navigation: the late answer is dropped.
+                if (window.state && window.state.authExpired === true) return;
                 if (resp.ok) {
                     const data = await resp.json();
                     if (data.port) {
@@ -402,10 +416,11 @@ class OpencodeWebRenderer {
                             // tab switch. The dataset persists across
                             // deactivate()/activate() cycles, so switching
                             // back to a running instance keeps the loaded
-                            // page alive. The server syncs the address-bar
-                            // token into the mw_token cookie (withAuth),
-                            // so the plain relative src authenticates
-                            // without putting the token in the iframe URL.
+                            // page alive. Since T25 the only browser
+                            // credential is the HttpOnly main lease cookie,
+                            // which this same-origin relative src carries by
+                            // itself: page JS reads no token and none goes
+                            // into the iframe URL.
                             const src = data.iframe_src;
                             if (frame.dataset.instance !== id || frame.dataset.src !== src) {
                                 frame.dataset.instance = id;

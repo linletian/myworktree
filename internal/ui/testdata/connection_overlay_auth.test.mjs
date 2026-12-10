@@ -316,15 +316,20 @@ test("issue #137: source anchors — the stop-retrying contract is still in the 
     1,
     "the liveness split lives in exactly one place — inside the classifier, behind the credential check",
   );
-  assert.equal(
-    count(dshSource, "if (window.state && window.state.authExpired === true)"),
-    1,
-    "dsh's scope poll (a bare fetch, not window.api) honours the same flag",
+  // Characterisation, not an exact count (T24 rework F4): every guard site in
+  // these renderers reads the SAME latch (scope poll, ready-wait poll entry,
+  // and the re-check after `await fetch` that drops an in-flight dial), so an
+  // exact number would turn every legitimate extra guard into a false alarm
+  // here. What must hold is: both bare-fetch loops read the flag, and the dial
+  // re-check is present — the behavioural proof is in
+  // web_renderer_auth_latch.test.mjs, which drives the real renderers.
+  assert.ok(
+    count(dshSource, "if (window.state && window.state.authExpired === true)") >= 2,
+    "dsh's scope poll AND its ready-wait poll (both bare fetches, not window.api) honour the same flag",
   );
-  assert.equal(
-    count(opencodeSource, "if (window.state && window.state.authExpired === true)"),
-    1,
-    "opencode's twin scope poll does too — 40 req/min against a 20/min limiter",
+  assert.ok(
+    count(opencodeSource, "if (window.state && window.state.authExpired === true)") >= 2,
+    "opencode's twin scope poll does too — 40 req/min against a 20/min limiter — plus the ready-poll guards",
   );
   assert.match(
     indexSource,

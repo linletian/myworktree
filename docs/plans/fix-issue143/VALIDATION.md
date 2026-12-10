@@ -210,3 +210,16 @@
 - **隐私证据**：无真实 token（合成 stale/S3cr3t-prefix 等）；auth.json mtime/size 未变未读内容；diff 无 go.mod/internal/app。
 - **未验证项**：真实浏览器地址栏/fragment/cookie 流（T80–T84 沙盒）；T16 服务端种 Cookie 响应头实机；多标签页为静态评估。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE** ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）**APPROVE** ×2。仲裁（kimi-cn/k3.1-pro）F1/F2/F3 逐条裁定。
+
+## T24 — opencode/dsh renderer 停止与重认证收尾（2026-12-11）
+
+- **基线/冻结对象**：`74fb707`；修改 `kinds/opencode_web.js`（ready-poll latch 入口+await fetch 后复查+注释）、`kinds/dsh_web.js`（同+latch、删 `_tokenizeIframeSrc` 地址栏 token 死回退、警告文案改"回主站登录并刷新"）、`connection_overlay_auth.test.mjs`（latch 计数 1→2→收口改 >=2 特征化）、`docs/plans/dsh-native-ui/dsh_web.test.mjs`（1 案断言改"永不读取/追加地址栏 token"——dsh_web.js 直接单测，baseline 在新行为下必 FAIL 经 tester 证实）+ 新增 `testdata/web_renderer_auth_latch.test.mjs`（14 案，readFileSync+eval 载入真实 renderer 源）+ `web_renderer_auth_latch_test.go`。index.html/framework.js/iPadOS 冻结资产/62 张 PNG 零改动。
+- **实现摘要**：scope poll 已满足（既有 #137 守卫未动）；iframe ready-poll tick 入口首判 authExpired→return 不重排（F1 返工后另在 `await fetch` 后复查——在途响应撤销后整段丢弃，不赋 frame.src）；撤销入口不做 renderer 级 deactivate/cleanup（§5.D.2 不为字面清理重构，靠 tick latch 拦停）；重登录=token-free `/login?next=` 整页导航→新文档重建 state/renderer/iframe。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑）：`go test ./internal/ui` ok；`node --test testdata/*.test.mjs` **516/516**；latch 套件 14/14；docs/plans/dsh-native-ui 4/4；gofmt/vet/build 干净；五张设计 PNG 与 74fb707 sha256 逐字节一致（冻结未改）。
+- **变异证据**：tester A/B/C/D1/D2 5/5 killed + E 恒等；返工后评审2 独立矩阵 M0 恒等 PASS、M1（闩后重排 tick）2 FAIL（pendingTimers 空队列断言）、M9（只删 await 后复查）8 FAIL（IN FLIGHT 用例承重）、MA（合法加守卫）全绿（F4 放宽生效）、M2–M7 全杀；probe_inflight 独立探针改前两 kind `IFRAME NAVIGATED AFTER LATCH=true`→改后 `src=undefined/false` 反向对照。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE（F1 in-flight LOW 非阻塞）→ delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES（F1 MEDIUM in-flight 拨号+opencode 同源 401 计入按 IP 限流器与 diff 自注冲突）→ delta **APPROVE**。仲裁（kimi-cn/k3.1-pro）裁定：**F1 VALID 必修**（闩后 frame.src 是新 iframe 导航，非 §2.2 第3条"已建连接至多一次在途写"语义，属"到期后新建传输"同 T22 闩卫契约；窄时间窗只降可达性不改契约违约）；**F2/F3/F4 VALID**（循环停止断言、用例改名+在途用例兼作回归、锚点特征化）；**F5/F6 INVALID**（基线 192.168.1.5 占位与 `token=` 子串判定不夹带修）。
+- **视觉核对（主线程）**：五张 PNG 与 TASK.md 登记的 sha 完全一致；目视核对 scene-web-ui-expired——父级 #137 遮罩、iframe 内无第二登录框、"New iframe load only after parent re-authentication" 与本批实现一致；本批零 CSS/DOM 层级改动，唯一可见文本为 dsh 警告文案。像素级真机比对留待 T71/T81。
+- **范围注记（登记待指令）**：dsh_web.js:465 `"token="` 子串判定既有误判；远程 src 仍由服务端追加 master `?token=`（lease-only iframe src 属 T27/T40）；docs/plans 测试文件的 192.168.1.5 基线占位保留。
+- **隐私证据**：新文件无真实 token（PROXYTOKEN/203.0.113.9 占位）；auth.json 未动（size=54/mtime 不变）。
+- **未验证项**：真实浏览器/daemon 在途竞态与限流计费实测（T80–T84）；iPadOS 真机回归（冻结基线字节级核对替代）。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → 返工后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F6 逐条裁定。

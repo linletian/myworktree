@@ -317,7 +317,7 @@
   - **完成证据**：真实 served-source 测试证明 master token 不再进入后续浏览器传输。
   - **状态（2026-12-11，主集成者登记）**：builder（studio2207 首节点）完成 cookie-only bootstrap（stripAddressBarToken 用 replaceState 一次性删地址栏 token、其余 query 原序原字节保留；fetchAPI/loadLog/WS/SSE 全构造点零 Authorization/零 ?token=；framework.js 删 mw_token cookie 读取与 Bearer 回退、CSRF 保留；过期唯一出口 #137 遮罩+token-free /login?next=，无自动续期/无 cookie 写/无 storage token）；tester 同模型独立复跑（判据 E 组暴露切片空转→builder 收窄 codeOnly 为 stripComments 状态机+functionBodies/assertCorpus 覆盖率门禁（55.1%→语料含全部守卫函数）、E1/E2/E3 转杀；delta 复测 7/7 killed）；首轮双评审均 APPROVE（R1/R2 各 2 LOW）；仲裁裁定 F2 VALID 必修（effect 守卫不认 %74oken 编码 key 而服务端 url.ParseQuery 认——复用纯函数解码后 key 判定+第 13 案+守卫⟺纯函数双向不变量，OLGGUARD 变异转杀）、F1 INVALID（hash fragment 丢弃超出卡面"保留其他 query"，注释登记后续 LOW）、F3 INVALID（kinds/dsh_web.js 死回退交 T24）。收口 nit：CASES 增补 %2574oken/%zzoken 使双解码变异 D03/D05 转杀。delta 双 APPROVE（评审2 独立 23-key 矩阵+页面↔服务端逐键一致实证+17 探针全 PASS）。最终 node 13/13、testdata 全套 502/502、internal/ui 全绿。证据见 [VALIDATION.md](VALIDATION.md) T25 节。
 
-- [ ] **T24 — 收尾 opencode/dsh renderer 停止与重认证恢复行为**
+- [x] **T24 — 收尾 opencode/dsh renderer 停止与重认证恢复行为**
   - **执行者**：前端工程师/agent。
   - **依赖**：T05、T23。
   - **允许修改**：仅在证据显示必要时修改 `kinds/opencode_web.js`、`kinds/dsh_web.js` 及直接测试；否则这是测试/核对任务。
@@ -325,6 +325,8 @@
   - **禁止**：不跨 origin 操作 iframe DOM/WS，不新增第二套 overlay，不修改冻结的 iPadOS 资产。
   - **验证**：相关 Node 测试；若现有实现已满足，记录“零生产 diff”及证据。
   - **完成证据**：两种 renderer 的失效/恢复矩阵，无未说明视觉变化。
+  - **状态（2026-12-11，主集成者登记）**：核对结论=scope poll 已满足（既有 #137 守卫未动）；iframe 自动恢复不满足→最小修正（两 renderer ready-poll tick 入口+`await fetch` 后双查 `authExpired`，在途响应撤销后不赋 frame.src、不重排 tick）；重登录=整页加载创建新 iframe（POST /login 302→新文档，套件覆盖）；dsh `_tokenizeIframeSrc` 地址栏 token 死回退删除（T25 仲裁 F3 交接）、警告文案改"回主站登录并刷新"（TestUICopyIsEnglishOnly 前缀保留）；PNG 五张与 74fb707 字节级一致，主线程目视核对 scene-web-ui-expired 与实现口径一致（父级遮罩/iframe 无第二登录框/重认证后才重建），本批零 CSS/DOM 视觉改动。tester 同模型独立复跑 PASS（5/5 变异 killed）；首轮评审1 APPROVE（F1 in-flight LOW 非阻塞）、评审2 REQUEST_CHANGES（F1 MEDIUM：latch 只在 tick 入口读，在途 fetch 撤销后仍赋 frame.src——延迟响应探针两 kind 复现 IFRAME NAVIGATED AFTER LATCH=true；opencode 同源 401 计入按 IP 限流器与 diff 自注冲突）；仲裁裁定 F1–F4 VALID（F1 必修=非 §2.2.3 在途写语义、属"到期后新建传输"同 T22 闩卫契约；F2 harness timers 空队列断言杀 M1 重排；F3 用例改名 BETWEEN TICKS+每 kind IN FLIGHT 用例兼作 F1 回归；F4 overlay 计数锚点改 >=2）、F5/F6 INVALID（192.168.1.5 基线占位与 token= 子串判定不动）。返工后 delta 双 APPROVE（评审2 probe_inflight 两 kind src=undefined+M9 只删复查 8 FAIL）。最终 node testdata 516/516、latch 14/14、docs 4/4、internal/ui 全绿。证据见 [VALIDATION.md](VALIDATION.md) T24 节。
+  - **范围注记（登记待指令，2026-12-11）**：① dsh_web.js:465 以子串 `"token="` 判"服务端已带 token"，`notoken=` 类 src 会被误判已授权（基线既有缺陷，本批未触碰）；② 远程 src 仍由服务端追加 master `?token=`（app.go+proxy 校验/302），lease-only iframe src 属后续卡（T27/T40 域）；③ 撤销入口不做 renderer 级 deactivate/cleanup（§5.D.2 不为字面清理重构，靠 tick latch 拦停）；④ docs/plans/dsh-native-ui/dsh_web.test.mjs:47 的 192.168.1.5 为基线既有占位（仲裁裁定不顺手替换）。
 
 ## 5. opencode / dsh / Portal
 
