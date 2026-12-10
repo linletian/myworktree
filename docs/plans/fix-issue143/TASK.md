@@ -341,7 +341,7 @@
   - **状态（2026-12-11，主集成者核对）**：调研 agent（studio2207 首节点）在 /tmp/mw-t30-sandbox 以 stdlib-only 真实 TCP 最小测试完成四问实证（Go 1.25.0，GOPROXY=off，主工作区零修改）。结论：Q1 普通 SSE 流 cancel→双端退出（panic abort Handler 形态）；Q2 Upgrade downstream 已 hijack 时 cancel→双端退出（条件：downstream pump 可结束）；Q2b 下游停滞不退出；Q3 Upgrade upstream（raw-TCP 与 net/http Hijack 两形态）cancel→upstream 经 stdlib 关 backConn 的 EOF 退出（upstream 侧 r.Context() 仅在 handler 返回后才 Done）；**Q4 下游停滞写+仅 cancel→handler 卡死不退出**；Q4b SetWriteDeadline/ Q4c 捕获 hijacked conn 后 Close→≤100ms 退出。**结论：需要 hijack 连接捕获（T31 必须产出代码）**。主线程核对：沙盒源码 4 个 main.go 与 16 份 raw 输出存在，q1/q2/q4 关键 verdict 行与结论一致；httptest.NewRecorder 不可用于 Q2–Q4（hijack 失败/停滞不可复现/panic 被吞）。沙盒 bin 已删，源码保留供复现。证据见 [VALIDATION.md](VALIDATION.md) T30 节。
   - **承接（T32/T42，2026-12-11）**：10 场景永久回归测试清单见 [VALIDATION.md](VALIDATION.md) T30 节第 3 条（含"Upgrade+停滞下游+仅 cancel 断言 N 秒内不返回"的缺口场景与 no-cancel 控制组、禁用 httptest.Recorder）；T32/T42 的 tester 判据须引用本清单逐场景对照。
 
-- [ ] **T31 — 按 T30 证据实现认证感知 hijack/ResponseWriter 小助手**
+- [x] **T31 — 按 T30 证据实现认证感知 hijack/ResponseWriter 小助手**
   - **执行者**：后端工程师/agent。
   - **依赖**：T30、T14。
   - **允许修改**：仅在确有需要时新增 `internal/authn/http.go` 和 `http_test.go`。
@@ -349,6 +349,8 @@
   - **禁止**：不得用于直接 TTY 的 4401 路径；若 T30 证明无需 helper，不新增“以防万一”的抽象。
   - **验证**：真实 hijack、Flush、撤销竞态和重复 Close 测试；若零代码，引用 T30 证据。
   - **完成证据**：helper 测试或经核实的“不需要”结论。
+  - **状态（2026-12-11，主集成者登记）**：builder（studio2207 首节点）完成 `internal/authn/http.go`（344 行 `RevocableResponseWriter`：Header/WriteHeader/Write/Flush/Hijack/ReadFrom/Unwrap 透传、`CloseHijacked` 幂等、撤销先到当场 Close 不起 goroutine、conn 先到起 1 parked watcher select revoked/ctx.Done；消费 T14 revoked 通道形状而非二次 Register——remote gate 已占一条账本条目）+ `http_test.go`（970 行 13 新测试，真实 TCP listener）。tester 同模型独立复跑（4/4 变异 killed；暴露"撤销先于 hijack 同步 Close"分支未钉死→补 closeGID 同步性判据，B 变异 5/5 转杀）；首轮评审1 APPROVE、评审2 REQUEST_CHANGES（F1 select 随机性丢撤销——探针 200 轮 106 轮静默丢弃、F2 ctx.Done 分支零覆盖、F3 二次 Hijack 覆盖首 conn、F4 nil-ctx 组合静默禁用）；仲裁裁定 F1–F4 全 VALID 并指定修法。返工+补测后 delta 双 APPROVE（评审2：P1 200/200、M1b 仓内护栏新增用例首轮即 FAIL、M1/M10 双向钉住"撤销必关/正常取消不关"、P3/P5/P7/P8 全 PASS、矩阵 M1–M10 全杀）。最终 authn 94+ PASS、race 干净。证据见 [VALIDATION.md](VALIDATION.md) T31 节。
+  - **承接（T32/T42，2026-12-11）**：① 接入时确认 remote 请求已绑定（loopback revoked=nil 透明）；② "0 goroutine 残留"断言须按"每成功 hijack 1 parked watcher、随请求退出"口径计数；③ ctx 生命周期契约（ctx 须活到 hijacked conn 用完）现仅 godoc，接入前如需测试钉住须补；④ ReadFrom 无 ResponseController 支持时回落 io.Copy 的真实链路分支待 T32 验证。
 
 - [ ] **T32 — opencode 代理接入流式与 WS 双端撤销**
   - **执行者**：后端工程师/agent。
