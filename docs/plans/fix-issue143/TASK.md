@@ -307,7 +307,7 @@
   - **完成证据**：主站 cookie 到期的新请求与已建连测试全绿，revoked 基线可独立回退。
   - **状态（2026-12-11，主集成者登记）**：builder（studio2207 首节点）完成 AuthContext（purpose/audience/expiry）+ withAuth cookie 分支经 ctx 绑定（零 expiry→Register、非零→RegisterExpiring，master/空 token 零上下文逐字保留）+ TTY closeRevoked 从 ledger 取 reason 发 `4401 authentication expired|revoked`（单一写点、闩位与写上界未动）+ SSE 沿用 T21 固定字面量帧（不按 reason 区分，PLAN 条款 6 单事件名，注释注明）；tester 同模型独立复跑（10 判据全绿、4/4 变异 killed；暴露 vet unreachable → 修）；评审1 APPROVE（全 info）、评审2（opencode-go-openai/minimax-m3.1-flash，minimax-cn 节点技术失败后链切换）REQUEST_CHANGES（F1 假红窗口 + F2 覆盖缺口）；仲裁裁定 F1 VALID 必修（RegistryStats 计数不得作通道关闭后首次同步点——publishExpiry 先 runHooks 后 bump，探针 P7/P8/P6 逐行实证；收口改注册级事实+带 deadline 等值轮询，生产与 registry 账务零改动，与 T17 C2 先例一致）、F2 INVALID（withAuth 直链已覆盖 cookie expiry 传递，P1 树外探针独立验证生产接线正确且 M5 下转杀，不强补单链测试）。delta 双 APPROVE（评审2 P9 复测：修复前→后 26000 轮假红 >0→0；M1–M6 全杀；目标三用例 -race -count=30 无 flake）。最终 app+authn 全绿、race 干净。证据见 [VALIDATION.md](VALIDATION.md) T19 节。
 
-- [ ] **T25 — 主站浏览器改为 cookie-only bootstrap 并移除地址栏 master token**
+- [x] **T25 — 主站浏览器改为 cookie-only bootstrap 并移除地址栏 master token**
   - **执行者**：前端工程师/agent。
   - **依赖**：T05、T16、T19、T23。
   - **允许修改**：`internal/ui/static/index.html`、`internal/ui/static/framework.js` 的同源认证/bootstrap 必要段和直接 Node/Go wrapper 测试。
@@ -315,6 +315,7 @@
   - **禁止**：不改变非浏览器 API 客户端语义，不读取 HttpOnly Cookie，不把 lease 写入 JS/localStorage，不改视觉布局或 iframe 跨 origin 边界。
   - **验证**：URL 清理、其他 query 保留、API/WS/SSE 无 master token、初始 bootstrap 可用、过期刷新无自动续期、重新登录后恢复；既有 #137 login next 测试不回归。
   - **完成证据**：真实 served-source 测试证明 master token 不再进入后续浏览器传输。
+  - **状态（2026-12-11，主集成者登记）**：builder（studio2207 首节点）完成 cookie-only bootstrap（stripAddressBarToken 用 replaceState 一次性删地址栏 token、其余 query 原序原字节保留；fetchAPI/loadLog/WS/SSE 全构造点零 Authorization/零 ?token=；framework.js 删 mw_token cookie 读取与 Bearer 回退、CSRF 保留；过期唯一出口 #137 遮罩+token-free /login?next=，无自动续期/无 cookie 写/无 storage token）；tester 同模型独立复跑（判据 E 组暴露切片空转→builder 收窄 codeOnly 为 stripComments 状态机+functionBodies/assertCorpus 覆盖率门禁（55.1%→语料含全部守卫函数）、E1/E2/E3 转杀；delta 复测 7/7 killed）；首轮双评审均 APPROVE（R1/R2 各 2 LOW）；仲裁裁定 F2 VALID 必修（effect 守卫不认 %74oken 编码 key 而服务端 url.ParseQuery 认——复用纯函数解码后 key 判定+第 13 案+守卫⟺纯函数双向不变量，OLGGUARD 变异转杀）、F1 INVALID（hash fragment 丢弃超出卡面"保留其他 query"，注释登记后续 LOW）、F3 INVALID（kinds/dsh_web.js 死回退交 T24）。收口 nit：CASES 增补 %2574oken/%zzoken 使双解码变异 D03/D05 转杀。delta 双 APPROVE（评审2 独立 23-key 矩阵+页面↔服务端逐键一致实证+17 探针全 PASS）。最终 node 13/13、testdata 全套 502/502、internal/ui 全绿。证据见 [VALIDATION.md](VALIDATION.md) T25 节。
 
 - [ ] **T24 — 收尾 opencode/dsh renderer 停止与重认证恢复行为**
   - **执行者**：前端工程师/agent。

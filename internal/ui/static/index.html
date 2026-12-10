@@ -2912,8 +2912,31 @@
     <script src="/static/kinds/opencode_web.js"></script>
     <script src="/static/kinds/dsh_web.js"></script>
     <script>
-        const token = new URLSearchParams(location.search).get("token") || "";
-        const headers = token ? { Authorization: `Bearer ${token}` } : {};
+        // Issue #143 T25 — cookie-only bootstrap (PLAN 5.F clause 7, 2.5 clauses 3/7,
+        // 4.3.1 clauses 1/4). This page used to lift `?token=` out of the address bar
+        // into a page-level `token` constant and then into an `Authorization: Bearer`
+        // header on EVERY same-origin fetch, WS handshake and SSE connection, for the
+        // life of the document. That contract is over: the first HTML navigation
+        // already got its lease cookie from the server — withAuth sees GET/HEAD +
+        // ?token= + isPageNavigation and calls authIssueMainLease BEFORE these bytes
+        // are served (internal/app/app.go), and it clears any legacy `mw_token` on
+        // the same response. From here on the ONLY browser credential is that HttpOnly
+        // lease cookie, which fetch/WebSocket/EventSource send by themselves; no
+        // master token is read, held in a JS binding, written to storage, or put on
+        // any later URL or header. Non-browser API clients are untouched — they never
+        // execute this file and keep their Authorization/query semantics server-side.
+        //
+        // The address-bar token is therefore spent the moment the document exists, so
+        // it is dropped from the URL immediately, before any request is built. The
+        // strip is UNCONDITIONAL once the page has loaded, and that is the deliberate
+        // trade-off: the document can only exist because the navigation authenticated —
+        // by the lease cookie, or by a query token whose lease the server just minted.
+        // A token the server rejects never reaches this line (reject() answers the
+        // navigation before the document is served), so the URL can never be cleaned
+        // out from under a session that still needs the token. And once the lease
+        // expires there is no automatic re-mint on this page: the #137 mask plus its
+        // token-free /login?next=… link is the only way back in (T22/T23).
+        stripAddressBarToken();
         const SERVER_REV_HEADER = "x-myworktree-server-rev";
         const SERVER_UPGRADED_FLAG = "myworktree-server-upgraded";
         const MAIN_WT_ID = "__main__";
@@ -2933,6 +2956,64 @@
             .replace(/>/g, "&gt;")
             .replace(/"/g, "&quot;")
             .replace(/'/g, "&#39;");
+
+        // addressBarUrlWithoutToken / stripAddressBarToken — issue #143 T25.
+        // The pure half takes (pathname, search) and returns the same URL minus the
+        // `token` parameter; the effect half hands it to history.replaceState so the
+        // cleanup is same-document: no reload, no new navigation entry, no request,
+        // and no second cookie round-trip.
+        //
+        // Every OTHER parameter is kept VERBATIM in its original order: the raw
+        // `key=value` segments are filtered and re-joined, NOT round-tripped
+        // through URLSearchParams, whose toString() would re-encode them (`+` for
+        // space, `%2F` for slash, …) and change bytes the user or a bookmark chose.
+        // Only the key is percent-decoded, and only for the comparison, inside a
+        // try/catch so a malformed escape elsewhere in the query cannot throw the
+        // page's first statement. An empty surviving segment list yields no `?`.
+        // The guard asks for the DECODED key, so `?tokens=…` / `?mytoken=…` are
+        // kept, `?%74oken=…` is removed, and a repeated `token` is removed as
+        // thoroughly as a single one.
+        function addressBarUrlWithoutToken(pathname, search) {
+            const raw = String(search || "").replace(/^\?/, "");
+            const kept = raw.split("&").filter((kv) => {
+                if (!kv) return false;
+                const key = kv.split("=")[0];
+                let decoded = key;
+                try { decoded = decodeURIComponent(key); } catch (e) { /* keep raw key */ }
+                return decoded !== "token";
+            });
+            return String(pathname || "/") + (kept.length ? "?" + kept.join("&") : "");
+        }
+
+        function stripAddressBarToken() {
+            const search = location.search || "";
+            // The guard asks the SAME question the pure half answers — is there a
+            // segment whose DECODED key is `token` — so `?%74oken=x` (an
+            // percent-encoded `t`, e.g. a hand-edited or mangled share link) is
+            // cleaned as thoroughly as `?token=x`: the pure half would happily
+            // remove that segment, and a guard that only pattern-matched the literal
+            // bytes `token` would leave it in the address bar forever while
+            // claiming the page was stripped. No URLSearchParams round-trip here
+            // either, so the segments the pure half re-joins stay byte-identical.
+            const hasToken = search.replace(/^\?/, "").split("&").some((kv) => {
+                if (!kv) return false;
+                const key = kv.split("=")[0];
+                try { return decodeURIComponent(key) === "token"; } catch (e) { return key === "token"; }
+            });
+            if (!hasToken) return;
+            history.replaceState(history.state, "", addressBarUrlWithoutToken(location.pathname, search));
+            // FOLLOW-UPS, registered not fixed (arbitration 2026-12-10):
+            //   * F1 LOW — `addressBarUrlWithoutToken` composes pathname + search,
+            //     so a `#fragment` on the first navigation is dropped by this one
+            //     replaceState. Only the token-bearing entry navigation is affected
+            //     and no state or request changes; fixing it means threading
+            //     location.hash through the pure half, which is outside this card.
+            //   * F3 INFO — kinds/dsh_web.js `_tokenizeIframeSrc` still keeps an
+            //     address-bar `?token=` fallback plus the copy telling users to open
+            //     a `?token=` URL; after this cleanup that fallback can never find a
+            //     token, and the server-tokenized src stays the live path. The dead
+            //     fallback and its stale words go to T24, not here.
+        }
 
         // Global State
 
@@ -2999,9 +3080,13 @@
         }
 
         async function fetchAPI(path, opts = {}) {
+            // Cookie-only (issue #143 T25): no Authorization header is assembled
+            // here any more — the same-origin lease cookie rides every request,
+            // and `credentials` stays at its default ("same-origin"), which is
+            // what sends it. Callers may still pass their own headers.
             const res = await fetch(path, {
                 ...opts,
-                headers: { "content-type": "application/json", "accept": "application/json", ...headers, ...(opts.headers || {}) },
+                headers: { "content-type": "application/json", "accept": "application/json", ...(opts.headers || {}) },
             });
             rememberServerRevision(res);
             return res;
@@ -3356,11 +3441,13 @@
         // burning the server's limiter window) must not be rewritten as
         // "unreachable" — the server is up, the credential is not.
 
-        // The address-bar token must NOT survive into /login's `next`: this
-        // page turns it into an Authorization: Bearer header (`headers`
-        // above), and the server prefers that header over the cookie
-        // (extractAuthToken in internal/app/app.go) — so a stale ?token=
-        // keeps 401'ing even after a successful re-login. Landing on a
+        // The address-bar token must NOT survive into /login's `next`. T25
+        // already stripped it from the URL at load (stripAddressBarToken), so
+        // today `location.search` reaches this with no token at all — but the
+        // delete stays as the structural guarantee: the server prefers an
+        // Authorization/query master token over the cookie (extractAuthToken in
+        // internal/app/app.go), so a token smuggled back in through `next`
+        // would keep 401'ing even after a successful re-login. Landing on a
         // token-free path is what makes the freshly minted cookie the only
         // credential in play.
         function loginNextPath(pathname, search) {
@@ -9133,7 +9220,10 @@
             // connectTTY/startSSE cannot cover a replay they do not own: the
             // Refresh & Scroll-to-Bottom button, the tab-activate path and
             // reconcileTerminalSessions all reach this fetch directly, and it
-            // carries `headers` — the dead credential — on the wire. In
+            // goes out with the page's only remaining credential — the lease
+            // cookie the browser attaches by itself (T25 removed the master
+            // `headers` this call used to carry) — so a dead session would
+            // still knock on the door here. In
             // practice the full-viewport #137 mask (position:fixed,
             // z-index:9999) already covers the button and the terminal, so
             // these paths need a click the user cannot land; the guard makes
@@ -9151,8 +9241,7 @@
 
             try {
                 const res = await fetch(`/api/instances/log?id=${session.id}&preamble=1`, {
-                    headers, 
-                    signal: controller.signal 
+                    signal: controller.signal
                 });
                 rememberServerRevision(res);
                 if (!res.ok) throw new Error(await res.text());
@@ -9439,7 +9528,7 @@
         function connectTTY(session) {
             if (!session) return;
             // Issue #137: a known-dead credential cannot open a socket — the
-            // handshake carries ?token= / the cookie and 401s — and each
+            // handshake carries the lease cookie and 401s — and each
             // attempt is charged against the auth limiter. Recovery is a page
             // reload after re-login.
             if (state.authExpired === true) return;
@@ -9515,7 +9604,9 @@
                 if (state.activeInst === id) updateStatus("connecting ws...");
                 const proto = location.protocol === "https:" ? "wss" : "ws";
                 let url = `${proto}://${location.host}/api/instances/tty/ws?id=${encodeURIComponent(id)}`;
-                if (token) url += `&token=${encodeURIComponent(token)}`;
+                // Issue #143 T25: no `&token=`. The handshake authenticates with
+                // the same lease cookie every other same-origin request uses —
+                // the browser puts it on the Upgrade request by itself.
                 // Same three-state rule as startSSE's `since` (issue #86). A
                 // real cursor is echoed so the server replays only newer
                 // bytes (issue #87); CURSOR_UNKNOWN (nothing painted — the
@@ -10210,7 +10301,9 @@
             const sseCursor = Math.max(session.logCursor ?? -1, session.ttyOffset ?? -1);
             if (sseCursor > 0) url += `&since=${sseCursor}`;
             else if (session.logCursor === CURSOR_FOLLOW_LIVE_END || session.ttyOffset === CURSOR_FOLLOW_LIVE_END) url += `&since=${CURSOR_FOLLOW_LIVE_END}`;
-            if (token) url += `&token=${encodeURIComponent(token)}`;
+            // Issue #143 T25: no `&token=` here either. An EventSource always
+            // sends same-origin cookies, so the lease rides along without the
+            // master token ever appearing in the stream URL.
             const es = new EventSource(url);
             const onLog = (ev) => {
                 try {

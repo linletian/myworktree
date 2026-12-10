@@ -198,3 +198,15 @@
 - **隐私证据**：diff 无真实 token/密钥/主机名；真实 auth.json mtime/size/sha256 全程未变（评审2 复核）；go.mod/go.sum 零改动。
 - **未验证项**：真实浏览器/真机端到端（T80–T84 沙盒）；24h 生产租约跨度（合成 1s/2s 租约替代）；生产时钟跳变下真实 timer 重排（T17 层已覆）；dsh/Portal 代理继承（T32/T45 范围）。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（opencode-go-openai/minimax-m3.1-flash，节点2 链切换）REQUEST_CHANGES → 修复后 **APPROVE**（P9 复测 26000 轮假红归零）。仲裁（kimi-cn/k3.1-pro）F1/F2 逐条裁定。
+
+## T25 — cookie-only bootstrap 并移除地址栏 master token（2026-12-11）
+
+- **基线/冻结对象**：`f929999`；修改 `internal/ui/static/index.html`（+121/−26：addressBarUrlWithoutToken/stripAddressBarToken replaceState、删 token 常量与 headers 注入、fetchAPI/loadLog 裸 fetch、WS/SSE 构造删 &token=、3 处过期注释校正、F2 守卫改解码后 key 判定+注释登记）、`internal/ui/static/framework.js`（+26/−：删 document.cookie mw_token 读取与 Bearer 回退，CSRF 保留）+ 新增 `testdata/cookie_only_bootstrap.test.mjs`（13 test 案，收口后含 stripComments/functionBodies/assertCorpus/sliceFunction 与 14 行双向不变量 CASES）+ `cookie_only_bootstrap_test.go`（Go wrapper）。服务端（internal/app 等）、kinds/*.js、视觉零改动。
+- **实现摘要**：页面加载即无条件 `stripAddressBarToken()`（401 时 reject 在文档渲染前返回，不会清掉仍需 token 的会话——取舍注释在案）；fetchAPI/loadLog/TTY WS/log SSE 全构造点零 Authorization/零 ?token=（credentials 保持默认 same-origin，lease cookie 自随）；framework.js 不再读 mw_token Cookie/地址栏 token 回退；过期唯一出口 #137 遮罩+token-free `/login?next=`，authExpired 单向、零 cookie 写/零 storage token/零自动续期；非浏览器 API 客户端语义零改（服务端 Authorization/query 继续有效）。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑）：`go test ./internal/ui` ok（11.5s）；`node --test` cookie_only_bootstrap **13/13**、testdata 全套 **502/502**（含 #137/auth_revoke_teardown/overlay 无回归）；gofmt/vet/build 干净；assertCorpus 覆盖率门禁 index 55.1%/framework 52.2%（11 守卫函数+锚点全在语料，node --check PARSE-OK，语料落至文件末语句）。
+- **变异证据**：tester A/B/C/D/E 组 killed（E 组经切片修复后）；评审2 15 变异全杀（M01 pushState/M02 WS 复加 token/M03 framework Bearer/M04 loadLog headers/M05 URLSearchParams 往返/M09 解闩/M10 SSE 模板串/M13b 正则字面量内活 token 等）+ 恒等对照；收口 D03/D05 双解码变异由 %2574oken/%zzoken CASES 转杀（pre-nit 漏洞真实性已校验）；F2 修复 OLGGUARD 旧守卫变异转杀；评审2 独立 23-key 矩阵+Go 服务端 url.ParseQuery 逐键一致实证（页面既不留服务端认的 token 也不删服务端不认的参数）+17 shipped/R2 探针全 PASS。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）APPROVE ×2。仲裁（kimi-cn/k3.1-pro）裁定：**F2 VALID 必修**（effect 守卫只认字面 `token` 而 `%74oken=` 被服务端 url.ParseQuery 认作 token 且导航成功会签发新 lease——残留编码 token 使刷新持续自动续期，违背 §5.F.7；§2.5.10 仅保留显式书签申请语义）；**F1 INVALID**（hash fragment 丢弃超出卡面"保留其他 query 参数"——注释登记后续 LOW）；**F3 INVALID**（kinds/dsh_web.js 地址栏 token 回退成死代码+文案过时——交 T24，非本批冻结范围）。
+- **环境记录**：tester 首轮 /tmp tmpfs 配额 EDQUOT（同机另一任务 pnpm test:e2e 争用）阻塞 go 门禁——主线程清理本会话全部可再生构建缓存后复测全绿；tester/builder 均未用 -mod=mod。
+- **隐私证据**：无真实 token（合成 stale/S3cr3t-prefix 等）；auth.json mtime/size 未变未读内容；diff 无 go.mod/internal/app。
+- **未验证项**：真实浏览器地址栏/fragment/cookie 流（T80–T84 沙盒）；T16 服务端种 Cookie 响应头实机；多标签页为静态评估。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE** ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）**APPROVE** ×2。仲裁（kimi-cn/k3.1-pro）F1/F2/F3 逐条裁定。
