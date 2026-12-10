@@ -138,3 +138,16 @@
 - **环境记录**：/tmp tmpfs 配额一度被多批 GOCACHE 占满致评审2 转用 /dev/shm；主集成者收口时清理全部可再生构建缓存（证据目录保留）后 authq 复跑 ok——首次主线程 FAIL 为磁盘配额非测试失败。
 - **未验证项**：Director 接线与上游抓包 fixture（后续批次）、真实代理链路端到端、T80–T84 沙盒。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE**；评审2（minimax-cn/MiniMax-M3.1-Flash）**APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F6 逐条裁定。
+
+## T20 — TTY WS 撤销后发送 4401 并完整退出（2026-12-10）
+
+- **基线/冻结对象**：`437ef21`；修改 `internal/app/app.go`（TTY handler 段，返工后 +212/−24）+ `internal/app/tty_ws_test.go`（+20 queueDepth helper）+ 新增 `internal/app/tty_auth_test.go`（7 测试）。SSE/超时数值/env/T14 认证中心零改动。
+- **实现摘要**：Upgrade 后、写 ready 前 `conn.SetWriteTimeout(ttyWriteTimeout())`（arm 先于 pre-ready 撤销检查与 ready 帧，:3642→:3650→:3656）；撤销源=T14 `AuthRevokeNotify(r)` 闭通道（非轮询，loopback/未绑定 nil 惰性）；19 处撤销检测点（18 处写前闩 `revokedNow()`+主 select `case <-revokeNotify:`）覆盖 ready 前/回放每 chunk/双 sync/订阅前/输入/心跳 ping→text→notice/live 输出 notice+chunk；主 select 撤销分支 closeRevoked() best-effort 发 `4401 authentication revoked`（固定非敏感字面量）后 return 走既有 defer（取消订阅/唤醒读 goroutine/关 socket，无第二套生命周期）；对端停滞允许写超时后异常断开。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；`go test ./internal/app` ok（整包 368+ PASS）；`go test -race ./internal/app` ok；`-run TestTTYWSAuth -v` 7 PASS（返工后连续 3 次+评审2 7 例×10、StalledPeer ×20、AfterReady ×40 全绿无 flake）。
+- **变异证据**：tester D1（code→1013）/D2（reason 含 token）/B4（回放 start-sync 闩）/G（删 ready 前闩）/H（删主分支+心跳闩）/F（整体移除）killed；字面量判据缺口（D3/D4 常量自洽存活）→ 补裸字面量 socket 级断言（`\x11\x31`+reason 逐字节，2/7 例逐字节+4/7 例码/因）；评审2 首轮 M3（4401 无界直写）/M3b（删写期限）/M5/M7 存活假绿 → 返工后磁盘变异 D1–D4/N3/N6/N7/N8 全杀（D4 无写期限 12/12 确定性 FAIL；D2 结构钉杀；D3 arm 后移结构杀）。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）首轮 REQUEST_CHANGES（F1 major：pre-ready 撤销检查在 SetWriteTimeout 之前，该路径 4401 无写期限可永久 pin handler+ws.Conn mutex，注释与顺序矛盾）→ delta APPROVE（全文重读确认脚本重施无漂移）；评审2（minimax-cn/MiniMax-M3.1-Flash）首轮 REQUEST_CHANGES（StalledPeer 假绿且不稳定、4401 写期限无覆盖、"输入不到 PTY"断言不判别、字面量 2/6）→ delta **APPROVE**（变异矩阵全杀、flake 归零、F3 替代方案接受：arm 先于首个 closeRevoked 蕴含每个 4401 写均有 socket 级期限——`SetWriteTimeout`→`SetWriteDeadline` 每次 writeFrame 重臂已实证）。仲裁（kimi-cn/k3.1-pro）裁定：F1 生产必修（arm 前移，数值/knob 不动）；F2–F5 假绿/判别力必修（确定性停读三元组证实在途写、read timeout 永不算结束、并发键入+bump 线性化、自有字面量）；F6 范围注记（撤销为 T11 代际级扇出，非单连接撤销——已写入 TASK.md）。
+- **事故披露**：builder 返工时误跑 `git checkout -- internal/app/app.go` 短暂回退全部 T20 生产改动，随后以 21 锚点脚本重施（sha 校验 restored_identical、closeRevoked 站点 17 不变）；主线程核验最终 diff（+212/−24、闩 18/17、arm 位置正确），评审1 全文重读确认无重施漂移。无并发写入者，无数据损失。
+- **登记口径与残余**：① L1 泄漏界已改字节口径（`leakBytes`，界=64 帧×最长载荷）；② 结构钉（go/parser 读磁盘 app.go）对 overlay 变异不可见——评审2 方法学要点：项目变异测试需磁盘副本；该钉对无害重命名敏感但响亮失败；③ 撤销先于 Upgrade 完成走 T14 401/302（既有语义，声明接受）；④ L3 可选：awaitStreamEnd 可再断言 4401 帧；⑤ 停滞对端 4401 可能落在缓冲内（PLAN §2.2.3 明示允许，测试以流终止+界内释放为约）。
+- **隐私证据**：测试凭证全合成（authTokAlpha/authTokBravo）；diff 无真实 token/IP/主机名/账户名；真实 auth.json mtime/size/sha256 全程未变（评审2 复核）。
+- **未验证项**：真机/浏览器侧 4401 wire 到达（T80–T84 沙盒专项）；replay 预算耗尽×撤销、compress cap 路径×撤销、实例停止→重连×撤销；真实 auth.json 轮换。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）REQUEST_CHANGES → delta **APPROVE**；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → delta **APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F6 逐条裁定。

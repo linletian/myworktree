@@ -254,14 +254,16 @@
 
 ## 4. 主站长连接与 Web UI
 
-- [ ] **T20 — TTY WS 收到撤销后发送 `4401` 并完整退出**
+- [x] **T20 — TTY WS 收到撤销后发送 `4401` 并完整退出**
   - **执行者**：后端工程师/agent。
   - **依赖**：T14。
   - **允许修改**：`internal/app/app.go` 的 TTY handler 必要段、`internal/app/tty_ws_test.go` 或新增窄 TTY auth 测试文件。
+  - **范围注记（仲裁 F6，2026-12-10）**：撤销为 T11 代际级扇出——token 轮换会断开旧代际全部已登记非 loopback 连接（各自收到一次 4401 close），T20 不引入单连接撤销；卡片"目标 WS"仅指测试样本。
   - **执行**：成功 Upgrade 后、写 ready 前启用既有逐次写超时；`completeHandshake` 每个回放 chunk 写前检查撤销；心跳 ping/text/overflow、output notice/binary 等多写路径也在每次非撤销写前检查，保证至多一次在途写。主 select 增加撤销分支，停止输入/输出，用既有有界写超时 best-effort 发送 `4401 authentication revoked`，再走现有 defer 关闭 socket、读 goroutine 和订阅。健康可写连接发 4401，停滞对端允许写超时后异常断开。
   - **禁止**：不改其他 close code、心跳、压缩、resize、cursor、overflow、超时数值或环境变量；不使用通用底层 Close 抢先破坏健康连接的 4401；不把整段回放当作不可中断操作。
   - **验证**：健康真实 WS 收到 revoked 4401；之后输入不到 PTY、输出不再下发；分别覆盖 ready 前、回放进行中、心跳连续写之间、notice/binary 之间和对端停滞撤销，均在检测加一个写上界内退出；其他关闭原因和正常停止回归。
   - **完成证据**：目标 WS 测试和资源释放结果。
+  - **状态（2026-12-10，主集成者登记）**：builder（studio2207 首节点）完成 19 检测点（18 写前闩+主 select 分支）、arm 先于撤销检查与 ready（返工轮仲裁 F1 修复生产缺陷：pre-ready 4401 无写期限可 pin handler）、4401 裸字面量 socket 级断言、StalledPeer 确定性停读重写；tester 同模型独立复跑 PASS（D1/D2/B4/G/H/F killed；暴露字面量判据缺口→补裸字面量断言）；首轮双评审 REQUEST_CHANGES（评审1 F1 major 生产 arm 顺序缺陷；评审2 M3/M3b/M5/M7 变异存活假绿）；仲裁裁定 F1–F5 必修、F6 范围注记。返工后 delta 双 APPROVE（评审2 变异矩阵 D1–D4/N3/N6/N7/N8 全杀、StalledPeer ×20、AfterReady ×40、7 例 ×10 无 flake）。事故披露：builder 返工时误跑 `git checkout -- app.go` 回退后 21 锚点脚本重施（sha 校验 restored_identical；主线程核验 diff +212/−24、闩 18/17 站点不变、评审1 全文重读确认无漂移）。收口 L1 泄漏界改字节口径。最终 app 7 例 TTY auth 全绿+整包/race 全绿。证据见 [VALIDATION.md](VALIDATION.md) T20 节。
 
 - [ ] **T21 — 日志 SSE 收到撤销后发送 `auth_expired` 并结束**
   - **执行者**：后端工程师/agent。

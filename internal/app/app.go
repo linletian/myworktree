@@ -251,8 +251,8 @@ const alertSampleEvery = 10 * time.Second
 //
 // The budget is a byte count and NOT a write deadline, and the two are
 // different instruments on this path: the budget bounds how much one
-// handshake may write in total, while ttyWriteTimeout (armed directly after
-// the ready frame, before this loop runs) bounds how long any ONE of those
+// handshake may write in total, while ttyWriteTimeout (armed before the ready
+// frame, before this loop runs) bounds how long any ONE of those
 // writes may block. Neither is redundant with the other, and neither
 // livelocks a slow-but-progressing consumer: the budget defers the
 // remainder to the next reconnect, and the per-write deadline re-arms on
@@ -2909,13 +2909,16 @@ const (
 	// measures is one blocked write, never the gap between two frames, and
 	// the heartbeat frames themselves are a handful of bytes.)
 	//
-	// Arming sits right after the ready frame rather than after the
+	// Arming sits before the ready frame rather than after the
 	// subscription because the replay is the larger exposure: up to 8 MB
 	// (ttyHandshakeReplayBudget) written to a socket whose peer may already
 	// be gone, with no subscription yet to bound it. A dead consumer there
 	// pinned the handler and ws.Conn's mutex for as long as the OS let the
 	// write block — the review's amplifier — and "armed after SubscribeOutput"
-	// left that whole window unbounded. Per-write semantics are unchanged
+	// left that whole window unbounded. Issue #143 T20 moved the first point
+	// of application one frame earlier still, onto ready itself, so that no
+	// write this handler makes — including the revoked connection's 4401 —
+	// sits outside the bound (§5.B 第 3 条). Per-write semantics are unchanged
 	// (writeFrame re-arms at now+d on EVERY frame), so a slow but progressing
 	// replay is never mistaken for a stall: only a peer that stops taking
 	// bytes for a full timeout period trips. The explicit 5 s teardown
@@ -3011,6 +3014,18 @@ const (
 
 	// defaultTTYReplayWindowBytes is 1 MiB, the W of decision 4.
 	defaultTTYReplayWindowBytes int64 = 1 << 20 // 1048576
+)
+
+// ttyCloseAuthRevoked is the private WS close code this endpoint uses when the
+// authentication generation the request was bound at has been revoked (issue
+// #143 T20, PLAN §2.2 第 5 条). It is deliberately NOT 1013: 1013 belongs to
+// the existing retry contract (busy / subscriber overflow) and a browser that
+// sees it reconnects, which is the one thing a revoked session must not do.
+// ttyAuthRevokedReason is a fixed non-sensitive literal — it never carries a
+// token, a lease, an address or any other credential fragment (§2.2 第 5/8 条).
+const (
+	ttyCloseAuthRevoked  uint16 = 4401
+	ttyAuthRevokedReason        = "authentication revoked"
 )
 
 // ttyWriteTimeout resolves the per-write deadline for ONE connection from
@@ -3516,6 +3531,35 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 	if ttyMetricsBuild {
 		conn.m.compress = compressCap
 	}
+	// Issue #143 T20 (PLAN §5.B 第 3 条): the revocation signal for THIS
+	// connection. AuthRevokeNotify is the channel the authentication centre
+	// closes when the generation this request bound at is revoked (T14), and
+	// it is deliberately NOT r.Context(), so a revoked teardown and a peer
+	// that simply went away stay distinguishable. nil means unbound (a
+	// loopback request, or one that never passed the gate) and is inert in
+	// every select and every revokedNow() below — the correct answer for a
+	// connection the authority does not revoke. revokedNow() is a
+	// non-blocking latch read, never a poll: no timer, no goroutine, no
+	// ledger call, so it can be placed in front of every write on this path.
+	revokeNotify := AuthRevokeNotify(r)
+	revokedNow := func() bool {
+		select {
+		case <-revokeNotify:
+			return true
+		default:
+			return false
+		}
+	}
+	// closeRevoked writes the fixed 4401 frame and nothing else. Every
+	// detection point calls it and returns immediately, so exactly one frame
+	// ever goes out per connection. It is BEST-EFFORT under the per-write
+	// deadline armed below: a healthy peer receives it, a stalled peer gets a
+	// bounded write and then the abnormal close the defers already produce
+	// (§2.2 第 3 条). Nothing calls the bare conn.Close ahead of this frame
+	// (§5.B 第 5 条) — the deferred Close below is the ordinary teardown.
+	closeRevoked := func() {
+		_ = conn.WriteClose(ws.CloseMessage(ttyCloseAuthRevoked, ttyAuthRevokedReason))
+	}
 	clientHandle, resizeUpdates, err := s.newTTYClientHandle(id)
 	if err != nil {
 		_ = conn.WriteClose(ws.CloseMessage(1013, err.Error()))
@@ -3574,25 +3618,43 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 			readyMsg = b
 		}
 	}
-	if err := conn.WriteText(readyMsg); err != nil {
+	// Issue #114 (decision 3, revised by the Phase A review; the arming
+	// point moved once more by issue #143 T20): arm the per-write deadline
+	// HERE — before ANY write this handler makes, the revoked connection's
+	// 4401 included. The #114 wording ("after the ready frame") left exactly
+	// one gap: ready itself was written deadline-free; T20 then closed it by
+	// moving the first point of application ahead of ready, and the
+	// arbitration closed the last half-gap (F1) by moving it ahead of the
+	// pre-ready revocation check too — that check answers with a WriteClose,
+	// and a close that can block without a bound is precisely the unbounded
+	// teardown §5.B 第 3 条 forbids. The NUMBER is unchanged —
+	// ttyWriteTimeout(), 15 s default, MYWORKTREE_TTY_WRITE_TIMEOUT_MS to
+	// adjust — only its first point of application moved earlier; the close
+	// semantics of every path are untouched. The replay is up to 8 MB
+	// (ttyHandshakeReplayBudget) written to a socket whose peer may already
+	// be gone; armed only after SubscribeOutput, that whole window left a dead
+	// consumer free to pin this goroutine, ws.Conn's mutex and every frame
+	// queued behind it indefinitely, which is the amplification the #114
+	// evidence chain names. Arming is per-write (writeFrame re-arms at now+d
+	// on every frame), so this costs a slow but progressing replay nothing — it
+	// only bounds the stall. SetWriteTimeout lives on ws.Conn, promoted
+	// through the metered wrapper untouched.
+	conn.SetWriteTimeout(ttyWriteTimeout())
+	// A revocation that is already published by the time this handler is
+	// about to announce itself gets 4401 and no ready frame: a client that
+	// cannot act on the session must not be told it has one. The upgrade
+	// itself already happened, so the socket exists — the close frame is the
+	// only honest answer left, it is bounded by the deadline armed immediately
+	// above, and the defers below tear everything else down exactly as they do
+	// on every other exit.
+	if revokedNow() {
+		closeRevoked()
 		return
 	}
 
-	// Issue #114 (decision 3, revised by the Phase A review): arm the
-	// per-write deadline HERE — after the ready frame, before completeHandshake
-	// is ever called — so the handshake replay writes are covered too. The
-	// replay is up to 8 MB (ttyHandshakeReplayBudget) written to a socket
-	// whose peer may already be gone; armed only after SubscribeOutput, that
-	// whole window left a dead consumer free to pin this goroutine, ws.Conn's
-	// mutex and every frame queued behind it indefinitely, which is the
-	// amplification the #114 evidence chain names. Arming is per-write
-	// (writeFrame re-arms at now+d on every frame), so this costs a slow but
-	// progressing replay nothing — it only bounds the stall. The ready frame
-	// itself, and the writes before it, stay deadline-free exactly as they
-	// shipped: they are one small frame each, and a peer that cannot take the
-	// ready frame has no session to lose. SetWriteTimeout lives on ws.Conn,
-	// promoted through the metered wrapper untouched.
-	conn.SetWriteTimeout(ttyWriteTimeout())
+	if err := conn.WriteText(readyMsg); err != nil {
+		return
+	}
 
 	// Step 2: Start single goroutine to read all messages
 	type wsMessage struct {
@@ -3836,6 +3898,15 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 				return false
 			}
 			if body != "" {
+				// T20: the latch is read before EVERY replay write, not once
+				// per handshake. A replay may run to 8 MB across hundreds of
+				// frames, so treating it as one uninterruptible operation
+				// would hold a revoked connection open for the whole of it
+				// (§5.B 第 3 条).
+				if revokedNow() {
+					closeRevoked()
+					return false
+				}
 				if err := conn.WriteBinary([]byte(body)); err != nil {
 					return false
 				}
@@ -3956,6 +4027,10 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 					return true
 				}
 				payload := []byte(`{"type":"sync","offset":` + strconv.FormatInt(start, 10) + `,"start":true}`)
+				if revokedNow() {
+					closeRevoked()
+					return false
+				}
 				return conn.WriteText(payload) == nil
 			}
 			// for !pureTail (R1): when W_eff == 0 and the clamp's head
@@ -3966,6 +4041,14 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 			// and the live subscription below. The loop body is verbatim
 			// unchanged for every other route.
 			for !pureTail {
+				// T20: checked at the top of every iteration and again in
+				// front of both writes below, so a revocation landing in the
+				// middle of a multi-megabyte catch-up stops this loop at the
+				// next write instead of at the end of the replay.
+				if revokedNow() {
+					closeRevoked()
+					return false
+				}
 				if streamed >= ttyHandshakeReplayBudget {
 					// Budget exhausted — the hard backstop, checked before the
 					// read so no further read is issued once the
@@ -4165,6 +4248,10 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 							if !emitStartSync(head - int64(len(tail))) {
 								return false
 							}
+							if revokedNow() {
+								closeRevoked()
+								return false
+							}
 							if err := conn.WriteBinary([]byte(tail)); err != nil {
 								return false
 							}
@@ -4232,6 +4319,10 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 						return false
 					}
 				}
+				if revokedNow() {
+					closeRevoked()
+					return false
+				}
 				if err := conn.WriteBinary([]byte(body)); err != nil {
 					return false
 				}
@@ -4269,9 +4360,22 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 		// comment above); v0.5.0 does neither and never receives it.
 		if syncCap {
 			syncPayload := []byte(`{"type":"sync","offset":` + strconv.FormatInt(endOffset, 10) + `}`)
+			if revokedNow() {
+				closeRevoked()
+				return false
+			}
 			if err := conn.WriteText(syncPayload); err != nil {
 				return false
 			}
+		}
+
+		// T20: a revoked connection is never handed a live subscription.
+		// Nothing published after this point could be written anyway, and
+		// taking the subscription would leave output accumulating behind a
+		// handler that has already decided to leave.
+		if revokedNow() {
+			closeRevoked()
+			return false
 		}
 
 		// Subscribe per negotiated overflow policy (issue #114): a client
@@ -4347,8 +4451,9 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 		}
 		cancel = cancelFn
 		outputChan = ch
-		// No SetWriteTimeout here: the per-write deadline is armed earlier,
-		// directly after the ready frame (Step 1 above), and stays armed
+		// No SetWriteTimeout here: the per-write deadline is armed earlier —
+		// ahead of the revocation check and of the ready frame (Step 1 above),
+		// so the revoked connection's 4401 is bounded too (F1) — and stays armed
 		// through this subscription and every live write after it. Arming
 		// here — "once the subscription is established", the plan's original
 		// wording — was the gap the Phase A review caught: everything this
@@ -4385,15 +4490,37 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 
 	for {
 		select {
+		case <-revokeNotify:
+			// Revocation (issue #143 T20, PLAN §5.B 第 3 条). This branch is
+			// independent of every other exit on purpose: r.Context() still
+			// only says "the peer went away", so 4401 would be indistinguishable
+			// from a network drop if the teardown rode on that instead. From
+			// here the handler accepts no further input and writes no further
+			// output — it returns, and the existing defers cancel the output
+			// subscription, drop the ttyClients entry and close the socket,
+			// waking the reader. The one frame it does write is the fixed 4401
+			// close, best-effort under the per-write deadline armed before the
+			// ready frame: a healthy peer receives it, a peer that stopped
+			// reading is released when that deadline bites (§2.2 第 3 条). No
+			// other close code is touched and no second teardown path exists.
+			closeRevoked()
+			return
 		case msg, ok := <-msgChan:
 			if !ok {
+				return
+			}
+			// T20: an inbound frame is input, pong, resize or the handshake
+			// trigger — every one of them either reaches the PTY or produces
+			// a write, so all of them are refused once revoked.
+			if revokedNow() {
+				closeRevoked()
 				return
 			}
 
 			if ws.IsClose(msg.op) {
 				// The answer to the client's close is a best-effort close
 				// of our own. Since this phase it also runs under the
-				// per-write deadline armed after the ready frame, so a peer
+				// per-write deadline armed before the ready frame, so a peer
 				// that has already stopped reading cannot pin the handler
 				// here forever — the write errors at ttyWriteTimeout and the
 				// defers unwind the connection, which is the outcome this
@@ -4473,10 +4600,22 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 			// A failed write means the peer is gone: return and let the
 			// existing defers unwind (same treatment as the binary output
 			// write below).
+			//
+			// T20: the latch is read in front of EACH write this tick can
+			// make — ping, TEXT ping, pending-notice flush — so a revocation
+			// landing between two frames of one tick cannot buy another write.
+			if revokedNow() {
+				closeRevoked()
+				return
+			}
 			if err := conn.WritePing(nil); err != nil {
 				return
 			}
 			if textPingCap {
+				if revokedNow() {
+					closeRevoked()
+					return
+				}
 				if err := conn.WriteText([]byte(`{"type":"ping"}`)); err != nil {
 					return
 				}
@@ -4502,6 +4641,10 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 			// write, a failed write takes the existing return path.
 			if dropStats != nil && (pendingNoticeChunks > 0 || pendingNoticeBytes > 0) {
 				if lastOverflowNoticeAt.IsZero() || time.Since(lastOverflowNoticeAt) >= ttyOverflowNoticeInterval {
+					if revokedNow() {
+						closeRevoked()
+						return
+					}
 					noticeChunks, noticeBytes := pendingNoticeChunks, pendingNoticeBytes
 					pendingNoticeChunks, pendingNoticeBytes = 0, 0
 					lastOverflowNoticeAt = time.Now()
@@ -4538,7 +4681,7 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 				// contract). The 5 s deadline below is deliberately
 				// BOUNDED, and it bounds exactly one thing: THIS close-frame
 				// write, on this teardown path — tighter than the 15 s
-				// per-write timeout armed after the ready frame (issue
+				// per-write timeout armed before the ready frame (issue
 				// #114 / decision 3, the write deadline #83 deliberately
 				// scoped out of its own contract and #114 landed here), so
 				// the timeout is DISARMED first: writeFrame re-arms its
@@ -4613,6 +4756,15 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 				conn.SetWriteTimeout(0)
 				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 				_ = conn.WriteClose(ws.CloseMessage(1013, "subscriber overflow: slow consumer"))
+				return
+			}
+			// T20: live output is refused the moment the latch is closed —
+			// checked here and again in front of both writes below, so a
+			// revocation landing between the notice and the chunk it precedes
+			// suppresses the chunk (§5.B 第 3 条: at most one in-flight write
+			// covers the WHOLE handler, not just the select).
+			if revokedNow() {
+				closeRevoked()
 				return
 			}
 			// Overflow notice (issue #114, drop-oldest subscribers only —
@@ -4694,6 +4846,10 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 				}
 				if pendingNoticeChunks > 0 || pendingNoticeBytes > 0 {
 					if lastOverflowNoticeAt.IsZero() || time.Since(lastOverflowNoticeAt) >= ttyOverflowNoticeInterval {
+						if revokedNow() {
+							closeRevoked()
+							return
+						}
 						noticeChunks, noticeBytes := pendingNoticeChunks, pendingNoticeBytes
 						// Cleared BEFORE the write, not after: a client that
 						// dies on this write never gets the frame, and the
@@ -4709,6 +4865,10 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 						}
 					}
 				}
+			}
+			if revokedNow() {
+				closeRevoked()
+				return
 			}
 			if err := conn.WriteBinary([]byte(chunk)); err != nil {
 				return
@@ -4728,6 +4888,10 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 				Rows: size.Rows,
 			})
 			if err != nil {
+				return
+			}
+			if revokedNow() {
+				closeRevoked()
 				return
 			}
 			if err := conn.WriteText(payload); err != nil {

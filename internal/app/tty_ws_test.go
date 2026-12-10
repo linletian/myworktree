@@ -372,6 +372,26 @@ func (k *ttyHandshakeKind) publish(chunk string) {
 	}
 }
 
+// queueDepth reports the deepest live subscriber's buffered depth and
+// capacity — issue #143 T20 F2's evidence for an in-flight write. Together
+// with droppedTotals it distinguishes "the producer is briefly faster" from
+// "the consumer is parked inside a frame write": a queue that sits AT
+// capacity while producers keep publishing (and therefore keep counting
+// drops) is the observable shape of a handler that cannot drain, because every
+// other place the live loop can wait is the select itself — which drains.
+func (k *ttyHandshakeKind) queueDepth() (queued, capacity, subs int) {
+	k.subsMu.Lock()
+	defer k.subsMu.Unlock()
+	for sub := range k.subs {
+		subs++
+		if len(sub.ch) > queued {
+			queued = len(sub.ch)
+			capacity = cap(sub.ch)
+		}
+	}
+	return queued, capacity, subs
+}
+
 // subscriberCount reports how many subscribers are still registered — the
 // observable proof that an overflowing subscriber was dropped rather than
 // kept and silently skipped.
