@@ -83,6 +83,7 @@ const overlayFactory = new Function("deps", `
   const {
     document, location, state, console,
     getActiveInstance, isInstanceLiveStatus, hasLiveTTYConnection, updateStatus,
+    window, terminalSessions, disconnectTTY, clearAuthTeardownSessionTimers,
   } = deps;
   let pollTimer = deps.timers.poll;
   let divergeTimer = deps.timers.diverge;
@@ -97,9 +98,17 @@ const overlayFactory = new Function("deps", `
   ${sliceBlock(script, "function showConnectionLost(")}
   ${sliceBlock(script, "function hideConnectionOverlay(")}
   ${sliceBlock(script, "function showConnectionFailure(")}
+  // Issue #143 T23 wired the credential branches apart: 401 now goes to the
+  // single revoke entry, 429 keeps the limiter copy alone. The entry is the
+  // SHIPPED one — sliced from the same source, no parallel copy — with only
+  // its two per-session hands stubbed, so this suite still proves the
+  // classification and now also proves which entry each status reaches.
+  ${sliceBlock(script, "function terminalSessionsForAuthTeardown(")}
+  ${sliceBlock(script, "function teardownAllTransportsOnAuthRevoke(")}
   return {
     nextPath: loginNextPath,
     fail: showConnectionFailure,
+    tornDown: () => state.authTransportsTornDown === true,
     showAuthExpired,
     showConnectionLost,
     hide: hideConnectionOverlay,
@@ -126,7 +135,13 @@ function makeHarness({ pathname = "/", search = "", activeInstance = null, liveT
   const state = {};
   const logs = [];
   const statuses = [];
+  const torn = [];
+  const tornSessions = [];
   const h = overlayFactory({
+    window: {},
+    terminalSessions: { "inst-1": { id: "inst-1" } },
+    disconnectTTY: (s) => torn.push("disconnect:" + s.id),
+    clearAuthTeardownSessionTimers: (s) => tornSessions.push("clear:" + s.id),
     document,
     location: { pathname, search },
     state,
@@ -137,7 +152,7 @@ function makeHarness({ pathname = "/", search = "", activeInstance = null, liveT
     updateStatus: (s) => statuses.push(s),
     timers: OVERLAY_TIMERS,
   });
-  return { h, overlay, title, sub, action, logs, statuses };
+  return { h, overlay, title, sub, action, logs, statuses, torn, tornSessions };
 }
 
 const httpError = (status) => Object.assign(new Error(`HTTP ${status}`), { status });
@@ -196,6 +211,31 @@ test("issue #137: a credential failure outranks the 'websocket live (status refr
   assert.deepEqual(throttled.statuses, ["websocket live (status refresh failed)"]);
   assert.equal(throttled.overlay.style.display, "none", "a live transport keeps the overlay away, as before");
   assert.ok(!throttled.h.authExpired(), "the liveness path never claims the credential is dead");
+});
+
+// --- issue #143 T23: which entry each credential status reaches ----------
+
+test("issue #143 T23: 401 reaches the revoke teardown, a lone 429 reaches zero of it", () => {
+  const auth = makeHarness();
+  auth.h.fail(httpError(401));
+  assert.equal(auth.h.tornDown(), true, "401 is the same proof 4401 and auth_expired carry, so it is the same entry");
+  assert.deepEqual(auth.torn, ["disconnect:inst-1"], "and the existing teardown ran for the session");
+  assert.deepEqual(auth.tornSessions, ["clear:inst-1"]);
+  assert.equal(auth.title.textContent, "Session expired", "the entry's step 4 paints the #137 words unchanged");
+
+  const throttled = makeHarness();
+  throttled.h.fail(httpError(429));
+  assert.ok(!throttled.h.tornDown(), "429 proves throttling, not revocation — the entry must not run");
+  assert.deepEqual(throttled.torn, [], "zero transport teardown on a limiter hit");
+  assert.deepEqual(throttled.tornSessions, []);
+  assert.equal(throttled.h.authExpired(), true, "while the #137 stop-polling semantics stay");
+
+  for (const err of [httpError(403), httpError(500), new TypeError("Failed to fetch")]) {
+    const other = makeHarness();
+    other.h.fail(err);
+    assert.ok(!other.h.tornDown(), `${err.status || "network"} never reaches the teardown`);
+    assert.deepEqual(other.torn, []);
+  }
 });
 
 // --- the re-login target ----------------------------------------------------
@@ -261,8 +301,10 @@ test("issue #137: source anchors — the stop-retrying contract is still in the 
 
   assert.equal(
     count(script, "if (state.authExpired === true) return;"),
-    5,
-    "refresh(), startMonitorAlertsPolling(), the visibilitychange restart, connectTTY() and startSSE() all bail out",
+    7,
+    "refresh(), startMonitorAlertsPolling(), the visibilitychange restart, connectTTY(), startSSE(), loadLog() " +
+    "and the legacy input POST all bail out (issue #143 T23 added the last two, so no session born after the " +
+    "revoke — or a click that survived the #137 mask — can put the dead credential back on the wire)",
   );
   assert.equal(
     count(script, "showConnectionFailure(e);"),

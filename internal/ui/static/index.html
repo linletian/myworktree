@@ -3451,11 +3451,33 @@
         // (status refresh failed)" describes a throttled poll and would tell
         // the user the session is fine while the credential is dead, which is
         // the exact misdirection this issue is about.
+        //
+        // Issue #143 T23 splits the two credential statuses apart again
+        // (PLAN 2.4), because they prove different things:
+        //   * 401 — withAuth rejected this credential, so it is dead. That is
+        //     the same proof 4401 and the SSE `auth_expired` frame carry, so
+        //     it goes to the SAME idempotent revoke entry: latch, stop the
+        //     pollers, tear every transport down once, paint the overlay. The
+        //     entry's step 4 calls showAuthExpired(false), i.e. the exact
+        //     #137 copy and token-free action this branch painted before, so
+        //     nothing about the words or the login link changes.
+        //   * 429 — allowAuthAttempt's limiter. It counts FAILED attempts from
+        //     this address, which proves throttling and not revocation, so it
+        //     keeps the #137 semantics only: latch + stop the pollers + its
+        //     own copy. It must not call the teardown entry, because closing a
+        //     transport that still carries evidence of an accepted credential
+        //     would manufacture a server-side revocation the server never
+        //     declared (PLAN 2.4, T23 card).
+        //   * 403 / 5xx / network — unchanged reachability handling below.
         function showConnectionFailure(e) {
             console.error(e);
             const status = e && e.status;
-            if (status === 401 || status === 429) {
-                showAuthExpired(status === 429);
+            if (status === 401) {
+                teardownAllTransportsOnAuthRevoke();
+                return;
+            }
+            if (status === 429) {
+                showAuthExpired(true);
                 return;
             }
             const inst = getActiveInstance();
@@ -3572,8 +3594,8 @@
             // first line on the latch above. Such a session is born with
             // ttySocket null and ttyState IDLE, so it holds no transport to
             // tear down; how its own loadLog/input paths are to be handled
-            // once the credential is dead is T23's call, not recorded here as
-            // settled.
+            // once the credential is dead is settled by T23: loadLog and the
+            // legacy input POST now read the same latch at their entries.
             if (state.authTransportsTornDown === true) return false;
             state.authTransportsTornDown = true;
             // Step 2.
@@ -8064,6 +8086,17 @@
                             const input = session.termInputBuffer;
                             session.termInputBuffer = "";
                             session.termSendTimer = null;
+                            // Issue #143 T23 (T22 carry-over ②): the revoke
+                            // already dropped what was buffered and cleared the
+                            // armed timer, but a keystroke that lands AFTER the
+                            // revoke re-buffers and this POST would carry the
+                            // dead credential again. Same latch as the two dial
+                            // guards, checked here at the network boundary so no
+                            // input survives into a 401. Reaching this line
+                            // needs a focused terminal under the full-viewport
+                            // #137 mask, so the guard closes the gap the mask
+                            // only happens to cover.
+                            if (state.authExpired === true) return;
                             try {
                                 await api("/api/instances/input", { method: "POST", body: JSON.stringify({ id: session.id, input }) });
                             } catch (e) {
@@ -9093,6 +9126,21 @@
         // to prevent out-of-order writes or race conditions.
         async function loadLog(session) {
             if (!session) return;
+            // Issue #143 T23 (T22 carry-over ②): this is the third network
+            // entry of the page and the only one that never carried a latch.
+            // The revoke loop is a per-PAGE snapshot taken at revoke time, so
+            // a session activated AFTER the revoke is invisible to it, and
+            // connectTTY/startSSE cannot cover a replay they do not own: the
+            // Refresh & Scroll-to-Bottom button, the tab-activate path and
+            // reconcileTerminalSessions all reach this fetch directly, and it
+            // carries `headers` — the dead credential — on the wire. In
+            // practice the full-viewport #137 mask (position:fixed,
+            // z-index:9999) already covers the button and the terminal, so
+            // these paths need a click the user cannot land; the guard makes
+            // the guarantee structural instead of a hit-test accident. One
+            // line, at the entry, so every caller is covered without touching
+            // any of them.
+            if (state.authExpired === true) return;
             // Cancel previous load if any
             if (session.loadLogController) {
                 session.loadLogController.abort();
@@ -9984,6 +10032,32 @@
                 };
 
                 ws.onclose = (ev) => {
+                    // Issue #143 T23: the FIRST judgement this handler makes is
+                    // on the close code. 4401 is not a dropped connection but
+                    // the server's proof that this page's credential is dead
+                    // (revoked or expired, T20/API.md), so the only correct
+                    // action is the single revoke entry — never the backoff
+                    // below, which would knock on the door with a dead token and
+                    // burn the per-IP auth limiter (PLAN 5.D.3, 2.4). The entry
+                    // is idempotent and its disconnectTTY step detaches this
+                    // very handler before closing, so nothing here can recurse.
+                    // Returning skips the rest of the body on purpose: the
+                    // cleanup it performs (decoder reset, generation bump and
+                    // inflate pipe teardown, watchdog, reconnect/resize timers,
+                    // socket reference) is already inside disconnectTTY, which leaves
+                    // ttyState 'DISCONNECTING' with a null socket — the state
+                    // the T22 suite pins. The only statements skipped beyond
+                    // those are the two closure-local timeout clears, and the
+                    // T22 inventory proves those arms die on the nulled
+                    // session.ttySocket identity plus the dial guards. #87's
+                    // abnormal-close visibility is kept for 4401 explicitly.
+                    // Every other code — 1000, 1006, 1013, the lot — falls
+                    // through to unchanged handling.
+                    if (ev && ev.code === 4401) {
+                        console.warn("tty ws closed:", ev.code, ev.reason || "");
+                        teardownAllTransportsOnAuthRevoke();
+                        return;
+                    }
                     // Surface abnormal closes (issue #87 review nit): the
                     // server's 1013 reasons ("instance not running", replay
                     // read failures) were previously invisible.
@@ -10163,6 +10237,23 @@
             };
             es.addEventListener("log", onLog);
             es.onmessage = onLog;
+
+            // Issue #143 T23 (PLAN 5.D.4): the server ends this stream with a
+            // named `auth_expired` frame once the credential is revoked or the
+            // lease expired (T21). A raw EventSource reconnects BY ITSELF when
+            // the stream ends, so close() lands first and the revoke entry
+            // second: the first line removes the auto-reconnect, the second
+            // latches the credential, stops the pollers, tears every transport
+            // down and paints the existing #137 overlay — the same entry 4401
+            // and the API 401 path use, never a second copy of the teardown.
+            // disconnectTTY closes this stream a second time and that is a spec
+            // no-op on a CLOSED EventSource. The ordinary `error` path below
+            // keeps its existing reconnect semantics untouched: a dropped
+            // stream is not a credential statement.
+            es.addEventListener("auth_expired", () => {
+                es.close();
+                teardownAllTransportsOnAuthRevoke();
+            });
 
             es.onerror = () => { es.close(); setTimeout(() => startSSE(session), 2000); };
             session.logStream = es;

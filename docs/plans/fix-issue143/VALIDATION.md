@@ -174,3 +174,15 @@
 - **隐私证据**：三文件 0 命中（仅合成 `?token=stale`/token=null）；无 token/IP/主机名。
 - **未验证项**：真实浏览器 4401/SSE 触发与端到端（T23 接线 + T80–T84 沙盒）；多 renderer 并发；T23 接线。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → 窄返工后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F4 逐条裁定。
+
+## T23 — 接线 4401 / SSE auth_expired / API 401（2026-12-11）
+
+- **基线/冻结对象**：`a38fdcd`；修改 `internal/ui/static/index.html`（+99/−4：认证分类、onclose 4401 首判、SSE auth_expired、401/429 分叉、loadLog+输入 POST 首行闩卫）+ `testdata/auth_revoke_teardown.test.mjs`（+376→收口微调）+ `testdata/connection_overlay_auth.test.mjs`（+48：harness 注入真实切片入口、latch 锚点 5→7、401/429 判别）。kinds/pty.js、go.mod/go.sum、403/5xx/network 分类、视觉零改动。
+- **实现摘要**：TTY onclose 首判 `ev.code===4401` → T22 入口后 return（不进 backoff）；SSE `auth_expired` 监听器先 `es.close()` 再进同一入口（latch setter 观测证明 close 早于入口首行）；API 401 经 showConnectionFailure 唯一分类点复用同一入口；独立 429 仅 `showAuthExpired(true)`（latch+停轮询+限流文案，传输清理实测 0 次）；loadLog 与 legacy 输入 POST 补首行闩卫（#137 遮罩挡点击之上加结构保证，真实可达性分析入注释）；无自动重试/第二登录链接/location.reload 新增。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑）：`go test ./internal/ui` 68 RUN 全绿（11s）；`node --test` auth_revoke_teardown **16/16**、connection_overlay_auth **8/8**（各复跑 2 次一致）；六受影响 suite 合跑 156/156；gofmt/vet/build 干净。
+- **变异证据**：tester A–E2 7/7 killed + F 恒等对照 24/24 + Z 还原对照；评审2（节点2）M1–M9 全捕获无假绿（M1 4401 判后移、M2 删 es.close、M3 删 401 入口、M4 429 调清理、M5 403 触发清理、M6 删幂等闩、M7/M8 删闩卫、M9 4401 不早退）+ 边界探针 7/7（双 WS 并发 4401 清理恰一次、401→429 清理不重入但文案重贴（基线既有）、429→401 终态正确、SSE onerror×auth_expired 三到达序均无重拨、隐藏 tab/renderer session 均被 disconnect；4401 早退跳过的语句无遗漏清理——connectTimeout/handshakeTimeout 回调被 ttySocket 身份检查+闩卫兜住）。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE（F1–F6 OK/INFO）；评审2（opencode-go-openai/minimax-m3.1-flash，**minimax-cn/MiniMax-M3.1-Flash 节点技术失败无输出后链切换**）APPROVE（F1 LOW 锚点真空 + F2/F3 INFO）；仲裁（kimi-cn/k3.1-pro）裁定：F1 VALID（:877 锚点 indexOf -1 假阳性——收口加 includes 守卫，M2 转杀自证第 16 例 FAIL；非套件级假绿，运行时断言本已捕获）；F2 INVALID 驳回（401 后 429 重贴限流文案为基线既有分类行为，PLAN §2.4 明确保留 #137 语义——记入 TASK.md 范围注记作后续独立项）；F3 VALID（删两处死语句+无用途残留变量）。
+- **范围注记**：401 后再来 429 会把已撤销标题重贴为"Too many failed attempts"（清理不重入）——基线既有分类行为，PLAN §2.4 保留，属后续独立项。
+- **隐私证据**：冻结 diff 无 token/高熵串/路径/邮箱/私网 IP；kinds/pty.js:414 renderer input fallback 经全仓 grep 确认为死码（window.api 未导出）。**环境事故（均已复原并复跑全绿）**：tester 首轮 `GOFLAGS=-mod=mod` 误改 go.mod（x/term indirect→direct）→ git checkout 复原；评审2 首跑同因误改 go.mod → 还原后默认 readonly 重跑结果不变。
+- **未验证项**：真实浏览器/真机 4401/auth_expired 端到端与多 backoff 周期观察（T80–T84 沙盒专项）；Go 侧 401/429 响应体；iPadOS Safari EventSource 重连时序；渲染器输入（T24 域）。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE**；评审2（opencode-go-openai/minimax-m3.1-flash，节点2 链切换）**APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F3 逐条裁定。

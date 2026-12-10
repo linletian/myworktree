@@ -286,7 +286,7 @@
   - **状态（2026-12-10，主集成者登记）**：builder（studio2207 首节点）完成 `teardownAllTransportsOnAuthRevoke` 幂等入口（latch→stopAuthPolling→逐 session disconnectTTY+clearAuthTeardownSessionTimers→#137 遮罩）+ session 可达 timer 清单 + 闭包局部定时器闩卫拦截（不重构 connectTTY）；tester 同模型独立复跑 PASS（6/6 变异 killed、切片路径敏感性已核实）；评审1 APPROVE、评审2 REQUEST_CHANGES（3 LOW/INFO）；仲裁裁定 F1–F4 VALID——F1 假绿必修（test 7 增 guard 前缀四类新建传输语句 0 次断言+主构造 guard 后存在性，D2-A/D2-B 转杀自证）、F2 注释改写（停止闩两写入者单向）、F3 边界注释+T23 承接（生产不改）、F4 T23 承接。delta 双 APPROVE（评审2 独立复杀 D2-A–F 6/6 + go wrapper 同敏感 + 全量 481/481）。最终 node 9/9+7/7、internal/ui 全绿、go wrapper Skip 语义成立。证据见 [VALIDATION.md](VALIDATION.md) T22 节。
   - **承接（T23，2026-12-10，仲裁 F3/F4）**：① T23 接线三入口（4401/SSE auth_expired/API 401）时必须断言"重复触发只清理一次"，不得以 T22 自身全绿作为接线证据；② 撤销后才激活的 session 不被一次性快照循环覆盖，仅靠 connectTTY/startSSE 首行闩卫保护——T23 须验证真实可达的 loadLog（无闩卫，可再发一次带死凭证 GET）/输入路径并处置；③ 入口当前无生产调用方（预期）。
 
-- [ ] **T23 — 接线 `4401`、SSE `auth_expired` 和 API 401，禁止认证重连**
+- [x] **T23 — 接线 `4401`、SSE `auth_expired` 和 API 401，禁止认证重连**
   - **执行者**：前端工程师/agent。
   - **依赖**：T20、T21、T22。
   - **允许修改**：`internal/ui/static/index.html` 的 TTY onclose、SSE 和认证错误分类必要段，以及 T22 的直接测试。
@@ -294,6 +294,8 @@
   - **禁止**：其他 close code、403/5xx/network 分类不得改变；不得增加自动重试或第二登录链接；不得仅凭 429 关闭仍有授权证据的现有传输。
   - **验证**：观察多个旧 backoff 周期无新 WS/SSE；4401 不进入普通 reconnect；独立 429 的传输清理调用次数为 0；429/403/network 旧测试继续通过。
   - **完成证据**：真实源码切片测试和源码锚点检查。
+  - **状态（2026-12-10/11，主集成者登记）**：builder（studio2207 首节点）完成三入口接线（onclose 4401 首判 return 跳 backoff、SSE auth_expired 先 es.close() 再入口、API 401 复用 showConnectionFailure 唯一分类点）+ 独立 429 仅 latch/停轮询/限流文案（传输清理 0 次）+ T22 承接②落地（loadLog/输入 POST 首行闩卫，#137 遮罩挡点击之上加结构保证）；tester 同模型独立复跑 PASS（7/7 变异 killed）；首轮双评审均 APPROVE（评审2 为 minimax-cn 节点技术失败后链切换至 opencode-go-openai/minimax-m3.1-flash；其 9 变异全捕获 + 边界探针 7/7）；仲裁裁定 F1/F3 测试卫生修（indexOf -1 假阳性锚点加 includes 守卫、删两处死语句，M2 转杀自证 3 FAIL）、F2 INVALID 驳回（401 后 429 覆盖文案为基线既有 showAuthExpired(status===429) 行为，PLAN §2.4 明确保留 #137 语义，登记后续项）。最终 node 16/16+8/8、internal/ui 68 RUN 全绿。证据见 [VALIDATION.md](VALIDATION.md) T23 节。
+  - **范围注记（评审2 探针，2026-12-11）**：401 后再来 429 会把已撤销标题重贴为"Too many failed attempts"（清理不重入）——基线既有分类行为，PLAN §2.4 保留，属后续独立项。
 
 - [ ] **T19 — 将 cookie expiry 接入主站请求、TTY 与 SSE**
   - **执行者**：后端工程师/agent。
