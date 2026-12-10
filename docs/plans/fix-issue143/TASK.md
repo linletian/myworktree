@@ -330,7 +330,7 @@
 
 ## 5. opencode / dsh / Portal
 
-- [ ] **T30 — 在独立沙盒证明 ReverseProxy cancel 与 hijack 的真实行为**
+- [x] **T30 — 在独立沙盒证明 ReverseProxy cancel 与 hijack 的真实行为**
   - **执行者**：后端调研工程师/agent。
   - **依赖**：T14。
   - **允许修改**：主工作区零修改；只在独立沙盒创建最小临时 Go/TCP/WS 测试，结束后归档文字结论并删除自己创建的资源。
@@ -338,6 +338,8 @@
   - **禁止**：不启动浏览器、不操作 token、不实现通用框架、不凭标准库阅读直接下结论；不得把文字报告当作唯一长期证据。
   - **验证**：主集成者核对实际沙盒源码和输出；四个问题都有实证，永久测试清单与 T32/T42 对齐。
   - **完成证据**：明确“需要/不需要 hijack 连接捕获”的结论，决定 T31 是否产生代码；T32/T42 已接收相同场景的永久测试要求。
+  - **状态（2026-12-11，主集成者核对）**：调研 agent（studio2207 首节点）在 /tmp/mw-t30-sandbox 以 stdlib-only 真实 TCP 最小测试完成四问实证（Go 1.25.0，GOPROXY=off，主工作区零修改）。结论：Q1 普通 SSE 流 cancel→双端退出（panic abort Handler 形态）；Q2 Upgrade downstream 已 hijack 时 cancel→双端退出（条件：downstream pump 可结束）；Q2b 下游停滞不退出；Q3 Upgrade upstream（raw-TCP 与 net/http Hijack 两形态）cancel→upstream 经 stdlib 关 backConn 的 EOF 退出（upstream 侧 r.Context() 仅在 handler 返回后才 Done）；**Q4 下游停滞写+仅 cancel→handler 卡死不退出**；Q4b SetWriteDeadline/ Q4c 捕获 hijacked conn 后 Close→≤100ms 退出。**结论：需要 hijack 连接捕获（T31 必须产出代码）**。主线程核对：沙盒源码 4 个 main.go 与 16 份 raw 输出存在，q1/q2/q4 关键 verdict 行与结论一致；httptest.NewRecorder 不可用于 Q2–Q4（hijack 失败/停滞不可复现/panic 被吞）。沙盒 bin 已删，源码保留供复现。证据见 [VALIDATION.md](VALIDATION.md) T30 节。
+  - **承接（T32/T42，2026-12-11）**：10 场景永久回归测试清单见 [VALIDATION.md](VALIDATION.md) T30 节第 3 条（含"Upgrade+停滞下游+仅 cancel 断言 N 秒内不返回"的缺口场景与 no-cancel 控制组、禁用 httptest.Recorder）；T32/T42 的 tester 判据须引用本清单逐场景对照。
 
 - [ ] **T31 — 按 T30 证据实现认证感知 hijack/ResponseWriter 小助手**
   - **执行者**：后端工程师/agent。

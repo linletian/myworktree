@@ -223,3 +223,18 @@
 - **隐私证据**：新文件无真实 token（PROXYTOKEN/203.0.113.9 占位）；auth.json 未动（size=54/mtime 不变）。
 - **未验证项**：真实浏览器/daemon 在途竞态与限流计费实测（T80–T84）；iPadOS 真机回归（冻结基线字节级核对替代）。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → 返工后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F6 逐条裁定。
+
+## T30 — 沙盒实证 ReverseProxy cancel 与 hijack 行为（2026-12-11）
+
+- **性质**：调研批（主工作区零修改）。沙盒=/tmp/mw-t30-sandbox（stdlib-only go.mod + q1/q2/q3/q4 四个 main.go，GOPROXY=off，不联网）；raw 输出 16 份 + 索引 /tmp/mw-t30-evidence/README.md。Go 版本=1.25.0（go1.25.0 linux/amd64）。
+- **四问结论（全部来自真实 TCP 实跑，附 no-cancel 控制组）**：
+  - Q1 普通 SSE 流（FlushInterval=-1）：registry cancel→代理同 ms `panic net/http: abort Handler`（无 recover 形态为 unexpected EOF）退出、upstream ctx Done 退出、client EOF；下游 TCP 关闭同样双端退出。
+  - Q2 Upgrade downstream（已 hijack）：流式中 cancel→代理 +1ms 退出、client EOF、upstream EOF；控制组（不 cancel）9.5s 无人退出。下游停滞时不退出（并入 Q4）。
+  - Q3 Upgrade upstream：raw-TCP 与 net/http Hijack 两形态 cancel→upstream 经 stdlib 关 backConn 引发 EOF 退出；upstream 侧 `r.Context()` 仅在 handler 返回后才 Done（不能依赖它做撤销信号）。
+  - **Q4 下游停滞写（SO_RCVBUF 8KiB、256KiB chunk 灌满）+ 仅 cancel→proxy handler 6s 内无退出（卡死）**；`ResponseController.SetWriteDeadline`（穿透既有 headerTrackRW.Unwrap）或捕获 hijacked conn 后 Close→≤100ms 退出。
+- **核心结论：需要 hijack 连接捕获（T31 必须产出代码）**——ctx cancel 已能关 upstream 并在 pump 可结束时拆双端，但停滞下游只有"登记 hijacked net.Conn+撤销幂等 Close"或 SetWriteDeadline 能让 handler 返回。
+- **方法学证据**：httptest.NewRecorder 下 Upgrade 直接失败（non-Hijacker）、停滞写永不阻塞、inTest 吞 copyResponse panic——**Q2–Q4 禁止用 Recorder，必须真实 TCP listener**（已写入 T32/T42 测试要求）。
+- **主集成者核对**：沙盒源码与 16 份输出存在，q1/q2/q4 关键 verdict 行与结论一致（q3 首轮 mode 判断 bug 未触发 cancel，agent 修复后同名覆盖，无效版不作证据）。沙盒 bin 已删（源码+go.mod 保留供 README 复现命令）；在途自有进程 0；主工作区 git status 干净。
+- **承接（T32/T42）**：10 场景永久回归测试清单——①普通 SSE+registry cancel 双端退出；②普通 SSE+下游 TCP 关闭；③Upgrade(101)+cancel 双端退出 0 goroutine/FD 残留；④Upgrade+下游关闭；⑤Upgrade+停滞+仅 cancel 断言 N 秒内不返回（记录缺口=T31 存在理由）；⑥停滞+捕获 conn Close ≤100ms；⑦普通 SSE 停滞+SetWriteDeadline 写超时退出；⑧raw-TCP upstream Upgrade cancel→upstream EOF；⑨每个 Upgrade 场景配 no-cancel 控制组；⑩禁用 httptest.NewRecorder。
+- **未验证项**：Q2–Q4 未在 HTTPS/真实反代链路复测（T32/T42 永久测试将覆盖真实 mock upstream）；Go 未来版本行为漂移风险（结论绑定 1.25.0）。
+- **双评审**：不适用（调研批，按卡面"主集成者核对实际沙盒源码和输出"验证；无生产代码产出）。
