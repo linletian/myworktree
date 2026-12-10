@@ -241,7 +241,7 @@
   - **状态（2026-12-10，主集成者登记）**：builder（studio2207 首节点）完成 `RegisterExpiring`/每连接一次性 timer 注入 factory/到期复核重排/expired 与 revoked 分离原因/共用幂等 detach；tester 同模型独立复跑 PASS（5/5 变异 killed）；双评审独立同判 REQUEST_CHANGES——**CRITICAL：`newSystemTimer` 建后从不消费 `t.C`，生产到期回调永不触发**（N8 死缝变异全绿存活，评审2 AfterFunc 修复形态已验证）+ race 假红错窗 + 两处假绿测试；仲裁裁定 C1–C4+L1 本批必修、L2（持锁调注入时钟 panic 永锁）defer、F6 驳回、I1 可选。返工：AfterFunc(delay,fire)（armed 期零驻留 goroutine）、race 用例改按 `Reason()` 统计终局+有界等待（生产 Published/Panics/Expired 账务零变更）、生产缝正控正测、双分支竞态、两条契约测试，并顺手修复另一处真间歇 calls 错窗。delta 双 APPROVE（评审2：N8b/N9/N10/N11 全转杀、目标 race 连续 5 次+全包 5/5+6×负载 60×全绿）。主线程合并前 3 次 race 确认全绿。最终 authn 82 PASS、race 干净。证据见 [VALIDATION.md](VALIDATION.md) T17 节。
   - **承接（T19/T20，2026-12-10）**：`newWithTiming` 保持 unexported，T19 接线需自备时钟 knob；`Stop()` 不触发 hook（文档契约：shutdown 既非 revoke 也非 expire，transport 拆除归各自 owner）；调用方须用 `Reason()/CloseReason()` 区分 revoked/expired（`Revoked()` 对 expired 为 false）；R1 残余：hook 自连接用例 20ms/40ms 计时边距在高停滞下可 flake（100×+60× 未复现）。
 
-- [ ] **T18 — 查询与 Cookie 脱敏同步剥离 myworktree 凭证**
+- [x] **T18 — 查询与 Cookie 脱敏同步剥离 myworktree 凭证**
   - **执行者**：后端工程师/agent。
   - **依赖**：T15。
   - **允许修改**：`internal/authq/authq.go` 与 `authq_test.go`，属于 PLAN 第 4 原子变更。
@@ -249,6 +249,8 @@
   - **禁止**：不泄露 token/lease 到测试输出，不改变无关参数，不在上游 Director 另造一套脱敏规则。
   - **验证**：token/lease 顺序、重复参数、分号、畸形转义、无关参数保留和既有 StripToken 用例；Cookie 多 header、混合 Cookie、空结果、大小写与 `mw_` 名称模式，非 myworktree Cookie 原样保留。
   - **完成证据**：authq 测试全绿，所有代理可复用同一脱敏路径。
+  - **状态（2026-12-10，主集成者登记）**：builder（studio2207 首节点）完成 `StripToken` 双删（`credentialSegRe` 精确 `token|mw_lease`，保留原编码/顺序）+ 共享 `StripMyworktreeCookies`（逐 header/逐 Cookie 删 `mw_` 前缀、保序保值、空结果删 header，大小写敏感理由入注释）；tester 同模型独立复跑 PASS（3/3 变异 killed + 恒等对照）；双评审均 APPROVE（评审2 12 变异 11 杀、M8 空白归一化存活 + F1–F6）；仲裁裁定 F1–F5 VALID（注释-事实一致性：TrimSpace/重组口径修正、断言注释纠正、与 dsh Director EqualFold 有意差异注明、bootstrap 先读原始 query 顺序约束、"must call" 措辞）、F6 INVALID（非规范化键无实曝面）。收口仅注释+1 用例（`inner space run kept`，M8 转杀自证），生产逻辑零改动。最终 authq 21 RUN 全绿、race ok、opencode_web/dsh_web 回归 ok。**登记口径**：Director 接线属 T27/T32/T42 义务，本卡只交付可复用脱敏路径；query 形式遗留 `mw_token=` 按 PLAN 只删 token/mw_lease。证据见 [VALIDATION.md](VALIDATION.md) T18 节。
+  - **承接（T27/T32/T42，2026-12-10）**：opencode_web/proxy.go 与 dsh_web/proxy.go 目前仅调 StripToken（dsh 另有自有 `mw_token`+`dsh-auth-*` 规则），两 Director 均须接到 `StripMyworktreeCookies`；dsh bootstrap 必须先消费入站原始 query 验 lease 再脱敏出站（authq.go 注释已注明顺序约束）。
 
 ## 4. 主站长连接与 Web UI
 

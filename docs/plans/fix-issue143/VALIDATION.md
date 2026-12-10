@@ -125,3 +125,16 @@
 - **隐私证据**：测试/日志零真实凭证（全 `fake-t11-token-NNNN`）；真实 auth.json mtime/size/sha256 全程未变（评审2 复核）；overlay 变异源全在 /tmp，仓库零改动。
 - **未验证项**：T19/T20 接线（生产 `RegisterExpiring` 调用方尚不存在，端到端到期断连未验证）；非 Linux timer 语义；T80–T84 沙盒。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）REQUEST_CHANGES → delta **APPROVE**；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → delta **APPROVE**。仲裁（kimi-cn/k3.1-pro）C1/C2/C3/C4/L1/L2/F6/I1 逐条裁定。
+
+## T18 — 查询与 Cookie 脱敏同步剥离 myworktree 凭证（2026-12-10）
+
+- **基线/冻结对象**：`02d5b51`；修改 `internal/authq/authq.go`（收口后 +143/−14）与 `authq_test.go`（+238/−9）。未触碰 Director/上游/internal/app/解析框架。
+- **实现摘要**：`StripToken` 双删（`credentialSegRe` 精确匹配 `token|mw_lease`，parse 失败走 verbatim 正则回退，无凭证段整串丢弃）；新增共享 `StripMyworktreeCookies(http.Header)`：逐 header/逐 Cookie 解析，删除 `mw_` 前缀名（各 lease 与遗留 `mw_token`，前缀匹配大小写不折叠——myworktree 只铸小写名、折叠会误删第三方 `MW_`，与 dsh Director 遗留 EqualFold 的有意差异已注明），保留非 myworktree Cookie 顺序与值（分段 TrimSpace+`; ` 重组，段内字节不改），空结果删除整个 header；导出 `CookiePrefix`/`LeaseQueryParam`。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；`go test ./internal/authq` **21 RUN（5 顶层+16 子测）全绿**；`-race` ok；opencode_web/dsh_web 回归 ok。
+- **变异证据**：tester A/B/C 3/3 killed + 恒等对照 exit 0；评审2 12 变异 11 杀（EqualFold 折叠、重排、整 header 删、Contains、`;` join、取消 mw_lease、保空 header、值篡改、只删 mw_token、丢尾 Cookie）+ M0 恒等；M8（空白归一化）首轮存活 → 收口用例 `inner space run kept` 转杀（builder overlay 自证：唯一失败子测即新用例）；评审2 边界探针 14 项（重复名、非规范化键、空 header、子串值、空前缀名、lookalike 保留等）。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE（F1–F5 info）；评审2（minimax-cn/MiniMax-M3.1-Flash）APPROVE + F1–F6；仲裁（kimi-cn/k3.1-pro）裁定：F1–F5 VALID（注释与实现事实一致性收窄：TrimSpace/重组口径、断言注释反向纠正、Director EqualFold 差异注明、bootstrap 顺序约束、规范性 must call 措辞；均为注释+1 用例，生产逻辑零改动）；F6 INVALID（非规范化 header 键仅手工 map 探针可达，http.Header 规范键语义即仓库实路径，不为此扩大扫描）。
+- **登记口径**：① `StripMyworktreeCookies` 本批无生产调用点——opencode/dsh 两 Director 接线属 T27/T32/T42 义务（authq.go 注释已改为规范性 must call）；② dsh bootstrap 必须先消费入站原始 query 验 lease、再对出站调 StripToken（顺序约束入注释）；③ query 形式遗留 `mw_token=` 按 PLAN 仅删 token/mw_lease（不在本批范围）；④ `a=1&&token=x`→`a=1&` 尾分隔符为基线既有解析 quirk。
+- **隐私证据**：测试值全合成、失败输出仅名称/计数/长度；真实 auth.json mtime/size/sha256 全程未变（评审2 复核）。
+- **环境记录**：/tmp tmpfs 配额一度被多批 GOCACHE 占满致评审2 转用 /dev/shm；主集成者收口时清理全部可再生构建缓存（证据目录保留）后 authq 复跑 ok——首次主线程 FAIL 为磁盘配额非测试失败。
+- **未验证项**：Director 接线与上游抓包 fixture（后续批次）、真实代理链路端到端、T80–T84 沙盒。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE**；评审2（minimax-cn/MiniMax-M3.1-Flash）**APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F6 逐条裁定。
