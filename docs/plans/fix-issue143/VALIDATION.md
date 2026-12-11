@@ -367,3 +367,15 @@
 - **隐私证据**：diff 全量扫 sk-/Bearer/私钥/API key 0 命中；新增长字面量仅 fixture audience 与既有 sekret-dynamic；auth.json mtime 2026-11-09（未读未写）；失败信息只报长度/布尔/状态码。
 - **未验证项**：真实浏览器跨 origin、真机/真沙盒短 TTL（T80–T84）、多 daemon 同罐浏览器级互斥（单测覆盖未独立复跑）、src↔gate 轮换窗口。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → 收口后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F4+OBS-1 逐条裁定。
+
+## T46 — dsh cookie 到期与原实例恢复集成验收（2026-12-12）
+
+- **基线/冻结对象**：`fae6cc2`；仅新增 `internal/app/dsh_expiry_test.go`（收口后 1277 行 6 测试）。生产代码零改动。
+- **实现摘要（测试）**：真 TCP+真 authn 中心+真 Server+**经生产 ProxyStarter** 起真 per-instance listener（bridge-before-starter 序），LeaseClock=nil 真时钟；沙盒短 main lease 由 `authn.IssueLease` 直铸（§2.5 条款 8 禁生产 TTL 开关——测试直铸合规）→生产链铸短 dsh lease（ttl=mainExpiry−now 逐字继承）；到期时普通 SSE/WS+bridge-shaped 请求双端退出（客户端 socket EOF+上游 leg write 失败+`RegistryStats.Expired` +≥2，各 ≥2 帧先行证真活）；同 listener 重登录（POST /login 换新 main lease→重载 iframe 拿新 dsh lease）恢复原 fixture 字节全等；无自动续期（普通 cookie 导航 0 Set-Cookie；到期旧 lease 与重放 one-shot query 均 401 且 0 Set-Cookie）；无第二进程（/proc children 差集）；authGen 到期/恢复两相均不变；revoked/expired 双相可辨（Expired vs Published 计数+时序+签名拒绝）；身份矩阵 struct 全等（daemonID/PID/instanceID/status/upstream/proxy host:port/worktree）；AST 守卫（0 recorder/0 process control/0 shutdown-delete/≥2 net.Listen）。bodyAfterHead 有 Content-Length 读满即返回（零墙钟代价），无 CL 走读截止（SSE/101 流式语义零改动）。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；`-run TestT46 -v` **6 PASS/0 SKIP**（连跑 6+4 轮全绿）；`-race` ok 0 DATA RACE；liveness 窗口实测 4.0–4.8s（收口前 79ms–960ms、红率 4/6 → 修后 0/7）。
+- **变异证据**：tester A–D 4/4 killed（身份漂移注入/expiry 记账改 revoked/恢复读新字节/401 上 Set-Cookie）+ E 恒等（拥塞 flake 串行复跑绿，登记）；评审2 独立 M1–M5 killed（停摆服务端到期定时器/lease 改发新 24h/门禁接受过期 cookie/上游忽略 write 失败/恢复返回不同字节），M6/M8 弱口径变异存活=弱口径披露证据（仲裁不要求转杀）；评审2 独立插桩：链前开销 4.002s→~15ms、开流租约余量 4.018–4.431s、帧数 98–109（裕度 ~50 倍）、F1 探针复验 bridgeNil=true 一致。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES（F1 证据口径+二轮 F5 HIGH 窗口）→ 两轮收口后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）：F1 VALID/MEDIUM 如实改写沿 T44 弱口径先例（无须造真 bridge——T44 已接受 app 层弱口径、字节级双端归 T43；登记真 muxBridge 由 T43 承重，T46 不得宣称该覆盖）；F2 VALID/LOW（WS 上界沿 SSE/bridge 同形）；F3 INVALID 登记（计数仅覆盖套件自建 listener 不得单独援引；AST 强化不强制）；F4 INVALID 对 T46（红在既有 T19 SSE 用例、0 DATA RACE、去 T46 亦红——**由主集成者另立独立 flake 跟踪项，不再仅重复登记**）；F5 为评审2 delta 轮新发现（非本轮引入但属交付物缺陷）由 builder 二轮收口。
+- **独立 flake 跟踪项（主集成者登记，2026-12-12）**：`TestRuntimeHealthStopJoinsAndIsSticky`（goroutine 计数负载敏感，多批复现）+ authn `TestExpiryAndRevocationRaceNotifyExactlyOnce`（200 轮统计竞态 1/15 级）+ T19/T44 相关 race 用例偶发——合计作为单独立项待用户排期，不在任何交付批的门禁绿里引用。
+- **隐私证据**：全程合成 token；auth.json mtime/size/sha256 复验未读未写；新文件无私网 IP/主机名/路径命中（测试日志运行时派生 IP 入报告需脱敏——未入提交）。
+- **未验证项**：真机/真沙盒短 TTL（T82 域）；到期瞬间 200→401 边界样点与到期×轮换并发（registry 层覆盖）；TLS/h2。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE** ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES ×2 → **APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F4+P1/M6 口径逐条裁定。

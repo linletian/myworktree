@@ -427,7 +427,7 @@
   - **状态（2026-12-12，主集成者登记）**：builder（studio2207 首节点，运行约 1h——本卡为 lease-only dsh bootstrap 全链）完成：主站 handleInstanceDshInfo 依据 main lease audience/expiry 铸 dsh purpose mw_lease（URL 零 token；无 main lease/空 token/未知→src 空 fail-closed；loopback src 逐字节不变）；dsh gate 重写 checkToken→(status,gen,expiry) 只认 dsh purpose+当前 audience（VerifyLease+LeaseClock 缝生产 nil）；种 mw_dsh_<id>_lease（T16 属性、MaxAge=剩余秒、收口后 maxAge<=0→-1 归一绝无会话 cookie）+尽力清 mw_token+302 双凭证清理；Director 调 T18 StripMyworktreeCookies+继续删 dsh-auth-*+relay 注入零改动；cookie 会话不 Set-Cookie 不续期（expiry 恒主站值）；master-token query 保持（POST 撤销、零 expiry→plain Register、GET/HEAD 302 无 Set-Cookie）；mw_token cookie 零读取、无 Bearer；expiry 经 RemoteBind(gen,expiry)→RegisterExpiring（T19 形状）；CheckTokenGate 缝改写为 lease gate（T41 交接闭合）；迁移 6 个既有测试文件到 lease 契约。tester 同模型独立复跑 PASS（A–D 4/4 killed：purpose 混用/MaxAge 固定/Director 跳剥离/302 保留 query）。首轮评审1 APPROVE、评审2 REQUEST_CHANGES（F1 MEDIUM：到期接线零测试钉住 M4 变异存活）；仲裁裁定 F1 最小修（补生产 dshRemoteBind 到期用例+零 expiry 对照，完整 WS/SSE/bridge 到期集成归 T46）+F3/F4/OBS-1 随批（诱饵行恢复呈递快照 token、注释改 T45 现状、MaxAge 亚秒归一）、F2 流程项（台账由主集成者登记）。收口后 delta 双 APPROVE（评审2 独立复杀 M4/OBS-1 红→绿/F3 新断言）。最终三包 735 PASS+4 SKIP、race 干净。证据见 [VALIDATION.md](VALIDATION.md) T45 节。
   - **登记口径**：loopback 未登录主站时远程 src 空=§5.F.5 字面口径（前端停留占位，文档 T60+ 域）；loopback dsh gate 旁路沿 T40/T42 语义；普通 WS/SSE/bridge 到期双端退出+listener 保留的完整集成归 T46；src↔gate 非原子读轮换窗口结构性（注释登记）。
 
-- [ ] **T46 — dsh cookie 到期与原实例恢复集成验收**
+- [x] **T46 — dsh cookie 到期与原实例恢复集成验收**
   - **执行者**：测试工程师/agent。
   - **依赖**：T25、T44、T45。
   - **允许修改**：只新增/修改直接集成测试；生产失败退回 T45 或对应 T40–T43，属于 PLAN 第 4 原子变更。
@@ -435,6 +435,8 @@
   - **禁止**：不通过重启 listener/实例恢复，不宣称真实 Agent 任务无感续跑，不把 revoked 基线失败混入 expired 结论。
   - **验证**：main/dsh expiry 一致、authGen 不变、普通/bridge 两路、重认证恢复。
   - **完成证据**：通过的集成测试；失败只重开所属生产任务，T46 不勾选。
+  - **状态（2026-12-12，主集成者登记）**：生产行为未发现失败、未退回。builder（studio2207 首节点）完成 internal/app/dsh_expiry_test.go（收口后 1277 行 6 测试，真 TCP+真 authn+真 Server+经**生产 ProxyStarter** 起真 per-instance listener，LeaseClock=nil 真时钟）：短 main lease（IssueLease 直铸，§2.5 条款 8 合规）→生产链铸短 dsh lease（ttl=mainExpiry−now 逐字继承）→到期普通 SSE/WS+bridge-shaped 请求双端退出（客户端 EOF+上游 write 失败+Expired 记账，各 ≥2 帧先行证真活）、同 listener 重登录恢复原 fixture 字节全等、无自动续期（到期旧 lease 重放 401 且 0 Set-Cookie）、无第二进程差集、authGen 到期/恢复两相均不变、revoked/expired 双相可辨（Expired vs Published 计数+时序+签名拒绝）、身份矩阵 struct 全等、AST 守卫。tester 同模型独立复跑 PASS（A–D 4/4 killed；恒等对照一次拥塞 flake 串行复跑绿）；首轮评审1 APPROVE、评审2 REQUEST_CHANGES（F1 MEDIUM：bridge 用例未进 muxBridge 分支——零值 Handle RemoteCapable=false；F5 HIGH 二轮发现：liveness 窗口仅 79ms–960ms 致 4/6 红）；仲裁裁定 F1 如实改写（沿 T44 弱口径先例，无须造真 bridge）+F2 WS 上界随批、F3/F4 驳回登记、F4 要求主集成者**另立独立 flake 跟踪项**。收口两轮：F1 改写+用例更名 GateBoundBridgeShapedRequest、F5 修复（bodyAfterHead 有 Content-Length 读满即返回，零墙钟代价，窗口 4.0–4.8s，红率 0/7）。delta 双 APPROVE（评审2 独立插桩证窗口裕度 ~50 倍、10/10 轮全绿、F1/F2 未被破坏）。最终 app 全绿+race 干净+6 PASS/0 SKIP。证据见 [VALIDATION.md](VALIDATION.md) T46 节。
+  - **登记口径**：muxBridge 字节级双端归 T43/dsh_web（app 层=gate bind+通用反代路径，如实声明）；PID=测试进程自身（in-process mock 上游）；真实 Agent 任务续跑不宣称（T83）；到期瞬间 200→401 边界样点与到期×轮换并发由 authn registry 层测试覆盖（T46 顺序做）；生产 listener 绑 LAN 地址（合成 token+临时端口）。
 
 - [x] **T42 — dsh 普通 ReverseProxy 流式与 WS 双端撤销**
   - **执行者**：后端工程师/agent。
