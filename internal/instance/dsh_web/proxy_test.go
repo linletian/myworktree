@@ -198,6 +198,10 @@ type dynToken struct {
 	mu     sync.Mutex
 	token  string
 	loadOK bool
+	// gen rides along since R2-F1: the real bridge answers the generation from
+	// the SAME Snapshot as the token, so this stand-in bumps it on a token
+	// change and keeps it otherwise — no T40 assertion depends on its value.
+	gen uint64
 }
 
 func newDynToken(token string) *dynToken { return &dynToken{token: token, loadOK: true} }
@@ -205,15 +209,18 @@ func newDynToken(token string) *dynToken { return &dynToken{token: token, loadOK
 // set publishes a new state (rotation, empty, or a failed load).
 func (d *dynToken) set(token string, loadOK bool) {
 	d.mu.Lock()
+	if token != d.token {
+		d.gen++ // a rotation is a generation bump, as authn does it
+	}
 	d.token, d.loadOK = token, loadOK
 	d.mu.Unlock()
 }
 
 // source is the bridge handed to ProxyConfig.ClientToken.
-func (d *dynToken) source() (string, bool) {
+func (d *dynToken) source() (string, uint64, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.token, d.loadOK
+	return d.token, d.gen, d.loadOK
 }
 
 // remoteGateFixture is newProxyFixture with the mandatory remote token gate

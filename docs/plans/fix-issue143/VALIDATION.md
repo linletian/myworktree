@@ -320,3 +320,14 @@
 - **隐私证据**：双诱饵（startup-snapshot-decoy / cfg-authtoken-decoy）零外泄（只报长度/布尔）；真实 auth.json sha256/mtime/size 全程未变。
 - **未验证项**：真机浏览器端到端、前端轮询/重载、Portal（T50）/per-daemon lease src（T45）。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）APPROVE → 收口后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）R2-F1–F6+R1-F1 逐条裁定。
+
+## T42 — dsh 普通 ReverseProxy 流式与 WS 双端撤销（2026-12-11）
+
+- **基线/冻结对象**：`748ae11`；修改 `internal/instance/dsh_web/proxy.go`（RemoteBind seam+消费、writer 链、ErrorHandler Unwrap 链）、`internal/app/app.go`（dshClientTokenSource 三元组+dshRemoteBind+安装点——扩约安装点自然延续）+ `proxy_revocation_test.go`（17 测试，harness 用真 authn.Revocation）+ `dsh_remote_bind_test.go`（4 测试）+ 既有测试三元机械适配（签名涟漪，登记无逻辑夹带）。bridge.go/relay/CheckTokenGate 语义/每实例生命周期零触碰。
+- **实现摘要**：ProxyConfig.RemoteBind `func(gen uint64) (<-chan struct{}, func())`——gate 认证成功后以**同源 gen** 入账（Register(gen, once 关通道)，拒绝即已闭通道=fail closed）；gate 读与 bind 同一次 Snapshot 的 token+gen（轮换窗口闭合）；writer 链=Revocable→headerTrackRW→w（tracker 在内供 ErrorHandler Unwrap、T31 在外供 Flush/Hijack 捕获）；拒绝 bind 在武装 forwarder/wrapper/上游前非阻塞命中→401 return（defer unregister 保留）；普通 SSE=revoke→派生 ctx cancel→ReverseProxy 停复制；findHeaderTracker 加 seen/self 自环防护。loopback 不入账。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；三包全绿；`-race` 两包 0 DATA RACE；`-run 'Revoc|RemoteBind' -v` 14 PASS（T42 套件 17 测全 PASS）。
+- **变异证据**：tester A–D killed（删安装/缓存旧 gen/删 T31 包装）+ F1 复活（包原始 w）killed + E 恒等；评审2 独立探针 A（生产桥+真实中心+真实轮换）首轮 FAIL-OPEN 确定性复现→返工后 A' 陈旧代际 REFUSED+账本 0；MA/MA1/MA2（Register 改回现读 Snapshot）、MD/MD2（删 fail-closed notify）、MF（401 也入账）、MG（删拒绝检查）全转杀；MB/MC/ME 不回退（defer unregister/ErrorHandler/hijack 捕获）；D'/E'（拒绝=401 非 502、撤销恰 101 前→401 零隧道）。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE（F1 MEDIUM 承认窗口建议修）→ delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES（R2-F1 HIGH fail-OPEN）→ 返工后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）：R2-F1 VALID/HIGH 本批必修（T14 (d) 两次分离读必杀先例+PLAN §2.2.7"authn owns the answer"恰要求传入 gate 同源 gen；T45 是 lease 化不能承接本批 master-token DoD、deferral 未登记不得 defer；app.go 为已扩约安装点自然延续可随批）；R2-F2 VALID（拒绝=401 非 502，重认证语义）；R2-F3 VALID（拒绝路径三测）；R1-F2 VALID/LOW 采纳、R1-F3 由 R2-F2 吸收。
+- **登记口径与残余**：① ⑦ 普通 SSE 停滞无 write deadline=如实缺口（不引入主站 15s 语义；hijack 停滞由 T31 capture 兜；普通流式 PARKED copy 按 T30 Q4 仍不闭合，边界已钉）；② R2-D1 自环防护无回归用例（MH 未杀）登记；③ R2-D3 占位风格（192.168.1.9 vs RFC5737）登记；④ TestRuntimeHealthStopJoinsAndIsSticky 与 authn 统计竞态用例=既有 flake 维持登记；⑤ T45 lease 化将重写 seam（本轮过渡态）；⑥ TLS/h2、真机 101 未验证。
+- **隐私证据**：无真实 token（alpha/bravo/flag 合成，输出只报长度/代际/计数）；auth.json mtime/size/sha256 前后一致；7 文件敏感串 0 命中。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → 返工后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）R2-F1/F2/F3+R1-F2/F3 逐条裁定。

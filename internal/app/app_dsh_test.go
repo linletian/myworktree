@@ -359,7 +359,7 @@ func TestHandleInstanceDshInfoIframeSrcFollowsDynamicToken(t *testing.T) {
 	src, _ := info("192.168.1.5:50099")["iframe_src"].(string)
 	assertSrcToken(t, src, authTokAlpha, true)
 	assertNoDecoy(src)
-	if bridgeTok, ok := srv.dshDrv.Proxy.ClientToken(); !ok || bridgeTok != srcToken(t, src) {
+	if bridgeTok, _, ok := srv.dshDrv.Proxy.ClientToken(); !ok || bridgeTok != srcToken(t, src) {
 		t.Fatalf("src token and the gate's bridge token diverge (srcLen=%d bridgeOK=%v bridgeLen=%d)",
 			len(srcToken(t, src)), ok, len(bridgeTok))
 	}
@@ -374,7 +374,7 @@ func TestHandleInstanceDshInfoIframeSrcFollowsDynamicToken(t *testing.T) {
 	if strings.Contains(src, authTokAlpha) {
 		t.Error("post-rotation src still embeds the superseded token")
 	}
-	if bridgeTok, ok := srv.dshDrv.Proxy.ClientToken(); !ok || subtle.ConstantTimeCompare([]byte(bridgeTok), []byte(srcToken(t, src))) != 1 {
+	if bridgeTok, _, ok := srv.dshDrv.Proxy.ClientToken(); !ok || subtle.ConstantTimeCompare([]byte(bridgeTok), []byte(srcToken(t, src))) != 1 {
 		t.Errorf("post-rotation src token does not match the gate's current bridge token")
 	}
 

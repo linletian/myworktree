@@ -51,7 +51,7 @@ func TestDshProxyClientTokenBridgeFollowsAuthCentre(t *testing.T) {
 		t.Fatal("New() must install the dsh client-token bridge from the auth centre (T40)")
 	}
 
-	tok, ok := src()
+	tok, _, ok := src()
 	if !ok {
 		t.Fatal("a healthy authority must report loadOK=true to the dsh gate")
 	}
@@ -61,7 +61,7 @@ func TestDshProxyClientTokenBridgeFollowsAuthCentre(t *testing.T) {
 	// centre — the bridge is a live view, not a second snapshot.
 	writeAuthToken(t, path, authTokBravo)
 	srv.AuthnCenter().Refresh(srv.tokenLoader())
-	tok, ok = src()
+	tok, _, ok = src()
 	if !ok {
 		t.Fatal("loadOK must stay true after a successful reload")
 	}
@@ -72,7 +72,7 @@ func TestDshProxyClientTokenBridgeFollowsAuthCentre(t *testing.T) {
 	// dsh_web's TestProxyTokenGateEmptyTokenKeepsRemoteClosed).
 	writeAuthToken(t, path, "")
 	srv.AuthnCenter().Refresh(srv.tokenLoader())
-	tok, ok = src()
+	tok, _, ok = src()
 	if !ok {
 		t.Fatal("an empty token is a successful load, so loadOK must be true")
 	}
@@ -89,7 +89,7 @@ func TestDshProxyClientTokenBridgeFollowsAuthCentre(t *testing.T) {
 		t.Fatalf("write truncated auth.json: %v", err)
 	}
 	srv.AuthnCenter().Refresh(srv.tokenLoader())
-	tok, ok = src()
+	tok, _, ok = src()
 	if ok {
 		t.Error("a failed load must report loadOK=false so the dsh gate answers 503")
 	}
@@ -138,7 +138,7 @@ func TestDshProxyClientTokenBridgeSurvivesConcurrentRefreshAndReads(t *testing.T
 					return
 				default:
 				}
-				tok, ok := src()
+				tok, _, ok := src()
 				reads.Add(1)
 				if !ok || (tok != authTokAlpha && tok != authTokBravo) {
 					bad.Add(1)

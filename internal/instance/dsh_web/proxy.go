@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"myworktree/internal/authn"
 	"myworktree/internal/authq"
 )
 
@@ -109,12 +110,69 @@ type ProxyConfig struct {
 	//     presented ?token= / mw_token cookie, so a rotation makes the new
 	//     token work and the old one 401 without any restart.
 	//
+	// R2-F1 adds the GENERATION to that one answer: the bridge is a single
+	// Snapshot read, so the token the gate compares and the authGen the
+	// connection must bind to come from the SAME read of the centre — the
+	// generation is then handed to RemoteBind verbatim. That closes the window
+	// the pre-R2 seam left open: reading the token here and the generation
+	// again inside the bind was two reads, and a rotation landing between them
+	// bound a superseded credential at the NEW generation, which the next bump
+	// alone would then end. One read, one generation, one bind: no window.
+	//
 	// nil means "no authority wired" — a hand-assembled fixture, never
 	// production, where app.New always installs the bridge. Unknown is then
 	// reported as unknown (503) instead of silently falling back to the
 	// AuthToken snapshot this task removes. loopbackClient bypasses the gate
 	// in every one of these states.
-	ClientToken func() (token string, loadOK bool)
+	ClientToken func() (token string, gen uint64, loadOK bool)
+	// RemoteBind is the T42 bridge into the daemon-wide auth centre's
+	// connection ledger (PLAN §5.C.3 第 1/3 条, §2.2 第 7 条; VALIDATION.md
+	// T31/T32 承接): installed by internal/app at the SAME dsh injection point
+	// as ClientToken. It registers AT THE GENERATION IT IS GIVEN — the one the
+	// gate just compared against (R2-F1) — and hands back the revocation
+	// channel plus the symmetric unregister. The proxy CONSUMES the channel: it
+	// owns no authority, publishes nothing and polls nothing (§2.2 第 4 条).
+	//
+	// Contract on the implementation (all three clauses are load-bearing):
+	//   - Register(gen, …) verbatim: no second Snapshot, no clamp of gen up or
+	//     down, no retry on refusal. Re-reading the centre here would put the
+	//     two reads back and reopen the R2-F1 window; clamping would silently
+	//     turn a refusal into an acceptance; retrying would fight §2.2 第 7 条,
+	//     which is authn's decision to make inside its own critical section.
+	//   - refusal (ErrStaleGeneration / ErrRegistryStopped) MUST answer with an
+	//     ALREADY CLOSED channel, never a live one and never nil: the proxy
+	//     below checks that channel non-blockingly before it arms anything and
+	//     answers 401 (R2-F2), so a closed channel IS the fail-closed signal.
+	//   - the channel is closed at most once, by the revocation or by that
+	//     refusal, and never by unregister.
+	//
+	// Why a bind here at all, when T32/opencode only READS a channel: the
+	// opencode proxy lives behind the main mux, so withAuth has already bound
+	// its request and app.AuthRevokeNotify(r)/AuthRequestContext(r) answer on
+	// the spot. This proxy owns its OWN per-instance listener and its own token
+	// gate (checkToken below), and its requests never traverse that middleware —
+	// there is NO binding on the request to read, and the generation a remote
+	// request authenticated at would never enter the ledger at all: a token
+	// rotation could revoke nothing, because nothing knows the connection exists.
+	// So the bind happens where the gate happens, with the gate's generation.
+	//
+	// The install seam is this ProxyConfig field, NOT opencode's package-level
+	// SetAuthBridge: same reason as T40 chose the ClientToken field — the bridge
+	// rides ProxyConfig → ProxyStarterFn snapshot → handler.cfg, so there is no
+	// package global, no install-order constraint between two Servers'
+	// construction, and no last-installer-wins ambiguity when a process hosts
+	// more than one Server.
+	//
+	// nil means "no authority wired" (a hand-assembled fixture; production
+	// app.New always installs): every request then takes the untouched pre-T42
+	// path — no ledger entry, no forwarder goroutine, no wrapper.
+	// Loopback clients NEVER call this (loopback 不登记, T42 卡): they bypass
+	// the gate above, so the bridge is only consulted inside that gate.
+	//
+	// revoke == nil ⇒ unbound/transparent. unregister is nil-safe and MUST run
+	// when the request returns — otherwise every authenticated remote request
+	// leaks one live ledger entry (and, once T45 gives it an expiry, a timer).
+	RemoteBind func(gen uint64) (revoke <-chan struct{}, unregister func())
 	// TLSCert / TLSKey: mirror the main listener's TLS (avoids mixed
 	// content for https pages). Empty = plain HTTP.
 	TLSCert string
@@ -276,6 +334,12 @@ func (p *proxyHandler) logf(format string, args ...any) {
 }
 
 func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// revoked/unregister carry the T42 generation registration of THIS request
+	// (see ProxyConfig.RemoteBind). Both stay nil on every unbound path —
+	// loopback (the gate below is skipped), gate-off and an unwired bridge — and
+	// nil is inert everywhere downstream.
+	var revoked <-chan struct{}
+	var unregister func()
 	// Token gate (remote mode): validate before any byte is forwarded.
 	// Loopback clients skip the gate — the same trust model as the main
 	// UI's loopback bypass (a local browser must reach the embed even
@@ -284,7 +348,8 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// against the startup snapshot (T40), and answers 503 when that source
 	// last failed to load — a transient config error is not a bad credential.
 	if p.cfg.RequireToken && !loopbackClient(r) {
-		switch status := p.checkToken(w, r); status {
+		status, gen := p.checkToken(w, r)
+		switch status {
 		case http.StatusOK:
 			// Authenticated: fall through to the token-free redirect below.
 		case http.StatusServiceUnavailable:
@@ -294,7 +359,43 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, status, map[string]string{"error": "unauthorized"})
 			return
 		}
+		// The gate passed at the centre's CURRENT generation — that is exactly
+		// the moment the connection must enter the ledger (T42 卡 "登记远程请求
+		// 代际"; §2.2 第 7 条): before this line nothing knew the connection
+		// existed, so a rotation could not end it; after it, revoke reaches both
+		// ends through the channel below. Loopback never reaches here, so
+		// loopback is never registered (T42 卡). unregister runs when THIS
+		// request returns — a plain detach, never a listener close, never a
+		// Shutdown, never markProxyDead (T42/PLAN §5.C.3 第 5 条禁止项): the
+		// instance and its per-instance listener outlive every revoked
+		// connection (D2/§2.3 实例存活 DoD).
+		if p.cfg.RemoteBind != nil {
+			// THE gate's generation goes in verbatim (R2-F1): same read that
+			// authenticated, same ledger entry. Nothing on this line re-reads,
+			// clamps or retries — see the ProxyConfig.RemoteBind contract.
+			revoked, unregister = p.cfg.RemoteBind(gen)
+			defer func() {
+				if unregister != nil {
+					unregister()
+				}
+			}()
+			// R2-F2 fail-closed: a bind that was REFUSED comes back on an
+			// already-closed channel. The check happens here, BEFORE anything is
+			// armed — no forwarder, no revocable wrapper, and above all no
+			// upstream request — so a refused generation never forwards a single
+			// byte. The answer is the gate's own 401 shape, because a generation
+			// revoked between the snapshot and this bind is exactly "旧代际不得
+			// 继续访问" (§2.2 第 7 条), and the deferred unregister above still
+			// runs (it is a nil-handle no-op on a refused bind).
+			select {
+			case <-revoked:
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+				return
+			default:
+			}
+		}
 	}
+
 	// A query token is only ever valid for the FIRST navigation (the
 	// frontend appends it to the iframe src); checkToken synced the
 	// proxy-origin HttpOnly cookie. Redirect to the token-free URL so
@@ -431,7 +532,13 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// headers are on the wire, so a 502 is impossible. Abort the
 		// connection instead so the browser fails loud rather than
 		// hanging on a truncated response.
-		if tr, ok := w.(*headerTrackRW); ok && tr.wroteHeader {
+		//
+		// T42: the writer handed back here is the writer ServeHTTP passed in,
+		// which on a bound REMOTE request is the T31 revocable wrapper with the
+		// tracker inside it — so the tracker is found through the Unwrap chain
+		// instead of by a bare type assertion, and the mid-body abort keeps
+		// working on both the wrapped and the untouched path.
+		if tr := findHeaderTracker(w); tr != nil && tr.wroteHeader {
 			panic(http.ErrAbortHandler)
 		}
 		writeJSON(w, http.StatusBadGateway, map[string]string{
@@ -439,7 +546,61 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	proxy.ServeHTTP(&headerTrackRW{ResponseWriter: w}, r)
+	// T42 (T30 承接清单, PLAN §5.C.3 第 1/3 条): both ends of every proxied
+	// connection of a REMOTE authenticated request. The shape is T32's verbatim
+	// (opencode_web/proxy.go): an unbound request (revoked == nil — loopback,
+	// gate-off, unwired bridge) takes the untouched pre-T42 path with no
+	// wrapper and no goroutine.
+	//
+	// Plain SSE / streaming: revoke → cancel → the ReverseProxy stops copying and
+	// the stdlib closes BOTH ends (T30 q1: same millisecond; q3/q8: upstream
+	// side ends through the transport close). The forwarder waits on two
+	// channels with no ticker, and the deferred cancel below is its stop signal,
+	// so it cannot outlive the request it was armed for.
+	//
+	// Upgrade: the 101 path is the half the stdlib cannot cover — after the
+	// hijack the pumps write on the raw conn, and a downstream that stopped
+	// reading parks the handler in a Write no cancel can interrupt (T30 q4, the
+	// recorded gap ⑤). The T31 helper captures the conn Hijack actually handed
+	// out through this writer's Unwrap chain and Closes it idempotently once on
+	// revocation (T30 q4b), while Flush/Hijack/ReadFrom/Unwrap stay intact.
+	//
+	// ⑦ (plain SSE stalled under SetWriteDeadline) stays deliberately unrung
+	// here: dsh's proxy sets no write deadline and must not acquire the main
+	// site's 15s SSE semantics (T26). A stalled PLAIN stream therefore ends on
+	// cancel as long as the copy loop is still running; if the copy itself is
+	// parked on a full socket toward a downstream that never reads, that is the
+	// T30 Q4 gap, which the capture above only closes for HIJACKED conns —
+	// registered as a gap, not as coverage.
+	// The tracker is built ONCE and is the inner writer on BOTH paths, so the
+	// chain is Revocable → headerTrackRW → w when bound and headerTrackRW → w
+	// when unbound. The order is a decision, not an accident:
+	//   - the tracker must stay INSIDE whatever the ReverseProxy is handed, or
+	//     ErrorHandler's findHeaderTracker cannot reach it and the mid-body
+	//     abort silently degrades into a 502 written after headers are already
+	//     on the wire (the regression this shape had: wrapping the raw w
+	//     dropped the tracker out of the chain entirely);
+	//   - the T31 wrapper stays OUTERMOST so every capability the ReverseProxy
+	//     asks of its writer — Flush, Hijack, ReadFrom — passes through the one
+	//     object that captures the hijacked conn, which is exactly the audited
+	//     T32 shape where RevocableResponseWriter is what proxy.ServeHTTP gets.
+	track := &headerTrackRW{ResponseWriter: w}
+	rw, serveReq := http.ResponseWriter(track), r
+	if revoked != nil {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		go func() {
+			select {
+			case <-revoked:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		rw = authn.NewRevocableResponseWriter(track, ctx, revoked)
+		serveReq = r.WithContext(ctx)
+	}
+
+	proxy.ServeHTTP(rw, serveReq)
 }
 
 // modifyResponse is the reverse proxy's single ordered response chain.
@@ -550,6 +711,36 @@ func (w *headerTrackRW) Write(b []byte) (int, error) {
 
 func (w *headerTrackRW) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// findHeaderTracker walks the Unwrap chain for the headerTrackRW of this
+// response (T42). It exists because ServeHTTP passes the tracker INSIDE the T31
+// revocable wrapper on a bound remote request, while an unbound request still
+// hands the tracker over directly: a bare type assertion would silently lose the
+// mid-body abort decision on exactly the wrapped path, and a revoked stream that
+// died after its headers were on the wire would hang the browser on a truncated
+// body instead of failing loud. The walk is the same chain http.ResponseController
+// walks; it is the only way to reach a field of a wrapper the stdlib itself only
+// reaches by unwrapping.
+func findHeaderTracker(w http.ResponseWriter) *headerTrackRW {
+	// R1-F2: a writer whose Unwrap returns itself (or a two-node cycle) would
+	// spin here forever inside an error path, so the walk is bounded by the
+	// writers it has already seen. A chain this long is a caller bug, and
+	// giving up on it means the tracker was not installed — the honest answer
+	// is then "no tracker", the same as a chain that simply never had one.
+	seen := make(map[http.ResponseWriter]bool, 4)
+	for w != nil && !seen[w] {
+		seen[w] = true
+		if tr, ok := w.(*headerTrackRW); ok {
+			return tr
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return nil
+		}
+		w = u.Unwrap()
+	}
+	return nil
+}
+
 // sessionCreateBody tees the session/create response stream and parses
 // the RPC envelope once the stream ends, marking the created session id
 // as owned by this instance (sessionwatch.go). The body is tiny (an
@@ -614,7 +805,7 @@ func (b *sessionCreateBody) finish() {
 //     presented token: the remote embed never runs unauthenticated;
 //   - anything else → exact raw constant-time comparison, so a rotated
 //     token authenticates and the superseded one 401s.
-func (p *proxyHandler) checkToken(w http.ResponseWriter, r *http.Request) int {
+func (p *proxyHandler) checkToken(w http.ResponseWriter, r *http.Request) (int, uint64) {
 	token := r.URL.Query().Get("token")
 	if token == "" {
 		if c, err := r.Cookie("mw_token"); err == nil {
@@ -622,19 +813,22 @@ func (p *proxyHandler) checkToken(w http.ResponseWriter, r *http.Request) int {
 		}
 	}
 	if p.cfg.ClientToken == nil {
-		return http.StatusServiceUnavailable // no authority: unknown, not unauthorized
+		return http.StatusServiceUnavailable, 0 // unknown, not unauthorized
 	}
-	current, loadOK := p.cfg.ClientToken()
+	// ONE read: the value the gate compares and the generation the caller must
+	// bind to are the same read's two fields (R2-F1). The generation is not
+	// interpreted here — it is handed to RemoteBind untouched.
+	current, gen, loadOK := p.cfg.ClientToken()
 	if !loadOK {
-		return http.StatusServiceUnavailable
+		return http.StatusServiceUnavailable, gen
 	}
 	// Emptiness is judged like the main site's (authn.IsTokenEmpty's
 	// TrimSpace rule), the comparison below is raw and exact.
 	if strings.TrimSpace(current) == "" {
-		return http.StatusUnauthorized
+		return http.StatusUnauthorized, gen
 	}
 	if token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(current)) != 1 {
-		return http.StatusUnauthorized
+		return http.StatusUnauthorized, gen
 	}
 	if r.URL.Query().Get("token") != "" {
 		http.SetCookie(w, &http.Cookie{
@@ -647,7 +841,7 @@ func (p *proxyHandler) checkToken(w http.ResponseWriter, r *http.Request) int {
 			Secure:   p.cfg.TLSCert != "",
 		})
 	}
-	return http.StatusOK
+	return http.StatusOK, gen
 }
 
 // CheckTokenGate is the narrow test seam of T41-B1 (arbitration R2-F5): it
@@ -658,7 +852,8 @@ func (p *proxyHandler) checkToken(w http.ResponseWriter, r *http.Request) int {
 // ServeHTTP. It follows the same pattern as the T28 F3 observation seam:
 // a named seam beats a fixture that re-implements the thing it tests.
 func (cfg ProxyConfig) CheckTokenGate(w http.ResponseWriter, r *http.Request) int {
-	return (&proxyHandler{cfg: cfg}).checkToken(w, r)
+	status, _ := (&proxyHandler{cfg: cfg}).checkToken(w, r)
+	return status
 }
 
 // loopbackClient reports whether the request's remote address is a

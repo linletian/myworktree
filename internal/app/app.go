@@ -343,16 +343,85 @@ func numericPort(p string) bool {
 // value. The token crosses this boundary and stops there — the proxy compares
 // it constant-time and never logs it (§2.2 第 8 条).
 //
+// R2-F1 adds the THIRD field: the Snapshot already carries authGen, so one
+// read answers value, generation and trust state together. The gate compares
+// the token and hands the generation to RemoteBind verbatim, which is what
+// makes the credential and its ledger entry come from one read of one authority
+// (a rotation landing between the two is then refused by authn as stale,
+// instead of silently binding a superseded credential at the new generation).
+//
 // nil in, nil out: a proxy built without an authority keeps a nil bridge,
 // which the gate reports as unknown (503) rather than falling back to the
 // startup snapshot this task removes.
-func dshClientTokenSource(rev *authn.Revocation) func() (string, bool) {
+func dshClientTokenSource(rev *authn.Revocation) func() (token string, gen uint64, loadOK bool) {
 	if rev == nil {
 		return nil
 	}
-	return func() (string, bool) {
+	return func() (string, uint64, bool) {
 		snap := rev.Snapshot()
-		return snap.Token, snap.LastLoadOK
+		return snap.Token, snap.AuthGen, snap.LastLoadOK
+	}
+}
+
+// dshRemoteBind is the T42 generation-bind bridge handed to the dsh-web
+// reverse proxy (PLAN §5.C.3 第 1/3 条, §2.2 第 7 条; ProxyConfig.RemoteBind
+// in internal/instance/dsh_web/proxy.go). It is the app-side counterpart of
+// the main site's authBindRemoteRequestContext: same centre, same ledger, same
+// notification-channel shape, minus the *http.Request — the dsh proxy owns its
+// own listener and its requests never traverse withAuth, so there is no
+// request context to hang a binding on and the bridge hands the channels back
+// to the caller instead.
+//
+// R2-F1 is the reason for the `gen` parameter. The generation arrives from the
+// gate, read from the SAME Snapshot that produced the token the gate just
+// compared, so this function does exactly one thing with it:
+// Register(gen, …) — no Snapshot of its own, no clamp up or down, no retry on
+// refusal. Re-reading the centre here was the fail-open shape this replaced:
+// two reads meant a rotation landing between them bound a superseded
+// credential at the NEW generation, and only the NEXT bump would end it.
+// authn owns the generation decision inside the same critical section that
+// inserts the entry (§2.2 第 7 条), so a stale gen is refused there and this
+// side only has to report the refusal honestly.
+//
+// Plain Register, not RegisterExpiring: a dsh proxied connection is a
+// master-token connection — no expiry, no timer, retired by authGen alone
+// (§2.5 第 4 条), exactly like the main site's master-token bind; T45 is what
+// gives this seam an expiry to pass.
+//
+// hook = close-once of the notification channel (sync.Once, mirroring
+// authRequestBinding.notifyRevoked): the ledger already invokes a hook at most
+// once per registration, the latch additionally makes the refusal-close below
+// idempotent, and the hook carries no token, address or payload (§2.2 第 8 条).
+//
+// Refusal is fail closed AND loud: the channel comes back ALREADY CLOSED,
+// which is the datum the proxy checks non-blockingly before it arms a
+// forwarder, wraps a writer or forwards a byte — it answers 401 there
+// (R2-F2). Returning a live channel on refusal would be the fail-open bug.
+//
+// unregister is Registration.Unregister — idempotent, nil-handle-safe, never
+// invokes the hook — so the proxy may run it on every return path and it only
+// ever detaches the ledger entry, never a listener and never the instance
+// (§5.C.3 第 5 条禁止项).
+//
+// nil in, nil out: no authority, no bridge — the proxy then takes its
+// untouched pre-T42 path (no ledger entry, no forwarder, no wrapper).
+func dshRemoteBind(rev *authn.Revocation) func(gen uint64) (<-chan struct{}, func()) {
+	if rev == nil {
+		return nil
+	}
+	return func(gen uint64) (<-chan struct{}, func()) {
+		notify := make(chan struct{})
+		var once sync.Once
+		notifyRevoked := func() { once.Do(func() { close(notify) }) }
+		// Verbatim: the gate's generation, read nowhere else.
+		reg, err := rev.Register(gen, notifyRevoked)
+		if err != nil {
+			// Refused (stale generation, stopped registry): fail closed. The
+			// nil handle keeps unregister a documented no-op, so the proxy's
+			// deferred unregister stays symmetric.
+			notifyRevoked()
+		}
+		return notify, func() { reg.Unregister() }
 	}
 }
 
@@ -575,6 +644,19 @@ func newServerWithMint(cfg Config, logger *log.Logger, mint func() (string, erro
 	// per-instance listener — fixtures must capture the starter in the same
 	// order (T40/T41).
 	dshDrv.Proxy.ClientToken = dshClientTokenSource(authRev)
+	// T42 (§5.C.3 第 1/3 条, §2.2 第 7 条): the matching generation bind for
+	// every request that PASSES that gate. The dsh proxy owns its own listener
+	// and its own token gate, so unlike opencode's there is no withAuth
+	// binding for it to read — the bind happens where the gate happens, and
+	// this is the only production site that arms it (dshRemoteBind). Same
+	// centre handle as ClientToken above, so the ledger entry and the gate
+	// answer from one authority: a rotation revokes the entry, the channel
+	// reaches the proxy's forwarder, and both ends of the stream end
+	// (dsh_web/proxy.go). Loopback clients never call it — the proxy gate
+	// skips them, so loopback is never registered (T42 卡); this side needs no
+	// branch. Installed BEFORE ProxyStarterFn for the same reason as
+	// ClientToken: the starter snapshots ProxyConfig per instance listener.
+	dshDrv.Proxy.RemoteBind = dshRemoteBind(authRev)
 	dshDrv.ProxyStarter = dshDrv.ProxyStarterFn()
 	// Foreign-activity advisory over the shared sessions pool (dsh
 	// single-writer boundary, see
@@ -2477,7 +2559,7 @@ func (s *Server) handleInstanceDshInfo(w http.ResponseWriter, r *http.Request) {
 			// included), so only authenticated clients receive the token, and
 			// no token value is ever written to a log or a response error.
 			if s.dshDrv != nil && s.dshDrv.Proxy.RequireToken && s.dshDrv.Proxy.ClientToken != nil {
-				if tok, loadOK := s.dshDrv.Proxy.ClientToken(); loadOK && strings.TrimSpace(tok) != "" {
+				if tok, _, loadOK := s.dshDrv.Proxy.ClientToken(); loadOK && strings.TrimSpace(tok) != "" {
 					src += "?token=" + url.QueryEscape(tok)
 				}
 			}
