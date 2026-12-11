@@ -78,7 +78,7 @@ func TestDshRemoteBindRegistersRemoteGatePassAndRotationEndsStream(t *testing.T)
 		if !ok {
 			t.Fatal("the gate bridge must answer a usable snapshot for a bind")
 		}
-		return srv.dshDrv.Proxy.RemoteBind(gen)
+		return srv.dshDrv.Proxy.RemoteBind(gen, time.Time{})
 	}
 	if bind == nil {
 		t.Fatal("New() must install the dsh remote-bind bridge from the auth centre (T42)")
@@ -204,7 +204,7 @@ func TestDshRemoteBindRefusesTheGateStaleGeneration(t *testing.T) {
 	writeAuthToken(t, path, authTokBravo)
 	srv.AuthnCenter().Refresh(srv.tokenLoader())
 
-	revoke, unregister := srv.dshDrv.Proxy.RemoteBind(gen)
+	revoke, unregister := srv.dshDrv.Proxy.RemoteBind(gen, time.Time{})
 	if revoke == nil {
 		t.Fatal("a bind must hand back a channel, never nil, so a refusal is visible")
 	}
@@ -223,7 +223,7 @@ func TestDshRemoteBindRefusesTheGateStaleGeneration(t *testing.T) {
 	if !ok {
 		t.Fatal("post-rotation snapshot unavailable")
 	}
-	fresh, freshUnregister := srv.dshDrv.Proxy.RemoteBind(cur)
+	fresh, freshUnregister := srv.dshDrv.Proxy.RemoteBind(cur, time.Time{})
 	select {
 	case <-fresh:
 		t.Fatal("a bind at the current generation must not be revoked at bind time")
@@ -258,7 +258,7 @@ func TestDshRemoteBindShapeNilAuthorityAndUnboundFailClosed(t *testing.T) {
 	if !ok {
 		t.Fatal("the gate bridge must answer a usable snapshot for a bind")
 	}
-	notified, unregister := srv.dshDrv.Proxy.RemoteBind(gen)
+	notified, unregister := srv.dshDrv.Proxy.RemoteBind(gen, time.Time{})
 	if notified == nil || unregister == nil {
 		t.Fatalf("the installed bridge must hand back both channels (channel nil=%v unregister nil=%v)", notified == nil, unregister == nil)
 	}
@@ -291,5 +291,87 @@ func TestDshRemoteBindLoopbackListenerEntersNoLedger(t *testing.T) {
 	}
 	if got := srv.AuthnCenter().LiveRegistrations(); got != 0 {
 		t.Fatalf("a loopback listener that never authenticates remotely must enter nothing in the ledger: live=%d", got)
+	}
+}
+
+// TestDshRemoteBindLeaseExpiryArmsTimerMasterTokenDoesNot is the T45 收口
+// proof of the bind's TWO branches (PLAN §5.F 第 3/4/5 条, T19 shape) against
+// the REAL authn.Revocation and the bridge New() installs — the datum that
+// deleting the RegisterExpiring branch would silently un-arm (mutation M4):
+//
+//   - a NON-zero expiry (the lease session the gate verified) enters through
+//     RegisterExpiring: the ledger arms its own timer, and at that absolute
+//     deadline the notification channel closes and the ledger entry is gone
+//     again, with no traffic, no rotation and no unregister involved;
+//   - the ZERO-expiry control (a master-token request) enters through plain
+//     Register: it stays live past the first deadline — no timer is armed, so
+//     authGen remains its only retirement — and only the unregister detaches
+//     it.
+//
+// Real clock, short deadline: the registry owns the timer, so the assertion is
+// on the observed close and the live count, never on a fake time.
+func TestDshRemoteBindLeaseExpiryArmsTimerMasterTokenDoesNot(t *testing.T) {
+	authTestConfigFile(t, authTokAlpha)
+	srv, err := New(Config{ListenAddr: "192.168.1.5:0", AuthToken: authTokFlag}, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	t.Cleanup(srv.Shutdown)
+
+	rev := srv.AuthnCenter()
+	_, gen, ok := srv.dshDrv.Proxy.ClientToken()
+	if !ok {
+		t.Fatal("the gate bridge must answer a usable snapshot for a bind")
+	}
+	base := rev.LiveRegistrations()
+
+	// (1) The lease branch: an expiry 120 ms out.
+	deadline := time.Now().Add(120 * time.Millisecond)
+	revoke, unregister := srv.dshDrv.Proxy.RemoteBind(gen, deadline)
+	if revoke == nil || unregister == nil {
+		t.Fatalf("the lease bind must hand back both channels (revoke nil=%v unregister nil=%v)", revoke == nil, unregister == nil)
+	}
+	select {
+	case <-revoke:
+		t.Fatal("a lease bind was revoked at bind time")
+	default:
+	}
+	if got := rev.LiveRegistrations(); got != base+1 {
+		t.Fatalf("the lease bind did not enter the ledger: live=%d want=%d", got, base+1)
+	}
+	// The server-side timer is the only thing that can end this session.
+	waitRemoteLedger(t, 3*time.Second, "the lease deadline to close the bind channel", func() bool {
+		select {
+		case <-revoke:
+			return true
+		default:
+			return false
+		}
+	})
+	if got := rev.LiveRegistrations(); got != base {
+		t.Fatalf("the lease expiry did not detach its ledger entry: live=%d want=%d (M4: RegisterExpiring branch missing)", got, base)
+	}
+	unregister() // idempotent on an already-expired registration
+	if got := rev.LiveRegistrations(); got != base {
+		t.Fatalf("unregister after an expiry moved the ledger: live=%d want=%d", got, base)
+	}
+
+	// (2) The master-token control: zero expiry, plain Register, no timer.
+	revoke2, unregister2 := srv.dshDrv.Proxy.RemoteBind(gen, time.Time{})
+	if revoke2 == nil || unregister2 == nil {
+		t.Fatal("the master-token bind must hand back both channels")
+	}
+	time.Sleep(400 * time.Millisecond) // well past the deadline of row (1)
+	select {
+	case <-revoke2:
+		t.Fatal("a zero-expiry (master-token) bind ended on a timer — plain Register must arm no timer (§2.5 第 4 条)")
+	default:
+	}
+	if got := rev.LiveRegistrations(); got != base+1 {
+		t.Fatalf("the master-token bind must stay live until detached: live=%d want=%d", got, base+1)
+	}
+	unregister2()
+	if got := rev.LiveRegistrations(); got != base {
+		t.Fatalf("the control bind/unregister pair left the ledger at %d, want %d", got, base)
 	}
 }

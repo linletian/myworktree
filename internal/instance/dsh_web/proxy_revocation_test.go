@@ -292,6 +292,19 @@ func (e *revokeEnv) breakLoad() {
 // gateToken is what the gate bridge answers and what the fixture dials with.
 func (e *revokeEnv) gateToken() string { return e.tok.Load().(string) }
 
+// leaseCookie is the T45 browser credential: a dsh purpose lease minted under
+// the centre CURRENT token for this fixture daemon audience, rendered as the
+// mw_dsh_<audience>_lease cookie a bootstrapped browser carries. The master
+// token is no longer a browser credential here (PLAN 5.F 5).
+func (e *revokeEnv) leaseCookie() string {
+	e.t.Helper()
+	lease, err := authn.IssueLease(e.gateToken(), authn.PurposeDsh, "revocation-fixture-aud", time.Hour, nil)
+	if err != nil {
+		e.t.Fatalf("mint fixture dsh lease: %v", err)
+	}
+	return "mw_dsh_revocation-fixture-aud_lease=" + lease
+}
+
 // rotate is a token rotation AT THE CENTRE: Refresh bumps authGen and detaches
 // every registration bound at an older generation, closing their notification
 // channels through their own hooks. This is the only way a rotation happens
@@ -316,9 +329,10 @@ func (e *revokeEnv) revoke() {
 // bind is the T42 bridge, factored out so a test can call it with a generation
 // it captured earlier — that is how a stale-generation bind is exercised
 // without faking authn's refusal. Shape is internal/app.dshRemoteBind
-// verbatim: Register(gen, close-once-hook); refusal closes the channel itself;
+// verbatim: Register/RegisterExpiring(gen, expiry, close-once-hook); a refusal
+// closes the channel itself;
 // unregister is Registration.Unregister.
-func (e *revokeEnv) bind(gen uint64) (<-chan struct{}, func()) {
+func (e *revokeEnv) bind(gen uint64, expiry time.Time) (<-chan struct{}, func()) {
 	e.binds.Add(1)
 	if g := e.forceGen.Load(); g >= 0 {
 		gen = uint64(g) // R2-F3 ②: the centre refuses this one, for real
@@ -330,7 +344,16 @@ func (e *revokeEnv) bind(gen uint64) (<-chan struct{}, func()) {
 	notify := make(chan struct{})
 	var once sync.Once
 	notifyRevoked := func() { once.Do(func() { close(notify) }) }
-	reg, err := e.rev.Register(gen, notifyRevoked)
+	var reg *authn.Registration
+	var err error
+	if expiry.IsZero() {
+		reg, err = e.rev.Register(gen, notifyRevoked)
+	} else {
+		// T45: a lease session enters through the expiring entry point, so the
+		// ledger's own timer closes this same channel at the lease deadline and
+		// both ends of the proxied connection end with it (§5.F 第 4/5 条).
+		reg, err = e.rev.RegisterExpiring(gen, expiry, notifyRevoked)
+	}
 	if err != nil {
 		notifyRevoked() // fail closed: a refused bind is an ended session
 	}
@@ -366,8 +389,9 @@ func newRevokeEnv(t *testing.T, o revokeEnvOpt) *revokeEnv {
 		worktree:     "/wt",
 		instanceID:   "inst-rev",
 		cfg: ProxyConfig{
-			BindHost:     "127.0.0.1",
-			RequireToken: true,
+			BindHost:         "127.0.0.1",
+			RequireToken:     true,
+			DaemonInstanceID: "revocation-fixture-aud",
 			ClientToken: func() (string, uint64, bool) {
 				snap := e.rev.Snapshot() // ONE read: value, generation, trust state
 				return snap.Token, snap.AuthGen, snap.LastLoadOK
@@ -421,7 +445,7 @@ func (e *revokeEnv) dial(t *testing.T, path, accept string) (net.Conn, http.Head
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: %s\r\nAccept: %s\r\nCookie: mw_token=%s\r\n\r\n", path, e.addr, accept, e.gateToken())
+	fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: %s\r\nAccept: %s\r\nCookie: %s\r\n\r\n", path, e.addr, accept, e.leaseCookie())
 	return c, revHead(t, c)
 }
 
@@ -433,7 +457,7 @@ func (e *revokeEnv) upgrade(t *testing.T, path string) (net.Conn, http.Header) {
 	}
 	t.Cleanup(func() { _ = c.Close() })
 	fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"+
-		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nCookie: mw_token=%s\r\n\r\n", path, e.addr, e.gateToken())
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nCookie: %s\r\n\r\n", path, e.addr, e.leaseCookie())
 	return c, revHead(t, c)
 }
 
@@ -961,7 +985,7 @@ func TestProxyRevocationKeepsListenerAndInstanceAlive(t *testing.T) {
 // body rode in on, and a second reader over the same socket would never see it.
 func (e *revokeEnv) jsonRoundTrip(t *testing.T, path string) (int, string) {
 	t.Helper()
-	return e.jsonRoundTripCookie(t, path, "mw_token="+e.gateToken())
+	return e.jsonRoundTripCookie(t, path, e.leaseCookie())
 }
 
 // jsonRoundTripCookie is jsonRoundTrip with an EXPLICIT Cookie header, so a
@@ -1074,7 +1098,7 @@ func TestProxyRevocationDoesNotTouchGateOrRelayOrBridge(t *testing.T) {
 		t.Fatalf("post-revoke authenticated round: code=%d body=%q, want 200 {\"ok\":true} — a revocation ends a generation, not the proxy (T42 禁止项)", code, body)
 	}
 	e.rotate("gate-token-C")
-	if code, _ := e.jsonRoundTripCookie(t, "/api/ping", "mw_token=gate-token-B"); code != http.StatusUnauthorized {
+	if code, _ := e.jsonRoundTripCookie(t, "/api/ping", "mw_dsh_revocation-fixture-aud_lease=not-a-lease"); code != http.StatusUnauthorized {
 		t.Fatalf("superseded-credential round = %d, want 401 (T40 gate semantics unchanged by T42)", code)
 	}
 }
@@ -1111,7 +1135,7 @@ func TestProxyBoundMidBodyAbortReachesTrackerThroughUnwrapChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	fmt.Fprintf(c, "GET /hints HTTP/1.1\r\nHost: %s\r\nAccept: application/json\r\nCookie: mw_token=%s\r\n\r\n", e.addr, e.gateToken())
+	fmt.Fprintf(c, "GET /hints HTTP/1.1\r\nHost: %s\r\nAccept: application/json\r\nCookie: %s\r\n\r\n", e.addr, e.leaseCookie())
 	_ = c.SetReadDeadline(time.Now().Add(4 * time.Second))
 	raw, readErr := io.ReadAll(bufio.NewReader(c))
 	t.Logf("bound 1xx round: readErr=%v wire=%q", readErr, strings.TrimSpace(string(raw)))
@@ -1202,7 +1226,7 @@ func TestProxySameSourceGateThenRotationRefusesTheOldGeneration(t *testing.T) {
 	// Round B: a bind that carries the STALE gen0 must be refused by the
 	// centre and must not enter the ledger.
 	before := e.rev.LiveRegistrations()
-	revoked, unregister := e.bind(gen0)
+	revoked, unregister := e.bind(gen0, time.Time{})
 	if revoked == nil {
 		t.Fatal("stale bind handed back no channel — the proxy could not see the refusal")
 	}
@@ -1221,7 +1245,7 @@ func TestProxySameSourceGateThenRotationRefusesTheOldGeneration(t *testing.T) {
 
 	// And over the wire: a client that presents the superseded credential gets
 	// 401 from the gate, exactly as before T42 (§2.1 状态矩阵).
-	if code, body := e.jsonRoundTripCookie(t, "/api/ping", "mw_token=gate-token-0"); code != http.StatusUnauthorized {
+	if code, body := e.jsonRoundTripCookie(t, "/api/ping", "mw_dsh_revocation-fixture-aud_lease=gate-token-0"); code != http.StatusUnauthorized {
 		t.Fatalf("superseded credential round = %d body=%q, want 401", code, body)
 	}
 	if got := e.binds.Load(); got != bindsAfterRefused {
@@ -1246,7 +1270,7 @@ func TestProxyRefusedBindAnswers401WithZeroUpstreamTraffic(t *testing.T) {
 	upBefore := e.up.jsonReqs.Load() + e.up.sseReqs.Load() + e.up.upgradeReqs.Load()
 	e.forceGen.Store(int64(stale))
 
-	code, body := e.jsonRoundTripCookie(t, "/api/ping", "mw_token="+e.gateToken())
+	code, body := e.jsonRoundTripCookie(t, "/api/ping", e.leaseCookie())
 	if code != http.StatusUnauthorized || !strings.Contains(body, "unauthorized") {
 		t.Fatalf("refused-bind round = %d body=%q, want 401 unauthorized (R2-F2)", code, body)
 	}
@@ -1268,11 +1292,11 @@ func TestProxyGateRefusalsNeverRegister(t *testing.T) {
 	e := newRevokeEnv(t, revokeEnvOpt{remote: true})
 	bindBaseline := e.binds.Load()
 
-	if code, _ := e.jsonRoundTripCookie(t, "/api/ping", "mw_token=not-the-token"); code != http.StatusUnauthorized {
+	if code, _ := e.jsonRoundTripCookie(t, "/api/ping", "mw_dsh_revocation-fixture-aud_lease=not-the-token"); code != http.StatusUnauthorized {
 		t.Fatalf("wrong-credential round = %d, want 401", code)
 	}
 	e.breakLoad() // the centre now reports the token as UNKNOWN
-	if code, body := e.jsonRoundTripCookie(t, "/api/ping", "mw_token="+e.gateToken()); code != http.StatusServiceUnavailable || !strings.Contains(body, "auth config unavailable") {
+	if code, body := e.jsonRoundTripCookie(t, "/api/ping", e.leaseCookie()); code != http.StatusServiceUnavailable || !strings.Contains(body, "auth config unavailable") {
 		t.Fatalf("unknown-token round = %d body=%q, want 503 auth config unavailable", code, body)
 	}
 	if got := e.binds.Load(); got != bindBaseline {
@@ -1289,7 +1313,7 @@ func TestProxyGateRefusalsNeverRegister(t *testing.T) {
 	// round DOES bind — proving the zero accounting above is the refusals' and
 	// not a permanently shut bridge.
 	e.rotate(e.gateToken() + "-recovered")
-	if code, body := e.jsonRoundTripCookie(t, "/api/ping", "mw_token="+e.gateToken()); code != http.StatusOK || body != `{"ok":true}` {
+	if code, body := e.jsonRoundTripCookie(t, "/api/ping", e.leaseCookie()); code != http.StatusOK || body != `{"ok":true}` {
 		t.Fatalf("recovered round = %d body=%q, want 200 ok", code, body)
 	}
 	if got := e.binds.Load(); got != bindBaseline+1 {

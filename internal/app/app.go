@@ -30,6 +30,7 @@ import (
 	"unicode/utf8"
 
 	"myworktree/internal/authn"
+	"myworktree/internal/authq"
 	"myworktree/internal/config"
 	"myworktree/internal/framework"
 	"myworktree/internal/gitx"
@@ -383,10 +384,15 @@ func dshClientTokenSource(rev *authn.Revocation) func() (token string, gen uint6
 // inserts the entry (§2.2 第 7 条), so a stale gen is refused there and this
 // side only has to report the refusal honestly.
 //
-// Plain Register, not RegisterExpiring: a dsh proxied connection is a
-// master-token connection — no expiry, no timer, retired by authGen alone
-// (§2.5 第 4 条), exactly like the main site's master-token bind; T45 is what
-// gives this seam an expiry to pass.
+// Register or RegisterExpiring, decided by the expiry the GATE verified (T45,
+// PLAN §5.F 第 3/4/5 条 — the main site's authBindRemoteRequestContext shape
+// verbatim): a dsh lease session carries the expiry inherited from the main
+// lease, so the ledger arms ONE timer at that absolute deadline and the
+// connection ends there even with no traffic and an unchanged token; a legacy
+// query master-token request carries the zero time and keeps the plain T14
+// bind — no clock read, no timer, retired by authGen alone (§2.5 第 4 条).
+// Neither branch bumps authGen, so a dsh session ending never revokes another
+// session's still-valid lease.
 //
 // hook = close-once of the notification channel (sync.Once, mirroring
 // authRequestBinding.notifyRevoked): the ledger already invokes a hook at most
@@ -405,16 +411,26 @@ func dshClientTokenSource(rev *authn.Revocation) func() (token string, gen uint6
 //
 // nil in, nil out: no authority, no bridge — the proxy then takes its
 // untouched pre-T42 path (no ledger entry, no forwarder, no wrapper).
-func dshRemoteBind(rev *authn.Revocation) func(gen uint64) (<-chan struct{}, func()) {
+func dshRemoteBind(rev *authn.Revocation) func(gen uint64, expiry time.Time) (<-chan struct{}, func()) {
 	if rev == nil {
 		return nil
 	}
-	return func(gen uint64) (<-chan struct{}, func()) {
+	return func(gen uint64, expiry time.Time) (<-chan struct{}, func()) {
 		notify := make(chan struct{})
 		var once sync.Once
 		notifyRevoked := func() { once.Do(func() { close(notify) }) }
-		// Verbatim: the gate's generation, read nowhere else.
-		reg, err := rev.Register(gen, notifyRevoked)
+		// Verbatim: the gate's generation, read nowhere else. T45 adds the
+		// expiry the gate verified, and the T19 branch shape is the main site's
+		// authBindRemoteRequestContext verbatim (§5.F 第 3/4/5 条).
+		var (
+			reg *authn.Registration
+			err error
+		)
+		if expiry.IsZero() {
+			reg, err = rev.Register(gen, notifyRevoked)
+		} else {
+			reg, err = rev.RegisterExpiring(gen, expiry, notifyRevoked)
+		}
 		if err != nil {
 			// Refused (stale generation, stopped registry): fail closed. The
 			// nil handle keeps unregister a documented no-op, so the proxy's
@@ -423,6 +439,38 @@ func dshRemoteBind(rev *authn.Revocation) func(gen uint64) (<-chan struct{}, fun
 		}
 		return notify, func() { reg.Unregister() }
 	}
+}
+
+// dshBootstrapLease mints the one-shot dsh purpose lease of PLAN §5.F 第 5
+// 条 for the CALLER's current main lease: the audience is always this daemon's
+// own (s.daemonID, T28), and the expiry is inherited from the verified main
+// lease — NEVER a fresh 24h. The mint therefore cannot outlive, extend or
+// replace the main session it was born from, and after a restart (a new
+// audience) or a token rotation every previously handed-out lease fails the
+// gate's verification.
+//
+// ok=false — no lease, remote iframe_src omitted — on every fail-closed row:
+// empty master token (§5.F 第 1 条), no cookie-name-safe audience, no MAIN
+// purpose lease on THIS request (§5.F 第 2/5 条), a lease that fails to verify
+// for purpose/audience/signature/expiry, a main lease with less than a second
+// left (authn refuses a sub-second mint), and a mint failure of any kind.
+// Errors are logged with authn's static text only — never a token, never a
+// lease, never the audience-derived secret (§2.2 第 8 条).
+func (s *Server) dshBootstrapLease(r *http.Request, masterToken string) (string, bool) {
+	ac, ok := s.authMainLeaseContext(r, masterToken)
+	if !ok || ac.Purpose != authn.PurposeMain || ac.Expiry.IsZero() {
+		return "", false
+	}
+	now := s.authLeaseNow()
+	ttl := ac.Expiry.Sub(now)
+	lease, err := authn.IssueLease(masterToken, authn.PurposeDsh, s.daemonID, ttl, func() time.Time { return now })
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Printf("[authn] dsh lease mint refused: %v", err)
+		}
+		return "", false
+	}
+	return lease, true
 }
 
 // dshProxyConfig derives the dsh-web reverse-proxy settings from the
@@ -2511,56 +2559,53 @@ func (s *Server) handleInstanceDshInfo(w http.ResponseWriter, r *http.Request) {
 				scheme = "https"
 			}
 			src := scheme + "://" + net.JoinHostPort(proxyHost, b.ProxyPort) + "/"
-			// Remote mode: the per-instance proxy's token gate requires
-			// the FIRST iframe navigation to carry ?token= (the embed is
-			// a dedicated origin — the main-origin HttpOnly mw_token
-			// cookie cannot travel to it, and JS can never read that
-			// cookie to append the token itself). The server owns both
-			// facts — the gate is on (RequireToken) and the token value —
-			// so it appends the token here.
+			// Remote mode: the per-instance proxy's gate requires the FIRST iframe
+			// navigation to carry a credential (the embed is a dedicated origin —
+			// the main-origin HttpOnly cookie cannot travel to it, and JS can
+			// never read that cookie to append anything itself), so the server
+			// owns both the decision and the value.
 			//
-			// T41 (§5.C.3 第 2 条, §2.2 第 1 条): the token read here is the
-			// gate's OWN bridge Proxy.ClientToken — the SAME function value
-			// New() installed over the daemon-wide auth centre
-			// (dshClientTokenSource / authRev) and the value the proxy's
-			// checkToken compares against below this URL. src and gate thus
-			// answer from the SAME dynamic source (the auth centre), but they
-			// call it as two SEPARATE, NON-ATOMIC reads: the handler builds
-			// the src at one instant, the gate compares at the first
-			// navigation some time later. A rotation landing between the two
-			// leaves the src naming a just-superseded token — that window is
-			// recovered by RELOADING the iframe (the next info call rebuilds
-			// the src from the current snapshot), not by any shared read. The
-			// loop closes in the sense that every freshly built src names the
-			// CURRENT token, not the startup snapshot this replaces — a
-			// post-rotation first navigation now authenticates instead of
-			// 401ing at the gate. The
-			// read reuses Proxy.ClientToken rather than authClientToken(),
-			// which Refreshes (reads auth.json) on an unbaselined authority;
-			// the bridge reads only Snapshot under its read lock, so this
-			// request path adds no file I/O (§2.2 第 4 条).
+			// T45 (§5.F 第 5 条) replaces T41's ?token= with a one-shot dsh
+			// purpose LEASE minted from the CALLER's own main lease: the URL
+			// carries no master token at all. Audience and expiry are inherited,
+			// never invented — same daemon audience, and the dsh lease's expiry is
+			// the main lease's expiry, so the dsh session can neither outlive the
+			// main session nor renew it (禁止项 "不把主站固定会话续成新 24h").
 			//
-			// Fail-closed emptiness (the deliberate dsh divergence from the
-			// main site, §5.C.3 第 1/2 条): the token is appended ONLY when
-			// the bridge reports a KNOWN (loadOK) and non-empty value. When
-			// the dynamic token is empty, or unknown because the last load
-			// failed (which the gate itself answers 503), no token is
-			// appended: the remote iframe stays unavailable and 401s at the
-			// gate until a non-empty token is set again — an empty token never
-			// opens the remote embed, mirroring neither the main site's empty
-			// pass-through nor a stale retained value.
+			// Fail-closed, three rows (§5.F 第 1/5 条, T40 divergence kept):
+			//   - the dynamic token is UNKNOWN (last load failed) or empty, or the
+			//     bridge is unwired → no lease, so iframe_src is EMPTY: the remote
+			//     embed stays unavailable and 401s at the gate until a non-empty
+			//     token and a real main lease exist;
+			//   - the request carries no valid MAIN lease (an unauthenticated
+			//     loopback bypass, a superseded token, an expired or foreign
+			//     lease) → empty src: a remote response without a valid main lease
+			//     omits it;
+			//   - a valid main lease whose remaining TTL is under a second →
+			//     authn refuses the mint, and the src is empty.
+			// Loopback mode is untouched: with the gate off no credential is
+			// appended at all, so the local src keeps its pre-T45 shape.
 			//
-			// The 0.0.0.0 / :: host derivation and the ?token= query shape are
-			// UNCHANGED, so the proxy still validates the FIRST navigation,
-			// syncs its own origin HttpOnly mw_token cookie, and 302-redirects
-			// to the token-free URL, leaving no token in location.search
-			// (ARCHITECTURE §9 checklist); bridge / upstreamAuth relay are
-			// untouched. This handler sits behind withAuth (loopback bypass
-			// included), so only authenticated clients receive the token, and
-			// no token value is ever written to a log or a response error.
-			if s.dshDrv != nil && s.dshDrv.Proxy.RequireToken && s.dshDrv.Proxy.ClientToken != nil {
-				if tok, _, loadOK := s.dshDrv.Proxy.ClientToken(); loadOK && strings.TrimSpace(tok) != "" {
-					src += "?token=" + url.QueryEscape(tok)
+			// The read is the gate's OWN bridge Proxy.ClientToken (the same
+			// dynamic source the proxy's checkToken compares against, snapshot
+			// only, no file I/O — §2.2 第 4 条), and like T41 it is a SEPARATE,
+			// NON-ATOMIC read from the gate's later one: a rotation landing in
+			// between leaves the minted lease unverifiable, which RELOADING the
+			// iframe (a fresh info call rebuilding the src) recovers. Neither the
+			// token nor the lease value is ever written to a log or a response
+			// error, and the Director strips both from the query upstream
+			// (§2.2 第 8 条, §5.F 第 9 条).
+			if s.dshDrv != nil && s.dshDrv.Proxy.RequireToken {
+				lease := ""
+				if s.dshDrv.Proxy.ClientToken != nil {
+					if master, _, loadOK := s.dshDrv.Proxy.ClientToken(); loadOK {
+						lease, _ = s.dshBootstrapLease(r, master)
+					}
+				}
+				if lease == "" {
+					src = ""
+				} else {
+					src += "?" + authq.LeaseQueryParam + "=" + url.QueryEscape(lease)
 				}
 			}
 			resp["iframe_src"] = src

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"myworktree/internal/authn"
+	"myworktree/internal/authq"
 	"myworktree/internal/framework"
 )
 
@@ -155,24 +156,25 @@ func TestProxyTokenGate(t *testing.T) {
 	if loc := resp.Header.Get("Location"); loc != "/" {
 		t.Errorf("redirect Location = %q, want token-free %q", loc, "/")
 	}
-	cookies := resp.Cookies()
-	found := false
-	for _, c := range cookies {
-		if c.Name == "mw_token" && c.Value == "sekret" {
-			found = true
-		}
-	}
-	if !found {
-		t.Error("mw_token cookie not set on query-token success")
+	// T45 (§5.F 第 5 条): the master token is no longer planted as a cookie.
+	// The credential that opens a browser session here is the dsh lease, and
+	// the query master token authenticates its own request only — so a
+	// token-bearing navigation redirects WITHOUT any Set-Cookie at all.
+	if sc := resp.Cookies(); len(sc) != 0 {
+		t.Errorf("query-token navigation planted %d cookie(s), want none (lease-only cookies, T45)", len(sc))
 	}
 
-	// Cookie → 200 without query token (the redirected navigation).
+	// The legacy mw_token COOKIE no longer authenticates: the redirected
+	// navigation has no lease, so it 401s and plants nothing (§5.F 第 2/5 条).
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:39999/", nil)
 	req.AddCookie(&http.Cookie{Name: "mw_token", Value: "sekret"})
 	rec := httptest.NewRecorder()
 	ph.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status with cookie = %d, want 200", rec.Code)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status with the legacy mw_token cookie = %d, want 401", rec.Code)
+	}
+	if sc := rec.Result().Header.Values("Set-Cookie"); len(sc) != 0 {
+		t.Errorf("a cookie refusal planted %d cookie(s), want none", len(sc))
 	}
 
 	// Loopback client bypasses the gate entirely — a local browser must
@@ -239,19 +241,37 @@ func remoteGateFixture(t *testing.T, src *dynToken, authToken string, upstream *
 			RequireToken: true,
 			AuthToken:    authToken,
 			ClientToken:  src.source,
+			// T45: the lease audience of this fixture daemon; a lease only ever
+			// verifies for the process that minted it (§2.5 第 4 条).
+			DaemonInstanceID: remoteAudience,
 		},
 		tracker: NewScopeTracker(),
 		h:       &Handle{instanceID: "inst-1", cwd: "/wt"},
 	}
 }
 
-// remoteGet serves one non-loopback request through ph (the loopback bypass
-// must never apply to these, so RemoteAddr stays the documentation range).
-func remoteGet(t *testing.T, ph *proxyHandler, path, cookie string) *http.Response {
+// remoteAudience is the fixture daemon audience of the remote gate rows.
+const remoteAudience = "remote-gate-fixture-aud"
+
+// remoteGet serves one non-loopback request through ph carrying the dsh lease
+// cookie MINTED UNDER `credential` (T45 §5.F 第 5 条: the browser credential is
+// a lease, never the master token — so a row that names a superseded, foreign or
+// decoy credential presents a lease signed with that same key and must be
+// refused, while a row naming the current credential gets a valid lease). The
+// loopback bypass never applies, so RemoteAddr stays in the documentation range.
+func remoteGet(t *testing.T, ph *proxyHandler, path, credential string) *http.Response {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:39999"+path, nil)
-	if cookie != "" {
-		req.AddCookie(&http.Cookie{Name: "mw_token", Value: cookie})
+	if credential != "" {
+		name, err := authn.CookieName(authn.PurposeDsh, remoteAudience)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease, err := authn.IssueLease(credential, authn.PurposeDsh, remoteAudience, time.Hour, nil)
+		if err != nil {
+			t.Fatalf("mint fixture lease: %v", err)
+		}
+		req.AddCookie(&http.Cookie{Name: name, Value: lease})
 	}
 	rec := httptest.NewRecorder()
 	ph.ServeHTTP(rec, req)
@@ -323,16 +343,48 @@ func TestProxyTokenGateDynamicRotation(t *testing.T) {
 	if loc := resp.Header.Get("Location"); loc != "/" {
 		t.Errorf("redirect Location = %q, want token-free %q", loc, "/")
 	}
-	synced := ""
-	for _, c := range resp.Cookies() {
-		if c.Name == "mw_token" {
-			synced = c.Value
+	// T45 (§5.F 第 5 条): the master token is never planted as a cookie any
+	// more, so this navigation answers 302 with NO Set-Cookie at all.
+	if sc := resp.Cookies(); len(sc) != 0 {
+		t.Errorf("the query-token navigation planted %d cookie(s), want none", len(sc))
+	}
+	// The bootstrap credential after the rotation is a dsh lease minted under
+	// the CURRENT token: 302 to the credential-free URL, and the proxy-origin
+	// lease cookie planted with the remaining MaxAge (lengths and attributes
+	// only — no lease or token value reaches test output, §2.2 第 8 条).
+	freshLease, err := authn.IssueLease("token-B", authn.PurposeDsh, remoteAudience, 90*time.Minute, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:39999/?"+authq.LeaseQueryParam+"="+freshLease, nil)
+	rec2 := httptest.NewRecorder()
+	ph.ServeHTTP(rec2, req2)
+	resp2 := rec2.Result()
+	if resp2.StatusCode != http.StatusFound || resp2.Header.Get("Location") != "/" {
+		t.Errorf("post-rotation lease bootstrap = %d Location %q, want 302 to %q", resp2.StatusCode, resp2.Header.Get("Location"), "/")
+	}
+	name, err := authn.CookieName(authn.PurposeDsh, remoteAudience)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planted := ""
+	maxAge := 0
+	for _, c := range resp2.Cookies() {
+		if c.Name == name {
+			planted, maxAge = c.Value, c.MaxAge
 		}
 	}
-	// Reported as a match/length only: a token value never reaches test output
-	// (§2.2 第 8 条).
-	if synced != "token-B" {
-		t.Errorf("mw_token cookie not synced to the current token (len got=%d want=%d)", len(synced), len("token-B"))
+	if planted == "" || maxAge <= 0 || maxAge > 90*60 {
+		t.Errorf("planted lease cookie unusable (present=%v MaxAge=%d)", planted == "", maxAge)
+	}
+	// And the same lease minted under the SUPERSEDED token is refused: the
+	// rotation retires every lease signed with the old key, no restart needed.
+	staleLease, err := authn.IssueLease("token-A", authn.PurposeDsh, remoteAudience, 90*time.Minute, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp3 := remoteGet(t, ph, "/?"+authq.LeaseQueryParam+"="+staleLease, ""); resp3.StatusCode != http.StatusUnauthorized {
+		t.Errorf("a lease minted under the superseded token = %d, want 401", resp3.StatusCode)
 	}
 }
 
@@ -458,7 +510,15 @@ func TestProxyTokenGateLoadFailureAnswersNewSessions503(t *testing.T) {
 
 	// An established stream that passed the gate on the healthy snapshot.
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:39999/api/stream", nil)
-	req.AddCookie(&http.Cookie{Name: "mw_token", Value: "token-A"})
+	streamLease, err := authn.IssueLease("token-A", authn.PurposeDsh, remoteAudience, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamName, err := authn.CookieName(authn.PurposeDsh, remoteAudience)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.AddCookie(&http.Cookie{Name: streamName, Value: streamLease})
 	rec := httptest.NewRecorder()
 	done := make(chan *http.Response, 1)
 	go func() {
@@ -553,11 +613,14 @@ func TestProxyTokenGateNoBridgeIsUnknownNotUnauthorized(t *testing.T) {
 	}
 }
 
-// TestProxyStripsMwTokenCookieUpstream pins the credential-leak fix:
-// checkToken syncs mw_token onto the PROXY origin, and the Director
-// must strip that cookie before forwarding so the unauthenticated dsh
-// subprocess never sees the main token — while other cookies (set by
-// the SPA itself) still ride through.
+// TestProxyStripsMwTokenCookieUpstream pins the credential-leak fix at the
+// Director (T45 shape, PLAN §5.F 第 9 条): the browser authenticates this
+// origin with mw_dsh_<audience>_lease — planted only by a verified lease
+// bootstrap, which also clears the legacy mw_token — and the Director removes
+// EVERY myworktree cookie (the lease, the legacy mw_token and any other mw_
+// name) before forwarding, so the unauthenticated dsh subprocess never sees a
+// myworktree credential — while unrelated cookies the SPA itself set still ride
+// through in their original order.
 func TestProxyStripsMwTokenCookieUpstream(t *testing.T) {
 	cfg := ProxyConfig{BindHost: "127.0.0.1", RequireToken: true, AuthToken: "sekret"}
 	ph, _, _, _ := newProxyFixture(t, cfg, "/wt")
@@ -598,10 +661,12 @@ func TestProxyStripsMwTokenCookieUpstream(t *testing.T) {
 	}
 }
 
-// TestProxyStripsRefererUpstream pins the Referer credential-leak fix:
-// after the token-strip 302, same-origin follow-ups carry
-// `Referer: http://<proxy>/?token=<mw_token>` — the Director must
-// delete the header so the dsh subprocess never sees the mw token.
+// TestProxyStripsRefererUpstream pins the Referer credential-leak fix: the
+// first navigation may carry the legacy `?token=<master token>` or the T45
+// one-shot `?mw_lease=<dsh lease>`, and the browser then replays that full URL
+// in `Referer` on its same-origin follow-ups. The Director deletes the header
+// outright, so BOTH credential shapes — the legacy token and the lease — are
+// stripped and the dsh subprocess never sees either (§5.F 第 5/9 条).
 func TestProxyStripsRefererUpstream(t *testing.T) {
 	cfg := ProxyConfig{BindHost: "127.0.0.1", RequireToken: true, AuthToken: "sekret"}
 	ph, _, _, _ := newProxyFixture(t, cfg, "/wt")

@@ -416,7 +416,7 @@
   - **状态（2026-12-11，主集成者登记）**：builder（studio2207 首节点）完成 iframe_src 改读与 T40 gate 同一个桥 Proxy.ClientToken（src 与 gate 同源同函数值；RequireToken&&loadOK&&TrimSpace 非空才附加 ?token=；空/未知/读失败三形态 src 无 token、gate 401/503——fail-closed 不镜像主站放行；0.0.0.0/:: host 推导/QueryEscape 形状/独立 origin Cookie/302 去 token 零改动）。tester 同模型独立复跑（A/D killed；暴露 B/C 存活=缺非空 decoy+桥空/读失败 fixture → builder 补严格 Has 断言+decoy backstop 后 A/B/C/D 全杀）；首轮双评审 APPROVE（评审2 独立 10+ 变异+真 gate 探针；M1/M2/M10 存活=读失败行无最后成功值/cfg 无诱饵/纯空白未覆盖）；仲裁裁定 R2-F1/F2/F3/F5+R1-F1 随批（失败行先轮换 charlie、cfg decoy、空白行、fixture 改生产顺序+seam 驱动真 gate、注释"两次独立非原子读，跨请求轮换窗口靠重载 iframe 恢复"）；评审2 delta 轮报 R2-D1/D2——真 gate seam 需要 proxy.go +11 行 CheckTokenGate 委托（逐字委派零逻辑零生产调用，评审1 特批"必要且最小"，评审2 评 M13/M14/M15 证缝测试真绑真 gate）。收口后 delta 双 APPROVE。最终三包全绿+race 干净+6/6 T41 测试。证据见 [VALIDATION.md](VALIDATION.md) T41 节。
   - **承接（T45，2026-12-11）**：① proxy.go:653-661 CheckTokenGate 测试缝为 T41 域外最小委托——T45 改造 gate 后须删除/改写该导出符号；② R2-D2 登记：fixture 捕获顺序（先装桥再取 starter）已正确但无测试钉住，建议 T45 在 dsh_web 既有 T28-F3 观察测试补一条 `seen.cfg.ClientToken != nil`；③ src↔gate 为两次非原子读，残留窗口=轮询周期(1s)+src→GET 的 TOCTOU（结构性，注释已登记）。
 
-- [ ] **T45 — dsh proxy 验证 per-daemon dsh lease 并保持主站 expiry**
+- [x] **T45 — dsh proxy 验证 per-daemon dsh lease 并保持主站 expiry**
   - **执行者**：后端工程师/agent。
   - **依赖**：T15、T16、T17、T18、T40、T41、T42、T43、T44。
   - **允许修改**：`internal/app/app.go` 的 dsh info 必要段、`internal/instance/dsh_web/proxy.go`、`bridge.go` 的 lease/expiry 接线和直接测试；不改 upstreamAuth relay，属于 PLAN 第 4 原子变更。
@@ -424,6 +424,8 @@
   - **禁止**：不把主站固定会话续成新 24h，不接受 main/portal lease，不把 token/lease 转发上游或写日志，不关闭实例 listener。
   - **验证**：同 audience/expiry、剩余 MaxAge、过期/伪造/错 purpose/错 audience、query 清理、上游没有任何 `mw_` 或浏览器 `dsh-auth-*` Cookie、非 myworktree Cookie 保留、daemon 重启后旧 lease 失效、空 token/配置错误语义；Bearer/query master API 无 main lease 时无远程 src，query-token GET/HEAD 302 的 Location 不含 token/lease且不 Set-Cookie，loopback src 不变；普通 WS/SSE/bridge 到期双端退出且 listener/实例保留。
   - **完成证据**：dsh 新会话与 cookie 到期测试全绿，跨 origin 不续期且无凭证泄漏。
+  - **状态（2026-12-12，主集成者登记）**：builder（studio2207 首节点，运行约 1h——本卡为 lease-only dsh bootstrap 全链）完成：主站 handleInstanceDshInfo 依据 main lease audience/expiry 铸 dsh purpose mw_lease（URL 零 token；无 main lease/空 token/未知→src 空 fail-closed；loopback src 逐字节不变）；dsh gate 重写 checkToken→(status,gen,expiry) 只认 dsh purpose+当前 audience（VerifyLease+LeaseClock 缝生产 nil）；种 mw_dsh_<id>_lease（T16 属性、MaxAge=剩余秒、收口后 maxAge<=0→-1 归一绝无会话 cookie）+尽力清 mw_token+302 双凭证清理；Director 调 T18 StripMyworktreeCookies+继续删 dsh-auth-*+relay 注入零改动；cookie 会话不 Set-Cookie 不续期（expiry 恒主站值）；master-token query 保持（POST 撤销、零 expiry→plain Register、GET/HEAD 302 无 Set-Cookie）；mw_token cookie 零读取、无 Bearer；expiry 经 RemoteBind(gen,expiry)→RegisterExpiring（T19 形状）；CheckTokenGate 缝改写为 lease gate（T41 交接闭合）；迁移 6 个既有测试文件到 lease 契约。tester 同模型独立复跑 PASS（A–D 4/4 killed：purpose 混用/MaxAge 固定/Director 跳剥离/302 保留 query）。首轮评审1 APPROVE、评审2 REQUEST_CHANGES（F1 MEDIUM：到期接线零测试钉住 M4 变异存活）；仲裁裁定 F1 最小修（补生产 dshRemoteBind 到期用例+零 expiry 对照，完整 WS/SSE/bridge 到期集成归 T46）+F3/F4/OBS-1 随批（诱饵行恢复呈递快照 token、注释改 T45 现状、MaxAge 亚秒归一）、F2 流程项（台账由主集成者登记）。收口后 delta 双 APPROVE（评审2 独立复杀 M4/OBS-1 红→绿/F3 新断言）。最终三包 735 PASS+4 SKIP、race 干净。证据见 [VALIDATION.md](VALIDATION.md) T45 节。
+  - **登记口径**：loopback 未登录主站时远程 src 空=§5.F.5 字面口径（前端停留占位，文档 T60+ 域）；loopback dsh gate 旁路沿 T40/T42 语义；普通 WS/SSE/bridge 到期双端退出+listener 保留的完整集成归 T46；src↔gate 非原子读轮换窗口结构性（注释登记）。
 
 - [ ] **T46 — dsh cookie 到期与原实例恢复集成验收**
   - **执行者**：测试工程师/agent。

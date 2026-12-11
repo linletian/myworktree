@@ -148,8 +148,9 @@ func newBridgeEnv(t *testing.T, remote bool) *bridgeEnv {
 		instanceID:   "inst-bridge-rev",
 		bridge:       newMuxBridge(e.up.addr, nil, nil),
 		cfg: ProxyConfig{
-			BindHost:     "127.0.0.1",
-			RequireToken: true,
+			BindHost:         "127.0.0.1",
+			RequireToken:     true,
+			DaemonInstanceID: "bridge-fixture-aud",
 			ClientToken: func() (string, uint64, bool) {
 				snap := e.rev.Snapshot() // ONE read: value, generation, trust state
 				return snap.Token, snap.AuthGen, snap.LastLoadOK
@@ -186,6 +187,18 @@ func newBridgeEnv(t *testing.T, remote bool) *bridgeEnv {
 
 func (e *bridgeEnv) gateToken() string { return e.tok.Load().(string) }
 
+// leaseCookie is the T45 browser credential of this fixture: a dsh lease minted
+// under the centre CURRENT token for this fixture daemon audience (5.F 5); the
+// bridge connection rides it through the gate and binds its expiry.
+func (e *bridgeEnv) leaseCookie() string {
+	e.t.Helper()
+	lease, err := authn.IssueLease(e.gateToken(), authn.PurposeDsh, "bridge-fixture-aud", time.Hour, nil)
+	if err != nil {
+		e.t.Fatalf("mint fixture dsh lease: %v", err)
+	}
+	return "mw_dsh_bridge-fixture-aud_lease=" + lease
+}
+
 func (e *bridgeEnv) rotate(next string) {
 	e.t.Helper()
 	e.tok.Store(next)
@@ -198,10 +211,12 @@ func (e *bridgeEnv) rotate(next string) {
 // generation is detached by authn and its hook closes its channel.
 func (e *bridgeEnv) revoke() { e.rotate(fmt.Sprintf("bridge-token-%d", e.seq.Add(1))) }
 
-// bind is internal/app.dshRemoteBind verbatim: Register(gen, close-once-hook),
+// bind is internal/app.dshRemoteBind verbatim, T45 shape included: Register at
+// the gate's generation with the close-once-hook, RegisterExpiring when the
+// gate verified a lease (these rows are master-token, so expiry stays zero),
 // refusal answers an ALREADY CLOSED channel, unregister is Registration.
 // Unregister (idempotent, never notifies).
-func (e *bridgeEnv) bind(gen uint64) (<-chan struct{}, func()) {
+func (e *bridgeEnv) bind(gen uint64, expiry time.Time) (<-chan struct{}, func()) {
 	e.binds.Add(1)
 	if g := e.forceGen.Load(); g >= 0 {
 		gen = uint64(g)
@@ -209,7 +224,13 @@ func (e *bridgeEnv) bind(gen uint64) (<-chan struct{}, func()) {
 	notify := make(chan struct{})
 	var once sync.Once
 	notifyRevoked := func() { once.Do(func() { close(notify) }) }
-	reg, err := e.rev.Register(gen, notifyRevoked)
+	var reg *authn.Registration
+	var err error
+	if expiry.IsZero() {
+		reg, err = e.rev.Register(gen, notifyRevoked)
+	} else {
+		reg, err = e.rev.RegisterExpiring(gen, expiry, notifyRevoked)
+	}
 	if err != nil {
 		notifyRevoked() // fail closed: a refused bind is an ended session
 		return notify, func() { e.unbinds.Add(1) }
@@ -229,8 +250,10 @@ func (e *bridgeEnv) dial(t *testing.T, method, path, body string) (net.Conn, *bu
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	head := fmt.Sprintf("%s %s HTTP/1.1\r\nHost: %s\r\nCookie: mw_token=%s\r\nConnection: keep-alive\r\n",
-		method, path, e.addr, e.gateToken())
+	// T45: the browser credential of this fixture is the dsh lease cookie, not
+	// the master token (PLAN 5.F 5).
+	head := fmt.Sprintf("%s %s HTTP/1.1\r\nHost: %s\r\nCookie: %s\r\nConnection: keep-alive\r\n",
+		method, path, e.addr, e.leaseCookie())
 	if body != "" {
 		head += fmt.Sprintf("Content-Length: %d\r\n", len(body))
 	}

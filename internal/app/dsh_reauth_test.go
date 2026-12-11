@@ -98,6 +98,8 @@ import (
 	"testing"
 	"time"
 
+	"myworktree/internal/authn"
+	"myworktree/internal/authq"
 	"myworktree/internal/instance/dsh_web"
 	"myworktree/internal/store"
 )
@@ -353,15 +355,21 @@ func t44Close(r *t44Raw) { _ = r.c.Close() }
 // same-origin follow-up rides that cookie, the REAL ReverseProxy strips it and
 // forwards to the upstream, which returns the ORIGINAL fixture bytes. It asserts
 // the shapes it passed through so a stale token fails closed at the gate.
-func navToFixture(t *testing.T, prodAddr, tok string) []byte {
+// navToFixture performs the FIRST navigation and its follow-up against the
+// production listener. T45 (§5.F 第 5 条) changed the credential it rides: the
+// first navigation carries the one-shot dsh LEASE the main site minted from its
+// own main lease — never a master token — the listener answers the credential-
+// free 302 and plants mw_dsh_<audience>_lease plus the mw_token clear, and the
+// follow-up rides that lease cookie through the REAL gate to the upstream.
+func navToFixture(t *testing.T, prodAddr, lease string) []byte {
 	t.Helper()
 	host := hostOf(t, prodAddr)
-	first := t44Get(t, prodAddr, "/?token="+url.QueryEscape(tok), host)
+	first := t44Get(t, prodAddr, "/?"+authq.LeaseQueryParam+"="+url.QueryEscape(lease), host)
 	defer t44Close(first)
 	if code := first.readHeadStatus(t); code != http.StatusFound {
-		t.Fatalf("a valid-token navigation to the production listener must take the token-free 302, got %d", code)
+		t.Fatalf("a valid-lease navigation to the production listener must take the credential-free 302, got %d", code)
 	}
-	pair := first.setCookiePair(t, "mw_token")
+	pair := first.setCookiePair(t, t44LeaseCookieName(t))
 	t44Close(first)
 
 	follow := t44GetCookie(t, prodAddr, "/", host, pair)
@@ -494,6 +502,7 @@ func newT44Env(t *testing.T) *t44Env {
 	})
 
 	e := &t44Env{srv: srv, up: up, path: path}
+	t44DaemonID = srv.DaemonInstanceID() // the audience every dsh cookie is named for
 	e.loader.Store(authTokAlpha)
 
 	// Mirror New() EXACTLY: the auth centre is the single token truth; both
@@ -585,9 +594,26 @@ func (e *t44Env) rotate(t *testing.T, tok, label string) {
 }
 
 // iframeSrc fetches iframe_src over the REAL front gate (never a recorder).
+// lease returns the one-shot dsh lease the production handler minted for a
+// caller that holds a MAIN lease under tok (T45 §5.F 第 5 条): the main lease is
+// minted by the production T16 issuer, carried as a cookie to dsh-info, and the
+// lease is read back out of the src the handler built.
+func (e *t44Env) lease(t *testing.T, tok string) string {
+	t.Helper()
+	src := e.iframeSrc(t, tok)
+	l := srcLease(t, src)
+	if l == "" {
+		t.Fatal("the remote src must carry the one-shot dsh lease")
+	}
+	return l
+}
+
 func (e *t44Env) iframeSrc(t *testing.T, tok string) string {
 	t.Helper()
-	r := t44GetBearer(t, e.frontAddr, "/api/instances/dsh?id="+t44InstanceID, hostOf(t, e.frontAddr), tok)
+	// T45: a remote src exists ONLY for a caller holding a valid MAIN lease, so
+	// the request rides that cookie instead of the master-token Bearer.
+	main := t45MainLogin(t, e.srv, tok)
+	r := t44GetCookie(t, e.frontAddr, "/api/instances/dsh?id="+t44InstanceID, hostOf(t, e.frontAddr), main.Name+"="+main.Value)
 	defer t44Close(r)
 	if code := r.readHeadStatus(t); code != http.StatusOK {
 		t.Fatalf("handleInstanceDshInfo through the front gate must be 200, got %d", code)
@@ -598,9 +624,30 @@ func (e *t44Env) iframeSrc(t *testing.T, tok string) string {
 	}
 	src, _ := resp["iframe_src"].(string)
 	if src == "" {
-		t.Fatal("remote iframe_src must be built for the remote instance")
+		t.Fatal("remote iframe_src must be built for a caller holding a main lease")
+	}
+	if strings.Contains(src, "token=") {
+		t.Fatalf("the remote src carries a master token (len=%d)", len(src))
 	}
 	return src
+}
+
+// t44DaemonID is the audience of the T44 fixture daemon, recorded by
+// newT44Env so the raw-socket helpers can name the production cookie
+// mw_dsh_<audience>_lease without reaching back into the Server.
+var t44DaemonID string
+
+// t44LeaseCookieName is the production cookie name of the dsh session.
+func t44LeaseCookieName(t *testing.T) string {
+	t.Helper()
+	if t44DaemonID == "" {
+		t.Fatal("the T44 fixture never recorded its daemon audience")
+	}
+	name, err := authn.CookieName(authn.PurposeDsh, t44DaemonID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return name
 }
 
 // ---------------------------------------------------------------------------
@@ -614,7 +661,7 @@ func TestT44DshRevokeEndsWSAndBridgeAndKeepsListenerAndInstance(t *testing.T) {
 
 	// Pre-revoke ground truth: the PRODUCTION listener serves the fixture through
 	// its real gate (valid token → 302 → cookie → ReverseProxy → upstream).
-	fixtureBefore := navToFixture(t, e.proxyAddr, authTokAlpha)
+	fixtureBefore := navToFixture(t, e.proxyAddr, e.lease(t, authTokAlpha))
 	if !strings.Contains(string(fixtureBefore), t44FixtureMarker) {
 		t.Fatal("the production listener did not serve the ORIGINAL fixture pre-revoke")
 	}
@@ -626,8 +673,8 @@ func TestT44DshRevokeEndsWSAndBridgeAndKeepsListenerAndInstance(t *testing.T) {
 	if !ok || tok != authTokAlpha {
 		t.Fatalf("the gate must answer the current dynamic token at bind time (ok=%v)", ok)
 	}
-	wsRevoke, wsUnreg := e.srv.dshDrv.Proxy.RemoteBind(gen) // plain WS bind
-	brRevoke, brUnreg := e.srv.dshDrv.Proxy.RemoteBind(gen) // bridge bind
+	wsRevoke, wsUnreg := e.srv.dshDrv.Proxy.RemoteBind(gen, time.Time{}) // plain WS bind
+	brRevoke, brUnreg := e.srv.dshDrv.Proxy.RemoteBind(gen, time.Time{}) // bridge bind
 	if wsRevoke == nil || brRevoke == nil {
 		t.Fatal("a bound bind must hand back a non-nil revoke channel")
 	}
@@ -681,7 +728,7 @@ func TestT44DshRevokeEndsWSAndBridgeAndKeepsListenerAndInstance(t *testing.T) {
 	if e.proxyAddr != prodAddrBefore {
 		t.Fatalf("the production listener addr changed across the revoke: %s -> %s", prodAddrBefore, e.proxyAddr)
 	}
-	fixtureAfter := navToFixture(t, e.proxyAddr, authTokBravo)
+	fixtureAfter := navToFixture(t, e.proxyAddr, e.lease(t, authTokBravo))
 	if subtle.ConstantTimeCompare(fixtureBefore, fixtureAfter) != 1 {
 		t.Fatalf("the production listener served different bytes post-revoke (got len=%d want len=%d)", len(fixtureAfter), len(fixtureBefore))
 	}
@@ -728,10 +775,10 @@ func TestT44DshDynamicSrcReauthRestoresOriginalFixture(t *testing.T) {
 
 	// Ground truth: the fixture bytes served through the PRODUCTION listener with
 	// the OLD token, before anything moves.
-	fixtureBefore := navToFixture(t, e.proxyAddr, authTokAlpha)
+	fixtureBefore := navToFixture(t, e.proxyAddr, e.lease(t, authTokAlpha))
 
 	srcBefore := e.iframeSrc(t, authTokAlpha)
-	assertSrcToken(t, srcBefore, authTokAlpha, true)
+	assertSrcLeaseUnder(t, e.srv, srcBefore, authTokAlpha)
 	// The src names the REAL production listener, not a fixture guess.
 	if srcHostPort(t, srcBefore) != e.proxyAddr {
 		t.Fatalf("iframe_src does not name the production listener (%s vs %s)", hostless(srcBefore), e.proxyAddr)
@@ -743,7 +790,7 @@ func TestT44DshDynamicSrcReauthRestoresOriginalFixture(t *testing.T) {
 	// ④ the src is REBUILT naming the NEW token over the SAME production host:
 	// port — never the OLD one, never the startup snapshot decoy (T41).
 	srcAfter := e.iframeSrc(t, authTokBravo)
-	assertSrcToken(t, srcAfter, authTokBravo, true)
+	assertSrcLeaseUnder(t, e.srv, srcAfter, authTokBravo)
 	if strings.Contains(srcAfter, authTokAlpha) {
 		t.Fatalf("iframe_src still names the superseded token (len=%d) after the rotation", len(authTokAlpha))
 	}
@@ -765,7 +812,7 @@ func TestT44DshDynamicSrcReauthRestoresOriginalFixture(t *testing.T) {
 	// Reload the iframe: the src named by the NEW token passes the real gate
 	// (200 → 302 → cookie → ReverseProxy) and returns the ORIGINAL fixture
 	// bytes, byte-identical: the original instance is served, not a replacement.
-	fixtureAfter := navToFixture(t, e.proxyAddr, authTokBravo)
+	fixtureAfter := navToFixture(t, e.proxyAddr, e.lease(t, authTokBravo))
 	if subtle.ConstantTimeCompare(fixtureBefore, fixtureAfter) != 1 {
 		t.Fatalf("the fixture served after the reload differs (got len=%d want len=%d)", len(fixtureAfter), len(fixtureBefore))
 	}
@@ -826,15 +873,15 @@ func TestT44DshReauthSpawnsNoSecondProcessAndNoSecondListener(t *testing.T) {
 	kidsBefore := t44ChildPIDs(t)
 	t.Logf("children owned before the round: %d %v", len(kidsBefore), kidsBefore)
 
-	if src := e.iframeSrc(t, authTokAlpha); srcToken(t, src) != authTokAlpha {
+	if srcLease(t, e.iframeSrc(t, authTokAlpha)) == "" {
 		t.Fatal("the pre-rotation src must name the current token")
 	}
-	_ = navToFixture(t, e.proxyAddr, authTokAlpha)
+	_ = navToFixture(t, e.proxyAddr, e.lease(t, authTokAlpha))
 	e.rotate(t, authTokBravo, "set-auth")
-	if src := e.iframeSrc(t, authTokBravo); srcToken(t, src) != authTokBravo {
+	if srcLease(t, e.iframeSrc(t, authTokBravo)) == "" {
 		t.Fatal("the post-rotation src must name the new token")
 	}
-	_ = navToFixture(t, e.proxyAddr, authTokBravo)
+	_ = navToFixture(t, e.proxyAddr, e.lease(t, authTokBravo))
 
 	kidsAfter := t44ChildPIDs(t)
 	if spawned := t44NewPIDs(kidsBefore, kidsAfter); len(spawned) != 0 {

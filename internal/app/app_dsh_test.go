@@ -12,8 +12,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"myworktree/internal/authn"
+	"myworktree/internal/authq"
 	"myworktree/internal/framework"
 	"myworktree/internal/instance/dsh_web"
 	"myworktree/internal/instance/opencode_web"
@@ -256,6 +258,9 @@ func TestHandleInstanceDshInfoTokenizesRemoteSrc(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/api/instances/dsh?id=inst-dsh", nil)
 	req.Host = "192.168.1.5:50099"
+	// T45 (§5.F 第 5 条): the src is minted from the CALLER's main lease, so
+	// the caller must hold one — the master token alone no longer bootstraps.
+	req.AddCookie(t45MainLogin(t, srv, "sekret-dynamic"))
 	w := httptest.NewRecorder()
 	srv.handleInstanceDshInfo(w, req)
 	var resp map[string]any
@@ -266,7 +271,14 @@ func TestHandleInstanceDshInfoTokenizesRemoteSrc(t *testing.T) {
 	if !strings.HasPrefix(src, "http://192.168.1.5:40002/") {
 		t.Errorf("remote iframe host/path is wrong (len=%d)", len(src))
 	}
-	assertSrcToken(t, src, "sekret-dynamic", true)
+	// T45: no token in the src; the one-shot dsh lease verifies under the
+	// dynamic bridge value for this daemon's audience (§5.F 第 1/5 条).
+	assertSrcToken(t, src, "", false)
+	if lease := t45SrcLease(t, src); lease == "" {
+		t.Errorf("remote src carries no %s parameter", authq.LeaseQueryParam)
+	} else if _, err := authn.VerifyLease("sekret-dynamic", lease, authn.PurposeDsh, srv.DaemonInstanceID(), nil); err != nil {
+		t.Errorf("the src lease does not verify as dsh / this audience: %v", err)
+	}
 	if strings.Contains(src, "sekret-cfg") {
 		t.Error("iframe_src carries cfg.AuthToken; the handler must use the dynamic bridge")
 	}
@@ -340,6 +352,12 @@ func TestHandleInstanceDshInfoIframeSrcFollowsDynamicToken(t *testing.T) {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, "/api/instances/dsh?id=inst-dsh", nil)
 		req.Host = host
+		// T45 (§5.F 第 5 条): the src is minted from the caller's MAIN lease, so
+		// every call carries one minted under the bridge's CURRENT token — the
+		// master token alone no longer bootstraps a remote src.
+		if tok, _, ok := srv.dshDrv.Proxy.ClientToken(); ok && strings.TrimSpace(tok) != "" {
+			req.AddCookie(t45MainLogin(t, srv, tok))
+		}
 		w := httptest.NewRecorder()
 		srv.handleInstanceDshInfo(w, req)
 		if w.Code != http.StatusOK {
@@ -357,11 +375,11 @@ func TestHandleInstanceDshInfoIframeSrcFollowsDynamicToken(t *testing.T) {
 	// CheckTokenGate below compares this same bridge value).
 	rev.Refresh(func() (string, error) { return authTokAlpha, nil })
 	src, _ := info("192.168.1.5:50099")["iframe_src"].(string)
-	assertSrcToken(t, src, authTokAlpha, true)
+	assertSrcLeaseUnder(t, srv, src, authTokAlpha)
 	assertNoDecoy(src)
-	if bridgeTok, _, ok := srv.dshDrv.Proxy.ClientToken(); !ok || bridgeTok != srcToken(t, src) {
-		t.Fatalf("src token and the gate's bridge token diverge (srcLen=%d bridgeOK=%v bridgeLen=%d)",
-			len(srcToken(t, src)), ok, len(bridgeTok))
+	if bridgeTok, _, ok := srv.dshDrv.Proxy.ClientToken(); !ok || srcLease(t, src) == "" {
+		t.Fatalf("src carries no lease or the bridge is unknown (srcLen=%d bridgeOK=%v bridgeLen=%d)",
+			len(srcLease(t, src)), ok, len(bridgeTok))
 	}
 
 	// Rotation (external `mw config set-auth` shape): the freshly built src
@@ -369,13 +387,15 @@ func TestHandleInstanceDshInfoIframeSrcFollowsDynamicToken(t *testing.T) {
 	// exactly the gap T40 registered as "重建不愈合"; T41 closes it here.
 	rev.Refresh(func() (string, error) { return authTokBravo, nil })
 	src, _ = info("192.168.1.5:50099")["iframe_src"].(string)
-	assertSrcToken(t, src, authTokBravo, true)
+	assertSrcLeaseUnder(t, srv, src, authTokBravo)
 	assertNoDecoy(src)
 	if strings.Contains(src, authTokAlpha) {
 		t.Error("post-rotation src still embeds the superseded token")
 	}
-	if bridgeTok, _, ok := srv.dshDrv.Proxy.ClientToken(); !ok || subtle.ConstantTimeCompare([]byte(bridgeTok), []byte(srcToken(t, src))) != 1 {
-		t.Errorf("post-rotation src token does not match the gate's current bridge token")
+	if bridgeTok, _, ok := srv.dshDrv.Proxy.ClientToken(); !ok {
+		t.Errorf("post-rotation bridge is unknown")
+	} else if _, err := authn.VerifyLease(bridgeTok, srcLease(t, src), authn.PurposeDsh, srv.DaemonInstanceID(), nil); err != nil {
+		t.Errorf("post-rotation src lease does not verify under the gate's current bridge token")
 	}
 
 	// Empty dynamic token: src stays token-free and the remote gate 401s
@@ -404,7 +424,7 @@ func TestHandleInstanceDshInfoIframeSrcFollowsDynamicToken(t *testing.T) {
 	// the retained value).
 	rev.Refresh(func() (string, error) { return authTokCharlie, nil })
 	src, _ = info("192.168.1.5:50099")["iframe_src"].(string)
-	assertSrcToken(t, src, authTokCharlie, true)
+	assertSrcLeaseUnder(t, srv, src, authTokCharlie)
 	assertNoDecoy(src)
 	rev.Refresh(func() (string, error) { return "", authn.ErrNoLoader })
 	src, _ = info("192.168.1.5:50099")["iframe_src"].(string)
@@ -418,7 +438,7 @@ func TestHandleInstanceDshInfoIframeSrcFollowsDynamicToken(t *testing.T) {
 	// Recover: a non-empty token re-opens the remote embed.
 	rev.Refresh(func() (string, error) { return authTokAlpha, nil })
 	src, _ = info("192.168.1.5:50099")["iframe_src"].(string)
-	assertSrcToken(t, src, authTokAlpha, true)
+	assertSrcLeaseUnder(t, srv, src, authTokAlpha)
 	assertNoDecoy(src)
 
 	// Local mode (gate off): the src host is rebuilt from the caller's host
@@ -431,18 +451,21 @@ func TestHandleInstanceDshInfoIframeSrcFollowsDynamicToken(t *testing.T) {
 }
 
 // TestHandleInstanceDshInfoRemoteSrcPassesGateAtTheSeam is the app-side
-// end-to-end "src → GET 带 token → gate 200" (card 验证 / arbitration R2-F5):
-// the token embedded in iframe_src is presented to the REAL gate —
-// dsh_web.ProxyConfig.CheckTokenGate, a verbatim delegation to checkToken —
-// not to a replicated implementation. It drives the gate with the SAME
-// ProxyConfig the seam shares (the bridge New() installs over the auth
-// centre, captured in the production bridge-before-starter order). Rows:
-// src token → 200 + origin HttpOnly mw_token cookie synced (first
-// navigation); the redirected cookie navigation without query → 200; the
-// superseded token → 401; empty → 401; the startup-snapshot decoy → 401
-// (the gate never reads it); after a non-empty last success followed by a
-// read failure → 503 (unknown, never answered with the retained value).
-// No token value reaches the failure output (§2.2 第 8 条).
+// end-to-end "src → GET 带凭证 → gate" chain (card 验证 / arbitration R2-F5,
+// REWRITTEN by T45): the credential embedded in iframe_src is the one-shot
+// dsh purpose LEASE the handler minted from the caller's MAIN lease, and it is
+// presented to the REAL gate — dsh_web.ProxyConfig.CheckTokenGate, a verbatim
+// delegation to checkToken — not to a replicated implementation, on the SAME
+// ProxyConfig the seam shares (the bridge New() installs over the auth centre,
+// captured in the production bridge-before-starter order). Rows: the src lease
+// → 200 with the MAIN lease's expiry handed back and mw_dsh_<audience>_lease
+// planted with the REMAINING MaxAge plus the mw_token clear; the redirected
+// cookie navigation → 200 with NO new cookie (no renewal); a lease superseded by
+// a token rotation → 401; no credential → 401; the legacy mw_token cookie and
+// the startup-snapshot decoy → 401 (T45 lease-only browser, T40 never reads the
+// snapshot); after a non-empty last success followed by a read failure → 503
+// (unknown, never answered with the retained value; §2.1 读取失败 row). No
+// token or lease value reaches the failure output (§2.2 第 8 条).
 func TestHandleInstanceDshInfoRemoteSrcPassesGateAtTheSeam(t *testing.T) {
 	wt := t.TempDir()
 	raw, _ := json.Marshal(dsh_web.Blob{
@@ -458,70 +481,126 @@ func TestHandleInstanceDshInfoRemoteSrcPassesGateAtTheSeam(t *testing.T) {
 	srv.dshDrv.Proxy.AuthToken = "startup-snapshot-decoy-not-used"
 	rev.Refresh(func() (string, error) { return authTokBravo, nil })
 
-	req := httptest.NewRequest(http.MethodGet, "/api/instances/dsh?id=inst-dsh", nil)
-	req.Host = "192.168.1.5:50099"
-	w := httptest.NewRecorder()
-	srv.handleInstanceDshInfo(w, req)
-	var resp map[string]any
-	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-		t.Fatal(err)
+	// The caller's MAIN lease, minted by the production issuer (T16).
+	mainCookie := t45MainLogin(t, srv, authTokBravo)
+
+	info := func(cookies ...*http.Cookie) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/instances/dsh?id=inst-dsh", nil)
+		req.Host = "192.168.1.5:50099"
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		w := httptest.NewRecorder()
+		srv.handleInstanceDshInfo(w, req)
+		var resp map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		src, _ := resp["iframe_src"].(string)
+		if strings.Contains(src, "token=") {
+			t.Fatalf("remote src carries a master token (len=%d)", len(src))
+		}
+		return src
 	}
-	src, _ := resp["iframe_src"].(string)
-	presented := srcToken(t, src)
+	src := info(mainCookie)
+	presented := t45SrcLease(t, src)
 	if presented == "" {
-		t.Fatal("remote src must carry the current token for the first navigation")
+		t.Fatal("remote src must carry the one-shot dsh lease for the first navigation")
 	}
 
 	// The REAL gate, on the SAME ProxyConfig (same bridge value source).
 	gate := srv.dshDrv.Proxy
-	gateReq := func(tok string, cookie bool) (*httptest.ResponseRecorder, int) {
+	dshName := t45CookieName(t, authn.PurposeDsh, srv.DaemonInstanceID())
+	gateReq := func(queryLease string, cookieName, cookieValue string) (*httptest.ResponseRecorder, int, time.Time) {
 		t.Helper()
 		target := "http://192.168.1.5:40002/"
-		if tok != "" {
-			target += "?token=" + url.QueryEscape(tok)
+		if queryLease != "" {
+			target += "?" + authq.LeaseQueryParam + "=" + queryLease
 		}
 		r := httptest.NewRequest(http.MethodGet, target, nil)
 		r.RemoteAddr = "192.168.1.5:51000" // non-loopback: the gate is consulted
-		if cookie {
-			r.AddCookie(&http.Cookie{Name: "mw_token", Value: presented})
+		if cookieName != "" {
+			r.AddCookie(&http.Cookie{Name: cookieName, Value: cookieValue})
 		}
 		rec := httptest.NewRecorder()
-		return rec, gate.CheckTokenGate(rec, r)
+		status, expiry := gate.CheckTokenGate(rec, r)
+		return rec, status, expiry
 	}
 
-	// First navigation with the src's token → 200 + origin HttpOnly cookie.
-	rec, status := gateReq(presented, false)
+	// First navigation with the src's lease → 200 + the inherited expiry and
+	// the planted proxy-origin cookie.
+	rec, status, expiry := gateReq(presented, "", "")
 	if status != http.StatusOK {
 		t.Fatalf("GET built from the current src must authenticate at the REAL gate, got %d", status)
 	}
-	synced := false
+	if expiry.IsZero() {
+		t.Error("the lease session came back with no expiry to bind")
+	}
+	planted, cleared := (*http.Cookie)(nil), (*http.Cookie)(nil)
 	for _, c := range rec.Result().Cookies() {
-		if c.Name == "mw_token" && c.HttpOnly && subtle.ConstantTimeCompare([]byte(c.Value), []byte(presented)) == 1 {
-			synced = true
+		switch c.Name {
+		case dshName:
+			planted = c
+		case "mw_token":
+			cleared = c
 		}
 	}
-	if !synced {
-		t.Error("real gate did not sync its origin HttpOnly mw_token cookie on the first navigation")
+	if planted == nil || !planted.HttpOnly || planted.Path != "/" || planted.MaxAge <= 0 {
+		t.Errorf("gate planted no usable %s cookie (HttpOnly / Path=/ / positive Max-Age)", dshName)
 	}
-	// The redirected, token-free navigation rides the cookie → 200.
-	if _, status := gateReq("", true); status != http.StatusOK {
-		t.Errorf("cookie navigation must authenticate at the gate, got %d", status)
+	if cleared == nil || cleared.MaxAge > 0 {
+		t.Error("legacy mw_token not cleared on the matching Path")
 	}
-	// Superseded, empty and the startup decoy never authenticate.
-	if _, status := gateReq(authTokAlpha, false); status != http.StatusUnauthorized {
-		t.Errorf("superseded token must 401 at the gate, got %d", status)
+	// The redirected, credential-free navigation rides the cookie → 200, and
+	// plants nothing: the dsh session never renews its inherited deadline.
+	if _, status2, expiry2 := gateReq("", dshName, presented); status2 != http.StatusOK || !expiry2.Equal(expiry) {
+		t.Errorf("cookie navigation = (%d, expiry %v), want (200, %v)", status2, expiry2, expiry)
 	}
-	if _, status := gateReq("", false); status != http.StatusUnauthorized {
-		t.Errorf("empty presented token must 401 at the gate, got %d", status)
+	// A rotation supersedes the lease the src just handed out: 401, no cookie.
+	rev.Refresh(func() (string, error) { return authTokCharlie, nil })
+	if rec2, status3, _ := gateReq(presented, "", ""); status3 != http.StatusUnauthorized {
+		t.Errorf("a lease minted under a superseded token must 401 at the gate, got %d", status3)
+	} else if sc := rec2.Result().Header.Values("Set-Cookie"); len(sc) != 0 {
+		t.Errorf("a refused navigation planted %d cookie(s), want none", len(sc))
 	}
-	if _, status := gateReq(srv.dshDrv.Proxy.AuthToken, false); status != http.StatusUnauthorized {
-		t.Errorf("the startup-snapshot decoy must 401 at the gate (T40 semantics), got %d", status)
+	// Empty credential, the legacy mw_token cookie and the startup decoy never
+	// authenticate (§5.F 第 2/5 条).
+	if _, status4, _ := gateReq("", "", ""); status4 != http.StatusUnauthorized {
+		t.Errorf("empty credential must 401 at the gate, got %d", status4)
 	}
-	// Read failure after the non-empty last success → 503, unknown (the gate
-	// never reuses the retained value; §2.1 读取失败 row).
+	if _, status5, _ := gateReq("", "mw_token", authTokBravo); status5 != http.StatusUnauthorized {
+		t.Errorf("the legacy mw_token cookie must 401 after T45, got %d", status5)
+	}
+	// The startup snapshot, presented as a MASTER-TOKEN query, is still refused:
+	// the gate never reads cfg.AuthToken (T40) and after T45 a master-token
+	// query authenticates only the CURRENT dynamic value — so the decoy must
+	// never be accepted as a master token, and 401s without planting anything
+	// (§2.1 状态矩阵, §5.F 第 5 条; this is the "快照被当作 master token 接受"
+	// regression pin).
+	decoyReq := httptest.NewRequest(http.MethodGet, "http://192.168.1.5:40002/?token="+url.QueryEscape(srv.dshDrv.Proxy.AuthToken), nil)
+	decoyReq.RemoteAddr = "192.168.1.5:51000"
+	decoyRec := httptest.NewRecorder()
+	if status6, expiry6 := gate.CheckTokenGate(decoyRec, decoyReq); status6 != http.StatusUnauthorized || !expiry6.IsZero() {
+		t.Errorf("the startup-snapshot decoy as a master-token query = (%d, expiry %v), want (401, zero)", status6, expiry6)
+	}
+	if sc := decoyRec.Result().Header.Values("Set-Cookie"); len(sc) != 0 {
+		t.Errorf("the decoy query planted %d cookie(s), want none", len(sc))
+	}
+	// With the gate back on a known non-empty token but NO main lease on the
+	// request, the handler withholds the src entirely (§5.F 第 5 条).
+	rev.Refresh(func() (string, error) { return authTokBravo, nil })
+	if s := info(); s != "" {
+		t.Errorf("without a main lease iframe_src = %q (len=%d), want empty", s, len(s))
+	}
+	// Read failure after a non-empty last success → 503, unknown (the gate never
+	// reuses the retained value; §2.1 读取失败 row), and no src either.
 	rev.Refresh(func() (string, error) { return "", authn.ErrNoLoader })
-	if _, status := gateReq(presented, false); status != http.StatusServiceUnavailable {
-		t.Errorf("a failed dynamic load must answer 503 at the gate, got %d", status)
+	if _, status7, _ := gateReq(presented, "", ""); status7 != http.StatusServiceUnavailable {
+		t.Errorf("a failed dynamic load must answer 503 at the gate, got %d", status7)
+	}
+	if s := info(mainCookie); s != "" {
+		t.Errorf("with an unknown token iframe_src = %q (len=%d), want empty", s, len(s))
 	}
 }
 
