@@ -415,3 +415,12 @@
 - **隐私证据**：提交面私网 IP/主机名/账户名/绝对路径/sk-/Bearer/私钥 0 命中（仅 127.0.0.1 两处）；token 全合成；Cookie/lease 值零记录（digest+守卫 canary 双保险）；auth.json mtime/size/sha256 全程未变（夹具 SetPathForTest+XDG）。
 - **未验证项**：真多进程沙盒（T80–T84 专项）；浏览器真实渲染；byte 级 4401/SSE 拆连；Portal holder 接管序列；>100 轮长尾 flake。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE** ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → 收口后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F9 逐条裁定。
+
+## T70 — 全部针对性 Go/Node 验证与认证核心 race（2026-12-12）
+
+- **基线/冻结对象**：`9f6a101`（工作树 dirty=0 全程）。验证工程师（studio2207 首节点）串行执行，无生产修改；证据 /tmp/mw-t70-evidence/（00-TARGETED-MATRIX.md 矩阵全文）。
+- **矩阵**（GOCACHE=/dev/shm/mw-t70-cache）：①gofmt PLAN §6.2 八目录+全仓加扫=0 行；②go vet authn/authq/app/cli/opencode_web/dsh_web/portal/ui=0；③`go test ./internal/authn ./internal/authq`=152/152 PASS；④`go test -race ./internal/authn ./internal/app`=573 RUN/569 PASS/0 FAIL/4 SKIP、0 DATA RACE；⑤受影响包 app/cli/opencode_web/dsh_web/portal/ui=881 RUN/876 PASS/0 FAIL/5 SKIP；⑥node connection_overlay_auth=8/8；⑦node internal/ui/testdata 全量 25 文件=516/516；⑧node dsh-native-ui=4/4。
+- **SKIP 全清单（5 项，全部既有，无可疑；无跳过被计为 PASS）**：app TestRRFixtureChild/TestRuntimeHealthFaultHelper（子进程辅助体 marker env）；app TestTTYMetricsRingFieldsOnSummaryLine/TestTTYMetricsHandshakeLineCarriesWindowFields（既有 -tags ttymetrics build-tag）；opencode_web TestOpencodeUpstreamContract（opt-in OPENCODE_CONTRACT=1+真实 opencode 二进制；contract_test.go 为 2026-08-13 b66f25b 既有，非本计划引入）。
+- **flake 处置**：本轮 0 FAIL/0 DATA RACE→无隔离复跑。已知候选 TestRuntimeHealthStopJoinsAndIsSticky、TestExpiryAndRevocationRaceNotifyExactlyOnce 在 race 下真实 RUN+PASS；T12 承接（K7-INFO1）NumGoroutine 类断言所在 poller 用例 race 下全 PASS——未复现、未削弱断言。
+- **未执行项**：全仓 go test ./...=PLAN §6.2 留 T85 交付门禁；§6.3 真实 token 沙盒/浏览器=T80+ 专项授权；opencode_web/dsh_web/portal/ui 的 -race 不在 §6.2 点名范围（各批已登记），未重复。
+- **验证工程师**：studio2207/Qwen3.8-Flash-Next-oQ4e-mtp；清理 /dev/shm 缓存已自清、自有进程 0。
