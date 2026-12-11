@@ -379,3 +379,15 @@
 - **隐私证据**：全程合成 token；auth.json mtime/size/sha256 复验未读未写；新文件无私网 IP/主机名/路径命中（测试日志运行时派生 IP 入报告需脱敏——未入提交）。
 - **未验证项**：真机/真沙盒短 TTL（T82 域）；到期瞬间 200→401 边界样点与到期×轮换并发（registry 层覆盖）；TLS/h2。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE** ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES ×2 → **APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F4+P1/M6 口径逐条裁定。
+
+## T50 — Portal 登录、校验和 Cookie 刷新接入共享 token（2026-12-12）
+
+- **基线/冻结对象**：`bb5a6f5`；修改 `internal/portal/portal.go`（+137/−12：Config.ClientToken 桥、checkAuthStatus 状态矩阵、handleAuth 503/400/401 矩阵+Cookie 动态值、refreshAuthCookie、logAccessBanner 彻底移除 token 行）、`internal/app/app.go`（portalConfig 注入 `ClientToken: dshClientTokenSource(s.authRev)`——扩约安装点；AuthToken RETAINED-UNUSED）、`internal/portal/dashboard.html`（**仲裁一次性窄扩约**：fetchList 503 分支+login 503/401 分流）+ 生成物 `csp_gen.go`（go generate 同步 script hash）、`portal_test.go`（+10 默认桥）、新增 `portal_shared_token_test.go`（8 测试）、`portal_bridge_test.go`（3 测试）。CSRF/logout/滑动参数（T51 域）/路由范围零改动。
+- **实现摘要**：三入口（handleAuth/checkAuthStatus/refreshAuthCookie）读 Config.ClientToken（与 T40 dshClientTokenSource 同签名同 authRev——Portal 与 dsh/主站同源同语义）；mismatch 401 常量时间、load 失败 503 不回退 last-good、空 token fail-closed（受保护 401、/api/auth 维持 400 刻意差异、nil 桥 503）；刷新 Cookie 种"刚验证的呈现凭证"非快照（杜绝快照-验证间轮换错配）；横幅按 §4.2.1 owner 裁定彻底移除（零 token 字节+长度不泄露，dashboard URL 保留、指 auth.json）。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；portal 80 PASS/0 FAIL、app ok；`-race` portal ok；`-run 'Shared|Portal' -v` 16 PASS；CSP hash 测试通过（go generate 产物与仓库逐字节一致）。
+- **变异证据**：tester A–D 4/4 killed（回退快照/刷新回退/空 token 放行/横幅重打）+ E 恒等；评审2 独立 M1/M3a/M3b killed、M2（503 体 leak token）/M4（CSRF verifyAndConsume 删除）/M5（刷新重读桥）SURVIVED → 收口后全转杀；收口自证 M-A~M-F 6 变异转杀（含 dashboard 503 文案破坏）；评审2 delta 独立复杀 M2/M4/M5（杀手=定向用例）+自抽 3 等价变异（删 dashboard 503 分支/挪到 r.json 后/CSP hash 回退——后者被既有 TestCSPHashes_MatchesDashboardHTML 捕获）+恒等对照。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）APPROVE（F1–F5 low/info）→ delta **APPROVE**。仲裁（kimi-cn/k3.1-pro）：F1 VALID 随批+一次性窄扩约（本批新增受保护路由 503 的必要 UI 配套，非泛化前端整改；dashboard.html+csp_gen.go 纳入差量冻结；503 不进 r.json、登录 503≠401 分流——削弱 PLAN §2.1"暂时不知道≠凭证无效"）；F2/F3/F4 VALID 随批（无凭证断言、CSRF 错 body token 用例、刷新不重读桥钉）；F5 INVALID 登记（503 短路在限流前=独立策略，不扩 T50）。
+- **登记口径**：dashboard 503 用切片断言（浏览器渲染未验证）；跨进程轮换/双 Server 门户并存=T52；AuthToken 待退役；503 限流顺序=独立策略。
+- **隐私证据**：横幅/错误体零 token 字节（PROBE-A 实测）；auth.json mtime/size 未变；全程合成 token（assertToken 只报长度）。
+- **未验证项**：真实浏览器渲染、跨进程端到端轮换、双 Server 门户并存（T52）、T51 滑动 lease。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE** ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）**APPROVE** ×2。仲裁（kimi-cn/k3.1-pro）F1–F5 逐条裁定（含一次性窄扩约授权）。

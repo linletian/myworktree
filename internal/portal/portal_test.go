@@ -62,6 +62,16 @@ func newTestPortal(cfg Config) *Portal {
 	if cfg.InstanceID == "" {
 		cfg.InstanceID = fixturePortalID()
 	}
+	// T50: the fixture's static AuthToken becomes the dynamic centre behind a
+	// DEFAULT bridge, so every pre-T50 fixture keeps its stable-token meaning
+	// while production wires the real authn centre. Tests that pin rotation,
+	// load failure (503), the empty centre or the flag/file divergence assign
+	// cfg.ClientToken themselves — the helper never overrides an installed
+	// bridge, and cfg.AuthToken then masks nothing (it is read by no gate).
+	if cfg.ClientToken == nil {
+		fixtureToken := cfg.AuthToken
+		cfg.ClientToken = func() (string, uint64, bool) { return fixtureToken, 1, true }
+	}
 	p, err := New(cfg)
 	if err != nil {
 		panic("portal test fixture: " + err.Error())

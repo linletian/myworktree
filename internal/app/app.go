@@ -598,6 +598,13 @@ func (s *Server) portalConfig(instancePort int) (portal.Config, error) {
 		InstancePort: instancePort,
 		Host:         "0.0.0.0",
 		AuthToken:    s.cfg.AuthToken,
+		// T50: the Portal's ONLY client-token source is the SAME bridge the
+		// dsh gate got in T40 over the SAME centre handle (s.authRev), so
+		// main/dsh/portal answer from one live snapshot; nil authRev ⇒ nil
+		// bridge ⇒ portal login and every protected route 503 (fail closed).
+		// AuthToken above stays assigned only until its retirement: no auth
+		// path reads it any more (portal.go Config.AuthToken, T50).
+		ClientToken:  dshClientTokenSource(s.authRev),
 		RegistryDir:  filepath.Join(base, "myworktree", "portal"),
 		DataDir:      s.dataDir,
 		RepoName:     filepath.Base(filepath.Clean(s.root)),

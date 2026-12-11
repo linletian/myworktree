@@ -3,6 +3,7 @@ package portal
 import (
 	"context"
 	cryptorand "crypto/rand"
+	"crypto/subtle"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
@@ -56,7 +57,42 @@ type Config struct {
 	PortalPort   int
 	InstancePort int
 	Host         string
-	AuthToken    string
+	// AuthToken is RETAINED FOR COMPATIBILITY ONLY (T50, PLAN §5.C.4 第 1 条,
+	// §2.1 显式 -auth 新语义): internal/app's portalConfig still assigns it
+	// and the field must keep compiling until that assignment is retired on
+	// the app side. NO auth path reads it any more — login (handleAuth),
+	// route checks (checkAuthStatus) and the cookie refresh
+	// (refreshAuthCookie) answer from the ClientToken bridge below, so
+	// neither the startup snapshot nor an explicit -auth can mask the shared
+	// auth.json state any more.
+	AuthToken string
+	// ClientToken is the portal's ONLY client-token source (T50, PLAN §5.C.4
+	// 第 1 条, §2.2 第 1/2/4 条): the SAME narrow bridge shape T40 installed
+	// for the dsh gate (internal/app.dshClientTokenSource), so ONE app-side
+	// helper wires both surfaces to the daemon-wide authn centre's CURRENT
+	// in-memory snapshot. The gate performs no file I/O here — freshness comes
+	// from the centre's single 1-second poller, which is what makes a token
+	// rotated by any process visible on the Portal without a restart, and
+	// what removes the startup snapshot the T50 card forbids.
+	//
+	// The answers map onto the same classification as the main site and the
+	// dsh gate (§2.1 状态矩阵):
+	//   - nil bridge or loadOK=false — the current token is UNKNOWN: login and
+	//     every protected route answer 503, never 401 for a "unknown", and
+	//     the last successfully loaded token is deliberately NOT reused to
+	//     let anything through (§5.C.4 第 1 条);
+	//   - loadOK=true + empty token — fail-closed on every protected route
+	//     (401); POST /api/auth keeps its existing "not configured" 400 —
+	//     the intentional status difference pinned by its own test (T50 第 2
+	//     条); an empty token NEVER means unauthenticated pass-through;
+	//   - loadOK=true + non-empty token — exact raw comparison against the
+	//     presented credential, identical to the main site (完成证据).
+	//
+	// The generation field mirrors the T40/R2-F1 bridge verbatim so the same
+	// function can be assigned here; the Portal consumes only token and
+	// loadOK — it owns no connection ledger and registers nothing (T50 禁止:
+	// no long-connection registry).
+	ClientToken  func() (token string, gen uint64, loadOK bool)
 	RegistryDir  string
 	DataDir      string
 	RepoName     string
@@ -320,8 +356,7 @@ func (p *Portal) claimerLoop() {
 		if isTakeover {
 			log.Printf("[portal] Took over portal port %d (previous holder exited)", p.cfg.PortalPort)
 		}
-		log.Printf("[portal] Portal dashboard at: http://0.0.0.0:%d/", p.cfg.PortalPort)
-		log.Printf("[portal] Remote access token: %s", p.cfg.AuthToken)
+		p.logAccessBanner()
 
 		p.writePortalStatus()
 
@@ -342,6 +377,21 @@ func (p *Portal) claimerLoop() {
 			return
 		}
 	}
+}
+
+// logAccessBanner prints the holder banner of the portal server. T50
+// removed the plaintext remote access token it used to print (PLAN §4.2.1
+// owner 裁定: 彻底移除 token 值输出, and §2.2 第 8 条: the full value AND
+// any fragment must never reach a log). A removal, not an equal-length
+// placeholder, is the deliberate choice here: a placeholder would still leak
+// the token LENGTH, and the whole point of the owner ruling is to drop the
+// "copy the token out of the banner" affordance entirely — the line now
+// points the operator at auth.json and carries zero token bytes. Banner
+// structure is pinned by TestPortalStartupBannerCarriesNoToken, which scans
+// both this output and the whole source file for token-printf regressions.
+func (p *Portal) logAccessBanner() {
+	log.Printf("[portal] Portal dashboard at: http://0.0.0.0:%d/", p.cfg.PortalPort)
+	log.Printf("[portal] remote access token: read it from auth.json (value not logged)")
 }
 
 func (p *Portal) newServer() *http.Server {
@@ -367,10 +417,22 @@ func (p *Portal) newServer() *http.Server {
 // Kept in exactly one place per side so auth tightening cannot drift
 // between the daemon and the portal: when one side's token handling
 // changes, update the other's withAuth in the same change.
+//
+// T50 changes only WHAT the credential is verified against and how an
+// unavailable state is answered: the verdict comes from checkAuthStatus,
+// i.e. the shared authn centre's CURRENT snapshot (§5.C.4 第 1 条) — a
+// mismatch is 401, an unknown (nil bridge / failed refresh) is 503 — and
+// the refreshed cookie replants the VERIFIED credential itself, never a
+// startup snapshot. Route scope, CSRF, logout and the sliding 24h cookie
+// semantics are untouched (T50 禁止, lease protocol is T51's domain).
 func (p *Portal) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !p.checkAuth(r) {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		if status := p.checkAuthStatus(r); status != http.StatusOK {
+			if status == http.StatusServiceUnavailable {
+				http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
+			} else {
+				http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			}
 			return
 		}
 		p.refreshAuthCookie(w, r)
@@ -929,7 +991,26 @@ func (p *Portal) handleAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if p.cfg.AuthToken == "" {
+	// T50 resolves the SHARED dynamic token before anything else can consume
+	// it (PLAN §5.C.4 第 1 条): a nil bridge or a failed refresh means the
+	// current token is UNKNOWN and answers 503 — never 401, and the last
+	// successfully loaded token is deliberately NOT reused to mint a session
+	// (§2.1 状态矩阵读失败行, T01 勘误 401→503). A CONFIRMED empty token keeps
+	// the pre-existing "not configured" 400 (T50 第 2 条) — the deliberate
+	// status difference against the 401 a protected route answers in the
+	// same state, pinned by TestPortalEmptyTokenStatusDifferenceIsIntentional.
+	if p.cfg.ClientToken == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]string{"error": "auth token state unavailable"})
+		return
+	}
+	master, _, loadOK := p.cfg.ClientToken()
+	if !loadOK {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]string{"error": "auth token state unavailable"})
+		return
+	}
+	if strings.TrimSpace(master) == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]string{"error": "auth token not configured on server"})
 		return
@@ -961,14 +1042,18 @@ func (p *Portal) handleAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.Token != p.cfg.AuthToken {
+	// Mismatch against the CURRENT centre token is 401 (T50 第 2 条) — the
+	// constant-time shape matches the dsh gate and the main site (完成证据);
+	// the pre-T50 comparison against the startup snapshot / explicit -auth
+	// value is gone, so a flag value can no longer mask auth.json (第 1 条).
+	if subtle.ConstantTimeCompare([]byte(req.Token), []byte(master)) != 1 {
 		http.Error(w, "Invalid token", http.StatusUnauthorized)
 		return
 	}
 
 	cookie := &http.Cookie{
 		Name:     "mw_token",
-		Value:    p.cfg.AuthToken,
+		Value:    master,
 		Path:     "/",
 		MaxAge:   86400,
 		SameSite: http.SameSiteLaxMode,
@@ -1077,18 +1162,58 @@ func (p *Portal) handleLogout(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
 
-func (p *Portal) checkAuth(r *http.Request) bool {
+// checkAuthStatus classifies a presented credential against the SHARED
+// dynamic token (T50, PLAN §5.C.4 第 1 条): the authn centre's CURRENT
+// in-memory snapshot through cfg.ClientToken — never cfg.AuthToken, the
+// startup snapshot / explicit -auth value this task disconnects, and no
+// file I/O on this hot path (§2.2 第 4 条). The classification is the same
+// as the main site's and the dsh gate's (§2.1 状态矩阵) except for the
+// empty-token row, which the T50 card pins for the portal:
+//
+//   - nil bridge, or loadOK=false (refresh failed) → 503: the current
+//     token is UNKNOWN — never answered as 401, never bypassed with the
+//     last successfully loaded token (§5.C.4 第 1 条);
+//   - loadOK=true + empty centre token → 401 for every protected route,
+//     whatever was presented: fail-closed, an empty auth.json never turns
+//     the remote portal into an unauthenticated surface (T50 第 2/4 条);
+//   - both non-empty → exact constant-time comparison, so a rotation makes
+//     the new token pass and the old one 401 without any restart, exactly
+//     like the main site (完成证据).
+//
+// http.StatusOK is the only passing answer. The token never leaves this
+// function: not logged, not echoed (§2.2 第 8 条).
+func (p *Portal) checkAuthStatus(r *http.Request) int {
+	if p.cfg.ClientToken == nil {
+		return http.StatusServiceUnavailable // unknown, not unauthorized
+	}
+	master, _, loadOK := p.cfg.ClientToken()
+	if !loadOK {
+		return http.StatusServiceUnavailable // refresh failed, not invalid
+	}
+	if strings.TrimSpace(master) == "" {
+		return http.StatusUnauthorized // empty centre verifies nothing
+	}
 	token := extractToken(r)
 	if token == "" {
-		return false
+		return http.StatusUnauthorized
 	}
-	return token == p.cfg.AuthToken
+	if subtle.ConstantTimeCompare([]byte(token), []byte(master)) != 1 {
+		return http.StatusUnauthorized
+	}
+	return http.StatusOK
 }
 
+// refreshAuthCookie replants the mw_token cookie (24h sliding, T51 keeps
+// the sliding lease protocol) with the credential JUST VERIFIED by
+// checkAuthStatus against the shared centre: the verified value equals the
+// centre's current master at check time, so the refresh is anchored to the
+// shared source by construction, can never plant a startup snapshot, and
+// never re-reads the bridge to swap a mid-request rotation into a cookie
+// the client was not verified against. The cookie attributes are unchanged.
 func (p *Portal) refreshAuthCookie(w http.ResponseWriter, r *http.Request) {
 	cookie := &http.Cookie{
 		Name:     "mw_token",
-		Value:    p.cfg.AuthToken,
+		Value:    extractToken(r),
 		Path:     "/",
 		MaxAge:   86400,
 		SameSite: http.SameSiteLaxMode,

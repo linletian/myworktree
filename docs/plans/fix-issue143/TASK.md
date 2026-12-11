@@ -471,7 +471,7 @@
   - **状态（2026-12-12，主集成者登记）**：生产行为未发现失败、未退回。builder（studio2207 首节点）完成 internal/app/dsh_reauth_test.go（收口后 958 行 4 测试，真 TCP+真 authn+真 Server，生产 seam 复用 T40 ClientToken/T42 RemoteBind/dshTokenBridgeRev 先例）：①普通 WS 撤销、②bridge 撤销（同一 seam 两次 bind 的 app 层弱口径，字节级双端归 T42/T43）、③listener 保留（收口后经**生产 ProxyStarter** 启动真 per-instance listener——捕获前 BindHost+装桥、closeFn 仅 cleanup，真实导航 gate 200→302/旧 token 401，生产地址轮换前后逐字节不变，accept 计数只增+计数上限 3）、身份矩阵 struct 全等（running 在内，A1 负向对照证承重）、动态 src 重认证（轮换后 iframe_src 新 token→gate 200→原 fixture 字节全等，TOCTOU 重载恢复探针）、无第二进程差集（T33 F3 修法+外来子进程反证）、AST 守卫（0 recorder/0 process control/≥2 net.Listen→3）。tester 同模型独立复跑 PASS（C/D killed；A1/B 为口径登记）并裁 builder 遗留观察=构造性保证；首轮评审1 APPROVE（静态，/tmp 配额限）、评审2（节点1 技术失败后链切换 opencode-go-openai）APPROVE 但报 F1 MEDIUM（listener 保留无生产证据——ProxyStarter 捕获未调用，M1/M2/M4/M5/P3 存活）；仲裁裁定 F1 随批修（零值 Handle 可直接调 starter，不推 T45/T46）+F6 注释、F2/F3/F4/F5 INVALID 驳回（map 已分通道 select、stale-gen 用例已存在于 dsh_remote_bind_test.go、identity 含 running、AGENTS.md 已单独提交）。收口后 delta 双 APPROVE（评审2 独立施加 M5a/M5b 复杀+count3 无 flake）。最终 app 全绿+race 干净+4 PASS/0 SKIP。证据见 [VALIDATION.md](VALIDATION.md) T44 节。
   - **登记口径**：真实 Agent 任务续跑不宣称（T83 域）；无可绑非 loopback IPv4 的环境整体 skip（门禁须显式 4 PASS/0 SKIP）；上游记录的 Authorization/targets 为死数据未断言（INFO）；生产 listener 绑 LAN 地址为破 loopback 旁路所必需（合成 token+临时端口）。
 
-- [ ] **T50 — Portal 登录、校验和 Cookie 刷新接入共享 token**
+- [x] **T50 — Portal 登录、校验和 Cookie 刷新接入共享 token**
   - **执行者**：后端工程师/agent。
   - **依赖**：T13。
   - **允许修改**：`internal/portal/portal.go` 和直接 portal 测试。
@@ -479,6 +479,8 @@
   - **禁止**：不新增 Portal 长连接 registry，不改 CSRF、logout、滑动 Cookie 或现有路由范围；空 token 不得变成无认证放行。
   - **验证**：轮换后旧/新 token、非空→空、空→非空、flag/file 不同、配置失败、Cookie 刷新和现有 Portal auth 测试；启动横幅输出无 token 残留（对照 PLAN §2.2 DoD 8）。
   - **完成证据**：Portal 与主站在非空 token 稳定状态下的认证一致，空 token 的刻意差异有独立测试，logout 语义未变。
+  - **状态（2026-12-12，主集成者登记）**：builder（studio2207 首节点）+窄接线（app.go portalConfig 注入，扩约安装点）完成：登录/checkAuth/refreshCookie 全部改读 Config.ClientToken（与 T40 dshClientTokenSource 同签名同 authRev 中心，app 侧一行注入）；`-auth`/启动快照无任何 auth 读取点（AuthToken RETAINED-UNUSED 保留——portal_test fixture 真实读者+decoy 钉"从不被读"）；mismatch 401、load 失败 503 不回退 last-good、空 token fail-closed（受保护 401、/api/auth 维持 400 刻意差异、nil 桥 503）；Cookie 刷新种"刚验证的呈现凭证"（非快照，杜绝快照-验证间轮换错配）；横幅按 §4.2.1 裁定**彻底移除** token 行（零 token 字节+长度不泄露，dashboard URL 行保留、改指 auth.json）。tester 同模型独立复跑 PASS（A–D 4/4 killed）。首轮双评审 APPROVE（评审2 报 F1 dashboard.html 503 死胡同——本批新引入 503 行的直接 UI 后果、F2/F3/F4 测试缺口 low、F5 info）；仲裁裁定 F1 获**一次性窄扩约**（dashboard.html+csp_gen.go 须 go generate 同步 CSP hash）随批修+F2/F3/F4 随批、F5 登记（503 短路在限流前属独立策略）。收口：UI 503/401 分流（401 文案逐字保留、零新字符串）+assertNoTokenLeak（全值+前中后片段）钉 503/401/403 体+CSRF 错 body token 用例+OLD/NEW 计数桥钉"刷新不重读桥"；6 变异转杀自证+评审2 独立复杀 M2/M4/M5+自抽 3 等价变异全杀+CSP 产物逐字节一致。delta 双 APPROVE。最终 portal 80 PASS、两包全绿+race 干净。证据见 [VALIDATION.md](VALIDATION.md) T50 节。
+  - **登记口径**：dashboard fetchList 503 用切片断言（真实浏览器渲染未验证）；跨进程真实轮换端到端与双 Server 门户并存=T52 域；503 短路在 allowAuthAttempt 限流之前（既有 400 形状+新增 503 行）=独立策略登记；AuthToken 待退役（接线后无生产读者，退役需触 T50 禁改文件另立）。
 
 - [ ] **T51 — Portal holder 签发并滑动续期 per-daemon portal lease**
   - **执行者**：后端工程师/agent。
