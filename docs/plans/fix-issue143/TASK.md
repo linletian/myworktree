@@ -554,7 +554,7 @@
   - **完成证据**：VALIDATION 的 targeted 矩阵；失败则相应实现任务重开。
   - **承接 T12 观察（仲裁 K7-INFO1，2026-12-09）**：authn 并发生命周期用例以 `runtime.NumGoroutine()` 精确值断言（poller_test.go requirePollerJoined/requireSinglePoller），第三方负载下存在"只会误红、不会假绿"的 flake 风险——T70 若实际遇到该类 flake，先隔离复跑确认再记录，不预先削弱泄漏断言，必要时重开 T12 调整采样策略。GOCACHE 需指向可写目录（~/.cache/go-build 在沙盒只读）。
 
-- [ ] **T71 — 校验最终 UI、FigCraft、PNG 与冻结边界一致**
+- [x] **T71 — 校验最终 UI、FigCraft、PNG 与冻结边界一致**
   - **执行者**：设计/前端验证工程师。
   - **依赖**：T05、T24、T70。
   - **允许修改**：无产品代码修改；仅允许按最终 `.figcraft` 源文件重新生成五张交付 PNG。发现内容偏差回到 T03/T04 或 T22–T25。

@@ -424,3 +424,13 @@
 - **flake 处置**：本轮 0 FAIL/0 DATA RACE→无隔离复跑。已知候选 TestRuntimeHealthStopJoinsAndIsSticky、TestExpiryAndRevocationRaceNotifyExactlyOnce 在 race 下真实 RUN+PASS；T12 承接（K7-INFO1）NumGoroutine 类断言所在 poller 用例 race 下全 PASS——未复现、未削弱断言。
 - **未执行项**：全仓 go test ./...=PLAN §6.2 留 T85 交付门禁；§6.3 真实 token 沙盒/浏览器=T80+ 专项授权；opencode_web/dsh_web/portal/ui 的 -race 不在 §6.2 点名范围（各批已登记），未重复。
 - **验证工程师**：studio2207/Qwen3.8-Flash-Next-oQ4e-mtp；清理 /dev/shm 缓存已自清、自有进程 0。
+
+## T71 — 最终 UI/FigCraft/PNG 与冻结边界一致（2026-12-12）
+
+- **基线/冻结对象**：`19bd02f`（工作树全程 porcelain=0；产品代码/iPadOS 冻结文件零改动）。设计/前端验证工程师（studio2207 首节点）。
+- **info 重开检查**：`figcraft-cli info --json --automation-read-root docs/plans/fix-issue143/design --automation-write-root /tmp/mw-t71-export design/auth-revocation.figcraft` exit=0——1 页 Auth revocation、nodes=205、topLevel=5、missingFonts=[]；五画面 ID/尺寸（1400×1800/1440×1020/1600×1220/1440×990/390×1020）与 T04 登记逐字一致。
+- **实际 export/render（非 info 替代）**：`figcraft-cli export --format png --scale 1` 五张 + `render` 全页 exit=0；五张 re-export sha256 与 T24 登记清单**逐字节一致**（notes-decisions 7eadcbfc…/scene-terminal-expired 905e5fb3…/scene-web-ui-expired a81e17be…/scene-reauth-resume 02624aa7…/scene-narrow-expired 4d2fd1fc…）⇒ 交付即 HEAD 最终版；源文件 4db321dc…，info/export/render 前后 `git diff --exit-code`=0。
+- **设计要点→行为锚点（全表 /tmp/mw-t71-evidence/00-T71-MAPPING.md）**：notes 五态→showAuthExpired/showConnectionLost+connection_overlay_auth 8/8（独立 429 零 teardown）；4401 双 reason→T19 TTY/SSE 用例；per-daemon cookie/audience→T28/T16；固定 24h→T16LeaseIsFixedNotSliding+T45 ProxyDshLeaseCookieExpiresWithMainLease；Portal 滑动→T51 三用例；cookie-only bootstrap→T25 13 案；多 daemon/重启失效→T52；Portal 独立登录→T51/T52；不停实例→T44；terminal 无 Retry/无第二登录框→auth_revoke_teardown 16 案+web_renderer_auth_latch 14 案+createElement(input|form|button)=0；reauth→T44/T26/T46 恢复用例（Agent 续跑不宣称=T83）；narrow→@media coarse 44×44+z-index 9999 冻结由 ui_test 守卫。
+- **偏差清单**：零新偏差；唯一注记=既有已批准项（notes 图头 APPROVED BASELINE df33142 为设计签署快照，PLAN §4.1.1/T05 owner 裁定不随提交漂移）。
+- **主线程目视抽查**：scene-web-ui-expired（T24 时已核）、scene-reauth-resume（本批核）与实现契约一致。
+- **验证工程师**：studio2207/Qwen3.8-Flash-Next-oQ4e-mtp；未启 GUI/--control/浏览器；自有进程 0；证据 /tmp/mw-t71-evidence/+export 产物。
