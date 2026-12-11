@@ -383,7 +383,7 @@
   - **完成证据**：opencode expiry 生产接线和测试全绿，T26 无需越权补实现。
   - **状态（2026-12-11，主集成者登记）**：expiry 决策通路结论=**零生产 diff**（证据链：withAuth bind 对 cookie-session 已走 RegisterExpiring→registry 真实 timer→expiryFired→detachLocked(ReasonExpired)→publishExpiry→runHooks→notifyRevoked 关**同一条** b.revoked 通道，代理消费该通道即到期即断；master-token 零 expiry 走 plain Register 不 arm timer，T32 语义原样；代理不重复登记，T31 承接①），3 个新测试钉住该结论。确定生产增量=Director 出站 Cookie 过滤接线（T18 义务）：proxy.go Director 内 `authq.StripMyworktreeCookies`（+1 行+注释）。新增测试 3 个（出站剥离矩阵 JSON/SSE/101 全剥 mw_token/mw_lease/mw_main_*/mw_dsh_*、非 mw_ 保序保留、仅 mw_ 时无 Cookie 头、Basic Auth 恒定；300ms 真实 timer 到期关 SSE+WS 双端 reason=expired 非 revoked Expired=1/TimersPending=0；零 expiry 15 轮不老化仅 revoked）。tester 同模型独立复跑 PASS（4/4 变异 killed：删剥离/只删 mw_token/到期误标 revoked/零 expiry 伪 arm）；双评审均 APPROVE（评审2 独立矩阵 M1–M5 全杀+边界探针 P1–P4+count20/count5 稳定性）；仲裁裁定 F1/F3/F4 随批（注释 bytes untouched 修正为"分隔符空白规范化"、删 revoke 死字段、readHTTPRoundTrip 恢复 path 前缀）、F2/F5/F6 登记（多 Cookie header 端到端断言可选强化、到期 end-deadline 上界不引入防 flaky、hijack 捕获路径由 T30 q4b 用例覆盖）。最终两包全绿+race 干净。证据见 [VALIDATION.md](VALIDATION.md) T27 节。
 
-- [ ] **T26 — opencode cookie 到期与原实例恢复集成验收**
+- [x] **T26 — opencode cookie 到期与原实例恢复集成验收**
   - **执行者**：测试工程师/agent。
   - **依赖**：T25、T27、T33。
   - **允许修改**：只新增/修改直接集成测试；生产失败退回 T27（或证据明确指向的 T19/T32），属于 PLAN 第 4 原子变更。
@@ -391,6 +391,8 @@
   - **禁止**：不递增 authGen、不重启实例、不修改上游 Basic Auth，不把真实 Agent 任务连续性混入本任务。
   - **验证**：revoked 基线与 expired 增量分别可辨，cookie 到期后无自动续期，原实例恢复。
   - **完成证据**：通过的集成测试；失败只重开所属生产任务，T26 不勾选。
+  - **状态（2026-12-11，主集成者登记）**：生产行为未发现失败、未退回。builder（studio2207 首节点）完成 internal/app/opencode_expiry_test.go（返工后 1281 行 3 测试，真实装配链与 T33/T32 先例一致）：短 lease 由生产 authn.IssueLease(main, ttl=3s) 铸出（second 精度→真实 deadline ∈(2s,3s]），SSE+101 tunnel 双端退出、旧 cookie 重放 401/302 且 0 Set-Cookie、POST /login 换新 lease 后逐字节恢复原 fixture、身份矩阵全等、children 差集判定（T33 F3 修法）、authGen 三处持平不递增、revoked 基线与 expired 增量经生产 AuthTerminalReason+ledger 可辨、AST 守卫。tester 同模型独立复跑 PASS（A/B/C 3/3 killed）并裁定 builder 遗留观察为观测假象（recover 探针证 handler 到期已拆栈 reason=expired，goroutine 11→4 无泄漏）；首轮评审1 APPROVE、评审2 REQUEST_CHANGES（F1 high：reason 断言与观察器捕获竞态，同进程双 T26 门禁形态 1/50 复现 `reasons=[]`）；仲裁裁定 F1–F4 必修（defer 捕获+按通道 reason 条数==通道数+readHeadStatus head 完整快径+武装判据改 pending+本轮 Expired 覆盖两条）、F5 登记。返工后 delta 双 APPROVE（评审2：同进程双 T26 形态 50 轮/100 次执行 0 失败 vs 修复前 1/50；M2/M3/M7b/M8c/M10 全杀；测试1 耗时 10.98s→5.05s）。最终 app 全绿+race 干净+3 PASS/0 SKIP。证据见 [VALIDATION.md](VALIDATION.md) T26 节。
+  - **登记口径**：/event observer 的 stdlib abort 穿透问题已由 defer 捕获闭合；普通 SSE+到期在 cancel 下即退不构成新缺口（T30 Q4 停滞缺口仅指 hijack 下游，普通 SSE 停滞+SetWriteDeadline 归 T21/T42）；authn lease second 精度使 cookie 侧无法 300ms，用 (2s,3s] 真实 deadline。
 
 - [ ] **T40 — dsh 客户端 token gate 改用共享动态来源**
   - **执行者**：后端工程师/agent。

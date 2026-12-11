@@ -285,3 +285,15 @@
 - **隐私证据**：无真实 token（t27-fake*/upstream-secret 假值）；auth.json mtime/size 未变（tester 记录）。
 - **未验证项**：真浏览器 Cookie 流（T80–T84）；dsh 侧 Director（T42）；代理端多 Cookie header 端到端断言（可选强化）。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE**；评审2（minimax-cn/MiniMax-M3.1-Flash）**APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F6 逐条裁定。
+
+## T26 — opencode cookie 到期与原实例恢复集成验收（2026-12-11）
+
+- **基线/冻结对象**：`9aba95d`；仅新增 `internal/app/opencode_expiry_test.go`（返工后 1281 行 3 测试）。生产代码零改动。
+- **实现摘要（测试）**：真实装配链（raw socket→非 loopback front http.Server→生产 withAuth cookie 分支 VerifyLease→AuthContext→RegisterExpiring→registry 真实 timer→/__opencode/ T32 bridge→ProxyHandler→真实 TCP mock upstream）；短 lease 由生产 `authn.IssueLease(main, ttl=3s)` 铸出（second 精度→真实 deadline ∈(2s,3s]）；t26Observer 进入 next.ServeHTTP 前 **defer 捕获** AuthTerminalReason（闭合 stdlib `panic(ErrAbortHandler)` 跳过返回后语句的盲区）并带通道 path；同步点=按通道 reason 条数==通道数（test1 /event+/pubsub 各 1、phase A 2/2 revoked、phase B 2/2 expired、全 run revoked==2&&expired==2）；readHeadStatus 在 head 已含 `\r\n\r\n` 时直接解析（快径不入通用流读取）；武装判据=TimersPending+本轮 Expired 覆盖两条，终态两条均 Expired 且 pending=0（TTL 保持 3s）；差集判定沿 T33 F3 修法；authGen 三处持平；AST 守卫（0 recorder/0 process control/≥2 net.Listen）。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；`-run TestT26 -v` 3 PASS/0 SKIP；整包 ok；`-race` ok 0 DATA RACE；同进程双 T26 门禁形态 `-count=20`（40 次执行）与 `-count=30`（60 次执行）合计 100 次执行 0 失败（修复前 1/50 `reasons=[]`）；测试1 耗时 10.98s→5.05s（F3 快径）。
+- **变异证据**：tester A/B/C 3/3 killed（身份矩阵弱化/expired 误标 revoked/恢复读新 fixture）+ 恒等对照；评审2 独立矩阵 M1–M6 全杀（重登录复用过期 lease、到期借 revoked reason、不武装计时器、过期场景误用旧 token、重登录错 audience）+ M5 等价变异体判定；返工后评审2 复杀 M2/M3/M7b（去 head 快径）/M8c（判据退回 pending-only 且期限先触发=第一轮假红原样）/M10（defer 改回调用后捕获=失败签名与首轮一致）+ 探针 P1（纯 SSE reasons 由 [] 转可见）、P2（六连接 6 条 expired 分路可见）、P3/P4。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → 返工后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）裁定：F1 VALID/high 必修（交付门禁可复现 flake 1/50 不可接受；defer 捕获+reason 计数同步点）；F2 VALID/medium（reason 证据不得只覆盖 101 端，按通道断言条数）；F3 VALID/low（快径不入通用流读取）；F4 VALID/low（放宽断言而非 TTL 提 5s——避免 +2s 等待且 M3 无计时器仍必败）；F5 INVALID 登记（M5 为测试判据等价变异体非生产缺陷存活）。
+- **登记口径**：builder 遗留"/event goroutine 未回落"观察经 tester 裁定为观测假象（recover 探针：到期瞬间 handler 已拆栈 reason=expired；goroutine 11→4；对端完全不读场景 Expired@+2.74s、goroutines 11→4）——返工 F1 defer 捕获闭合后该信号可见；普通 SSE+到期在 cancel 下即退，T30 Q4 停滞缺口仅指 hijack 下游（普通 SSE 停滞+SetWriteDeadline 归 T21/T42）；authn lease second 精度限制如实登记。
+- **隐私证据**：凭证全合成（t26-master-token-alpha 等）；auth.json mtime/sha256 全程未变（评审2 两轮复核）；工作树仅 1 untracked。
+- **未验证项**：真机/浏览器/真实 opencode 子进程（T80–T84）；auth.json 真实路径复验；100 次执行 0 失败为点估计。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → 返工后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F5 逐条裁定。
