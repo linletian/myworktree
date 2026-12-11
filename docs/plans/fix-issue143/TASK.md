@@ -456,7 +456,7 @@
   - **状态（2026-12-11，主集成者登记）**：builder（studio2207 首节点）完成 mwbridge=1 撤销接线（复用 proxy.go gate 的 RemoteBind(gen) 登记——bridge 在 gate 之内分派不新增 seam；channel 原样穿入 serveHTTP→bridgeConn.revoked；撤销=现有幂等 close 关 upstream+downstream 并唤醒 pump/keepAlive/watchDownstream，撤销 case 挂在已存在 watcher 的同一 goroutine；不写协议帧直接 EOF=既有语义；uplink fail-closed select）。tester 同模型独立复跑（A/C/D killed；B 存活=uplink fail-closed 窗口无测试触达+一处饥饿 flake→builder 补 lateRevoke seam 定点用例+waitRev 后 B 转杀）；首轮评审1 APPROVE、评审2 REQUEST_CHANGES（R2-F1 MEDIUM：bridgeConn.revoked 赋值后从未被读——serveUplink fail-closed 只看上行请求自己的新代际通道，被撤销会话隧道仍可经新代际票向上游推字节，探针 3/60 复现）；仲裁裁定 R2-F1 必修+R2-F2/R1-F1 随批、R2-F3/F4 驳回登记（PROBE-B 2.4ms 退出证 done 分支已钉）。收口：serveUplink 加 case <-conn.revoked（+8/−1 唯一生产改动）+两条永久回归（换代 uplink 不可喂已撤销 conn+无调度竞态定点归因）+上游逐帧计数（M3 六处转杀）+守卫有界等待；评审2 独立复验修前红/修后绿。delta 双 APPROVE。最终 dsh_web+app 全绿+race 干净+23/23 bridge 测试。证据见 [VALIDATION.md](VALIDATION.md) T43 节。
   - **登记口径**：hammer 用例 seenCheck 仅 Logf 未断言（定点归因用例承担红绿牙口）——登记；模拟上游 10s read deadline 会使存活>10s 的 bridge conn 被上游断开（测试形态提示）；撤销不写协议帧（直接 EOF，shim terminal-teardown 收尾）=既有语义；T45 seam 重写过渡态；概率窗口依赖调度（永久守卫=定点形态）。
 
-- [ ] **T44 — dsh 原实例存活、listener 保留与重新认证集成验收**
+- [x] **T44 — dsh 原实例存活、listener 保留与重新认证集成验收**
   - **执行者**：测试工程师/agent。
   - **依赖**：T41、T42、T43、T23。
   - **允许修改**：只新增/修改直接集成测试；生产失败退回 T40–T43 对应任务。
@@ -464,6 +464,8 @@
   - **禁止**：不把 listener 关闭后重建冒充“listener 保留”；不宣称真实 Agent 任务无感续跑。
   - **验证**：普通/bridge 两条路径及动态 src 重认证。
   - **完成证据**：通过的集成测试输出；若失败，只提交精确返工项并重开对应 T40–T43，T44 不得勾选。
+  - **状态（2026-12-12，主集成者登记）**：生产行为未发现失败、未退回。builder（studio2207 首节点）完成 internal/app/dsh_reauth_test.go（收口后 958 行 4 测试，真 TCP+真 authn+真 Server，生产 seam 复用 T40 ClientToken/T42 RemoteBind/dshTokenBridgeRev 先例）：①普通 WS 撤销、②bridge 撤销（同一 seam 两次 bind 的 app 层弱口径，字节级双端归 T42/T43）、③listener 保留（收口后经**生产 ProxyStarter** 启动真 per-instance listener——捕获前 BindHost+装桥、closeFn 仅 cleanup，真实导航 gate 200→302/旧 token 401，生产地址轮换前后逐字节不变，accept 计数只增+计数上限 3）、身份矩阵 struct 全等（running 在内，A1 负向对照证承重）、动态 src 重认证（轮换后 iframe_src 新 token→gate 200→原 fixture 字节全等，TOCTOU 重载恢复探针）、无第二进程差集（T33 F3 修法+外来子进程反证）、AST 守卫（0 recorder/0 process control/≥2 net.Listen→3）。tester 同模型独立复跑 PASS（C/D killed；A1/B 为口径登记）并裁 builder 遗留观察=构造性保证；首轮评审1 APPROVE（静态，/tmp 配额限）、评审2（节点1 技术失败后链切换 opencode-go-openai）APPROVE 但报 F1 MEDIUM（listener 保留无生产证据——ProxyStarter 捕获未调用，M1/M2/M4/M5/P3 存活）；仲裁裁定 F1 随批修（零值 Handle 可直接调 starter，不推 T45/T46）+F6 注释、F2/F3/F4/F5 INVALID 驳回（map 已分通道 select、stale-gen 用例已存在于 dsh_remote_bind_test.go、identity 含 running、AGENTS.md 已单独提交）。收口后 delta 双 APPROVE（评审2 独立施加 M5a/M5b 复杀+count3 无 flake）。最终 app 全绿+race 干净+4 PASS/0 SKIP。证据见 [VALIDATION.md](VALIDATION.md) T44 节。
+  - **登记口径**：真实 Agent 任务续跑不宣称（T83 域）；无可绑非 loopback IPv4 的环境整体 skip（门禁须显式 4 PASS/0 SKIP）；上游记录的 Authorization/targets 为死数据未断言（INFO）；生产 listener 绑 LAN 地址为破 loopback 旁路所必需（合成 token+临时端口）。
 
 - [ ] **T50 — Portal 登录、校验和 Cookie 刷新接入共享 token**
   - **执行者**：后端工程师/agent。

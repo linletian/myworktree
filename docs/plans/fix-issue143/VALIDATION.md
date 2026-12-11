@@ -343,3 +343,15 @@
 - **隐私证据**：无真实 token（bridge-token-N 合成）；IP 仅 127.0.0.1/192.0.2.10；auth.json mtime/size/md5 全程未变（两评审复核）。
 - **未验证项**：真机/真浏览器（沙盒内 TCP+WS 全真）；TLS/h2。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → 收口后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）R2-F1/F2/F3/F4+R1-F1 逐条裁定。
+
+## T44 — dsh 原实例存活、listener 保留与重认证集成验收（2026-12-12）
+
+- **基线/冻结对象**：`87a04ba`（AGENTS.md 缓存清理条款已先行单独提交）；仅新增 `internal/app/dsh_reauth_test.go`（收口后 958 行 4 测试）。生产代码零改动。
+- **实现摘要（测试）**：真 TCP+真 authn+真 Server 装配链（main front withAuth→handleInstanceDshInfo iframe_src→生产 ProxyStarter per-instance listener→真实导航），生产 seam 复用 T40 ClientToken/T42 RemoteBind；①普通 WS 撤销、②bridge 撤销（同一 seam 两次 bind 的 app 层弱口径，字节级双端 teardown 归 T42/T43 既有测试）、③listener 保留（**经生产 ProxyStarter(&dsh_web.Handle{}) 启动真 per-instance listener**：捕获前 BindHost=bindIP+装 ClientToken/RemoteBind、closeFn 仅 t.Cleanup；真实当前 token 导航→gate 200→302、旧 token 401；生产地址轮换前后逐字节不变；accept 计数只增+listener 上限 3）、身份矩阵 struct 全等（含 running；A1 负向对照证全等断言承重）、动态 src 重认证（轮换后 iframe_src 新 token→gate 200→原 fixture 字节全等；TOCTOU 探针：stale src 401、重载恢复 94B fixture 逐字节）、无第二进程差集（t44NewPIDs+外来子进程反证）、AST 守卫（0 recorder/0 process control/≥2 net.Listen→3）。harness 两处缓冲 bug 修复（BUF1/BUF2 变异证承重）。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；`go test ./internal/app` ok；`-race TestT44` ok 0 DATA RACE；`-run TestT44 -v` **4 PASS/0 SKIP**；`-count=3` 无 flake。
+- **变异证据**：tester C（动态 src 冻结首次读）/D（RemoteBind 断链）killed；A1（矩阵弱化 status）存活=负向对照（证 struct 全等承重）；B（listener 弱化）存活=口径登记（计数器为唯一可观测量+构造性保证）；评审2 独立 10 变异：M3/P1/P2/BUF0-2 killed，M1/M2/M4/M5/P3 首轮存活 → 收口后 **M5a/M5b 由评审2 独立施加转杀**（3/3 红：捕获顺序破坏→503 或 loopback 200）；评审2 边界探针：TOCTOU 重载恢复、并发 revoke/恢复 200×1119/401×1240 零字节错配、多实例互不串扰。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE（静态，/tmp 配额限动态复跑由评审2 补）→ delta APPROVE；评审2 首实例（minimax-cn/MiniMax-M3.1-Flash）技术失败无输出→链切换 opencode-go-openai/minimax-m3.1-flash → APPROVE（F1–F6）→ 收口后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）：F1 VALID/MEDIUM 随批修（listener 保留须有生产证据；零值 Handle 可直接调 starter 不推 T45/T46；T46 只写"listener 不变"未规定必经 ProxyStarter）；F2/F3/F4/F5 INVALID 驳回（map 已分通道 select；stale-gen 用例已存在于 dsh_remote_bind_test.go 杀 P3；running 在 identity 内；AGENTS.md 已单独提交）；F6 VALID/INFO 注释。
+- **登记口径**：真实 Agent 任务续跑不宣称（T83）；无可绑非 loopback IPv4 环境整体 skip（门禁显式 4 PASS/0 SKIP）；上游 Authorization/targets 死数据未断言（INFO）；生产 listener 绑 LAN 地址为破 loopback 旁路所必需（合成 token+临时端口）。
+- **环境记录**：本批经历两次 /tmp 用户配额耗尽（bash 不可用），用户清理+AGENTS.md 新增"测试构建后及时清理可再生构建缓存"条款（87a04ba）后恢复；评审2 首实例技术失败按链切换；证据统一迁 /dev/shm。
+- **未验证项**：真实 dsh 进程/真实 Agent 任务（T80–T84）；expiry（T46 域）；TLS/h2。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE** ×2；评审2（opencode-go-openai/minimax-m3.1-flash，节点2 链切换）**APPROVE** ×2。仲裁（kimi-cn/k3.1-pro）F1–F6 逐条裁定。
