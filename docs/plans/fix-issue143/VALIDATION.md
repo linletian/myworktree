@@ -308,3 +308,15 @@
 - **登记口径与残余**：① M7（一次 Snapshot 拆两次取 token/loadOK）SURVIVED=登记残余（现码单次 Snapshot 同取两字段；抓撕裂需桥侧单次性断言或失败加载注入）；② hand-wired Server 无 loader 恒 503（生产 New 必设）；③ Portal 静态 cfg.AuthToken=T50 域；④ 真机+真实 dsh 进程端到端、真实 1s poller 时延（测试用显式 Refresh 模拟）未验证。
 - **隐私证据**：真实 token 命中 0；无账户名/绝对路径/主机名；auth.json mtime=1794215493/size=54/sha256=880c617… 前后一致；新增测试拒绝输出只报长度。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE** ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）**APPROVE** ×2。仲裁（kimi-cn/k3.1-pro）R2-F1/F2/F3 逐条裁定。
+
+## T41 — dsh iframe_src 使用当前 token 完成重认证闭环（2026-12-11）
+
+- **基线/冻结对象**：`7d0173d`；修改 `internal/app/app.go`（handleInstanceDshInfo iframe_src 改读与 T40 gate 同一个桥 Proxy.ClientToken + 注释同步）+ `app_dsh_test.go`（重写+新增测试+严格 Has 断言+双诱饵 backstop）+ `internal/instance/dsh_web/proxy.go` **+11 行 CheckTokenGate 委托**（T41 卡允许清单外——测试缝：值接收者逐字委派未导出 checkToken，零自身逻辑、零生产调用点；评审1 特批"必要且最小"（跨包测试须导出符号，observeProxyHandler 同模式先例），评审2 评 M13/M14/M15 证缝测试真绑真 gate 且约束缝本身）。bridge/upstreamAuth relay 零改动。
+- **实现摘要**：src 与 gate 同源同函数值（RequireToken && loadOK && TrimSpace 非空才附加 `?token=`；空/未知/读失败三形态 src 无 token、gate 401/503，fail-closed 不镜像主站放行）；RequireToken=false 本地/无 gate src 不变；0.0.0.0/:: host 推导、QueryEscape 形状、dsh proxy 首导航验证+独立 origin Cookie+302 去 token 零改动；T40 中间态"重建不愈合"注释缺口关闭。src↔gate 为两次独立非原子读（跨请求轮换窗口靠重载 iframe 恢复，结构性 TOCTOU 注释登记）。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；三包全绿；`-race ./internal/app` ok（T41 定向 race 0 DATA RACE）；`-run 'DshInfo|IframeSrc' -v` 6/6 PASS。
+- **变异证据**：tester A/D killed → B/C 存活（缺非空 decoy+桥空/读失败 fixture）→ builder 补严格 Has+decoy backstop 后 A/B/C/D 全杀；评审2 独立矩阵 M3–M9/M11/M12 全杀，M1（忽略 loadOK）/M2（退回 cfg）/M10（去 TrimSpace）首轮存活 → 收口后全转杀（失败行先轮换 charlie 建立最后成功值、cfg decoy、空白行）；评审2 round2 另杀 M13（缝恒 200）/M14（生产 checkToken 恒 200）/M15（缝换源）；真启动路径探针证 fixture 顺序与 app.go:573-574 生产顺序功能等价。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE（特批 proxy.go 委托缝）；评审2（minimax-cn/MiniMax-M3.1-Flash）APPROVE（R2-F1–F6）→ 收口后 **APPROVE**（R2-D1 注释措辞+R2-D2 登记移交）。仲裁（kimi-cn/k3.1-pro）：R2-F1/F2/F3/F5+R1-F1 VALID 随批；R2-F4 注释债 app.go 侧随批、proxy.go 一处留 T45；R2-F6 INVALID 登记（192.168.1.5 基线占位）。
+- **登记口径**：① R2-D1 注释已修；② CheckTokenGate 缝符号 T45 须删除/改写（见 TASK.md T45 前交接）；③ R2-D2 fixture 捕获顺序无测试钉住（建议 T45 补 `seen.cfg.ClientToken != nil`）；④ TestRuntimeHealthStopJoinsAndIsSticky 既有 goroutine 计数偶发抖动（多批复现，基线用例）建议单独立项。
+- **隐私证据**：双诱饵（startup-snapshot-decoy / cfg-authtoken-decoy）零外泄（只报长度/布尔）；真实 auth.json sha256/mtime/size 全程未变。
+- **未验证项**：真机浏览器端到端、前端轮询/重载、Portal（T50）/per-daemon lease src（T45）。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）APPROVE → 收口后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）R2-F1–F6+R1-F1 逐条裁定。

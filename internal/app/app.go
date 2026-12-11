@@ -143,9 +143,10 @@ type Server struct {
 	// uses its initial client token, and Start/Shutdown own the single poller
 	// that feeds it. Exported through AuthnCenter so dsh (T40) and Portal (T50)
 	// share THIS source instead of keeping drifting copies; this task wires
-	// neither. The dsh proxy / dsh iframe src / opencode upstream keep reading
-	// cfg.AuthToken — that is the upstream process credential (§4.2 第 7 条),
-	// not a client gate, and untouched here.
+	// neither. The dsh iframe src reads it through the Proxy.ClientToken
+	// bridge installed at the dsh injection point (T41); the opencode
+	// upstream keeps reading cfg.AuthToken — that is the upstream process
+	// credential (§4.2 第 7 条), not a client gate, and untouched here.
 	authRev    *authn.Revocation
 	authPoller *authn.Poller
 	// authLoader and authPollInterval are the construction-time seams of the
@@ -395,12 +396,13 @@ func dshProxyConfig(cfg Config, isSecure bool, daemonInstanceID string) dsh_web.
 		pc.RequireToken = true
 	}
 	if pc.RequireToken {
-		// AuthToken is the startup snapshot: kept ONLY because the remote
-		// iframe_src still reads it (T41 migrates that reader). The gate does
-		// not consult it — the caller installs ProxyConfig.ClientToken from
-		// the auth centre right after this builder, because the authority
-		// lives on the Server, not on the listener settings derived here
-		// (T40).
+		// AuthToken is the startup snapshot: kept ONLY as a defensive copy of
+		// the listener settings — neither the gate (T40) nor the remote
+		// iframe_src (T41) reads it any more; iframe_src now reads the same
+		// dynamic bridge Proxy.ClientToken the gate answers from. The caller
+		// installs ProxyConfig.ClientToken from the auth centre right after
+		// this builder, because the authority lives on the Server, not on the
+		// listener settings derived here (T40).
 		pc.AuthToken = cfg.AuthToken
 	}
 	return pc
@@ -566,10 +568,12 @@ func newServerWithMint(cfg Config, logger *log.Logger, mint func() (string, erro
 	// T40 (§5.C.3 第 1 条, §2.2 第 1/4 条): the dsh remote gate's ONLY
 	// client-token source becomes the centre's in-memory snapshot — no per
 	// request file I/O here, no startup token snapshot, no explicit -auth
-	// value (cfg.AuthToken stays the opencode upstream credential and the
-	// iframe_src input until T41 migrates that one reader). It must be
-	// installed BEFORE ProxyStarterFn below, which snapshots ProxyConfig for
-	// every per-instance listener.
+	// value (cfg.AuthToken survives in the listener settings only as a
+	// defensive copy — neither the gate nor iframe_src reads it any more; T41
+	// migrated that reader to this bridge). The bridge MUST be installed
+	// BEFORE ProxyStarterFn below, which snapshots ProxyConfig for every
+	// per-instance listener — fixtures must capture the starter in the same
+	// order (T40/T41).
 	dshDrv.Proxy.ClientToken = dshClientTokenSource(authRev)
 	dshDrv.ProxyStarter = dshDrv.ProxyStarterFn()
 	// Foreign-activity advisory over the shared sessions pool (dsh
@@ -2431,26 +2435,51 @@ func (s *Server) handleInstanceDshInfo(w http.ResponseWriter, r *http.Request) {
 			// cookie cannot travel to it, and JS can never read that
 			// cookie to append the token itself). The server owns both
 			// facts — the gate is on (RequireToken) and the token value —
-			// so it appends the token here. The token read is the PROXY's
-			// own AuthToken (Proxy.AuthToken), not cfg.AuthToken.
-			// KNOWN INTERIM GAP (T40): the gate behind this URL now
-			// validates the auth centre's DYNAMIC snapshot, while this line
-			// still appends the STARTUP snapshot value. The src is rebuilt
-			// on every request to this handler, but every rebuild carries
-			// the same stale value: after a rotation the fresh src still
-			// names the superseded token, so the gap is NOT healed by
-			// regenerating the src — it closes only when T41 switches this
-			// read to the current token (§5.C.3 第 2 条). Until then a
-			// post-rotation first navigation 401s at the gate. This task
-			// changes neither this line nor the src shape.
-			// This handler sits behind withAuth
-			// (loopback bypass included), so only authenticated clients
-			// receive it; the proxy then validates, syncs its own HttpOnly
-			// cookie, and 302-redirects to the token-free URL, so the
-			// embedded document never retains the token in its
-			// location.search (ARCHITECTURE §9 checklist).
-			if s.dshDrv != nil && s.dshDrv.Proxy.RequireToken && strings.TrimSpace(s.dshDrv.Proxy.AuthToken) != "" {
-				src += "?token=" + url.QueryEscape(s.dshDrv.Proxy.AuthToken)
+			// so it appends the token here.
+			//
+			// T41 (§5.C.3 第 2 条, §2.2 第 1 条): the token read here is the
+			// gate's OWN bridge Proxy.ClientToken — the SAME function value
+			// New() installed over the daemon-wide auth centre
+			// (dshClientTokenSource / authRev) and the value the proxy's
+			// checkToken compares against below this URL. src and gate thus
+			// answer from the SAME dynamic source (the auth centre), but they
+			// call it as two SEPARATE, NON-ATOMIC reads: the handler builds
+			// the src at one instant, the gate compares at the first
+			// navigation some time later. A rotation landing between the two
+			// leaves the src naming a just-superseded token — that window is
+			// recovered by RELOADING the iframe (the next info call rebuilds
+			// the src from the current snapshot), not by any shared read. The
+			// loop closes in the sense that every freshly built src names the
+			// CURRENT token, not the startup snapshot this replaces — a
+			// post-rotation first navigation now authenticates instead of
+			// 401ing at the gate. The
+			// read reuses Proxy.ClientToken rather than authClientToken(),
+			// which Refreshes (reads auth.json) on an unbaselined authority;
+			// the bridge reads only Snapshot under its read lock, so this
+			// request path adds no file I/O (§2.2 第 4 条).
+			//
+			// Fail-closed emptiness (the deliberate dsh divergence from the
+			// main site, §5.C.3 第 1/2 条): the token is appended ONLY when
+			// the bridge reports a KNOWN (loadOK) and non-empty value. When
+			// the dynamic token is empty, or unknown because the last load
+			// failed (which the gate itself answers 503), no token is
+			// appended: the remote iframe stays unavailable and 401s at the
+			// gate until a non-empty token is set again — an empty token never
+			// opens the remote embed, mirroring neither the main site's empty
+			// pass-through nor a stale retained value.
+			//
+			// The 0.0.0.0 / :: host derivation and the ?token= query shape are
+			// UNCHANGED, so the proxy still validates the FIRST navigation,
+			// syncs its own origin HttpOnly mw_token cookie, and 302-redirects
+			// to the token-free URL, leaving no token in location.search
+			// (ARCHITECTURE §9 checklist); bridge / upstreamAuth relay are
+			// untouched. This handler sits behind withAuth (loopback bypass
+			// included), so only authenticated clients receive the token, and
+			// no token value is ever written to a log or a response error.
+			if s.dshDrv != nil && s.dshDrv.Proxy.RequireToken && s.dshDrv.Proxy.ClientToken != nil {
+				if tok, loadOK := s.dshDrv.Proxy.ClientToken(); loadOK && strings.TrimSpace(tok) != "" {
+					src += "?token=" + url.QueryEscape(tok)
+				}
 			}
 			resp["iframe_src"] = src
 			resp["proxy_host"] = proxyHost

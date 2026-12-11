@@ -650,6 +650,17 @@ func (p *proxyHandler) checkToken(w http.ResponseWriter, r *http.Request) int {
 	return http.StatusOK
 }
 
+// CheckTokenGate is the narrow test seam of T41-B1 (arbitration R2-F5): it
+// delegates VERBATIM to checkToken — the REAL gate — so the internal/app
+// iframe_src seam test drives the actual gate code path (classification,
+// cookie sync, constant-time compare) instead of replicating its logic.
+// Production never calls this; the only production entry to checkToken stays
+// ServeHTTP. It follows the same pattern as the T28 F3 observation seam:
+// a named seam beats a fixture that re-implements the thing it tests.
+func (cfg ProxyConfig) CheckTokenGate(w http.ResponseWriter, r *http.Request) int {
+	return (&proxyHandler{cfg: cfg}).checkToken(w, r)
+}
+
 // loopbackClient reports whether the request's remote address is a
 // loopback address (the client is on the same machine and therefore
 // inside the main UI's loopback trust zone).

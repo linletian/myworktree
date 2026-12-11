@@ -405,7 +405,7 @@
   - **状态（2026-12-11，主集成者登记）**：builder（studio2207 首节点）完成 ClientToken func 桥字段（经 dshProxyConfig→ProxyStarterFn 快照→handler.cfg，零包级全局/安装顺序约束/多 Server 歧义——优于 T32 包级桥因 ProxyHandler 无 config 结构）+ checkToken 200/401/503 三分支（读取失败 503 不回退最后成功值）+ dshClientTokenSource（只读 Snapshot RLock 内存，nil 中心→nil 桥→503；authRev 提前创建不影响 T13 回滚路径）+ AuthToken 降级仅 iframe_src（T41 域）。tester 同模型独立复跑 PASS（4/4 变异 killed：启动快照回退/空 token 放行/失败回退旧值/无桥回落）；双评审均 APPROVE（评审2 独立 10 变异+边界探针+隐私复核）；仲裁裁定 R2-F1 注释修正（iframe_src 启动快照中间态=计划内 T41 承接，注释改"重建不愈合"口径）、R2-F2/F3 补测试（并发 Refresh+桥读、401/503 体无凭证+失败 0 Set-Cookie；M1/M2/M10 转杀自证）。收口后 delta 双 APPROVE（评审2 另杀 M11/M12；残余 M7 撕裂读为登记项）。最终三包全绿+race 干净+79 RUN token gate 全 PASS。证据见 [VALIDATION.md](VALIDATION.md) T40 节。
   - **登记口径**：app.go iframe_src 仍读启动快照=计划内 T41 中间态（注释已改准确口径）；hand-wired Server 无 loader 恒 503（生产 New 必设）；Portal 静态 cfg.AuthToken=T50 域；M7 撕裂读残余=未来回归无网（现码单次 Snapshot 同取两字段）。
 
-- [ ] **T41 — dsh `iframe_src` 使用当前 token 完成重认证闭环**
+- [x] **T41 — dsh `iframe_src` 使用当前 token 完成重认证闭环**
   - **执行者**：后端工程师/agent。
   - **依赖**：T40。
   - **允许修改**：`internal/app/app.go` 的 dsh info/`iframe_src` 必要段和直接测试。
@@ -413,6 +413,8 @@
   - **禁止**：不把 token 写入日志/响应错误；不改变本地无 gate 的 src；不修改前端读取 HttpOnly Cookie 的既有边界。
   - **验证**：轮换后 src 不再含旧值，新 src 可通过 T40 gate；空 token 时 src 无 token且远程 gate 401；本地 src 不变。
   - **完成证据**：直接 handler/gate 组合测试，无凭证进入测试输出。
+  - **状态（2026-12-11，主集成者登记）**：builder（studio2207 首节点）完成 iframe_src 改读与 T40 gate 同一个桥 Proxy.ClientToken（src 与 gate 同源同函数值；RequireToken&&loadOK&&TrimSpace 非空才附加 ?token=；空/未知/读失败三形态 src 无 token、gate 401/503——fail-closed 不镜像主站放行；0.0.0.0/:: host 推导/QueryEscape 形状/独立 origin Cookie/302 去 token 零改动）。tester 同模型独立复跑（A/D killed；暴露 B/C 存活=缺非空 decoy+桥空/读失败 fixture → builder 补严格 Has 断言+decoy backstop 后 A/B/C/D 全杀）；首轮双评审 APPROVE（评审2 独立 10+ 变异+真 gate 探针；M1/M2/M10 存活=读失败行无最后成功值/cfg 无诱饵/纯空白未覆盖）；仲裁裁定 R2-F1/F2/F3/F5+R1-F1 随批（失败行先轮换 charlie、cfg decoy、空白行、fixture 改生产顺序+seam 驱动真 gate、注释"两次独立非原子读，跨请求轮换窗口靠重载 iframe 恢复"）；评审2 delta 轮报 R2-D1/D2——真 gate seam 需要 proxy.go +11 行 CheckTokenGate 委托（逐字委派零逻辑零生产调用，评审1 特批"必要且最小"，评审2 评 M13/M14/M15 证缝测试真绑真 gate）。收口后 delta 双 APPROVE。最终三包全绿+race 干净+6/6 T41 测试。证据见 [VALIDATION.md](VALIDATION.md) T41 节。
+  - **承接（T45，2026-12-11）**：① proxy.go:653-661 CheckTokenGate 测试缝为 T41 域外最小委托——T45 改造 gate 后须删除/改写该导出符号；② R2-D2 登记：fixture 捕获顺序（先装桥再取 starter）已正确但无测试钉住，建议 T45 在 dsh_web 既有 T28-F3 观察测试补一条 `seen.cfg.ClientToken != nil`；③ src↔gate 为两次非原子读，残留窗口=轮询周期(1s)+src→GET 的 TOCTOU（结构性，注释已登记）。
 
 - [ ] **T45 — dsh proxy 验证 per-daemon dsh lease 并保持主站 expiry**
   - **执行者**：后端工程师/agent。

@@ -2,16 +2,18 @@ package app
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/json"
-	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"myworktree/internal/authn"
 	"myworktree/internal/framework"
 	"myworktree/internal/instance/dsh_web"
 	"myworktree/internal/instance/opencode_web"
@@ -19,6 +21,78 @@ import (
 	"myworktree/internal/store"
 	"myworktree/internal/worktree"
 )
+
+// srcToken returns the ?token= value embedded in an iframe_src ("" when the
+// src carries none). It never logs the value; callers assert through
+// assertSrcToken, which reports lengths / booleans only (§2.2 第 8 条).
+func srcToken(t *testing.T, src string) string {
+	t.Helper()
+	u, err := url.Parse(src)
+	if err != nil {
+		t.Fatalf("iframe_src is not a valid URL (len=%d)", len(src))
+	}
+	return u.Query().Get("token")
+}
+
+// assertSrcToken pins whether iframe_src carries token want WITHOUT ever
+// echoing either value (§2.2 第 8 条): a mismatch reports only the presence
+// flag and the token's length, or that a token is present at all.
+//
+// wantPresent=false is a STRICT absence (the tester's T41-B1 discrimination
+// fix): the token QUERY PARAM must be absent — url.Query().Has("token")==
+// false — not merely empty. A src of "...?token=" carries a PRESENT-but-empty
+// param whose Get("token") is ""; the old `== ""` check accepted it, so the
+// two surviving mutations hid behind it: B appended the STARTUP snapshot
+// Proxy.AuthToken when the dynamic token went empty, and C appended an empty
+// "?token=" on a read failure instead of omitting it. Both leave the param
+// present, so strict absence kills them. The literal "token=" substring check
+// is a belt-and-braces backstop for an unparseable src.
+func assertSrcToken(t *testing.T, src, want string, wantPresent bool) {
+	t.Helper()
+	if wantPresent {
+		got := srcToken(t, src)
+		if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
+			t.Fatalf("iframe_src token mismatch (present got=%d want=%d); values are never printed", len(got), len(want))
+		}
+		return
+	}
+	u, err := url.Parse(src)
+	if err != nil {
+		t.Fatalf("iframe_src is not a valid URL (len=%d)", len(src))
+	}
+	if u.Query().Has("token") || strings.Contains(src, "token=") {
+		t.Fatalf("iframe_src must carry NO token param at all, but ?token= is present (len=%d); values are never printed", len(u.Query().Get("token")))
+	}
+}
+
+// assertNoStartupTokenBackstop pins the NON-emptiness of the startup-snapshot
+// decoy so mutation B (append Proxy.AuthToken when the dynamic token is empty)
+// produces a VISIBLE wrong token instead of an indistinguishable empty
+// "?token=". It reports only the decoy's length, never its value (§2.2 第 8
+// 条); callers pair it with the strict wantPresent=false rows on which a
+// non-empty decoy must stay out of the src.
+func assertNoStartupTokenBackstop(t *testing.T, src, decoy string) {
+	t.Helper()
+	if strings.Contains(src, decoy) {
+		t.Fatalf("iframe_src embeds the Proxy.AuthToken startup decoy (len=%d) while the dynamic token is empty/unknown; the handler must omit the token entirely", len(decoy))
+	}
+}
+
+// dshTokenBridgeRev wires the daemon auth centre into the fixture the way
+// New() does: the dsh gate's ONLY token source becomes the centre's CURRENT
+// in-memory snapshot through dshClientTokenSource (T41 §5.C.3 第 2 条), and
+// ProxyStarterFn is captured AFTER the bridge — the production order (R2-F5),
+// because ProxyStarterFn snapshots ProxyConfig for every per-instance
+// listener; a fixture that captured it before the install would hand listeners
+// a bridge-less config no production path can produce. It returns the centre
+// so the test can rotate / empty / fail the token and the handler must follow
+// without a restart.
+func dshTokenBridgeRev(srv *Server) *authn.Revocation {
+	rev := authn.New()
+	srv.dshDrv.Proxy.ClientToken = dshClientTokenSource(rev)
+	srv.dshDrv.ProxyStarter = srv.dshDrv.ProxyStarterFn()
+	return rev
+}
 
 // newIsolatedTestServerWithDsh is newIsolatedTestServer plus the
 // dsh-web driver / tracker wiring (mirrors app.New).
@@ -44,8 +118,10 @@ func newIsolatedTestServerWithDsh(t *testing.T, st store.State) (*Server, store.
 	dshDrv.Proxy = dshProxyConfig(Config{ListenAddr: "127.0.0.1:0"}, false, daemonID)
 	// T40 note: the client-token bridge (Proxy.ClientToken) is deliberately NOT
 	// installed here — this fixture is loopback, so its gate never consults a
-	// token; the production install lives in New() next to the authority and is
-	// pinned by TestDshProxyClientTokenBridgeFollowsAuthCentre.
+	// token; tests that need the remote bridge use dshTokenBridgeRev, which
+	// installs it BEFORE re-capturing ProxyStarterFn — the production order
+	// (R2-F5); the production install lives in New() next to the authority
+	// and is pinned by TestDshProxyClientTokenBridgeFollowsAuthCentre.
 	dshDrv.ProxyStarter = dshDrv.ProxyStarterFn()
 	reg.Register(dshDrv)
 	m := framework.NewManager(reg, fs, log.New(os.Stderr, "", 0))
@@ -166,12 +242,17 @@ func TestHandleInstanceDshInfoTokenizesRemoteSrc(t *testing.T) {
 		Worktrees: []store.ManagedWorktree{{ID: "wt1", Name: "wt1", Path: wt}},
 		Instances: []store.ManagedInstance{managedTestInstance("inst-dsh", store.KindDsh, wt, "running", raw)},
 	})
-	// The handler must read the PROXY's own token (that is what
-	// checkToken validates against). Give cfg a DIFFERENT value so the
-	// assertion pins the source: if the handler ever falls back to
-	// cfg.AuthToken, this test fails.
-	srv.dshDrv.Proxy = dsh_web.ProxyConfig{RequireToken: true, AuthToken: "sekret-proxy"}
+	// T41 (§5.C.3 第 2 条): the token source is the gate's OWN dynamic
+	// bridge Proxy.ClientToken — the SAME value checkToken compares against
+	// below this URL — installed over the daemon auth centre exactly like
+	// New() does. Proxy.AuthToken (the startup snapshot this replaces) and
+	// cfg.AuthToken (the opencode upstream credential) are set to DIFFERENT
+	// decoys so the assertion fails if the handler ever regresses to either.
 	srv.cfg = Config{ListenAddr: "0.0.0.0:0", AuthToken: "sekret-cfg"}
+	srv.dshDrv.Proxy.RequireToken = true
+	srv.dshDrv.Proxy.AuthToken = "startup-snapshot-decoy"
+	rev := dshTokenBridgeRev(srv)
+	rev.Refresh(func() (string, error) { return "sekret-dynamic", nil })
 
 	req := httptest.NewRequest(http.MethodGet, "/api/instances/dsh?id=inst-dsh", nil)
 	req.Host = "192.168.1.5:50099"
@@ -181,12 +262,16 @@ func TestHandleInstanceDshInfoTokenizesRemoteSrc(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	want := "http://192.168.1.5:40002/?token=sekret-proxy"
-	if resp["iframe_src"] != want {
-		t.Errorf("iframe_src = %v, want %q", resp["iframe_src"], want)
+	src, _ := resp["iframe_src"].(string)
+	if !strings.HasPrefix(src, "http://192.168.1.5:40002/") {
+		t.Errorf("remote iframe host/path is wrong (len=%d)", len(src))
 	}
-	if strings.Contains(fmt.Sprint(resp["iframe_src"]), "sekret-cfg") {
-		t.Error("iframe_src carries cfg.AuthToken; the handler must use Proxy.AuthToken")
+	assertSrcToken(t, src, "sekret-dynamic", true)
+	if strings.Contains(src, "sekret-cfg") {
+		t.Error("iframe_src carries cfg.AuthToken; the handler must use the dynamic bridge")
+	}
+	if strings.Contains(src, "startup-snapshot-decoy") {
+		t.Error("iframe_src carries the Proxy.AuthToken startup snapshot; T41 must read Proxy.ClientToken")
 	}
 
 	// Gate off (local loopback bind): the iframe must stay token-free
@@ -201,6 +286,242 @@ func TestHandleInstanceDshInfoTokenizesRemoteSrc(t *testing.T) {
 	}
 	if src, _ := resp["iframe_src"].(string); src != "http://127.0.0.1:40002/" || strings.Contains(src, "token=") {
 		t.Errorf("local iframe_src = %q, want token-free", src)
+	}
+}
+
+// TestHandleInstanceDshInfoIframeSrcFollowsDynamicToken is the T41 core
+// (§5.C.3 第 2 条, §2.2 第 1 条): remote iframe_src is built from the auth
+// centre's CURRENT dynamic snapshot through the gate's own bridge, so the
+// re-auth loop closes without a restart. It pins the card's 验证 four rows —
+// after a rotation src no longer names the superseded token and names the
+// current one, empty token leaves src token-free (the remote gate then 401s),
+// the load-failure row fail-closes the same way the gate answers 503, and the
+// local (no-gate) src never changes. No token value reaches the failure
+// output (§2.2 第 8 条) — lengths and booleans only.
+func TestHandleInstanceDshInfoIframeSrcFollowsDynamicToken(t *testing.T) {
+	wt := t.TempDir()
+	raw, _ := json.Marshal(dsh_web.Blob{
+		ProxyHost: "0.0.0.0", ProxyPort: "40002",
+		IframeURL: "http://0.0.0.0:40002/",
+	})
+	srv, _ := newIsolatedTestServerWithDsh(t, store.State{
+		Worktrees: []store.ManagedWorktree{{ID: "wt1", Name: "wt1", Path: wt}},
+		Instances: []store.ManagedInstance{managedTestInstance("inst-dsh", store.KindDsh, wt, "running", raw)},
+	})
+	srv.dshDrv.Proxy.RequireToken = true
+	rev := dshTokenBridgeRev(srv)
+	// T41-B1 discrimination: Proxy.AuthToken is the STARTUP snapshot /
+	// explicit -auth decoy, kept NON-EMPTY and different from every dynamic
+	// token. This is what makes mutations observable: B (append Proxy.AuthToken
+	// when the dynamic token is empty) and C (append an empty "?token=" on a
+	// read failure) both now leave a VISIBLE wrong src, which the strict
+	// wantPresent=false assertion + assertNoStartupTokenBackstop reject. With
+	// an empty decoy the two states were indistinguishable (that was the gap).
+	const startupDecoy = "startup-snapshot-decoy-not-used"
+	srv.dshDrv.Proxy.AuthToken = startupDecoy
+	// R2-F2: cfg.AuthToken is a second, NON-EMPTY decoy (the opencode
+	// upstream credential shape). Mutation M2 — the handler regressing to
+	// cfg.AuthToken — then produces a VISIBLE wrong src instead of an
+	// indistinguishable one; assertNoDecoy rejects it on every row.
+	const cfgDecoy = "cfg-authtoken-decoy-not-used"
+	srv.cfg = Config{ListenAddr: "192.168.1.5:0", AuthToken: cfgDecoy}
+
+	// assertNoDecoy pins that NEITHER decoy ever reaches the src
+	// (§2.2 第 8 条 — lengths only, values never echoed).
+	assertNoDecoy := func(src string) {
+		t.Helper()
+		if strings.Contains(src, startupDecoy) || strings.Contains(src, cfgDecoy) {
+			t.Fatalf("iframe_src embeds a decoy token (startupLen=%d cfgLen=%d); the handler's ONLY token source is the dynamic bridge",
+				len(startupDecoy), len(cfgDecoy))
+		}
+	}
+
+	info := func(host string) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/instances/dsh?id=inst-dsh", nil)
+		req.Host = host
+		w := httptest.NewRecorder()
+		srv.handleInstanceDshInfo(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// Baseline: a non-empty current token reaches src, byte-for-byte equal to
+	// what the gate's bridge reports (the single-truth source — the REAL gate
+	// CheckTokenGate below compares this same bridge value).
+	rev.Refresh(func() (string, error) { return authTokAlpha, nil })
+	src, _ := info("192.168.1.5:50099")["iframe_src"].(string)
+	assertSrcToken(t, src, authTokAlpha, true)
+	assertNoDecoy(src)
+	if bridgeTok, ok := srv.dshDrv.Proxy.ClientToken(); !ok || bridgeTok != srcToken(t, src) {
+		t.Fatalf("src token and the gate's bridge token diverge (srcLen=%d bridgeOK=%v bridgeLen=%d)",
+			len(srcToken(t, src)), ok, len(bridgeTok))
+	}
+
+	// Rotation (external `mw config set-auth` shape): the freshly built src
+	// names the CURRENT token and no longer names the superseded one. This is
+	// exactly the gap T40 registered as "重建不愈合"; T41 closes it here.
+	rev.Refresh(func() (string, error) { return authTokBravo, nil })
+	src, _ = info("192.168.1.5:50099")["iframe_src"].(string)
+	assertSrcToken(t, src, authTokBravo, true)
+	assertNoDecoy(src)
+	if strings.Contains(src, authTokAlpha) {
+		t.Error("post-rotation src still embeds the superseded token")
+	}
+	if bridgeTok, ok := srv.dshDrv.Proxy.ClientToken(); !ok || subtle.ConstantTimeCompare([]byte(bridgeTok), []byte(srcToken(t, src))) != 1 {
+		t.Errorf("post-rotation src token does not match the gate's current bridge token")
+	}
+
+	// Empty dynamic token: src stays token-free and the remote gate 401s
+	// (fail-closed, the deliberate dsh divergence from the main site). The
+	// param must be ABSENT (mutation C would emit "?token="), and the non-empty
+	// decoys must never leak into it (mutation B / M2).
+	rev.Refresh(func() (string, error) { return "", nil })
+	src, _ = info("192.168.1.5:50099")["iframe_src"].(string)
+	assertSrcToken(t, src, "", false)
+	assertNoDecoy(src)
+
+	// Whitespace-only token (R2-F3): emptiness is judged with the same
+	// TrimSpace rule as the gate (checkToken's strings.TrimSpace(current) ==
+	// "" → 401), so " " must stay OUT of the src. Mutation M10 (dropping
+	// TrimSpace) would append "?token=%20" — a present param — and die here.
+	rev.Refresh(func() (string, error) { return " ", nil })
+	src, _ = info("192.168.1.5:50099")["iframe_src"].(string)
+	assertSrcToken(t, src, "", false)
+	assertNoDecoy(src)
+
+	// R2-F1 load failure AFTER a non-empty last success: rotate to a non-empty
+	// token first so the centre freezes a NON-EMPTY last-good value, then make
+	// the load fail. Mutation M1 (ignoring loadOK) would append that frozen
+	// token — the src must carry NO param, and neither the frozen token nor
+	// any decoy may leak (§2.1 读取失败 row: unknown is never answered with
+	// the retained value).
+	rev.Refresh(func() (string, error) { return authTokCharlie, nil })
+	src, _ = info("192.168.1.5:50099")["iframe_src"].(string)
+	assertSrcToken(t, src, authTokCharlie, true)
+	assertNoDecoy(src)
+	rev.Refresh(func() (string, error) { return "", authn.ErrNoLoader })
+	src, _ = info("192.168.1.5:50099")["iframe_src"].(string)
+	assertSrcToken(t, src, "", false)
+	assertNoStartupTokenBackstop(t, src, startupDecoy)
+	if strings.Contains(src, authTokCharlie) {
+		t.Error("read-failure src leaked the frozen last-good token (M1: loadOK ignored)")
+	}
+	assertNoDecoy(src)
+
+	// Recover: a non-empty token re-opens the remote embed.
+	rev.Refresh(func() (string, error) { return authTokAlpha, nil })
+	src, _ = info("192.168.1.5:50099")["iframe_src"].(string)
+	assertSrcToken(t, src, authTokAlpha, true)
+	assertNoDecoy(src)
+
+	// Local mode (gate off): the src host is rebuilt from the caller's host
+	// and stays token-free — this task changes the remote read, not local.
+	srv.dshDrv.Proxy.RequireToken = false
+	src, _ = info("127.0.0.1:50099")["iframe_src"].(string)
+	if src != "http://127.0.0.1:40002/" || strings.Contains(src, "token=") {
+		t.Errorf("local iframe_src = %q, want token-free", src)
+	}
+}
+
+// TestHandleInstanceDshInfoRemoteSrcPassesGateAtTheSeam is the app-side
+// end-to-end "src → GET 带 token → gate 200" (card 验证 / arbitration R2-F5):
+// the token embedded in iframe_src is presented to the REAL gate —
+// dsh_web.ProxyConfig.CheckTokenGate, a verbatim delegation to checkToken —
+// not to a replicated implementation. It drives the gate with the SAME
+// ProxyConfig the seam shares (the bridge New() installs over the auth
+// centre, captured in the production bridge-before-starter order). Rows:
+// src token → 200 + origin HttpOnly mw_token cookie synced (first
+// navigation); the redirected cookie navigation without query → 200; the
+// superseded token → 401; empty → 401; the startup-snapshot decoy → 401
+// (the gate never reads it); after a non-empty last success followed by a
+// read failure → 503 (unknown, never answered with the retained value).
+// No token value reaches the failure output (§2.2 第 8 条).
+func TestHandleInstanceDshInfoRemoteSrcPassesGateAtTheSeam(t *testing.T) {
+	wt := t.TempDir()
+	raw, _ := json.Marshal(dsh_web.Blob{
+		ProxyHost: "0.0.0.0", ProxyPort: "40002",
+		IframeURL: "http://0.0.0.0:40002/",
+	})
+	srv, _ := newIsolatedTestServerWithDsh(t, store.State{
+		Worktrees: []store.ManagedWorktree{{ID: "wt1", Name: "wt1", Path: wt}},
+		Instances: []store.ManagedInstance{managedTestInstance("inst-dsh", store.KindDsh, wt, "running", raw)},
+	})
+	srv.dshDrv.Proxy.RequireToken = true
+	rev := dshTokenBridgeRev(srv) // bridge FIRST, ProxyStarterFn captured after (R2-F5)
+	srv.dshDrv.Proxy.AuthToken = "startup-snapshot-decoy-not-used"
+	rev.Refresh(func() (string, error) { return authTokBravo, nil })
+
+	req := httptest.NewRequest(http.MethodGet, "/api/instances/dsh?id=inst-dsh", nil)
+	req.Host = "192.168.1.5:50099"
+	w := httptest.NewRecorder()
+	srv.handleInstanceDshInfo(w, req)
+	var resp map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	src, _ := resp["iframe_src"].(string)
+	presented := srcToken(t, src)
+	if presented == "" {
+		t.Fatal("remote src must carry the current token for the first navigation")
+	}
+
+	// The REAL gate, on the SAME ProxyConfig (same bridge value source).
+	gate := srv.dshDrv.Proxy
+	gateReq := func(tok string, cookie bool) (*httptest.ResponseRecorder, int) {
+		t.Helper()
+		target := "http://192.168.1.5:40002/"
+		if tok != "" {
+			target += "?token=" + url.QueryEscape(tok)
+		}
+		r := httptest.NewRequest(http.MethodGet, target, nil)
+		r.RemoteAddr = "192.168.1.5:51000" // non-loopback: the gate is consulted
+		if cookie {
+			r.AddCookie(&http.Cookie{Name: "mw_token", Value: presented})
+		}
+		rec := httptest.NewRecorder()
+		return rec, gate.CheckTokenGate(rec, r)
+	}
+
+	// First navigation with the src's token → 200 + origin HttpOnly cookie.
+	rec, status := gateReq(presented, false)
+	if status != http.StatusOK {
+		t.Fatalf("GET built from the current src must authenticate at the REAL gate, got %d", status)
+	}
+	synced := false
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "mw_token" && c.HttpOnly && subtle.ConstantTimeCompare([]byte(c.Value), []byte(presented)) == 1 {
+			synced = true
+		}
+	}
+	if !synced {
+		t.Error("real gate did not sync its origin HttpOnly mw_token cookie on the first navigation")
+	}
+	// The redirected, token-free navigation rides the cookie → 200.
+	if _, status := gateReq("", true); status != http.StatusOK {
+		t.Errorf("cookie navigation must authenticate at the gate, got %d", status)
+	}
+	// Superseded, empty and the startup decoy never authenticate.
+	if _, status := gateReq(authTokAlpha, false); status != http.StatusUnauthorized {
+		t.Errorf("superseded token must 401 at the gate, got %d", status)
+	}
+	if _, status := gateReq("", false); status != http.StatusUnauthorized {
+		t.Errorf("empty presented token must 401 at the gate, got %d", status)
+	}
+	if _, status := gateReq(srv.dshDrv.Proxy.AuthToken, false); status != http.StatusUnauthorized {
+		t.Errorf("the startup-snapshot decoy must 401 at the gate (T40 semantics), got %d", status)
+	}
+	// Read failure after the non-empty last success → 503, unknown (the gate
+	// never reuses the retained value; §2.1 读取失败 row).
+	rev.Refresh(func() (string, error) { return "", authn.ErrNoLoader })
+	if _, status := gateReq(presented, false); status != http.StatusServiceUnavailable {
+		t.Errorf("a failed dynamic load must answer 503 at the gate, got %d", status)
 	}
 }
 
