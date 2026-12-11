@@ -331,3 +331,15 @@
 - **登记口径与残余**：① ⑦ 普通 SSE 停滞无 write deadline=如实缺口（不引入主站 15s 语义；hijack 停滞由 T31 capture 兜；普通流式 PARKED copy 按 T30 Q4 仍不闭合，边界已钉）；② R2-D1 自环防护无回归用例（MH 未杀）登记；③ R2-D3 占位风格（192.168.1.9 vs RFC5737）登记；④ TestRuntimeHealthStopJoinsAndIsSticky 与 authn 统计竞态用例=既有 flake 维持登记；⑤ T45 lease 化将重写 seam（本轮过渡态）；⑥ TLS/h2、真机 101 未验证。
 - **隐私证据**：无真实 token（alpha/bravo/flag 合成，输出只报长度/代际/计数）；auth.json mtime/size/sha256 前后一致；7 文件敏感串 0 命中。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → 返工后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）R2-F1/F2/F3+R1-F2/F3 逐条裁定。
+
+## T43 — dsh muxBridge 每条连接接入撤销（2026-12-12）
+
+- **基线/冻结对象**：`d21ce66`；修改 `internal/instance/dsh_web/bridge.go`（收口后 +89/−21，其中生产改动仅 serveUplink fail-closed select +8/−1：新增 `case <-conn.revoked:` 共用原 close/409 分支）、`proxy.go`（+10/−1 单 hunk 分派点传 revoked——纯消费，RemoteBind 契约/CheckTokenGate 零触碰）+ 新增 `bridge_revocation_test.go`（964 行 9 测试，真 TCP+真 authn.Revocation+lateRevoke seam+waitRev 有界等待+goroutine 栈名计数含非空守卫）。
+- **实现摘要**：mwbridge=1 经 proxy.go gate 之内分派，复用 RemoteBind(gen) 同源代际登记（不新增 seam）；channel 原样穿入 serveHTTP→bridgeConn.revoked；撤销=现有幂等 close（关 upstream+downstream）→pump 断→keepAlive/watchDownstream 由 done 唤醒（撤销 case 挂在已存在 watcher 同一 goroutine，无双 watcher）；不写协议帧直接 EOF（shim terminal-teardown 收尾）=既有语义；uplink fail-closed select 双通道（上行请求自己的 revoke + conn.revoked——新代际票不得驱动已撤销会话上行）；nil 双 inert、loopback 不入账。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；两包全绿；`-race` ok 0 DATA RACE；`-run Bridge -v` **23/23 PASS**；`-count=3`/`-race -count=2` 稳定。
+- **变异证据**：tester A（删分派点传 revoked）/C（拆唤醒链，keepAlive:7 泄漏钉死）/D（陈旧代际重连 200）killed；B（删 fail-closed）首轮存活→builder 补 lateRevoke 定点用例后转杀；评审2 独立 M1/M2/M4/M5/M7 killed、M3（close 帧写两次）存活→上游逐帧计数后**六处转杀**（:392/:441/:470/:695/:865/:957 close frames=2 want 1）、M8（teardown watcher 不 arm）收口后红在守卫；评审2 独立红绿：R2-F1 修前（去 conn.revoked 分支）定点用例 FAIL、修后 GREEN。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → 收口后 **APPROVE**。仲裁（kimi-cn/kimi-cn 参数误传由主线程修正重发，不切换链）裁定：R2-F1 VALID/MEDIUM 必修（新代际票驱动已撤销会话上行=DoD"撤销关闭 upstream"实质缺口；+永久回归，不能只留概率探针）；R2-F2 VALID/LOW（逐帧计数）；R1-F1 VALID/INFO（守卫硬化）；**R2-F3 INVALID**（正式测试已撤销前非空确认 keepAlive、PROBE-B 撤销后 2.4ms 退出证 done 分支已钉；M6 改的是未触发的 15s 写错误分支）；**R2-F4 INVALID**（未复现泄漏/漏断；短暂 upgrade→close 满足 §2.2.7 不漏断，若收紧另立卡）。
+- **登记口径与残余**：① hammer 用例 seenCheck 仅 Logf 未断言（红绿由定点归因用例承担）；② 模拟上游 10s read deadline 会断开存活>10s 的 conn（测试形态提示）；③ 概率窗口依赖调度（3/60 vs 0/60 空闲机），永久守卫=定点形态；④ T45 seam 重写过渡态。
+- **隐私证据**：无真实 token（bridge-token-N 合成）；IP 仅 127.0.0.1/192.0.2.10；auth.json mtime/size/md5 全程未变（两评审复核）。
+- **未验证项**：真机/真浏览器（沙盒内 TCP+WS 全真）；TLS/h2。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → 收口后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）R2-F1/F2/F3/F4+R1-F1 逐条裁定。

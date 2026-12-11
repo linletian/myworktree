@@ -423,7 +423,15 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.bridge != nil && r.URL.Path == "/api/remote.mux" && r.URL.Query().Get("mwbridge") == "1" {
-		p.bridge.ServeHTTP(w, r)
+		// T43: the bridge rides THIS request's registration. The dispatch sits
+		// inside the gate above, so the generation a `mwbridge=1` connection
+		// authenticated at is already in the ledger and the channel it came back
+		// on is handed over verbatim — no second bind, no second read, and the
+		// deferred unregister above still runs when the hijacked downlink ends
+		// (serveDownlink blocks in pump for the life of the conn, which is what
+		// makes register/unregister symmetric here). nil on every unbound path
+		// (loopback, gate off, unwired bridge) keeps today's exact lifetime.
+		p.bridge.serveHTTP(w, r, revoked)
 		return
 	}
 

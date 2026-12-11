@@ -445,7 +445,7 @@
   - **状态（2026-12-11，主集成者登记）**：builder（studio2207 首节点）完成 RemoteBind seam（ProxyConfig 字段形状同 T40 选型理由——dsh 请求不过 withAuth，代际必须在 gate 通过处入账）+ 普通 SSE cancel 前传 + Upgrade 包 T31 writer + T30 dsh 版永久回归 13 测试 + app.go RemoteBind 安装（dshRemoteBind，扩约安装点）；tester 同模型独立复跑（A/B/C/D+恒等变异 4/4 killed 后）发现真实缺陷 F1（bound 路径 Revocable 包原始 w 丢 headerTracker，mid-body abort 失效基线回归）→ builder 修复（链 Revocable→headerTrackRW→w）+mid-body abort 103→502 回归用例，D 变异转杀。首轮双评审：评审1 APPROVE、评审2 REQUEST_CHANGES（R2-F1 HIGH fail-OPEN：gate 读与 Register 两次独立 Snapshot，轮换落窗内旧凭证连接绑定新代际存活——探针确定性复现，主站同交错=REFUSED）；仲裁裁定 R2-F1/F2/F3 本批必修（ClientToken 三元组单次 Snapshot、gen 穿入 RemoteBind、拒绝 bind 提前 401、补拒绝路径三测）+R1-F2 自环防护采纳。返工后 delta 双 APPROVE（评审2 探针 A'：陈旧代际 REFUSED+账本 0；MA1/MA2/MD/MD2/MF/MG 复杀，MB/MC/ME 不回退）。最终三包全绿+race 干净+14 RUN。证据见 [VALIDATION.md](VALIDATION.md) T42 节。
   - **登记口径**：⑦ 普通 SSE 停滞无 deadline=如实登记缺口（dsh 不引入主站 15s 语义；hijack 停滞由 T31 capture 兜）；普通 SSE PARKED copy 按 T30 Q4 仍不闭合（已钉边界）；R2-D1 自环防护无回归用例、R2-D3 占位风格统一=登记；TestRuntimeHealthStopJoinsAndIsSticky/authn 统计竞态用例既有 flake 维持登记；T45 lease 化将重写 seam（过渡态）。
 
-- [ ] **T43 — dsh `muxBridge` 每条连接接入撤销**
+- [x] **T43 — dsh `muxBridge` 每条连接接入撤销**
   - **执行者**：后端工程师/agent。
   - **依赖**：T40、T14。
   - **允许修改**：`internal/instance/dsh_web/bridge.go`、必要的 bridge/proxy 接线和 `bridge_test.go`。
@@ -453,6 +453,8 @@
   - **禁止**：不新增第二套 bridge 生命周期，不关闭 listener，不停止 dsh Handle/进程。
   - **验证**：`mwbridge=1` 撤销、重复 close、正常断开、重连和 goroutine 退出。
   - **完成证据**：bridge 双端关闭和现有 bridge 测试全绿。
+  - **状态（2026-12-11，主集成者登记）**：builder（studio2207 首节点）完成 mwbridge=1 撤销接线（复用 proxy.go gate 的 RemoteBind(gen) 登记——bridge 在 gate 之内分派不新增 seam；channel 原样穿入 serveHTTP→bridgeConn.revoked；撤销=现有幂等 close 关 upstream+downstream 并唤醒 pump/keepAlive/watchDownstream，撤销 case 挂在已存在 watcher 的同一 goroutine；不写协议帧直接 EOF=既有语义；uplink fail-closed select）。tester 同模型独立复跑（A/C/D killed；B 存活=uplink fail-closed 窗口无测试触达+一处饥饿 flake→builder 补 lateRevoke seam 定点用例+waitRev 后 B 转杀）；首轮评审1 APPROVE、评审2 REQUEST_CHANGES（R2-F1 MEDIUM：bridgeConn.revoked 赋值后从未被读——serveUplink fail-closed 只看上行请求自己的新代际通道，被撤销会话隧道仍可经新代际票向上游推字节，探针 3/60 复现）；仲裁裁定 R2-F1 必修+R2-F2/R1-F1 随批、R2-F3/F4 驳回登记（PROBE-B 2.4ms 退出证 done 分支已钉）。收口：serveUplink 加 case <-conn.revoked（+8/−1 唯一生产改动）+两条永久回归（换代 uplink 不可喂已撤销 conn+无调度竞态定点归因）+上游逐帧计数（M3 六处转杀）+守卫有界等待；评审2 独立复验修前红/修后绿。delta 双 APPROVE。最终 dsh_web+app 全绿+race 干净+23/23 bridge 测试。证据见 [VALIDATION.md](VALIDATION.md) T43 节。
+  - **登记口径**：hammer 用例 seenCheck 仅 Logf 未断言（定点归因用例承担红绿牙口）——登记；模拟上游 10s read deadline 会使存活>10s 的 bridge conn 被上游断开（测试形态提示）；撤销不写协议帧（直接 EOF，shim terminal-teardown 收尾）=既有语义；T45 seam 重写过渡态；概率窗口依赖调度（永久守卫=定点形态）。
 
 - [ ] **T44 — dsh 原实例存活、listener 保留与重新认证集成验收**
   - **执行者**：测试工程师/agent。
