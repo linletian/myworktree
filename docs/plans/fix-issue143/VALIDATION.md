@@ -391,3 +391,15 @@
 - **隐私证据**：横幅/错误体零 token 字节（PROBE-A 实测）；auth.json mtime/size 未变；全程合成 token（assertToken 只报长度）。
 - **未验证项**：真实浏览器渲染、跨进程端到端轮换、双 Server 门户并存（T52）、T51 滑动 lease。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE** ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）**APPROVE** ×2。仲裁（kimi-cn/k3.1-pro）F1–F5 逐条裁定（含一次性窄扩约授权）。
+
+## T51 — Portal holder 滑动续期 per-daemon portal lease（2026-12-12）
+
+- **基线/冻结对象**：`b5b5a88`；修改 `internal/portal/portal.go`（LeaseClock 缝生产 nil、issuePortalLease、handleAuth 种 lease、authOutcome 状态矩阵、extractExplicitToken 不读 Cookie、clearPortalCookies）、`portal_test.go`（e2e 改 lease 语义）、`portal_shared_token_test.go`（T50 矩阵重钉+F2 digest helper 23 处）+ 新增 `portal_lease_test.go`（fake clock 8 组）。dashboard.html/csp_gen.go 零改动（T50 冻结）；CSRF/400/401/503 矩阵零改动。
+- **实现摘要**：登录只种 `mw_portal_<id>_lease`（MaxAge=剩余秒）+尽力清 mw_token；认证成功经 viaLease→refreshAuthCookie 滑动续 24h；Bearer/query 优先且无状态（200 零 Set-Cookie、/api/*?token= 不建立会话）；无显式凭证只验 portal lease（purpose/audience/expiry，到期秒 401 不复活、拒绝零种除）；extractExplicitToken 不读 Cookie（旧 mw_token 401）；logout 清 mw_token+当前 portal lease（不触 main/dsh/他 daemon、不触发全局撤销）；Open 链接/根页面零凭证消费。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；portal 全包+app 全绿；`-race` ok；fake clock 边界（+12h/+30h 续期链、24h±1s 到期秒）真实生效；扩展门禁 `-run 'Lease|Logout|OpenLink'` 10 PASS。
+- **变异证据**：tester A–D 4/4 killed（先续后验/logout 越界清 main-dsh/Bearer 状态化/跨 purpose）+ E 恒等；评审2 独立 9 变异 9/9 CAUGHT（绕 VerifyLease/logout 不清 mw_token/Open 链接带 lease/恢复读 Cookie/登录写回 master/取消滑动/错 audience/到期宽限/续期重读桥）+ 恒等对照；F2 修复后评审2 复验 3 关键变异仍 3/3 CAUGHT（digest 重构未掏空真牙）。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）APPROVE（F1–F7）→ delta **APPROVE**（+1 nit :214 段数化）。仲裁（kimi-cn/k3.1-pro）：**F2 VALID 随批**（DoD 8 禁 Cookie 进测试输出，合成不豁免；覆盖所有全值打印不止点名 12 处）；**F1 INVALID/流程硬门**（git add -A+staged 核对 4 文件——已办）；F3 INVALID（空 Bearer 401 为基线既有语义、注释已声明，§2.5.4 兼容语义不变）；F4 INVALID（"认证成功续 24h"契约成立，校验/铸造双时钟读登记）；F5 INVALID（MaxAge 亚秒差与 T16 同公式先例）；F6 INVALID（门禁口径改 'Lease|Logout|OpenLink'）；F7 INVALID（authn 既有 flake 登记）。
+- **登记口径**：logout 后未撤销 lease 重放 200（无状态 lease+Portal 无 registry，D2-B 设计边界）；升级后旧 mw_token 401 需重登（§4.3.1 第 5 条已接受）；/api/logout CSRF-only（既有）；双时钟读 µs 窗口；MaxAge 亚秒取整差（T16 同公式）。
+- **隐私证据**：cookieDigest helper（沿 T16 t16CookieDigest 同形）覆盖 23+1 处，值/签名零入输出；grep 残留 0；auth.json mtime/size/sha256 未变；master token 未进任何 Cookie。
+- **未验证项**：真浏览器/真 daemon E2E、双 daemon 真实同罐（T52 域）；lease 解析 fuzz（authn 域）；实例迁移真机路径。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE** ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）**APPROVE** ×2。仲裁（kimi-cn/k3.1-pro）F1–F7 逐条裁定。

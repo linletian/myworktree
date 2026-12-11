@@ -490,6 +490,8 @@
   - **禁止**：不把 Portal 滑动策略扩展到主站/dsh，不新增长连接 registry、handoff 或自动 SSO，不改变 CSRF 或空 token 400/401 语义；logout 只允许增加当前 portal lease 清理，不扩展为全局长连接撤销。
   - **验证**：fake clock 下登录、请求续期、剩余 MaxAge、无请求自然到期、篡改/错 purpose/错 audience、token 轮换、logout 清当前 portal lease/保留 main/dsh/其他 daemon Cookie、Open URL 无凭证和现有 Portal auth 测试。
   - **完成证据**：Portal 滑动与主站/dsh 固定策略相互隔离，自然到期可复验。
+  - **状态（2026-12-12，主集成者登记）**：builder（studio2207 首节点）完成：Config.LeaseClock 缝（生产 nil）；issuePortalLease（purpose=portal+audience=instance_id、now+24h、MaxAge=剩余秒、同 Path 尽力清 mw_token）；登录只种 portal lease 不再种 master token；authOutcome 状态矩阵（Bearer/query 优先且无状态 200 零 Set-Cookie；无显式凭证只验 portal lease；viaLease 才续期滑动 24h）；extractExplicitToken 不读 Cookie（旧 mw_token 不再认证）；clearPortalCookies 供 logout 只清 mw_token+当前 portal lease（不触 main/dsh/他 daemon、不触发全局撤销）；Open 链接/根页面零凭证；CSRF/400/401/503 矩阵（T50）与 dashboard.html 零改动。tester 同模型独立复跑 PASS（A–D 4/4 killed：先续后验/logout 越界/Bearer 状态化/跨 purpose）；首轮双评审 APPROVE（评审2 另报 F1 untracked 流程项/F2 lease 全值进测试输出 12 处/F3 空 Bearer 分歧/F4–F7 info）；仲裁裁定仅 F2 随批（digest helper 覆盖**所有**全值打印 23 处含未点名切片点+收口 nit :214 段数化，grep 残留 0；F1=提交方 git add -A 核对 staged 恰 3 tracked+1 新——已办；F3 驳回=空 Bearer 401 为基线既有语义有注释；F4–F7 驳回登记）。delta 双 APPROVE（评审2 复核断言零改动+3 变异复验 3/3 CAUGHT 证 F2 修复未掏空真牙）。最终 portal 全绿+race 干净+扩展门禁 10 PASS。证据见 [VALIDATION.md](VALIDATION.md) T51 节。
+  - **登记口径**：① logout 后未撤销 lease 重放仍 200（无状态 lease+Portal 无 registry，T50 禁撤销——现象已 note 钉，属 D2-B 设计边界）；② 升级后旧浏览器仅 mw_token 401 需重登一次（PLAN §4.3.1 第 5 条已接受）；③ /api/logout 仍 CSRF-only 无 withAuth（既有）；④ 校验与铸造两次独立时钟读（续期窗口 µs 级，契约"认证成功续 24h"成立）；⑤ MaxAge 亚秒取整差与 T16 同公式先例一致。
 
 - [ ] **T52 — 多 daemon 与 Portal 会话隔离集成验收**
   - **执行者**：测试工程师/agent。
