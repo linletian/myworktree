@@ -362,7 +362,7 @@
   - **完成证据**：两种连接的双端证据及无 goroutine/FD 残留。
   - **状态（2026-12-11，主集成者登记）**：builder（studio2207 首节点）完成 proxy.go 窄桥（ProxyAuth/SetAuthBridge atomic.Pointer、revoke→派生 ctx cancel 前传、Upgrade hijack 包 T31 RevocableResponseWriter、Basic Auth/HTML 注入/scope/Director 零触碰）+ app.go 桥安装（opencodeProxyAuth 于 registerAPIs /__opencode/ 前，唯一生产调用点、无包级 init——卡片清单外的集成安装点由主集成者明确扩约）+ proxy_auth_test.go（1268 行 12 测试，真实 TCP mock upstream）+ opencode_auth_bridge_test.go（356 行 4 测试）；T30 十场景中①②③④⑤⑥⑧⑨⑩ 进仓（⑦ 归 T21/T42）。tester 同模型独立复跑 PASS（A–D 4/4 killed）；首轮评审1 APPROVE、评审2 REQUEST_CHANGES（R2-01 MEDIUM 看门狗停止臂无护栏 M3b 绿灯存活）；仲裁 R2-01 阻断、R2-02/R2-05/F-1 随批、R2-03/R2-04 驳回。收口轮（R2-01 回基线用例、R2-02 AST 守卫按导入路径+符号名、R2-05 EOF 判终止、F-1 注释）后评审2 再报 2 个新 MEDIUM（R2-06 失败路径挂死 2m、R2-07 HTML 注入共存用例被误删 M8 存活）→ 二次收口（真 defer c.Close 先于 up.Close、HTML 用例以真实 TCP 恢复）→ delta 双 APPROVE（评审2：21 PASS、M2–M9 全杀、M5/M7 由 48–120s 挂死变 3.00s 干净 FAIL、AST 守卫与规则表一致）。最终三包全绿、race 干净。证据见 [VALIDATION.md](VALIDATION.md) T32 节。
 
-- [ ] **T33 — opencode 原实例存活与重新认证集成验收**
+- [x] **T33 — opencode 原实例存活与重新认证集成验收**
   - **执行者**：测试工程师/agent。
   - **依赖**：T32、T13。
   - **允许修改**：只新增/修改直接集成测试；若生产行为失败，退回 T32，不在本任务修生产代码。
@@ -370,6 +370,8 @@
   - **禁止**：不验证或宣称真实 Agent 任务连续性；那属于 T83。
   - **验证**：原实例重连、旧 token 拒绝、新 token 成功、上游 Basic Auth 未随客户端 token 改动。
   - **完成证据**：通过的集成测试输出；若失败，只提交具体复现并重开 T32，T33 不得勾选。
+  - **状态（2026-12-11，主集成者登记）**：生产行为未发现失败、未退回 T32。builder（studio2207 首节点）完成 internal/app/opencode_reauth_test.go（924 行 3 测试，真实装配链 raw socket→非 loopback front http.Server→生产 withAuth/bind→/__opencode/ T32 bridge→ProxyHandler→真实 TCP mock upstream）：身份矩阵撤销前后全等（daemonID/PID/上游端口/worktree）、旧 SSE+Upgrade 双端终止、旧 token 401(API)/302(浏览器)、新 token 新通道读原 fixture 字节全等、上游 Basic Auth 恒为实例凭证（全量遍历+长度不外泄）、无第二进程/listener、AST 守卫（0 recorder/0 process control/≥2 net.Listen）。tester 同模型独立复跑 PASS（A–D 4/4 killed：身份值注入/撤销不监视/凭证随 token/伪造第二 listener）；双评审均 APPROVE（评审2 12 变异全杀+边界探针+SSE 半读/101 即撤/新旧并存窗口）；仲裁裁定：F3 随批修（/proc 子进程断言改差集判定——绝对为 0 会被既有合法子进程假红，三变异自证）、F4 纳入验收记录口径（门禁须显式 3 PASS/0 SKIP）、F1/F2/F5/F6 登记、F-01（评审1）驳回（空 token 与旧 token 在 withAuth 汇合同一 reject，401+302 组合覆盖充分）。最终 app 全绿+race 干净+3 PASS/0 SKIP。证据见 [VALIDATION.md](VALIDATION.md) T33 节。
+  - **登记口径**：PID 为测试进程自身（in-process mock upstream），不证明真实 opencode 子进程存活；真实 Agent 任务连续性属 T83（T80–T84 沙盒专项）；ProxyAuth Purpose/Audience/Expiry 纯透传（T27 消费）。
 
 - [ ] **T27 — opencode 代理继承 cookie expiry 并接入连接登记**
   - **执行者**：后端工程师/agent。

@@ -261,3 +261,15 @@
 - **登记口径与残余**：① dsh/Portal 代理同场景归 T42；② 租约到期端到端已核 registry publishExpiry 与撤销同通道但无端到端用例；③ TLS/h2、真机 101 隧道、撤销×上游主动断开极端交错未实测；④ 既有 flake `TestRuntimeHealthStopJoinsAndIsSticky`（基线）建议单独立项。
 - **隐私证据**：无真实 token（合成 upstream-secret/alpha-token）；auth.json sha256/mtime 未变；go.mod/go.sum 零改动。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE ×3；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES ×2 → **APPROVE**。仲裁（kimi-cn/k3.1-pro）R2-01–R2-05+F-1 逐条裁定。
+
+## T33 — opencode 原实例存活与重新认证集成验收（2026-12-11）
+
+- **基线/冻结对象**：`c9877d1`；仅新增 `internal/app/opencode_reauth_test.go`（924 行 3 测试，收口后含 F3 差集判定）。生产代码零改动。
+- **实现摘要（测试）**：真实装配链=raw client socket→非 loopback front `http.Server{Handler: srv.withAuth(srv.mux)}`（与生产 app.go:907 包装一致）→`registerAPIs`（T32 bridge mount）→`ProxyHandler`→单条真实 TCP mock upstream。①身份矩阵撤销前后全等（daemonID/PID/上游 host:port/worktree/instance ID/status，L722 全等唯一承重经 A/A2 变异锚定）；②旧 SSE+Upgrade 双端终止（客户端 ended+上游 streams==0+teardown≥6 条）；③旧 token 401(API)/302+Location:/login(浏览器)；④新 token 新 SSE/新 Upgrade 读原 fixture 会话字节全等；⑤上游 Authorization 每一条恒为 `Basic opencode:<实例凭证>`（全量遍历，失败只报长度）；⑥/proc children 差集判定无轮内新增子进程+listener 增量 0+blob 指向唯一；⑦AST 守卫（0 recorder/0 exec·process control/≥2 net.Listen）。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；`go test ./internal/app` 全绿；`-race` ok 0 DATA RACE；`-run T33 -v` **3 PASS / 0 SKIP**（非 loopback 门真实生效）；`-count=10 -race` 稳定。
+- **变异证据**：tester A–D 4/4 killed（身份值注入→L723 FAIL；proxyAuthOf 恒透明→旧流不终止；上游凭证随客户端 token→长度断言 FAIL；伪造第二 upstream listener→FAIL）+ E 恒等；评审2 独立矩阵 M1–M11 全杀（采样型 Basic Auth 泄漏、撤销不传导、上游保活隧道、teardown 归零、浏览器分支改 401、网关不比对、fixture 字节漂移、身份漂移、/proc 读自身 pid、front 绑 loopback）+ M9 强制 skip=3 SKIP（Skip 路径真实可达不静默 PASS）+ 恒等对照；边界探针 SSE 半读 371B 后仍 EOF、Upgrade 101 即撤 EOF、新旧 token 无并存窗口；F3 收口三变异自证（旧判定+预存子进程=假红复现、新差集+预存=PASS、新差集+轮内新增=FAIL）。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）APPROVE（12 变异+边界探针）。仲裁（kimi-cn/k3.1-pro）：维持双 APPROVE、不重开 T32；**F3 随批修**（/proc 绝对零断言改差集——既有合法子进程假红）；**F4 纳入验收记录**（门禁须显式 3 PASS/0 SKIP，CI 改造另登记）；**F1/F2/F5/F6 登记**（矩阵 harness 常量标注、teardown bound 提到 4、AST 自检补本文件 os.StartProcess/syscall.ForkExec 检查不扫全包、SSE 缓冲字节形态永久化时须按规范移入非探针）；**F-01（评审1）驳回**（空 token 与旧 token 在 withAuth 汇合同一 reject，401+302 组合覆盖充分）。
+- **登记口径**：PID=测试进程自身（in-process mock upstream），不证明真实 opencode 子进程存活；真实 Agent 任务连续性属 T83；ProxyAuth 三元组纯透传（T27 消费）；front 绑非 loopback 为承重设计（loopback 旁路使 401/302 空转），无可绑地址显式 Skipf。
+- **环境记录**：/tmp 配额事件后证据已压缩归档至 本机用户归档目录 `dsh-archives/fix-issue143/`（55 个 tar 包；T16–T33 各批 builder/tester/评审 raw 全部在内；VALIDATION 各节原引 /tmp/mw-tXX-* 路径以归档为准），/tmp 仅留可再生缓存。
+- **未验证项**：真实 opencode 子进程与 Agent 任务连续性（T83，T80–T84 沙盒）；生产 1s 轮询器并存窗口；macOS/CI 环境。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE**；评审2（minimax-cn/MiniMax-M3.1-Flash）**APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F6+F-01 逐条裁定。
