@@ -19,6 +19,7 @@ package portal
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +30,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"myworktree/internal/authn"
 )
 
 // dynCentre is the test double of the authn centre: one mutex-guarded
@@ -120,7 +123,10 @@ func postNoCSRF(p *Portal, body string) *httptest.ResponseRecorder {
 }
 
 // portalList hits the one withAuth-guarded route with an optional
-// mw_token cookie / query / bearer credential.
+// LEGACY mw_token cookie / query / bearer credential. Since T51 the cookie
+// argument carries no session any more — mw_token is never consulted and
+// never planted — so a cookie-only call is a pinned 401 and the browser
+// session rides portalListWithLease instead (§2.5 第 3/4 条).
 func portalList(p *Portal, cookieToken, queryToken, bearer string) *httptest.ResponseRecorder {
 	target := "/api/list"
 	if queryToken != "" {
@@ -149,6 +155,87 @@ func cookieValue(t *testing.T, rec *httptest.ResponseRecorder, name string) stri
 	return got
 }
 
+// portalLease mints a lease for THIS fixture's audience under the given
+// master token through the production primitive (T51, §2.5 第 1/11 条). A
+// test gets an adversarial credential by changing ONE input: another master
+// token (post-rotation / forged), another audience (a foreign daemon), a
+// purpose (main/dsh instead of portal) or an explicit clock.
+func portalLease(t *testing.T, p *Portal, master string, purpose authn.Purpose, audience string, ttl time.Duration, clock authn.Clock) string {
+	t.Helper()
+	lease, err := authn.IssueLease(master, purpose, audience, ttl, clock)
+	if err != nil {
+		t.Fatalf("mint lease: %v", err)
+	}
+	return lease
+}
+
+// leaseCookieName is the fixture's own mw_portal_<instance_id>_lease name.
+func leaseCookieName(t *testing.T, p *Portal) string {
+	t.Helper()
+	name, ok := p.portalLeaseCookieName()
+	if !ok {
+		t.Fatal("fixture has no cookie-name-safe audience")
+	}
+	return name
+}
+
+// portalListWithLease hits /api/list carrying ONLY this daemon's portal
+// lease cookie — the sole browser credential since T51 (§5.F 第 6 条).
+func portalListWithLease(p *Portal, lease string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest("GET", "/api/list", nil)
+	if lease != "" {
+		name, ok := p.portalLeaseCookieName()
+		if ok {
+			req.AddCookie(&http.Cookie{Name: name, Value: lease})
+		}
+	}
+	rec := httptest.NewRecorder()
+	p.withAuth(p.handleList)(rec, req)
+	return rec
+}
+
+// leaseFromRec returns the portal lease cookie a response planted, or nil.
+func leaseFromRec(t *testing.T, p *Portal, rec *httptest.ResponseRecorder) *http.Cookie {
+	t.Helper()
+	name := leaseCookieName(t, p)
+	var got *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == name {
+			got = c
+		}
+	}
+	return got
+}
+
+// cookieDigest describes a response's Set-Cookie headers WITHOUT any value:
+// cookie name, whether the value is a v1 lease, its segment count and the
+// attribute text (Path/Max-Age/SameSite/HttpOnly/Secure). Every failure
+// output in this package prints this digest instead of Cookies(), so a red
+// test never writes a cookie value, a lease signature or the master token to
+// the log or to evidence (the T16 t16CookieDigest discipline, PLAN §2.2 第 8
+// 条; T51 review F2).
+func cookieDigest(rec *httptest.ResponseRecorder) []string {
+	out := []string{}
+	for _, raw := range rec.Header().Values("Set-Cookie") {
+		head, attrs, _ := strings.Cut(raw, ";")
+		name, value, _ := strings.Cut(head, "=")
+		out = append(out, fmt.Sprintf("%s(v1=%t,segs=%d,attrs=%q)",
+			name, strings.HasPrefix(value, "v1."), strings.Count(value, ".")+1, strings.TrimSpace(attrs)))
+	}
+	return out
+}
+
+// legacyCleared reports whether the response carries the Max-Age<=0 empty
+// deletion of the legacy mw_token on Path / (§5.F 第 2/6 条 best effort).
+func legacyCleared(rec *httptest.ResponseRecorder) bool {
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == legacyTokenCookie && c.Value == "" && c.MaxAge <= 0 && c.Path == "/" {
+			return true
+		}
+	}
+	return false
+}
+
 // assertNoTokenLeak scans a response body for the centre token's FULL value
 // and prefix/middle/suffix fragments (PLAN §2.2 DoD 8, T50 review F2). A
 // failure answer is a static sentence; it must never echo the credential,
@@ -175,26 +262,38 @@ func TestSharedTokenRotationOldAndNew(t *testing.T) {
 		ClientToken: centre.source(),
 	})
 
-	// Login against the current centre token lands the CURRENT value.
+	// Login against the current centre token lands a portal lease minted
+	// from that CURRENT value — never the token itself — and clears the
+	// legacy mw_token on the same Path (T51 §5.F 第 6 条, §2.5 第 3 条).
 	rec := portalLogin(t, p, "OLD-TOKEN-aaaaaaaa")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("login OLD: status=%d want 200 (%s)", rec.Code, rec.Body.String())
 	}
-	if got := cookieValue(t, rec, "mw_token"); got != "OLD-TOKEN-aaaaaaaa" {
-		t.Fatalf("login cookie = %q, want the current centre token", got)
+	lc := leaseFromRec(t, p, rec)
+	if lc == nil || lc.MaxAge <= 0 {
+		t.Fatalf("login must plant the sliding portal lease, cookies=%v", cookieDigest(rec))
+	}
+	if _, err := authn.VerifyLease("OLD-TOKEN-aaaaaaaa", lc.Value, authn.PurposePortal, p.instanceID, nil); err != nil {
+		t.Fatalf("login lease must verify under the CURRENT centre token: %v", err)
+	}
+	if got := cookieValue(t, rec, "mw_token"); got != "" || !legacyCleared(rec) {
+		t.Fatalf("login must plant no master token and must clear legacy mw_token; cookies=%v", cookieDigest(rec))
 	}
 	// A not-yet-issued token is 401.
 	if rec := portalLogin(t, p, "NEW-TOKEN-bbbbbbbb"); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("login NEW-before-rotation: status=%d want 401", rec.Code)
 	}
-	if r := portalList(p, "OLD-TOKEN-aaaaaaaa", "", ""); r.Code != http.StatusOK {
-		t.Fatalf("cookie OLD before rotation: status=%d want 200", r.Code)
+	if r := portalListWithLease(p, lc.Value); r.Code != http.StatusOK {
+		t.Fatalf("lease before rotation: status=%d want 200", r.Code)
+	}
+	if r := portalList(p, "OLD-TOKEN-aaaaaaaa", "", ""); r.Code != http.StatusUnauthorized {
+		t.Fatalf("raw master in a cookie never authenticates after T51: status=%d want 401", r.Code)
 	}
 
 	// Rotation WITHOUT a restart: the old credential dies, the new lives.
 	centre.set("NEW-TOKEN-bbbbbbbb")
-	if r := portalList(p, "OLD-TOKEN-aaaaaaaa", "", ""); r.Code != http.StatusUnauthorized {
-		t.Fatalf("cookie OLD after rotation: status=%d want 401", r.Code)
+	if r := portalListWithLease(p, lc.Value); r.Code != http.StatusUnauthorized {
+		t.Fatalf("OLD lease after rotation: status=%d want 401 (key rotated, §2.5 第 1 条)", r.Code)
 	}
 	if r := portalList(p, "", "OLD-TOKEN-aaaaaaaa", ""); r.Code != http.StatusUnauthorized {
 		t.Fatalf("query OLD after rotation: status=%d want 401", r.Code)
@@ -206,15 +305,22 @@ func TestSharedTokenRotationOldAndNew(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("login NEW after rotation: status=%d want 200", rec.Code)
 	}
-	if got := cookieValue(t, rec, "mw_token"); got != "NEW-TOKEN-bbbbbbbb" {
-		t.Fatalf("login cookie after rotation = %q, want NEW", got)
+	newLease := leaseFromRec(t, p, rec)
+	if newLease == nil || newLease.MaxAge <= 0 {
+		t.Fatalf("login after rotation must mint a fresh portal lease, cookies=%v", cookieDigest(rec))
 	}
-	// The cookie refresh on a verified request replants the verified
-	// CURRENT credential, never a startup snapshot value.
-	if r := portalList(p, "NEW-TOKEN-bbbbbbbb", "", ""); r.Code != http.StatusOK {
-		t.Fatalf("cookie NEW: status=%d want 200", r.Code)
-	} else if got := cookieValue(t, r, "mw_token"); got != "NEW-TOKEN-bbbbbbbb" {
-		t.Fatalf("refreshed cookie = %q, want the verified NEW token", got)
+	if _, err := authn.VerifyLease("NEW-TOKEN-bbbbbbbb", newLease.Value, authn.PurposePortal, p.instanceID, nil); err != nil {
+		t.Fatalf("post-rotation lease must verify under the NEW centre token: %v", err)
+	}
+	// The cookie refresh on a verified cookie-session request replants the
+	// lease minted from the VERIFIED CURRENT credential, never a startup
+	// snapshot, and replaces the same-named cookie (§2.5 第 2 条).
+	if r := portalListWithLease(p, newLease.Value); r.Code != http.StatusOK {
+		t.Fatalf("lease NEW: status=%d want 200", r.Code)
+	} else if slid := leaseFromRec(t, p, r); slid == nil || slid.MaxAge <= 0 {
+		t.Fatalf("cookie-authenticated request must slide the portal lease, cookies=%v", cookieDigest(r))
+	} else if _, err := authn.VerifyLease("NEW-TOKEN-bbbbbbbb", slid.Value, authn.PurposePortal, p.instanceID, nil); err != nil {
+		t.Fatalf("slid lease must verify under the verified NEW token: %v", err)
 	}
 	if r := portalList(p, "", "NEW-TOKEN-bbbbbbbb", ""); r.Code != http.StatusOK {
 		t.Fatalf("query NEW: status=%d want 200", r.Code)
@@ -251,11 +357,21 @@ func TestFlagSnapshotNoLongerMasksSharedFile(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("login with shared-file token: status=%d want 200", rec.Code)
 	}
-	if got := cookieValue(t, rec, "mw_token"); got == "FLAG-TOKEN-dddddddd" || got != "FILE-TOKEN-cccccccc" {
-		t.Fatalf("login cookie = %q, want the shared-file token verbatim", got)
+	lc := leaseFromRec(t, p, rec)
+	if lc == nil {
+		t.Fatal("login must plant the portal lease")
 	}
-	if r := portalList(p, "FILE-TOKEN-cccccccc", "", ""); r.Code != http.StatusOK {
-		t.Fatalf("cookie file token: status=%d want 200", r.Code)
+	if _, err := authn.VerifyLease("FILE-TOKEN-cccccccc", lc.Value, authn.PurposePortal, p.instanceID, nil); err != nil {
+		t.Fatalf("session lease must be minted from the shared-file token: %v", err)
+	}
+	if _, err := authn.VerifyLease("FLAG-TOKEN-dddddddd", lc.Value, authn.PurposePortal, p.instanceID, nil); err == nil {
+		t.Fatal("session lease must NOT verify under the flag/snapshot token (flag masks nothing)")
+	}
+	if cookieValue(t, rec, "mw_token") != "" {
+		t.Fatal("login must plant no master-token cookie")
+	}
+	if r := portalListWithLease(p, lc.Value); r.Code != http.StatusOK {
+		t.Fatalf("cookie session on the shared-file lease: status=%d want 200", r.Code)
 	}
 }
 
@@ -274,8 +390,13 @@ func TestEmptyTokenStatusDifferenceIsIntentional(t *testing.T) {
 		RegistryDir: t.TempDir(),
 		ClientToken: centre.source(),
 	})
+	var leaseA string
 	if rec := portalLogin(t, p, "TOK-A-eeeeeeee0000"); rec.Code != http.StatusOK {
 		t.Fatalf("stable non-empty login: status=%d want 200", rec.Code)
+	} else if lc := leaseFromRec(t, p, rec); lc == nil {
+		t.Fatal("stable login must plant the portal lease")
+	} else {
+		leaseA = lc.Value
 	}
 
 	// non-empty → empty: nothing from the previous state is honoured.
@@ -284,14 +405,16 @@ func TestEmptyTokenStatusDifferenceIsIntentional(t *testing.T) {
 		t.Fatalf("/api/auth with empty centre: status=%d want 400", rec.Code)
 	} else if !strings.Contains(rec.Body.String(), "auth token not configured") {
 		t.Fatalf("/api/auth empty body = %q, want the existing 400 message", rec.Body.String())
-	} else if cookieValue(t, rec, "mw_token") != "" {
+	} else if leaseFromRec(t, p, rec) != nil || cookieValue(t, rec, "mw_token") != "" {
 		t.Fatal("empty centre must mint no session cookie")
 	}
 	// The same empty centre answers 401 — NOT 400, NOT a pass — on the
-	// protected route, whatever credential is presented: old cookie, query,
-	// bearer, the deliberately empty credential, or none at all.
-	if r := portalList(p, "TOK-A-eeeeeeee0000", "", ""); r.Code != http.StatusUnauthorized {
-		t.Fatalf("protected route, old cookie, empty centre: status=%d want 401", r.Code)
+	// protected route, whatever credential is presented: the still-unexpired
+	// lease from the previous state, query, bearer, the deliberately empty
+	// credential, or none at all (an empty key verifies nothing, §5.F 第 1
+	// 条; the legacy mw_token is not even consulted, §2.5 第 4 条).
+	if r := portalListWithLease(p, leaseA); r.Code != http.StatusUnauthorized {
+		t.Fatalf("protected route, live lease, empty centre: status=%d want 401", r.Code)
 	}
 	if r := portalList(p, "", "anything", ""); r.Code != http.StatusUnauthorized {
 		t.Fatalf("protected route, query token, empty centre: status=%d want 401", r.Code)
@@ -313,7 +436,7 @@ func TestEmptyTokenStatusDifferenceIsIntentional(t *testing.T) {
 	}
 	if rec := postNoCSRF(p, `{"token":""}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("login with empty credential on empty centre: status=%d want 400", rec.Code)
-	} else if cookieValue(t, rec, "mw_token") != "" {
+	} else if leaseFromRec(t, p, rec) != nil || cookieValue(t, rec, "mw_token") != "" {
 		t.Fatal("empty==empty must never mint a session cookie")
 	}
 	// CSRF itself is untouched: a valid-token POST without CSRF still 403s.
@@ -330,9 +453,10 @@ func TestEmptyTokenStatusDifferenceIsIntentional(t *testing.T) {
 	}
 	if rec := portalLogin(t, p, "TOK-B-ffffffff1111"); rec.Code != http.StatusOK {
 		t.Fatalf("login new token after empty→non-empty: status=%d want 200", rec.Code)
-	}
-	if r := portalList(p, "TOK-B-ffffffff1111", "", ""); r.Code != http.StatusOK {
-		t.Fatalf("cookie after recovery: status=%d want 200", r.Code)
+	} else if lc := leaseFromRec(t, p, rec); lc == nil {
+		t.Fatal("recovery login must plant a fresh portal lease")
+	} else if r := portalListWithLease(p, lc.Value); r.Code != http.StatusOK {
+		t.Fatalf("cookie session after recovery: status=%d want 200", r.Code)
 	}
 }
 
@@ -349,15 +473,20 @@ func TestLoadFailureIs503Never401NorPass(t *testing.T) {
 		RegistryDir: t.TempDir(),
 		ClientToken: centre.source(),
 	})
+	var leaseGood string
 	if rec := portalLogin(t, p, "GOOD-TOKEN-9999"); rec.Code != http.StatusOK {
 		t.Fatalf("baseline login: status=%d want 200", rec.Code)
+	} else if lc := leaseFromRec(t, p, rec); lc == nil {
+		t.Fatal("baseline login must plant the portal lease")
+	} else {
+		leaseGood = lc.Value
 	}
 
 	centre.setLoadOK(false)
 	// The last successfully loaded token must NOT keep the session alive —
 	// and every failure answer here is static text carrying neither the
 	// centre token (full value or fragment) nor the request body (F2, DoD 8).
-	if r := portalList(p, "GOOD-TOKEN-9999", "", ""); r.Code != http.StatusServiceUnavailable {
+	if r := portalListWithLease(p, leaseGood); r.Code != http.StatusServiceUnavailable {
 		t.Fatalf("protected route during load failure: status=%d want 503", r.Code)
 	} else {
 		assertNoTokenLeak(t, r, "GOOD-TOKEN-9999", "route 503 body")
@@ -377,7 +506,7 @@ func TestLoadFailureIs503Never401NorPass(t *testing.T) {
 	} else {
 		assertNoTokenLeak(t, rec, "GOOD-TOKEN-9999", "login 503 body")
 	}
-	if cookieValue(t, rec, "mw_token") != "" {
+	if leaseFromRec(t, p, rec) != nil || cookieValue(t, rec, "mw_token") != "" {
 		t.Fatal("load failure must mint no session cookie")
 	}
 
@@ -386,8 +515,8 @@ func TestLoadFailureIs503Never401NorPass(t *testing.T) {
 	// the portal: after a rotation that landed behind the failure it is 401).
 	centre.setLoadOK(true)
 	centre.set("ROTATED-TOKEN-8888")
-	if r := portalList(p, "GOOD-TOKEN-9999", "", ""); r.Code != http.StatusUnauthorized {
-		t.Fatalf("stale token after recovery: status=%d want 401", r.Code)
+	if r := portalListWithLease(p, leaseGood); r.Code != http.StatusUnauthorized {
+		t.Fatalf("stale lease after recovery: status=%d want 401", r.Code)
 	} else {
 		assertNoTokenLeak(t, r, "GOOD-TOKEN-9999", "mismatch 401 body (stale)")
 		assertNoTokenLeak(t, r, "ROTATED-TOKEN-8888", "mismatch 401 body (current)")
@@ -427,9 +556,10 @@ func TestNilBridgeFailsClosed(t *testing.T) {
 	}
 }
 
-// TestLogoutSemanticsUnchangedAcrossRotation pins T50 禁止 + 完成证据: the
-// untouched CSRF/logout flow still clears exactly the portal mw_token
-// cookie, before and after a rotation — no new registry, no lease touched.
+// TestLogoutSemanticsUnchangedAcrossRotation pins T50 禁止 + T51 §5.F 第 6
+// 条 / §2.5 第 9 条: logout clears exactly the legacy mw_token AND this
+// holder's own portal lease cookie, before and after a rotation — no other
+// cookie, no registry, no global revocation.
 func TestLogoutSemanticsUnchangedAcrossRotation(t *testing.T) {
 	centre := &dynCentre{token: "LOGIN-TOKEN-6666", loadOK: true}
 	p := newTestPortal(Config{
@@ -438,8 +568,13 @@ func TestLogoutSemanticsUnchangedAcrossRotation(t *testing.T) {
 		RegistryDir: t.TempDir(),
 		ClientToken: centre.source(),
 	})
+	var loginLease string
 	if rec := portalLogin(t, p, "LOGIN-TOKEN-6666"); rec.Code != http.StatusOK {
 		t.Fatalf("login: status=%d want 200", rec.Code)
+	} else if lc := leaseFromRec(t, p, rec); lc == nil {
+		t.Fatal("login must plant the portal lease")
+	} else {
+		loginLease = lc.Value
 	}
 
 	logout := func() *httptest.ResponseRecorder {
@@ -456,27 +591,35 @@ func TestLogoutSemanticsUnchangedAcrossRotation(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("logout: status=%d want 200", rec.Code)
 	}
-	cleared := false
+	if !legacyCleared(rec) {
+		t.Fatalf("logout must clear mw_token with MaxAge<=0, cookies=%v", cookieDigest(rec))
+	}
+	lc := leaseFromRec(t, p, rec)
+	if lc == nil || lc.Value != "" || lc.MaxAge > 0 {
+		t.Fatalf("logout must clear THIS holder's portal lease with MaxAge<=0, cookies=%v", cookieDigest(rec))
+	}
+	// Nothing else is touched: no main/dsh cookie of this or any other
+	// daemon rides the logout response (§2.5 第 9 条).
 	for _, c := range rec.Result().Cookies() {
-		if c.Name == "mw_token" && c.MaxAge <= 0 && c.Value == "" {
-			cleared = true
+		if strings.HasPrefix(c.Name, "mw_main_") || strings.HasPrefix(c.Name, "mw_dsh_") {
+			t.Fatalf("logout must never clear another subsystem's cookie: %s", c.Name)
 		}
 	}
-	if !cleared {
-		t.Fatalf("logout must clear mw_token with MaxAge<=0, cookies=%v", rec.Result().Cookies())
-	}
-	if r := portalList(p, "LOGIN-TOKEN-6666", "", ""); r.Code != http.StatusOK {
-		// The credential itself is still valid server-side until revoked —
-		// logout clears THIS browser's cookie, not the master token.
-		t.Logf("note: master token remains valid after portal logout (pre-existing semantics): %d", r.Code)
+	if r := portalListWithLease(p, loginLease); r.Code != http.StatusOK {
+		// The lease itself is still cryptographically valid server-side —
+		// logout clears THIS browser's cookies, it mints no revocation
+		// (stateless lease, §5.F 第 1/6 条; no registry, T50 禁止).
+		t.Logf("note: an unrevoked lease stays valid after portal logout (pre-existing stateless semantics): %d", r.Code)
 	}
 
 	centre.set("ROTATED-5555")
-	if r := portalList(p, "LOGIN-TOKEN-6666", "", ""); r.Code != http.StatusUnauthorized {
-		t.Fatalf("old cookie after rotation: status=%d want 401", r.Code)
+	if r := portalListWithLease(p, loginLease); r.Code != http.StatusUnauthorized {
+		t.Fatalf("old lease after rotation: status=%d want 401", r.Code)
 	}
 	if rec := logout(); rec.Code != http.StatusOK {
 		t.Fatalf("logout after rotation: status=%d want 200", rec.Code)
+	} else if !legacyCleared(rec) {
+		t.Fatalf("logout after rotation still clears mw_token, cookies=%v", cookieDigest(rec))
 	}
 }
 
@@ -600,8 +743,8 @@ func TestValidCSRFCookieWrongOrMissingBodyTokenIs403(t *testing.T) {
 		t.Fatalf("wrong body csrf: status=%d want 403", rec.Code)
 	}
 	assertNoTokenLeak(t, rec, secret, "csrf 403 body")
-	if cookieValue(t, rec, "mw_token") != "" {
-		t.Fatal("csrf 403 must mint no mw_token cookie")
+	if leaseFromRec(t, p, rec) != nil || cookieValue(t, rec, "mw_token") != "" {
+		t.Fatal("csrf 403 must mint no session cookie")
 	}
 
 	// Legit mw_csrf cookie, csrf_token ABSENT from the body → 403.
@@ -617,16 +760,18 @@ func TestValidCSRFCookieWrongOrMissingBodyTokenIs403(t *testing.T) {
 		t.Fatalf("missing body csrf: status=%d want 403", rec2.Code)
 	}
 	assertNoTokenLeak(t, rec2, secret, "csrf-missing 403 body")
-	if cookieValue(t, rec2, "mw_token") != "" {
-		t.Fatal("csrf-missing 403 must mint no mw_token cookie")
+	if leaseFromRec(t, p, rec2) != nil || cookieValue(t, rec2, "mw_token") != "" {
+		t.Fatal("csrf-missing 403 must mint no session cookie")
 	}
 }
 
-// TestRefreshCookieNeverRereadsBridge pins T50 review F4: one authenticated
-// request reads the bridge EXACTLY ONCE (at checkAuthStatus); the cookie
-// refresh replants the VERIFIED credential and must not re-read the bridge.
-// The bridge flips OLD→NEW after its first answer, so a re-read during the
-// refresh would visibly plant NEW — the planted cookie must be OLD.
+// TestRefreshCookieNeverRereadsBridge pins T50 review F4 on the T51 sliding
+// path: one authenticated cookie-session request reads the bridge EXACTLY
+// ONCE (at checkAuthStatus); the lease it replants is minted from the
+// credential that request VERIFIED and must not re-read the bridge. The
+// bridge flips OLD→NEW after its second answer, so a re-read during the
+// refresh would visibly plant a NEW-signed lease — the planted lease verifies
+// under OLD and fails under NEW.
 func TestRefreshCookieNeverRereadsBridge(t *testing.T) {
 	var mu sync.Mutex
 	calls := 0
@@ -634,7 +779,7 @@ func TestRefreshCookieNeverRereadsBridge(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		calls++
-		if calls == 1 {
+		if calls <= 2 {
 			return "OLD-REFRESH-aaaaaaaa", 1, true
 		}
 		return "NEW-REFRESH-bbbbbbbb", 2, true
@@ -646,28 +791,44 @@ func TestRefreshCookieNeverRereadsBridge(t *testing.T) {
 		ClientToken: bridge,
 	})
 
-	rec := portalList(p, "OLD-REFRESH-aaaaaaaa", "", "")
+	rec := portalLogin(t, p, "OLD-REFRESH-aaaaaaaa")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login: status=%d want 200", rec.Code)
+	}
+	lc := leaseFromRec(t, p, rec)
+	if lc == nil {
+		t.Fatal("login must plant the portal lease")
+	}
+
+	rec = portalListWithLease(p, lc.Value)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("verified request: status=%d want 200", rec.Code)
 	}
 	mu.Lock()
 	gotCalls := calls
 	mu.Unlock()
-	if gotCalls != 1 {
-		t.Fatalf("verified request read the bridge %d times, want exactly 1 (refresh must not reread)", gotCalls)
+	if gotCalls != 2 {
+		t.Fatalf("login+verified request read the bridge %d times, want exactly 2 (refresh must not reread)", gotCalls)
 	}
-	if got := cookieValue(t, rec, "mw_token"); got != "OLD-REFRESH-aaaaaaaa" {
-		t.Fatalf("refreshed cookie = %q, want the VERIFIED OLD token, not the bridge's next value", got)
+	slid := leaseFromRec(t, p, rec)
+	if slid == nil {
+		t.Fatal("a cookie-authenticated request must replant the sliding lease")
+	}
+	if _, err := authn.VerifyLease("OLD-REFRESH-aaaaaaaa", slid.Value, authn.PurposePortal, p.instanceID, nil); err != nil {
+		t.Fatalf("refreshed lease must verify under the VERIFIED OLD token: %v", err)
+	}
+	if _, err := authn.VerifyLease("NEW-REFRESH-bbbbbbbb", slid.Value, authn.PurposePortal, p.instanceID, nil); err == nil {
+		t.Fatal("refreshed lease must NOT be minted from the bridge's next value")
 	}
 
-	// The very next request now reads NEW: the OLD cookie is 401 and the
-	// rejected request plants nothing.
-	rec2 := portalList(p, "OLD-REFRESH-aaaaaaaa", "", "")
+	// The very next request now reads NEW: the OLD-signed lease is 401 and
+	// the rejected request plants nothing.
+	rec2 := portalListWithLease(p, lc.Value)
 	if rec2.Code != http.StatusUnauthorized {
-		t.Fatalf("OLD cookie after bridge flipped to NEW: status=%d want 401", rec2.Code)
+		t.Fatalf("OLD lease after bridge flipped to NEW: status=%d want 401", rec2.Code)
 	}
-	if cookieValue(t, rec2, "mw_token") != "" {
-		t.Fatal("rejected request must plant no mw_token cookie")
+	if leaseFromRec(t, p, rec2) != nil || cookieValue(t, rec2, "mw_token") != "" {
+		t.Fatal("rejected request must plant no session cookie")
 	}
 }
 

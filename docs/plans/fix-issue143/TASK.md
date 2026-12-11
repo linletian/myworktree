@@ -482,7 +482,7 @@
   - **状态（2026-12-12，主集成者登记）**：builder（studio2207 首节点）+窄接线（app.go portalConfig 注入，扩约安装点）完成：登录/checkAuth/refreshCookie 全部改读 Config.ClientToken（与 T40 dshClientTokenSource 同签名同 authRev 中心，app 侧一行注入）；`-auth`/启动快照无任何 auth 读取点（AuthToken RETAINED-UNUSED 保留——portal_test fixture 真实读者+decoy 钉"从不被读"）；mismatch 401、load 失败 503 不回退 last-good、空 token fail-closed（受保护 401、/api/auth 维持 400 刻意差异、nil 桥 503）；Cookie 刷新种"刚验证的呈现凭证"（非快照，杜绝快照-验证间轮换错配）；横幅按 §4.2.1 裁定**彻底移除** token 行（零 token 字节+长度不泄露，dashboard URL 行保留、改指 auth.json）。tester 同模型独立复跑 PASS（A–D 4/4 killed）。首轮双评审 APPROVE（评审2 报 F1 dashboard.html 503 死胡同——本批新引入 503 行的直接 UI 后果、F2/F3/F4 测试缺口 low、F5 info）；仲裁裁定 F1 获**一次性窄扩约**（dashboard.html+csp_gen.go 须 go generate 同步 CSP hash）随批修+F2/F3/F4 随批、F5 登记（503 短路在限流前属独立策略）。收口：UI 503/401 分流（401 文案逐字保留、零新字符串）+assertNoTokenLeak（全值+前中后片段）钉 503/401/403 体+CSRF 错 body token 用例+OLD/NEW 计数桥钉"刷新不重读桥"；6 变异转杀自证+评审2 独立复杀 M2/M4/M5+自抽 3 等价变异全杀+CSP 产物逐字节一致。delta 双 APPROVE。最终 portal 80 PASS、两包全绿+race 干净。证据见 [VALIDATION.md](VALIDATION.md) T50 节。
   - **登记口径**：dashboard fetchList 503 用切片断言（真实浏览器渲染未验证）；跨进程真实轮换端到端与双 Server 门户并存=T52 域；503 短路在 allowAuthAttempt 限流之前（既有 400 形状+新增 503 行）=独立策略登记；AuthToken 待退役（接线后无生产读者，退役需触 T50 禁改文件另立）。
 
-- [ ] **T51 — Portal holder 签发并滑动续期 per-daemon portal lease**
+- [x] **T51 — Portal holder 签发并滑动续期 per-daemon portal lease**
   - **执行者**：后端工程师/agent。
   - **依赖**：T15、T28、T50。
   - **允许修改**：`internal/portal/portal.go` 的 Cookie/auth 必要段和直接测试，不处理其他 Portal 行为。

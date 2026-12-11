@@ -1708,20 +1708,31 @@ func TestEndToEndAuthFlow(t *testing.T) {
 		t.Fatalf("auth request failed: %d - %s", authRec.Code, authRec.Body.String())
 	}
 
+	// T51 §5.F 第 6 条: login plants ONLY the sliding portal lease and the
+	// Max-Age=0 legacy clear — never the master token in a cookie.
 	authCookies := authRec.Result().Cookies()
 	var tokenCookieValue string
+	var legacyCleared bool
 	for _, c := range authCookies {
 		if c.Name == "mw_token" {
+			if c.Value == "" && c.MaxAge <= 0 {
+				legacyCleared = true
+			}
+			continue
+		}
+		if strings.HasPrefix(c.Name, "mw_portal_") && strings.HasSuffix(c.Name, "_lease") {
 			tokenCookieValue = c.Value
-			break
 		}
 	}
 	if tokenCookieValue == "" {
-		t.Fatal("no mw_token cookie set after auth")
+		t.Fatalf("no mw_portal_<instance_id>_lease cookie set after auth: %v", cookieDigest(authRec))
+	}
+	if !legacyCleared {
+		t.Fatalf("auth must clear the legacy mw_token cookie: %v", cookieDigest(authRec))
 	}
 
 	listReq := httptest.NewRequest("GET", "/api/list", nil)
-	listReq.AddCookie(&http.Cookie{Name: "mw_token", Value: tokenCookieValue})
+	listReq.AddCookie(&http.Cookie{Name: "mw_portal_" + p.instanceID + "_lease", Value: tokenCookieValue})
 	listRec := httptest.NewRecorder()
 	p.withAuth(p.handleList)(listRec, listReq)
 	if listRec.Code != http.StatusOK {
@@ -1731,14 +1742,19 @@ func TestEndToEndAuthFlow(t *testing.T) {
 	listCookies := listRec.Result().Cookies()
 	var slidingCookieFound bool
 	for _, c := range listCookies {
-		if c.Name == "mw_token" && c.MaxAge == 86400 {
+		if c.Name == "mw_portal_"+p.instanceID+"_lease" && c.MaxAge == 86400 {
 			slidingCookieFound = true
 			tokenCookieValue = c.Value
 			break
 		}
 	}
 	if !slidingCookieFound {
-		t.Fatal("sliding auth cookie not refreshed on /api/list response")
+		t.Fatal("sliding portal lease cookie not refreshed on /api/list response")
+	}
+	for _, c := range listCookies {
+		if c.Name == "mw_token" && c.Value != "" {
+			t.Fatalf("the master token must never re-enter a cookie: %v", cookieDigest(listRec))
+		}
 	}
 
 	var listResp map[string]interface{}
@@ -1769,11 +1785,28 @@ func TestEndToEndAuthFlow(t *testing.T) {
 		`{"csrf_token":"`+logoutCSRFCookie.Value+`"}`))
 	logoutReq.Header.Set("Content-Type", "application/json")
 	logoutReq.AddCookie(logoutCSRFCookie)
-	logoutReq.AddCookie(&http.Cookie{Name: "mw_token", Value: tokenCookieValue})
+	logoutReq.AddCookie(&http.Cookie{Name: "mw_portal_" + p.instanceID + "_lease", Value: tokenCookieValue})
 	logoutRec := httptest.NewRecorder()
 	p.handleLogout(logoutRec, logoutReq)
 	if logoutRec.Code != http.StatusOK {
 		t.Fatalf("logout failed: %d", logoutRec.Code)
+	}
+
+	// T51 §5.F 第 6 条 / §2.5 第 9 条: logout clears the legacy mw_token AND
+	// this holder's portal lease, and nothing belonging to main/dsh.
+	logoutClearedLegacy, logoutClearedLease := false, false
+	for _, c := range logoutRec.Result().Cookies() {
+		switch {
+		case c.Name == "mw_token" && c.Value == "" && c.MaxAge <= 0:
+			logoutClearedLegacy = true
+		case c.Name == "mw_portal_"+p.instanceID+"_lease" && c.Value == "" && c.MaxAge <= 0:
+			logoutClearedLease = true
+		case strings.HasPrefix(c.Name, "mw_main_"), strings.HasPrefix(c.Name, "mw_dsh_"):
+			t.Fatalf("logout must never clear another subsystem's cookie: %s", c.Name)
+		}
+	}
+	if !logoutClearedLegacy || !logoutClearedLease {
+		t.Fatalf("logout must clear mw_token and the portal lease with MaxAge<=0: %v", cookieDigest(logoutRec))
 	}
 
 	afterLogoutReq := httptest.NewRequest("GET", "/api/list", nil)
@@ -1811,11 +1844,13 @@ func TestLogPrefixVerification(t *testing.T) {
 	}
 }
 
-// TestPortalWithAuthSyncsCookie pins the portal↔daemon symmetry: a
-// request authenticated via the address-bar token must land the mw_token
-// cookie, exactly like the daemon's withAuth, so portal embeds and
-// future routes authenticate via the cookie alone.
-func TestPortalWithAuthSyncsCookie(t *testing.T) {
+// TestPortalWithAuthQueryTokenStaysStateless pins T51 §5.F 第 6 条 on the
+// portal route: an address-bar/query master token still authenticates a
+// master-token API call until revoked, but it NO LONGER establishes a
+// browser session — the response plants neither mw_token nor a portal lease.
+// The dashboard session comes from an explicit login, which plants the
+// sliding mw_portal_<instance_id>_lease and nothing else.
+func TestPortalWithAuthQueryTokenStaysStateless(t *testing.T) {
 	p := newTestPortal(Config{
 		PortalPort: 12345,
 		Host:       "localhost",
@@ -1830,24 +1865,56 @@ func TestPortalWithAuthSyncsCookie(t *testing.T) {
 		t.Fatalf("unauthenticated /api/list: status=%d, want 401", rec.Code)
 	}
 
-	// Address-bar token authenticates and lands the cookie.
+	// Address-bar token authenticates, plants NO cookie of any kind.
 	req2 := httptest.NewRequest(http.MethodGet, "/api/list?token=test-token", nil)
 	rec2 := httptest.NewRecorder()
 	p.withAuth(p.handleList)(rec2, req2)
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("authed /api/list: status=%d, want 200", rec2.Code)
 	}
-	var got *http.Cookie
-	for _, c := range rec2.Result().Cookies() {
-		if c.Name == "mw_token" {
-			got = c
-		}
+	if cookies := rec2.Result().Cookies(); len(cookies) != 0 {
+		t.Fatalf("a master-token API call must plant no cookie (no /api/*?token= session): %v", cookieDigest(rec2))
 	}
-	if got == nil {
-		t.Fatalf("authed portal response must sync the mw_token cookie; got %v", rec2.Result().Cookies())
+	// Bearer is the same stateless surface.
+	req3 := httptest.NewRequest(http.MethodGet, "/api/list", nil)
+	req3.Header.Set("Authorization", "Bearer test-token")
+	rec3 := httptest.NewRecorder()
+	p.withAuth(p.handleList)(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("bearer /api/list: status=%d, want 200", rec3.Code)
 	}
-	if got.Value != "test-token" || !got.HttpOnly {
-		t.Fatalf("mw_token cookie = %+v, want value test-token, HttpOnly", got)
+	if cookies := rec3.Result().Cookies(); len(cookies) != 0 {
+		t.Fatalf("bearer API call must plant no cookie: %v", cookieDigest(rec3))
+	}
+
+	// The legacy mw_token cookie authenticates nothing any more.
+	req4 := httptest.NewRequest(http.MethodGet, "/api/list", nil)
+	req4.AddCookie(&http.Cookie{Name: "mw_token", Value: "test-token"})
+	rec4 := httptest.NewRecorder()
+	p.withAuth(p.handleList)(rec4, req4)
+	if rec4.Code != http.StatusUnauthorized {
+		t.Fatalf("legacy mw_token cookie: status=%d, want 401 (cookie auth is lease-only)", rec4.Code)
+	}
+
+	// Explicit login is the only browser session: it lands the portal lease,
+	// and the cookie it plants authenticates the next request (and slides).
+	loginRec := portalLogin(t, p, "test-token")
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login: status=%d want 200 (%s)", loginRec.Code, loginRec.Body.String())
+	}
+	lc := leaseFromRec(t, p, loginRec)
+	if lc == nil || !lc.HttpOnly || lc.SameSite != http.SameSiteLaxMode || lc.Path != "/" {
+		t.Fatalf("login lease cookie (digest, no values) must be HttpOnly, SameSite=Lax, Path=/, MaxAge>0: %v", cookieDigest(loginRec))
+	}
+	req5 := httptest.NewRequest(http.MethodGet, "/api/list", nil)
+	req5.AddCookie(lc)
+	rec5 := httptest.NewRecorder()
+	p.withAuth(p.handleList)(rec5, req5)
+	if rec5.Code != http.StatusOK {
+		t.Fatalf("lease cookie: status=%d, want 200", rec5.Code)
+	}
+	if slid := leaseFromRec(t, p, rec5); slid == nil || slid.MaxAge <= 0 {
+		t.Fatalf("cookie-session request must replant the sliding lease: %v", cookieDigest(rec5))
 	}
 }
 
