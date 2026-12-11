@@ -297,3 +297,14 @@
 - **隐私证据**：凭证全合成（t26-master-token-alpha 等）；auth.json mtime/sha256 全程未变（评审2 两轮复核）；工作树仅 1 untracked。
 - **未验证项**：真机/浏览器/真实 opencode 子进程（T80–T84）；auth.json 真实路径复验；100 次执行 0 失败为点估计。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → 返工后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F5 逐条裁定。
+
+## T40 — dsh 客户端 token gate 改用共享动态来源（2026-12-11）
+
+- **基线/冻结对象**：`3cb0be2`；修改 `internal/instance/dsh_web/proxy.go`（ClientToken func 桥字段、checkToken 200/401/503 三分支、AuthToken 降级仅 iframe_src）、`internal/app/app.go`（dshClientTokenSource 只读 Snapshot、authRev 提前创建、ProxyStarterFn 快照前注入）+ `proxy_test.go`（5 新测试+诱饵断言+assertRefusalIsTokenFree）+ 新增 `app_dsh_token_gate_test.go` + `app_dsh_test.go`（注释）。iframe_src 行为/bridge/upstreamAuth relay 零改动。
+- **实现摘要**：ProxyConfig.ClientToken func 字段（选型优于 T32 包级桥：ProxyConfig 已经 dshProxyConfig→ProxyStarterFn 快照→handler.cfg 流到 handler，加字段即到位，零包级可变全局/零安装顺序约束/多 Server 无 last-wins）；三分支=mismatch/空 present 401、loadOK=false 503（不回退最后成功值）、空 token+RequireToken=true 非 loopback 401（刻意不镜像主站放行，独立测试钉住）；loopback bypass 保留；每请求零文件 I/O（仅 RLock 内存快照）；authRev 提前创建仅内存句柄，poller 仍 Start 时启动，失败经 stopPollerOnErr 回滚（T13 路径不受影响）。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；三包全绿；`-race` 三包 0 DATA RACE；`-run 'Token|Gate' -v` 79 RUN 全 PASS。
+- **变异证据**：tester A–D 4/4 killed（启动快照回退/空 token 放行/失败回退旧值/无桥回落 AuthToken）+ E 恒等；评审2 独立 10 变异：M3–M6/M8/M9 killed（旧凭证重开/loopback 放宽/无桥回落/503 改 401/桥快照化/空 token 放行），M1/M2/M7/M10 首轮 SURVIVED → 收口后 M1（-race DATA RACE）、M2（503 体 token）、M10（拒绝 Set-Cookie）转杀，M11（桥返 flag 值）/M12（loadOK 取反）另杀；评审1 delta 复核注释准确性。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）APPROVE（R2-F1 Medium→仲裁降 Low 仅注释）→ delta APPROVE。仲裁（kimi-cn/k3.1-pro）：R2-F1 VALID/Low 仅注释（iframe_src 启动快照=TASK 卡明示 T41 承接的计划内中间态，注释改"src 每请求重建但恒含启动快照、重建不愈合、T41 闭环"）；R2-F2 VALID（补并发 Refresh+桥读测试）；R2-F3 VALID（补 401/503 体无凭证+失败无 Set-Cookie 断言）；authn 既有高负载 flake 维持登记。
+- **登记口径与残余**：① M7（一次 Snapshot 拆两次取 token/loadOK）SURVIVED=登记残余（现码单次 Snapshot 同取两字段；抓撕裂需桥侧单次性断言或失败加载注入）；② hand-wired Server 无 loader 恒 503（生产 New 必设）；③ Portal 静态 cfg.AuthToken=T50 域；④ 真机+真实 dsh 进程端到端、真实 1s poller 时延（测试用显式 Refresh 模拟）未验证。
+- **隐私证据**：真实 token 命中 0；无账户名/绝对路径/主机名；auth.json mtime=1794215493/size=54/sha256=880c617… 前后一致；新增测试拒绝输出只报长度。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE** ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）**APPROVE** ×2。仲裁（kimi-cn/k3.1-pro）R2-F1/F2/F3 逐条裁定。

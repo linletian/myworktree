@@ -328,6 +328,33 @@ func numericPort(p string) bool {
 	return true
 }
 
+// dshClientTokenSource is the T40 client-token bridge handed to the dsh-web
+// reverse proxy (PLAN §5.C.3 第 1 条, §2.2 第 1/2/4 条): it reads the auth
+// centre's CURRENT in-memory Snapshot and nothing else — no config.Load, no
+// file, no second cache. Freshness comes from the ONE poller the centre
+// already owns (plus the main site's retained request-level refresh), so the
+// gate's detection ceiling is that polling interval and scheduling slack,
+// never a per-request read of auth.json.
+//
+// It carries the centre's trust state alongside the value: loadOK=false means
+// the last load failed, i.e. the token is UNKNOWN, which the proxy answers as
+// 503 for a new session instead of 401 or a pass-through on the retained
+// value. The token crosses this boundary and stops there — the proxy compares
+// it constant-time and never logs it (§2.2 第 8 条).
+//
+// nil in, nil out: a proxy built without an authority keeps a nil bridge,
+// which the gate reports as unknown (503) rather than falling back to the
+// startup snapshot this task removes.
+func dshClientTokenSource(rev *authn.Revocation) func() (string, bool) {
+	if rev == nil {
+		return nil
+	}
+	return func() (string, bool) {
+		snap := rev.Snapshot()
+		return snap.Token, snap.LastLoadOK
+	}
+}
+
 // dshProxyConfig derives the dsh-web reverse-proxy settings from the
 // main listener: loopback bind + no token locally; the main listener's
 // host + a mandatory token gate when non-loopback or TLS (the proxy is
@@ -368,6 +395,12 @@ func dshProxyConfig(cfg Config, isSecure bool, daemonInstanceID string) dsh_web.
 		pc.RequireToken = true
 	}
 	if pc.RequireToken {
+		// AuthToken is the startup snapshot: kept ONLY because the remote
+		// iframe_src still reads it (T41 migrates that reader). The gate does
+		// not consult it — the caller installs ProxyConfig.ClientToken from
+		// the auth centre right after this builder, because the authority
+		// lives on the Server, not on the listener settings derived here
+		// (T40).
 		pc.AuthToken = cfg.AuthToken
 	}
 	return pc
@@ -517,6 +550,12 @@ func newServerWithMint(cfg Config, logger *log.Logger, mint func() (string, erro
 	// `dsh-auth-*` cookie, auth.go), so this gate layers on top of
 	// dsh's own browser-session auth as the only boundary between the
 	// LAN and the upstream's credential.
+	// T13 + T40: the authentication centre is created before its consumers so
+	// the dsh token gate is bound to the SAME handle as Server.authRev below —
+	// main site and remote embed answer from one client-token truth
+	// (§2.2 第 1 条). It starts unbaselined exactly as before; the initial
+	// Refresh of authInitialize still establishes the baseline.
+	authRev := authn.New()
 	dshDrv := &dsh_web.Driver{
 		DataDir: dataDir,
 		Logger:  logger,
@@ -524,6 +563,14 @@ func newServerWithMint(cfg Config, logger *log.Logger, mint func() (string, erro
 	dshScope := dsh_web.NewScopeTracker()
 	dshDrv.Tracker = dshScope
 	dshDrv.Proxy = dshProxyConfig(cfg, isSecure, daemonID)
+	// T40 (§5.C.3 第 1 条, §2.2 第 1/4 条): the dsh remote gate's ONLY
+	// client-token source becomes the centre's in-memory snapshot — no per
+	// request file I/O here, no startup token snapshot, no explicit -auth
+	// value (cfg.AuthToken stays the opencode upstream credential and the
+	// iframe_src input until T41 migrates that one reader). It must be
+	// installed BEFORE ProxyStarterFn below, which snapshots ProxyConfig for
+	// every per-instance listener.
+	dshDrv.Proxy.ClientToken = dshClientTokenSource(authRev)
 	dshDrv.ProxyStarter = dshDrv.ProxyStarterFn()
 	// Foreign-activity advisory over the shared sessions pool (dsh
 	// single-writer boundary, see
@@ -586,7 +633,7 @@ func newServerWithMint(cfg Config, logger *log.Logger, mint func() (string, erro
 		// every client-token decision from the first request onward reads one
 		// source; the initial Refresh below establishes the authGen baseline
 		// AND the initial client token validateSecurity answers with.
-		authRev:          authn.New(),
+		authRev:          authRev,
 		authLoader:       authn.ConfigLoader(),
 		authPollInterval: authn.DefaultPollInterval,
 		authFails:        map[string]authFail{},
@@ -2385,10 +2432,18 @@ func (s *Server) handleInstanceDshInfo(w http.ResponseWriter, r *http.Request) {
 			// cookie to append the token itself). The server owns both
 			// facts — the gate is on (RequireToken) and the token value —
 			// so it appends the token here. The token read is the PROXY's
-			// own AuthToken (Proxy.AuthToken), not cfg.AuthToken: that is
-			// exactly the credential checkToken validates against, so the
-			// URL stays correct even if the main token and the proxy
-			// token are ever split. This handler sits behind withAuth
+			// own AuthToken (Proxy.AuthToken), not cfg.AuthToken.
+			// KNOWN INTERIM GAP (T40): the gate behind this URL now
+			// validates the auth centre's DYNAMIC snapshot, while this line
+			// still appends the STARTUP snapshot value. The src is rebuilt
+			// on every request to this handler, but every rebuild carries
+			// the same stale value: after a rotation the fresh src still
+			// names the superseded token, so the gap is NOT healed by
+			// regenerating the src — it closes only when T41 switches this
+			// read to the current token (§5.C.3 第 2 条). Until then a
+			// post-rotation first navigation 401s at the gate. This task
+			// changes neither this line nor the src shape.
+			// This handler sits behind withAuth
 			// (loopback bypass included), so only authenticated clients
 			// receive it; the proxy then validates, syncs its own HttpOnly
 			// cookie, and 302-redirects to the token-free URL, so the

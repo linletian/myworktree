@@ -116,7 +116,11 @@ func TestProxyLocalModeForwardsAndRewrites(t *testing.T) {
 }
 
 func TestProxyTokenGate(t *testing.T) {
-	cfg := ProxyConfig{BindHost: "127.0.0.1", RequireToken: true, AuthToken: "sekret"}
+	// T40: the gate answers from the shared dynamic source. AuthToken here is
+	// a deliberate decoy (the startup snapshot / explicit -auth shape): the
+	// gate must never read it, so a client presenting it gets 401 below.
+	src := newDynToken("sekret")
+	cfg := ProxyConfig{BindHost: "127.0.0.1", RequireToken: true, AuthToken: "startup-snapshot-decoy", ClientToken: src.source}
 	ph, _, _, _ := newProxyFixture(t, cfg, "/wt")
 
 	// No token, non-loopback client → 401, nothing forwarded.
@@ -124,12 +128,22 @@ func TestProxyTokenGate(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("status without token = %d, want 401", resp.StatusCode)
 	}
+	assertRefusalIsTokenFree(t, resp, "sekret", "startup-snapshot-decoy")
 
 	// Wrong token → 401.
 	resp, _ = doProxy(t, ph, http.MethodGet, "/", nil, "wrong")
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("status with wrong token = %d, want 401", resp.StatusCode)
 	}
+	assertRefusalIsTokenFree(t, resp, "sekret", "startup-snapshot-decoy")
+
+	// T40: the startup snapshot an explicit -auth produced is NOT a credential
+	// for this gate any more — only the shared dynamic source is.
+	resp, _ = doProxy(t, ph, http.MethodGet, "/", nil, "startup-snapshot-decoy")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status with the startup snapshot token = %d, want 401", resp.StatusCode)
+	}
+	assertRefusalIsTokenFree(t, resp, "sekret", "startup-snapshot-decoy")
 
 	// Query token (first navigation) → 302 to the token-free URL, cookie
 	// synced, nothing forwarded upstream. The embedded document must
@@ -170,6 +184,365 @@ func TestProxyTokenGate(t *testing.T) {
 	ph.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status for loopback client = %d, want 200 (gate bypass)", rec.Code)
+	}
+}
+
+// dynToken is the T40 test stand-in for the daemon-wide authn centre behind
+// ProxyConfig.ClientToken: a mutable (token, loadOK) pair read per request
+// from memory. It performs no file I/O — the real bridge is
+// app.dshClientTokenSource over authn.Revocation.Snapshot, whose load
+// semantics (error freezes the value, empty is a successful empty load) are
+// pinned in internal/authn; what lives here is only the shape the dsh gate
+// consumes.
+type dynToken struct {
+	mu     sync.Mutex
+	token  string
+	loadOK bool
+}
+
+func newDynToken(token string) *dynToken { return &dynToken{token: token, loadOK: true} }
+
+// set publishes a new state (rotation, empty, or a failed load).
+func (d *dynToken) set(token string, loadOK bool) {
+	d.mu.Lock()
+	d.token, d.loadOK = token, loadOK
+	d.mu.Unlock()
+}
+
+// source is the bridge handed to ProxyConfig.ClientToken.
+func (d *dynToken) source() (string, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.token, d.loadOK
+}
+
+// remoteGateFixture is newProxyFixture with the mandatory remote token gate
+// on, a non-loopback bind and an explicit upstream, so a test can watch what
+// the upstream sees while the shared gate state changes underneath it.
+func remoteGateFixture(t *testing.T, src *dynToken, authToken string, upstream *httptest.Server) *proxyHandler {
+	t.Helper()
+	u, _, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	return &proxyHandler{
+		upstreamHost: u,
+		upstreamPort: portOf(t, upstream.URL),
+		worktree:     "/wt",
+		instanceID:   "inst-1",
+		cfg: ProxyConfig{
+			BindHost:     "0.0.0.0",
+			RequireToken: true,
+			AuthToken:    authToken,
+			ClientToken:  src.source,
+		},
+		tracker: NewScopeTracker(),
+		h:       &Handle{instanceID: "inst-1", cwd: "/wt"},
+	}
+}
+
+// remoteGet serves one non-loopback request through ph (the loopback bypass
+// must never apply to these, so RemoteAddr stays the documentation range).
+func remoteGet(t *testing.T, ph *proxyHandler, path, cookie string) *http.Response {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:39999"+path, nil)
+	if cookie != "" {
+		req.AddCookie(&http.Cookie{Name: "mw_token", Value: cookie})
+	}
+	rec := httptest.NewRecorder()
+	ph.ServeHTTP(rec, req)
+	return rec.Result()
+}
+
+// assertRefusalIsTokenFree pins the shape of a REFUSAL (401 or 503): the
+// body carries the classification only — never the startup / explicit -auth
+// value, never the current or superseded dynamic token — and a refusal never
+// plants a cookie on the proxy origin, because only a query-token SUCCESS may
+// sync mw_token (§2.2 第 8 条, PLAN §5.C.3 第 1 条). The forbidden values are
+// deliberately never printed into the failure message.
+func assertRefusalIsTokenFree(t *testing.T, resp *http.Response, forbidden ...string) {
+	t.Helper()
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	body := string(b)
+	for _, f := range forbidden {
+		if f != "" && strings.Contains(body, f) {
+			t.Errorf("refusal body (status %d) carries a token value", resp.StatusCode)
+		}
+	}
+	if sc := resp.Header.Values("Set-Cookie"); len(sc) != 0 {
+		t.Errorf("refusal (status %d) sent %d Set-Cookie header(s), want none", resp.StatusCode, len(sc))
+	}
+}
+
+// TestProxyTokenGateDynamicRotation pins the core T40 behaviour: the gate
+// reads the shared dynamic source per request, so a token rotated after the
+// proxy was built authenticates new sessions and retires the old credential
+// with 401 — no restart, no reload, no startup snapshot involved (PLAN
+// §5.C.3 第 1 条). The first navigation with the NEW token still performs the
+// existing cookie sync (302 to the token-free URL, cookie carrying the new
+// value, never the superseded one).
+func TestProxyTokenGateDynamicRotation(t *testing.T) {
+	src := newDynToken("token-A")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"path": r.URL.Path})
+	}))
+	t.Cleanup(upstream.Close)
+	ph := remoteGateFixture(t, src, "startup-snapshot-decoy", upstream)
+
+	if resp := remoteGet(t, ph, "/", "token-A"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("status with the current token = %d, want 200", resp.StatusCode)
+	}
+
+	// Rotation by another process (`mw config set-auth`) — visible through the
+	// shared snapshot, nothing re-created here.
+	src.set("token-B", true)
+
+	// The superseded credential is refused, and the refusal itself carries no
+	// token value and plants no cookie.
+	rejected := remoteGet(t, ph, "/", "token-A")
+	if rejected.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status with the superseded token = %d, want 401", rejected.StatusCode)
+	}
+	assertRefusalIsTokenFree(t, rejected, "token-A", "token-B", "startup-snapshot-decoy")
+	if resp := remoteGet(t, ph, "/", "token-B"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("status with the rotated token = %d, want 200", resp.StatusCode)
+	}
+
+	// First navigation with ?token=B: 302 to the token-free URL and the
+	// proxy-origin cookie synced to the CURRENT token.
+	resp, _ := doProxy(t, ph, http.MethodGet, "/", nil, "token-B")
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status with query token = %d, want 302", resp.StatusCode)
+	}
+	if loc := resp.Header.Get("Location"); loc != "/" {
+		t.Errorf("redirect Location = %q, want token-free %q", loc, "/")
+	}
+	synced := ""
+	for _, c := range resp.Cookies() {
+		if c.Name == "mw_token" {
+			synced = c.Value
+		}
+	}
+	// Reported as a match/length only: a token value never reaches test output
+	// (§2.2 第 8 条).
+	if synced != "token-B" {
+		t.Errorf("mw_token cookie not synced to the current token (len got=%d want=%d)", len(synced), len("token-B"))
+	}
+}
+
+// TestProxyTokenGateEmptyTokenKeepsRemoteClosed pins the DELIBERATE
+// divergence from the main site (PLAN §5.C.3 第 1 条, T40 卡): when the
+// shared token goes empty while RequireToken=true, the remote embed stays
+// closed — every non-loopback new session answers 401, including a request
+// presenting no credential at all, which the main site would pass through.
+// The gate never degrades into unauthenticated remote access.
+func TestProxyTokenGateEmptyTokenKeepsRemoteClosed(t *testing.T) {
+	src := newDynToken("token-A")
+	var mu sync.Mutex
+	hits := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"path": r.URL.Path})
+	}))
+	t.Cleanup(upstream.Close)
+	ph := remoteGateFixture(t, src, "token-A", upstream)
+
+	// Non-empty → empty through the shared source.
+	src.set("", true)
+
+	for _, tc := range []struct{ name, path, cookie string }{
+		{"no credential", "/", ""},
+		{"superseded cookie", "/", "token-A"},
+	} {
+		resp := remoteGet(t, ph, tc.path, tc.cookie)
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("%s with an empty dynamic token = %d, want 401", tc.name, resp.StatusCode)
+		}
+		assertRefusalIsTokenFree(t, resp, "token-A")
+	}
+	// An empty ?token= navigation must 401 too, never 302 + cookie sync.
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:39999/?token=", nil)
+	rec := httptest.NewRecorder()
+	ph.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("empty query token = %d, want 401", rec.Code)
+	}
+	assertRefusalIsTokenFree(t, rec.Result(), "token-A")
+	mu.Lock()
+	if hits != 0 {
+		t.Errorf("upstream saw %d requests while the dynamic token was empty, want 0", hits)
+	}
+	mu.Unlock()
+
+	// Loopback still bypasses the gate — the divergence is about remote
+	// clients only, and the local browser keeps its existing behaviour.
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:39999/", nil)
+	req.RemoteAddr = "127.0.0.1:53123"
+	rec = httptest.NewRecorder()
+	ph.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("loopback client with an empty dynamic token = %d, want 200 (bypass)", rec.Code)
+	}
+}
+
+// TestProxyTokenGateEmptyToNonEmptyReopens pins the other half of the
+// empty-token cycle: once a non-empty token is set again the gate reopens on
+// the CURRENT value only — the credential accepted while the source was empty
+// (none) and the superseded pre-empty one both stay 401.
+func TestProxyTokenGateEmptyToNonEmptyReopens(t *testing.T) {
+	src := newDynToken("token-A")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"path": r.URL.Path})
+	}))
+	t.Cleanup(upstream.Close)
+	ph := remoteGateFixture(t, src, "startup-snapshot-decoy", upstream)
+
+	src.set("", true)
+	if resp := remoteGet(t, ph, "/", "token-A"); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status while empty = %d, want 401", resp.StatusCode)
+	}
+
+	// Empty → non-empty through the shared source.
+	src.set("token-C", true)
+	if resp := remoteGet(t, ph, "/", "token-A"); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("pre-empty token after reopening = %d, want 401", resp.StatusCode)
+	}
+	if resp := remoteGet(t, ph, "/", "startup-snapshot-decoy"); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("startup snapshot after reopening = %d, want 401", resp.StatusCode)
+	}
+	if resp := remoteGet(t, ph, "/", "token-C"); resp.StatusCode != http.StatusOK {
+		t.Errorf("current token after reopening = %d, want 200", resp.StatusCode)
+	}
+}
+
+// TestProxyTokenGateLoadFailureAnswersNewSessions503 pins the error
+// classification of PLAN §5.C.3 第 1 条 against the main site (§2.1 读取失败
+// row): once the shared centre has OBSERVED a refresh failure the token is
+// unknown, so a new non-loopback session answers 503 — not 401 (the
+// credential may be perfectly valid) and never a pass-through on the last
+// successfully loaded token. A connection already established through the gate
+// is untouched: the gate rules at session entry only.
+func TestProxyTokenGateLoadFailureAnswersNewSessions503(t *testing.T) {
+	src := newDynToken("token-A")
+	entered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fl, _ := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: one\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		_, _ = io.WriteString(w, "data: two\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	ph := remoteGateFixture(t, src, "startup-snapshot-decoy", upstream)
+
+	// An established stream that passed the gate on the healthy snapshot.
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:39999/api/stream", nil)
+	req.AddCookie(&http.Cookie{Name: "mw_token", Value: "token-A"})
+	rec := httptest.NewRecorder()
+	done := make(chan *http.Response, 1)
+	go func() {
+		ph.ServeHTTP(rec, req)
+		done <- rec.Result()
+	}()
+	<-entered // the gate let it through and the upstream is mid-body
+
+	// The centre now observes a read/parse failure: token UNKNOWN.
+	src.set("token-A", false)
+
+	close(release)
+	resp := <-done
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("in-flight stream status = %d, want 200 (old connections unaffected)", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), "data: two") {
+		t.Errorf("in-flight stream was cut short: %q", body)
+	}
+
+	// New sessions while the state is unknown: 503, whatever they present,
+	// including the still-retained token — no fallback to the last good value.
+	for _, tc := range []struct{ name, path, cookie string }{
+		{"retained valid cookie", "/", "token-A"},
+		{"no credential", "/", ""},
+	} {
+		got := remoteGet(t, ph, tc.path, tc.cookie)
+		if got.StatusCode != http.StatusServiceUnavailable {
+			t.Errorf("%s with an unknown token state = %d, want 503", tc.name, got.StatusCode)
+		}
+		assertRefusalIsTokenFree(t, got, "token-A", "startup-snapshot-decoy")
+	}
+	// A query-token navigation is refused as well: no cookie sync, no 302.
+	got, _ := doProxy(t, ph, http.MethodGet, "/", nil, "token-A")
+	if got.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("query token with an unknown token state = %d, want 503", got.StatusCode)
+	}
+	assertRefusalIsTokenFree(t, got, "token-A", "startup-snapshot-decoy")
+
+	// Recovery: the next successful load reopens the gate on the same value.
+	src.set("token-A", true)
+	if got := remoteGet(t, ph, "/", "token-A"); got.StatusCode != http.StatusOK {
+		t.Errorf("status after recovery = %d, want 200", got.StatusCode)
+	}
+}
+
+// TestProxyTokenGateNoBridgeIsUnknownNotUnauthorized pins the fail-closed
+// shape of an uninstalled bridge (a hand-assembled handler, never production,
+// where app.New always installs the centre): unknown is 503, and the gate
+// does NOT fall back to the AuthToken startup snapshot it no longer reads.
+func TestProxyTokenGateNoBridgeIsUnknownNotUnauthorized(t *testing.T) {
+	var mu sync.Mutex
+	hits := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"path": r.URL.Path})
+	}))
+	t.Cleanup(upstream.Close)
+	u, _, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	ph := &proxyHandler{
+		upstreamHost: u,
+		upstreamPort: portOf(t, upstream.URL),
+		worktree:     "/wt",
+		instanceID:   "inst-1",
+		cfg:          ProxyConfig{BindHost: "0.0.0.0", RequireToken: true, AuthToken: "sekret"},
+		tracker:      NewScopeTracker(),
+		h:            &Handle{instanceID: "inst-1", cwd: "/wt"},
+	}
+	got := remoteGet(t, ph, "/", "sekret")
+	if got.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("status without a bridge = %d, want 503", got.StatusCode)
+	}
+	assertRefusalIsTokenFree(t, got, "sekret")
+	mu.Lock()
+	gatedHits := hits
+	mu.Unlock()
+	if gatedHits != 0 {
+		t.Errorf("upstream saw %d gated requests without a token authority, want 0", gatedHits)
+	}
+	// Loopback bypass is unaffected by the missing bridge.
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:39999/", nil)
+	req.RemoteAddr = "127.0.0.1:53123"
+	rec := httptest.NewRecorder()
+	ph.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("loopback status without a bridge = %d, want 200 (bypass)", rec.Code)
 	}
 }
 

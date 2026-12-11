@@ -42,6 +42,10 @@ func newIsolatedTestServerWithDsh(t *testing.T, st store.State) (*Server, store.
 	// TestDaemonInstanceIDIsOneAudienceForThreeConsumers through New.
 	daemonID := testDaemonInstanceID(t)
 	dshDrv.Proxy = dshProxyConfig(Config{ListenAddr: "127.0.0.1:0"}, false, daemonID)
+	// T40 note: the client-token bridge (Proxy.ClientToken) is deliberately NOT
+	// installed here — this fixture is loopback, so its gate never consults a
+	// token; the production install lives in New() next to the authority and is
+	// pinned by TestDshProxyClientTokenBridgeFollowsAuthCentre.
 	dshDrv.ProxyStarter = dshDrv.ProxyStarterFn()
 	reg.Register(dshDrv)
 	m := framework.NewManager(reg, fs, log.New(os.Stderr, "", 0))

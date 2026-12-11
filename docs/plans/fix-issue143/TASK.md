@@ -394,7 +394,7 @@
   - **状态（2026-12-11，主集成者登记）**：生产行为未发现失败、未退回。builder（studio2207 首节点）完成 internal/app/opencode_expiry_test.go（返工后 1281 行 3 测试，真实装配链与 T33/T32 先例一致）：短 lease 由生产 authn.IssueLease(main, ttl=3s) 铸出（second 精度→真实 deadline ∈(2s,3s]），SSE+101 tunnel 双端退出、旧 cookie 重放 401/302 且 0 Set-Cookie、POST /login 换新 lease 后逐字节恢复原 fixture、身份矩阵全等、children 差集判定（T33 F3 修法）、authGen 三处持平不递增、revoked 基线与 expired 增量经生产 AuthTerminalReason+ledger 可辨、AST 守卫。tester 同模型独立复跑 PASS（A/B/C 3/3 killed）并裁定 builder 遗留观察为观测假象（recover 探针证 handler 到期已拆栈 reason=expired，goroutine 11→4 无泄漏）；首轮评审1 APPROVE、评审2 REQUEST_CHANGES（F1 high：reason 断言与观察器捕获竞态，同进程双 T26 门禁形态 1/50 复现 `reasons=[]`）；仲裁裁定 F1–F4 必修（defer 捕获+按通道 reason 条数==通道数+readHeadStatus head 完整快径+武装判据改 pending+本轮 Expired 覆盖两条）、F5 登记。返工后 delta 双 APPROVE（评审2：同进程双 T26 形态 50 轮/100 次执行 0 失败 vs 修复前 1/50；M2/M3/M7b/M8c/M10 全杀；测试1 耗时 10.98s→5.05s）。最终 app 全绿+race 干净+3 PASS/0 SKIP。证据见 [VALIDATION.md](VALIDATION.md) T26 节。
   - **登记口径**：/event observer 的 stdlib abort 穿透问题已由 defer 捕获闭合；普通 SSE+到期在 cancel 下即退不构成新缺口（T30 Q4 停滞缺口仅指 hijack 下游，普通 SSE 停滞+SetWriteDeadline 归 T21/T42）；authn lease second 精度使 cookie 侧无法 300ms，用 (2s,3s] 真实 deadline。
 
-- [ ] **T40 — dsh 客户端 token gate 改用共享动态来源**
+- [x] **T40 — dsh 客户端 token gate 改用共享动态来源**
   - **执行者**：后端工程师/agent。
   - **依赖**：T13。
   - **允许修改**：`internal/instance/dsh_web/proxy.go`、必要的 `driver.go` 配置接线、`internal/app/app.go` 的 dsh 注入点和直接测试。
@@ -402,6 +402,8 @@
   - **禁止**：本任务不改 `iframe_src`、bridge 或 upstreamAuth relay；不给 dsh 每请求新增文件 I/O，不把空 token 改成无认证远程访问。
   - **验证**：动态轮换、非空→空、空→非空、显式 flag 与文件不同、读取失败、loopback bypass、Cookie 同步/302 和现有 token gate 测试。
   - **完成证据**：dsh gate 与主站在非空 token 稳定状态下的认证和错误分类一致；空 token 的刻意差异有独立测试。
+  - **状态（2026-12-11，主集成者登记）**：builder（studio2207 首节点）完成 ClientToken func 桥字段（经 dshProxyConfig→ProxyStarterFn 快照→handler.cfg，零包级全局/安装顺序约束/多 Server 歧义——优于 T32 包级桥因 ProxyHandler 无 config 结构）+ checkToken 200/401/503 三分支（读取失败 503 不回退最后成功值）+ dshClientTokenSource（只读 Snapshot RLock 内存，nil 中心→nil 桥→503；authRev 提前创建不影响 T13 回滚路径）+ AuthToken 降级仅 iframe_src（T41 域）。tester 同模型独立复跑 PASS（4/4 变异 killed：启动快照回退/空 token 放行/失败回退旧值/无桥回落）；双评审均 APPROVE（评审2 独立 10 变异+边界探针+隐私复核）；仲裁裁定 R2-F1 注释修正（iframe_src 启动快照中间态=计划内 T41 承接，注释改"重建不愈合"口径）、R2-F2/F3 补测试（并发 Refresh+桥读、401/503 体无凭证+失败 0 Set-Cookie；M1/M2/M10 转杀自证）。收口后 delta 双 APPROVE（评审2 另杀 M11/M12；残余 M7 撕裂读为登记项）。最终三包全绿+race 干净+79 RUN token gate 全 PASS。证据见 [VALIDATION.md](VALIDATION.md) T40 节。
+  - **登记口径**：app.go iframe_src 仍读启动快照=计划内 T41 中间态（注释已改准确口径）；hand-wired Server 无 loader 恒 503（生产 New 必设）；Portal 静态 cfg.AuthToken=T50 域；M7 撕裂读残余=未来回归无网（现码单次 Snapshot 同取两字段）。
 
 - [ ] **T41 — dsh `iframe_src` 使用当前 token 完成重认证闭环**
   - **执行者**：后端工程师/agent。

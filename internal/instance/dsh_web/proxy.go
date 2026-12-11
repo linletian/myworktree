@@ -31,7 +31,12 @@ import (
 //   - Remote mode (main listener non-loopback, or TLS): binds the main
 //     listener's host and REQUIRES the myworktree token from every
 //     non-loopback client (?token= or the mw_token cookie, WebSocket
-//     upgrades included). Loopback clients bypass the gate — a local
+//     upgrades included). That token is the shared auth centre's CURRENT
+//     in-memory snapshot, resolved per request through cfg.ClientToken —
+//     never this process's startup token or an explicit -auth override, so
+//     a token rotated by `mw config` in another process takes effect within
+//     one poll of the centre's single poller (T40,
+//     PLAN §5.C.3 第 1 条). Loopback clients bypass the gate — a local
 //     browser must keep working even when the proxy binds 0.0.0.0
 //     (the default main listener), exactly like the main UI's loopback
 //     auth bypass. The proxy is also the credential holder for the
@@ -70,8 +75,46 @@ type ProxyConfig struct {
 	BindHost string
 	// RequireToken: mandatory token gate (remote mode / TLS).
 	RequireToken bool
-	// AuthToken: the myworktree token the gate validates against.
+	// AuthToken: the myworktree token captured at startup.
+	//
+	// T40 REMOVED the token gate's dependency on this value: checkToken no
+	// longer reads it, so neither the startup snapshot nor an explicit -auth
+	// can mask the shared auth.json state (PLAN §5.C.3 第 1 条, §2.2 第 1 条,
+	// §2.1 显式 -auth 新语义). It survives for its one remaining consumer —
+	// the remote iframe_src generation in internal/app — which T41 migrates
+	// to the same dynamic source; until then that line is the only reader.
 	AuthToken string
+	// ClientToken is the gate's ONLY client-token source (T40, PLAN §5.C.3
+	// 第 1 条, §2.2 第 1/2/4 条): the narrow bridge to the daemon-wide authn
+	// centre installed by internal/app at the dsh injection point. It reports
+	// the centre's CURRENT in-memory snapshot, so the hot request path performs
+	// no file I/O at all — the single 1-second poller behind the centre is
+	// what makes a rotation by another process visible, and the detection
+	// ceiling is that polling interval plus scheduling slack (§2.2 第 2/4 条).
+	//
+	// The two answers map onto the same error classification as the main site
+	// (§2.1 状态矩阵), with exactly one deliberate divergence:
+	//   - loadOK=false — the centre last saw a read/parse failure, so the
+	//     current token is UNKNOWN: a new non-loopback session answers 503 and
+	//     the last successfully loaded token is deliberately NOT reused to let
+	//     it through; connections already established are untouched, because
+	//     the gate runs at session entry only;
+	//   - loadOK=true + empty token — the remote gate stays CLOSED: 401 for a
+	//     non-loopback client, where the main site passes an empty token
+	//     through. This is the intentional asymmetry of T40 (an embedded
+	//     cross-origin surface must never go unauthenticated just because the
+	//     master file happens to be empty), pinned on its own by
+	//     TestProxyTokenGateEmptyTokenKeepsRemoteClosed;
+	//   - loadOK=true + non-empty token — exact raw comparison against the
+	//     presented ?token= / mw_token cookie, so a rotation makes the new
+	//     token work and the old one 401 without any restart.
+	//
+	// nil means "no authority wired" — a hand-assembled fixture, never
+	// production, where app.New always installs the bridge. Unknown is then
+	// reported as unknown (503) instead of silently falling back to the
+	// AuthToken snapshot this task removes. loopbackClient bypasses the gate
+	// in every one of these states.
+	ClientToken func() (token string, loadOK bool)
 	// TLSCert / TLSKey: mirror the main listener's TLS (avoids mixed
 	// content for https pages). Empty = plain HTTP.
 	TLSCert string
@@ -237,9 +280,20 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Loopback clients skip the gate — the same trust model as the main
 	// UI's loopback bypass (a local browser must reach the embed even
 	// when the proxy binds the main listener's non-loopback host).
-	if p.cfg.RequireToken && !loopbackClient(r) && !p.checkToken(w, r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-		return
+	// checkToken decides against the shared dynamic token source, never
+	// against the startup snapshot (T40), and answers 503 when that source
+	// last failed to load — a transient config error is not a bad credential.
+	if p.cfg.RequireToken && !loopbackClient(r) {
+		switch status := p.checkToken(w, r); status {
+		case http.StatusOK:
+			// Authenticated: fall through to the token-free redirect below.
+		case http.StatusServiceUnavailable:
+			writeJSON(w, status, map[string]string{"error": "auth config unavailable"})
+			return
+		default: // 401 — mismatch, empty presented token, or empty dynamic token
+			writeJSON(w, status, map[string]string{"error": "unauthorized"})
+			return
+		}
 	}
 	// A query token is only ever valid for the FIRST navigation (the
 	// frontend appends it to the iframe src); checkToken synced the
@@ -540,15 +594,47 @@ func (b *sessionCreateBody) finish() {
 // cookies) authenticate without the token in the URL — ServeHTTP then
 // redirects the first navigation to a token-free URL. The query token
 // itself is stripped by the Director before forwarding.
-func (p *proxyHandler) checkToken(w http.ResponseWriter, r *http.Request) bool {
+//
+// The value it compares against is the shared authn centre's CURRENT
+// snapshot through cfg.ClientToken (T40, PLAN §5.C.3 第 1 条) — never
+// cfg.AuthToken, the startup snapshot / explicit -auth value the gate used
+// to hold. The bridge answers from memory, so this hot path adds no file
+// I/O (§2.2 第 4 条); it also publishes nothing and registers nothing, the
+// authority's own refresh loop and generation bump stay in internal/app.
+//
+// Return value is the HTTP status the caller must answer with;
+// http.StatusOK means "passed". The classification matches the main site
+// (§2.1 状态矩阵) except for the empty-token row, which is a deliberate
+// divergence (see ProxyConfig.ClientToken):
+//
+//   - no bridge, or loadOK=false → 503: the current token is UNKNOWN, and
+//     "unknown" is never answered as "invalid" (401) nor bypassed with the
+//     last successfully loaded token;
+//   - dynamic token empty while RequireToken=true → 401, even for an empty
+//     presented token: the remote embed never runs unauthenticated;
+//   - anything else → exact raw constant-time comparison, so a rotated
+//     token authenticates and the superseded one 401s.
+func (p *proxyHandler) checkToken(w http.ResponseWriter, r *http.Request) int {
 	token := r.URL.Query().Get("token")
 	if token == "" {
 		if c, err := r.Cookie("mw_token"); err == nil {
 			token = c.Value
 		}
 	}
-	if token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(p.cfg.AuthToken)) != 1 {
-		return false
+	if p.cfg.ClientToken == nil {
+		return http.StatusServiceUnavailable // no authority: unknown, not unauthorized
+	}
+	current, loadOK := p.cfg.ClientToken()
+	if !loadOK {
+		return http.StatusServiceUnavailable
+	}
+	// Emptiness is judged like the main site's (authn.IsTokenEmpty's
+	// TrimSpace rule), the comparison below is raw and exact.
+	if strings.TrimSpace(current) == "" {
+		return http.StatusUnauthorized
+	}
+	if token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(current)) != 1 {
+		return http.StatusUnauthorized
 	}
 	if r.URL.Query().Get("token") != "" {
 		http.SetCookie(w, &http.Cookie{
@@ -561,7 +647,7 @@ func (p *proxyHandler) checkToken(w http.ResponseWriter, r *http.Request) bool {
 			Secure:   p.cfg.TLSCert != "",
 		})
 	}
-	return true
+	return http.StatusOK
 }
 
 // loopbackClient reports whether the request's remote address is a
