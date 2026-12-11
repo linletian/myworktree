@@ -373,7 +373,7 @@
   - **状态（2026-12-11，主集成者登记）**：生产行为未发现失败、未退回 T32。builder（studio2207 首节点）完成 internal/app/opencode_reauth_test.go（924 行 3 测试，真实装配链 raw socket→非 loopback front http.Server→生产 withAuth/bind→/__opencode/ T32 bridge→ProxyHandler→真实 TCP mock upstream）：身份矩阵撤销前后全等（daemonID/PID/上游端口/worktree）、旧 SSE+Upgrade 双端终止、旧 token 401(API)/302(浏览器)、新 token 新通道读原 fixture 字节全等、上游 Basic Auth 恒为实例凭证（全量遍历+长度不外泄）、无第二进程/listener、AST 守卫（0 recorder/0 process control/≥2 net.Listen）。tester 同模型独立复跑 PASS（A–D 4/4 killed：身份值注入/撤销不监视/凭证随 token/伪造第二 listener）；双评审均 APPROVE（评审2 12 变异全杀+边界探针+SSE 半读/101 即撤/新旧并存窗口）；仲裁裁定：F3 随批修（/proc 子进程断言改差集判定——绝对为 0 会被既有合法子进程假红，三变异自证）、F4 纳入验收记录口径（门禁须显式 3 PASS/0 SKIP）、F1/F2/F5/F6 登记、F-01（评审1）驳回（空 token 与旧 token 在 withAuth 汇合同一 reject，401+302 组合覆盖充分）。最终 app 全绿+race 干净+3 PASS/0 SKIP。证据见 [VALIDATION.md](VALIDATION.md) T33 节。
   - **登记口径**：PID 为测试进程自身（in-process mock upstream），不证明真实 opencode 子进程存活；真实 Agent 任务连续性属 T83（T80–T84 沙盒专项）；ProxyAuth Purpose/Audience/Expiry 纯透传（T27 消费）。
 
-- [ ] **T27 — opencode 代理继承 cookie expiry 并接入连接登记**
+- [x] **T27 — opencode 代理继承 cookie expiry 并接入连接登记**
   - **执行者**：后端工程师/agent。
   - **依赖**：T18、T19、T32。
   - **允许修改**：`internal/instance/opencode_web/proxy.go` 的认证上下文/expiry 必要段和直接测试；属于 PLAN 第 4 原子变更。
@@ -381,6 +381,7 @@
   - **禁止**：不改变上游 Basic Auth、HTML 注入、scope 或实例生命周期，不递增 authGen，不把测试职责推给 T26。
   - **验证**：cookie 到期与撤销分别关闭 WS/SSE 双端，T30 四类场景不回归，正常短请求与无 expiry API 不受影响；上游 Cookie 头没有任何 `mw_` 项，非 myworktree Cookie 保留。
   - **完成证据**：opencode expiry 生产接线和测试全绿，T26 无需越权补实现。
+  - **状态（2026-12-11，主集成者登记）**：expiry 决策通路结论=**零生产 diff**（证据链：withAuth bind 对 cookie-session 已走 RegisterExpiring→registry 真实 timer→expiryFired→detachLocked(ReasonExpired)→publishExpiry→runHooks→notifyRevoked 关**同一条** b.revoked 通道，代理消费该通道即到期即断；master-token 零 expiry 走 plain Register 不 arm timer，T32 语义原样；代理不重复登记，T31 承接①），3 个新测试钉住该结论。确定生产增量=Director 出站 Cookie 过滤接线（T18 义务）：proxy.go Director 内 `authq.StripMyworktreeCookies`（+1 行+注释）。新增测试 3 个（出站剥离矩阵 JSON/SSE/101 全剥 mw_token/mw_lease/mw_main_*/mw_dsh_*、非 mw_ 保序保留、仅 mw_ 时无 Cookie 头、Basic Auth 恒定；300ms 真实 timer 到期关 SSE+WS 双端 reason=expired 非 revoked Expired=1/TimersPending=0；零 expiry 15 轮不老化仅 revoked）。tester 同模型独立复跑 PASS（4/4 变异 killed：删剥离/只删 mw_token/到期误标 revoked/零 expiry 伪 arm）；双评审均 APPROVE（评审2 独立矩阵 M1–M5 全杀+边界探针 P1–P4+count20/count5 稳定性）；仲裁裁定 F1/F3/F4 随批（注释 bytes untouched 修正为"分隔符空白规范化"、删 revoke 死字段、readHTTPRoundTrip 恢复 path 前缀）、F2/F5/F6 登记（多 Cookie header 端到端断言可选强化、到期 end-deadline 上界不引入防 flaky、hijack 捕获路径由 T30 q4b 用例覆盖）。最终两包全绿+race 干净。证据见 [VALIDATION.md](VALIDATION.md) T27 节。
 
 - [ ] **T26 — opencode cookie 到期与原实例恢复集成验收**
   - **执行者**：测试工程师/agent。

@@ -273,3 +273,15 @@
 - **环境记录**：/tmp 配额事件后证据已压缩归档至 本机用户归档目录 `dsh-archives/fix-issue143/`（55 个 tar 包；T16–T33 各批 builder/tester/评审 raw 全部在内；VALIDATION 各节原引 /tmp/mw-tXX-* 路径以归档为准），/tmp 仅留可再生缓存。
 - **未验证项**：真实 opencode 子进程与 Agent 任务连续性（T83，T80–T84 沙盒）；生产 1s 轮询器并存窗口；macOS/CI 环境。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE**；评审2（minimax-cn/MiniMax-M3.1-Flash）**APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F6+F-01 逐条裁定。
+
+## T27 — opencode 代理继承 cookie expiry 并接入连接登记（2026-12-11）
+
+- **基线/冻结对象**：`8898e9c`；修改 `internal/instance/opencode_web/proxy.go`（+20/−2：唯一生产行为变化=Director 内 `authq.StripMyworktreeCookies(req.Header)` 一行+T27 结论注释）+ `proxy_auth_test.go`（+315/−16：lastCookie 抓包、newProxyEnv/newProxyEnvBridge 拆分、3 新测试）。Basic Auth/HTML 注入/scope/实例生命周期/authGen/internal-authn/authq 零触碰。
+- **expiry 决策通路结论（零生产 diff，3 测试钉住）**：withAuth bind 对 cookie-session 已走 `RegisterExpiring`（auth_lifecycle.go:554）→registry 真实 timer→`expiryFired`→`detachLocked(ReasonExpired)`→`publishExpiry`→`runHooks`→`notifyRevoked` 关**同一条** `b.revoked` 通道（proxy.go 已消费的 RevokeNotify）——到期即断双端，reason=expired 与 revoked 可辨；master-token 零 expiry 走 plain `Register` 不 arm timer（T32 语义原样）；代理不重复登记（T31 承接①）。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；opencode_web+authq 两包全绿；`-race` ok；`-count=20`/`-race -count=5` 新测试稳定；`-run 'Cookie|Expir' -v` 3 PASS。
+- **变异证据**：tester A–D 4/4 killed（删剥离调用/只删 mw_token/到期误标 revoked/零 expiry 伪 arm）+ E 恒等；评审2 独立矩阵 M1（拆分丢旧语义）M2（剥离擦 Authorization）M3（固定 sleep）M4（去剥离）M5（去 RevokeNotify 监视）全杀 + M0 恒等 + 边界探针 P1 多 Cookie header/P2 空值与裸 mw_/P3 到期恰在流中（deadline 后 1.571ms 结束）/P4 双连接一到期一撤销（Expired=1/Published=2）。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE（全 info）；评审2（minimax-cn/MiniMax-M3.1-Flash）APPROVE（F1–F6 info/low 自评不要求返工）。仲裁（kimi-cn/k3.1-pro）：F1/F3/F4 随批（注释"分隔符空白规范化"修正、删 revoke 死字段、readHTTPRoundTrip 恢复 path 前缀）；F2/F5/F6 INVALID 登记（多 header 端到端断言为可选强化——authq 单测+P1 探针已证生产正确；end-deadline 上界不引入防 flaky；hijack 捕获路径判别力边界由 T30 q4b 覆盖）。
+- **登记口径**：dsh_web Director 尚未调 StripMyworktreeCookies（dsh 卡/T42 范围）；T30 q4 停滞 gap 既有记录不变（本卡走 T31 capture）。
+- **隐私证据**：无真实 token（t27-fake*/upstream-secret 假值）；auth.json mtime/size 未变（tester 记录）。
+- **未验证项**：真浏览器 Cookie 流（T80–T84）；dsh 侧 Director（T42）；代理端多 Cookie header 端到端断言（可选强化）。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE**；评审2（minimax-cn/MiniMax-M3.1-Flash）**APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F6 逐条裁定。

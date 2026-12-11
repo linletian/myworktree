@@ -23,6 +23,13 @@ package opencode_web
 // Scenario ⑦ (plain SSE stall under SetWriteDeadline) is owned by the main-site
 // SSE handler (T21) and the dsh/Portal proxy (T42): this proxy sets no write
 // deadline of its own, so it is deliberately not restated here.
+//
+// T27 rides the same real-TCP harness with three more cases: the outbound
+// Cookie strip (TestProxyDirectorStripsMyworktreeCookiesUpstream), a real
+// short-lease timer ending SSE + tunnel over the ONE channel
+// (TestProxyCookieExpiryEndsSSEAndUpgradeBothEnds) and the zero-expiry
+// master-token control that must never age out
+// (TestProxyMasterTokenClassZeroExpiryNeverExpires).
 
 import (
 	"bufio"
@@ -49,6 +56,7 @@ import (
 	"testing"
 	"time"
 
+	"myworktree/internal/authn"
 	"myworktree/internal/framework"
 	"myworktree/internal/store"
 )
@@ -66,8 +74,9 @@ type mockUpstream struct {
 	ln   net.Listener
 	addr string
 
-	lastAuth atomic.Value // string: Authorization header of the last request
-	saw      atomic.Value // string: path of the last request
+	lastAuth   atomic.Value // string: Authorization header of the last request
+	saw        atomic.Value // string: path of the last request
+	lastCookie atomic.Value // string: Cookie header of the last request (T27 leak probe)
 
 	sseReqs     atomic.Int32
 	upgradeReqs atomic.Int32
@@ -87,6 +96,7 @@ func startMockUpstream(t *testing.T) *mockUpstream {
 	u := &mockUpstream{t: t, ln: ln, addr: ln.Addr().String()}
 	u.lastAuth.Store("")
 	u.saw.Store("")
+	u.lastCookie.Store("")
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -122,6 +132,7 @@ func (u *mockUpstream) serve(c net.Conn) {
 		}
 	}
 	u.lastAuth.Store(h.Get("Authorization"))
+	u.lastCookie.Store(h.Get("Cookie"))
 	fields := strings.Fields(reqLine)
 	path := ""
 	if len(fields) > 1 {
@@ -234,21 +245,36 @@ func (u *mockUpstream) lastTeardown() string {
 // harness: production ProxyHandler on a real server, real client sockets
 // ---------------------------------------------------------------------------
 
-// proxyEnv is the full production wiring on two real TCP listeners. revoke is
-// the T14-shaped notification channel (app.AuthRevokeNotify): a channel the
-// authority closes. cancelOnly installs the bridge with NO channel — the
-// transparent path, which is how a T30 q4 "cancel only" control is built.
+// proxyEnv is the full production wiring on two real TCP listeners. The
+// bridge is installed per environment by newProxyEnv / newProxyEnvBridge.
+// cancelOnly installs the bridge with NO channel — the transparent path,
+// which is how a T30 q4 "cancel only" control is built.
 type proxyEnv struct {
 	t       *testing.T
 	up      *mockUpstream
 	srv     *http.Server
 	addr    string
-	revoke  chan struct{}
 	handler chan struct{} // a tick per served request (see wrapped handler)
 	cancel  atomic.Pointer[context.CancelFunc]
 }
 
 func newProxyEnv(t *testing.T, revoke chan struct{}, cancelOnly bool) *proxyEnv {
+	t.Helper()
+	// The T14 bridge, exactly the shape internal/app installs at mount time:
+	// the notification channel and the lease context of THIS request.
+	br := ProxyAuth{}
+	if !cancelOnly {
+		br = ProxyAuth{RevokeNotify: revoke, Purpose: "main", Audience: "aud-1"}
+	}
+	return newProxyEnvBridge(t, br, cancelOnly)
+}
+
+// newProxyEnvBridge is newProxyEnv parameterised over the whole ProxyAuth: the
+// T27 lease-expiry tests hand in the real thing — the RevokeNotify plus the
+// Purpose/Audience/Expiry a withAuth RegisterExpiring bind produces — and the
+// proxy still consumes only what the authority gave it, registering nothing
+// (T31 承接 ①).
+func newProxyEnvBridge(t *testing.T, br ProxyAuth, cancelOnly bool) *proxyEnv {
 	t.Helper()
 	up := startMockUpstream(t)
 	host, port, err := net.SplitHostPort(up.addr)
@@ -267,13 +293,9 @@ func newProxyEnv(t *testing.T, revoke chan struct{}, cancelOnly bool) *proxyEnv 
 	mgr := framework.NewManager(framework.NewRegistry(), fs, nil)
 	inner := http.StripPrefix("/__opencode", ProxyHandler(mgr, "upstream-secret", NewScopeTracker()))
 
-	env := &proxyEnv{t: t, up: up, revoke: revoke, handler: make(chan struct{}, 8)}
-	// The T14 bridge, exactly the shape internal/app installs at mount time:
-	// the notification channel and the lease context of THIS request.
-	br := ProxyAuth{}
-	if !cancelOnly {
-		br = ProxyAuth{RevokeNotify: revoke, Purpose: "main", Audience: "aud-1"}
-	}
+	env := &proxyEnv{t: t, up: up, handler: make(chan struct{}, 8)}
+	// The bridge, in the shape internal/app installs at mount time: one
+	// resolver returning this ProxyAuth for every request.
 	SetAuthBridge(func(*http.Request) ProxyAuth { return br })
 	t.Cleanup(func() { SetAuthBridge(nil) })
 
@@ -900,6 +922,27 @@ func rawGetResponse(t *testing.T, addr, path, accept string) (http.Header, strin
 	}
 	defer c.Close()
 	fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: %s\r\nAccept: %s\r\n\r\n", path, addr, accept)
+	return readHTTPRoundTrip(t, path, c)
+}
+
+// rawGetResponseCookie is rawGetResponse with a real Cookie header on the
+// wire — the inbound browser shape for the T27 upstream-leak probe.
+func rawGetResponseCookie(t *testing.T, addr, path, accept, cookie string) (http.Header, string) {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: %s\r\nAccept: %s\r\nCookie: %s\r\n\r\n", path, addr, accept, cookie)
+	return readHTTPRoundTrip(t, path, c)
+}
+
+// readHTTPRoundTrip reads one response head plus its announced body off a
+// live socket. Shared by the plain and the cookie-carrying GET rounds so both
+// read the wire with identical discipline; path only labels the failures.
+func readHTTPRoundTrip(t *testing.T, path string, c net.Conn) (http.Header, string) {
+	t.Helper()
 	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
 	br := bufio.NewReader(c)
 	line, err := br.ReadString('\n')
@@ -1265,4 +1308,248 @@ func TestProxyBoundRequestsEndingNormallyReleaseTheirForwarders(t *testing.T) {
 	default:
 	}
 	t.Logf("%d bound requests ended unrevoked: goroutines %d→%d", rounds, baseG, runtime.NumGoroutine())
+}
+
+// ---------------------------------------------------------------------------
+// T27 — cookie expiry over the ONE channel, and the outbound Cookie strip
+// ---------------------------------------------------------------------------
+
+// dialSSECookie is dialSSE with a real Cookie header on the wire.
+func (e *proxyEnv) dialSSECookie(t *testing.T, path, cookie string) (net.Conn, http.Header) {
+	t.Helper()
+	c, err := net.Dial("tcp", e.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	fmt.Fprintf(c, "GET /__opencode/inst1%s HTTP/1.1\r\nHost: %s\r\nAccept: text/event-stream\r\nCookie: %s\r\n\r\n", path, e.addr, cookie)
+	return c, readResponseHead(t, c)
+}
+
+// upgradeCookie is upgrade with a real Cookie header on the wire.
+func (e *proxyEnv) upgradeCookie(t *testing.T, path, cookie string) (net.Conn, http.Header) {
+	t.Helper()
+	c, err := net.Dial("tcp", e.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	fmt.Fprintf(c, "GET /__opencode/inst1%s HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"+
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nCookie: %s\r\n\r\n", path, e.addr, cookie)
+	return c, readResponseHead(t, c)
+}
+
+// TestProxyDirectorStripsMyworktreeCookiesUpstream is T27's cookie obligation
+// on real TCP (PLAN §5.F.9 第 9 条): every mw_ item — the legacy mw_token and
+// every main/dsh/portal lease — must be gone from the OUTBOUND Cookie header
+// on every proxied request shape (short JSON, live SSE, 101 tunnel), while
+// third-party cookies survive verbatim and in order; a request whose only
+// cookies are mw_ ones forwards NO Cookie header at all. The instance's
+// upstream Basic Auth is untouched throughout (T27 禁止项).
+func TestProxyDirectorStripsMyworktreeCookiesUpstream(t *testing.T) {
+	revoke := make(chan struct{})
+	env := newProxyEnv(t, revoke, false)
+	const kept = "theme=dark; MW_Foo=Mw_Kept"
+
+	// Round A — short JSON API with the full myworktree family plus two
+	// third-party cookies. Case matters: MW_Foo is not an mw_ name.
+	_, body := rawGetResponseCookie(t, env.addr, "/__opencode/inst1/api/session", "application/json",
+		"mw_token=legacy; mw_main_daemonX_lease=v1; mw_dsh_daemonY_lease=v2; mw_lease=one-shot; "+kept)
+	if body != `{"ok":true}` {
+		t.Fatalf("normal short API broke on the cookie round: %q", body)
+	}
+	if got := env.up.lastCookie.Load().(string); got != kept {
+		t.Fatalf("mw_ cookies leaked upstream (JSON): got %q, want %q", got, kept)
+	}
+
+	// Round B — live SSE through the same Director: stripped, survivor kept.
+	c, hdr := env.dialSSECookie(t, "/event", "mw_main_daemonX_lease=v1; secure_pref=1")
+	if !strings.HasPrefix(readStatus(hdr), "200") {
+		t.Fatalf("cookie SSE head: %v", hdr)
+	}
+	if n, err := pumpSome(t, c, 3*time.Second); n == 0 || streamEnded(err) {
+		t.Fatalf("cookie SSE not delivering: n=%d err=%v", n, err)
+	}
+	if got := env.up.lastCookie.Load().(string); got != "secure_pref=1" {
+		t.Fatalf("mw_ cookies leaked upstream (SSE): got %q", got)
+	}
+	_ = c.Close()
+	if !waitFor(t, 3*time.Second, "cookie SSE round teardown", func() bool { return env.up.streamOpen.Load() == 0 }) {
+		t.Fatalf("cookie SSE upstream survived the hang-up: teardown=%q", env.up.lastTeardown())
+	}
+
+	// Round C — 101 tunnel carrying ONLY a legacy mw_token: no Cookie header
+	// reaches the upstream at all.
+	wu, wh := env.upgradeCookie(t, "/ws", "mw_token=legacy")
+	if !strings.HasPrefix(readStatus(wh), "101") {
+		t.Fatalf("cookie upgrade head: %v", wh)
+	}
+	if got := env.up.lastCookie.Load().(string); got != "" {
+		t.Fatalf("mw_token leaked upstream (upgrade): got %q", got)
+	}
+	_ = wu.Close()
+	if !waitFor(t, 3*time.Second, "cookie upgrade teardown", func() bool { return env.up.streamOpen.Load() == 0 }) {
+		t.Fatalf("cookie upgrade upstream survived the hang-up: teardown=%q", env.up.lastTeardown())
+	}
+	if got := env.up.lastAuth.Load().(string); got != "Basic "+basicAuth("opencode", "upstream-secret") {
+		t.Fatalf("upstream Basic Auth changed on the cookie rounds: %q", got)
+	}
+	t.Logf("cookie strip: JSON/SSE/upgrade upstream saw %q, then survivors only, Basic Auth untouched", kept)
+}
+
+// TestProxyCookieExpiryEndsSSEAndUpgradeBothEnds is T27's expiry column at the
+// proxy seam, driven by a REAL one-shot timer: a short-lease bind made through
+// authn.RegisterExpiring — exactly what withAuth does for a cookie session
+// (T19) — closes the SAME RevokeNotify channel the proxy already watches when
+// the deadline passes, so both live connections of the proxy (SSE and the 101
+// tunnel) end at the deadline with nothing closed by the test and no
+// expiry-specific code in the proxy. The terminal reason is expired and never
+// revoked (§2.5 第 6 条), the registration carried its expiry verbatim, and
+// the armed timer is stopped with the detach.
+func TestProxyCookieExpiryEndsSSEAndUpgradeBothEnds(t *testing.T) {
+	rev := authn.New()
+	t.Cleanup(func() { _ = rev.Stop() })
+	notify := make(chan struct{})
+	expiry := time.Now().Add(300 * time.Millisecond)
+	reg, err := rev.RegisterExpiring(rev.Snapshot().AuthGen, expiry, func() { close(notify) })
+	if err != nil {
+		t.Fatalf("RegisterExpiring: %v", err)
+	}
+	env := newProxyEnvBridge(t, ProxyAuth{RevokeNotify: notify, Purpose: "main", Audience: "aud-1", Expiry: expiry}, false)
+
+	sse, sseHdr := env.dialSSE(t, "/event")
+	if !strings.HasPrefix(readStatus(sseHdr), "200") {
+		t.Fatalf("SSE head: %v", sseHdr)
+	}
+	ws, wsHdr := env.upgrade(t, "/ws")
+	if !strings.HasPrefix(readStatus(wsHdr), "101") {
+		t.Fatalf("upgrade head: %v", wsHdr)
+	}
+
+	// Alive well inside the lease: fresh frames on both ends before the
+	// deadline. The test has closed and revoked nothing so far — every
+	// teardown scored below can only come from the armed expiry timer.
+	if rem := time.Until(expiry); rem <= 0 {
+		t.Fatal("lease already elapsed before the streams were dialed")
+	}
+	if n, err := pumpSome(t, sse, 100*time.Millisecond); n == 0 || streamEnded(err) {
+		t.Fatalf("SSE not live inside the lease: n=%d err=%v", n, err)
+	}
+	if n, err := pumpSome(t, ws, 100*time.Millisecond); n == 0 || streamEnded(err) {
+		t.Fatalf("tunnel not live inside the lease: n=%d err=%v", n, err)
+	}
+
+	start := time.Now()
+	if !waitFor(t, 3*time.Second, "SSE client end to end at the deadline", func() bool {
+		_, err := pumpSome(t, sse, 20*time.Millisecond)
+		return streamEnded(err)
+	}) {
+		t.Fatal("SSE still receiving after the lease expired")
+	}
+	if !waitFor(t, 3*time.Second, "tunnel client end to end at the deadline", func() bool {
+		_, err := pumpSome(t, ws, 20*time.Millisecond)
+		return streamEnded(err)
+	}) {
+		t.Fatal("tunnel still open at the client after the lease expired")
+	}
+	ticks := 0
+	waitFor(t, 3*time.Second, "both proxy handlers to return", func() bool {
+		for ticks < 2 {
+			select {
+			case <-env.handler:
+				ticks++
+			default:
+				return false
+			}
+		}
+		return true
+	})
+	if ticks != 2 {
+		t.Fatal("proxy handlers still parked after the lease expired")
+	}
+	if !waitFor(t, 3*time.Second, "both upstream streams to end", func() bool {
+		return env.up.streamOpen.Load() == 0
+	}) {
+		t.Fatalf("upstream survived the lease expiry: teardown=%q", env.up.lastTeardown())
+	}
+	if reg.Revoked() {
+		t.Fatal("an expiry must never borrow the revoked reason")
+	}
+	if r := reg.Reason(); r != authn.ReasonExpired {
+		t.Fatalf("terminal reason = %v, want expired", r)
+	}
+	if !reg.Expired() || !reg.Expiry().Equal(expiry) {
+		t.Fatalf("expiry not carried verbatim on the registration: expired=%v expiry=%v", reg.Expired(), reg.Expiry())
+	}
+	if st := rev.RegistryStats(); st.Expired != 1 || st.Live != 0 || st.TimersPending != 0 {
+		t.Fatalf("expiry accounting after the deadline: %+v", st)
+	}
+	_ = sse.Close()
+	_ = ws.Close()
+	t.Logf("cookie expiry (300ms real lease): both handlers back %dms after the deadline, upstream teardown=%q",
+		time.Since(start).Milliseconds(), env.up.lastTeardown())
+}
+
+// TestProxyMasterTokenClassZeroExpiryNeverExpires pins T27's forbidden side
+// from the ledger up: the master-token bind carries a ZERO expiry, so it arms
+// no timer at all (§2.5 第 4 条) and ages through no deadline of its own —
+// it streams across many reads, reports no terminal reason, and only a
+// generation bump (the T32 revocation semantics, verbatim) ends it, with the
+// revoked reason and zero expiries in the ledger.
+func TestProxyMasterTokenClassZeroExpiryNeverExpires(t *testing.T) {
+	rev := authn.New()
+	t.Cleanup(func() { _ = rev.Stop() })
+	var tok atomic.Value // fake in-memory authority values, never a real token
+	tok.Store("t27-fake-master-token-A")
+	if res := rev.Refresh(func() (string, error) { return tok.Load().(string), nil }); !res.Initialized {
+		t.Fatalf("baseline refresh: %+v", res)
+	}
+	notify := make(chan struct{})
+	reg, err := rev.Register(rev.Snapshot().AuthGen, func() { close(notify) })
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	env := newProxyEnvBridge(t, ProxyAuth{RevokeNotify: notify}, false)
+
+	c, hdr := env.dialSSE(t, "/event")
+	if !strings.HasPrefix(readStatus(hdr), "200") {
+		t.Fatalf("SSE head: %v", hdr)
+	}
+	for i := 0; i < 15; i++ {
+		n, err := pumpSome(t, c, 2*time.Second)
+		if n == 0 || streamEnded(err) {
+			t.Fatalf("zero-expiry master-token SSE starved or ended at round %d: n=%d err=%v", i, n, err)
+		}
+	}
+	if reg.Expired() || reg.Reason() != authn.ReasonNone {
+		t.Fatalf("a zero-expiry registration aged out on its own: expired=%v reason=%v", reg.Expired(), reg.Reason())
+	}
+	if st := rev.RegistryStats(); st.Expired != 0 || st.TimersPending != 0 {
+		t.Fatalf("a zero-expiry bind armed or expired a timer: %+v", st)
+	}
+
+	// The generation bump is still the ONLY end for this class — T32 semantics
+	// unchanged by T27.
+	tok.Store("t27-fake-master-token-B")
+	if res := rev.Refresh(func() (string, error) { return tok.Load().(string), nil }); !res.Bumped {
+		t.Fatalf("revocation refresh did not bump: %+v", res)
+	}
+	if !waitFor(t, 3*time.Second, "revoked master-token SSE to end at the client", func() bool {
+		_, err := pumpSome(t, c, 20*time.Millisecond)
+		return streamEnded(err)
+	}) {
+		t.Fatal("SSE survived the generation bump")
+	}
+	if !waitFor(t, 3*time.Second, "revoked master-token SSE to end upstream", func() bool {
+		return env.up.streamOpen.Load() == 0
+	}) {
+		t.Fatalf("upstream survived the generation bump: teardown=%q", env.up.lastTeardown())
+	}
+	if !reg.Revoked() || reg.Reason() != authn.ReasonRevoked {
+		t.Fatalf("revocation reason wrong: revoked=%v reason=%v", reg.Revoked(), reg.Reason())
+	}
+	if st := rev.RegistryStats(); st.Expired != 0 {
+		t.Fatalf("a revoked master-token showed up as expired: %+v", st)
+	}
+	t.Logf("master-token class: alive across 15 reads, ended only by the gen bump, reason revoked, 0 expiries")
 }

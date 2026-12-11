@@ -42,8 +42,13 @@ import (
 //     none of them for a decision: the bind behind them was already made by
 //     the remote gate through Register (zero expiry) or RegisterExpiring
 //     (non-zero expiry), so the proxy must NOT re-register the connection
-//     (T31 承接 ①). They are carried so the expiry wiring of T27 arrives
-//     through this same seam instead of a second channel to the same request.
+//     (T31 承接 ①). T27 pinned this seam as the ENTIRE expiry wiring: the
+//     registry's armed timer fires expiryFired → publishExpiry → the same
+//     notifyRevoked that closes this same channel, so a lease deadline ends
+//     proxied streams with zero expiry-specific code in the proxy (the
+//     evidence is TestProxyCookieExpiryEndsSSEAndUpgradeBothEnds; a zero
+//     expiry — master token — arms no timer and keeps T32's revoked-only
+//     semantics, pinned by TestProxyMasterTokenClassZeroExpiryNeverExpires).
 //
 // No field ever carries a token, a lease value or a signature.
 type ProxyAuth struct {
@@ -181,6 +186,17 @@ func ProxyHandler(m *framework.Manager, authToken string, tracker *ScopeTracker)
 			// the single shared stripping path for every proxy (see
 			// internal/authq).
 			req.URL.RawQuery = authq.StripToken(r.URL.RawQuery)
+			// Same seam, second vector (T27, PLAN §5.F.9 第 9 条): the query was
+			// never the only carrier — the browser also ships myworktree's own
+			// cookies on every proxied request. Strip every mw_ item (all
+			// main/dsh/portal leases and the legacy mw_token) from the OUTBOUND
+			// Cookie header before the request reaches the opencode subprocess;
+			// third-party cookies keep their order and values (separator
+			// whitespace is normalised), and an emptied header is removed
+			// whole. authq is again the single shared
+			// filter — the proxy mints no decision of its own here, it only
+			// consumes T18's.
+			authq.StripMyworktreeCookies(req.Header)
 			req.Header.Set("Authorization", "Basic "+basicAuth("opencode", authToken))
 			if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 				isAPIPath(rest) && !req.URL.Query().Has("directory") && worktree != "" {
