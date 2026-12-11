@@ -403,3 +403,15 @@
 - **隐私证据**：cookieDigest helper（沿 T16 t16CookieDigest 同形）覆盖 23+1 处，值/签名零入输出；grep 残留 0；auth.json mtime/size/sha256 未变；master token 未进任何 Cookie。
 - **未验证项**：真浏览器/真 daemon E2E、双 daemon 真实同罐（T52 域）；lease 解析 fuzz（authn 域）；实例迁移真机路径。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE** ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）**APPROVE** ×2。仲裁（kimi-cn/k3.1-pro）F1–F7 逐条裁定。
+
+## T52 — 多 daemon 与 Portal 会话隔离集成验收（2026-12-12）
+
+- **基线/冻结对象**：`279a801`；仅新增 `internal/app/multi_daemon_test.go`（收口后 1290 行 6 测试）。生产代码零改动。
+- **实现摘要（测试）**：同进程真 New()+Start()×2（相同 master token、不同 instance_id=T28）+双生产 ProxyStarter+双 Portal（诚实声明单进程，非伪称多进程）；非 loopback bindIP+Skip 语义；XDG 隔离。①六 Cookie 共存（mw_main/dsh/portal A/B 六名六值、purpose/audience 交叉验证、mw_token Max-Age=0 清除）；②A 到期只断 A（A 新请求+A 既有 keep-alive 均 401；B 新请求 200+B 既有连接继续 200）；③A 重启（Shutdown+重建换 audience）旧 main/dsh/portal lease 三面 401+B 三面不受影响+新登录与 B Cookie 共存；④Portal holder 隔离（跨 daemon portal lease 401、main/dsh lease 开不了 dashboard、Open 链接零 token/lease/handoff、无凭证登录必败、显式登录恢复、logout 只清 mw_token+自身 portal、沙盒 2s lease 自然到期行——T51 滑动重种按名+audience 校验兜底）；⑤22 行 purpose×audience×名称三维矩阵+真代理回源字节归属+到期抽验+set-auth 轮换杀两端旧凭证双恢复；⑥AST 守卫（禁 os/exec·syscall·os/signal+凭证标识禁入 formatter+负向 canary，收口补 t52Master/t52Rotated/t52Decoy/ca/cb 五标识）。F1 收口：进程级端口账本（一次发放永不重发）+Portal 路由探测 25s+失败 Shutdown 重装配（≤2 次）。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；`-run TestT52 -v` **6 PASS/0 SKIP**（收口后连跑 4 轮无假红，收口前 1/25 假红≈4%）；`-race ./internal/app` ok 0 DATA RACE；全包 ok。
+- **变异证据**：tester A–D 4/4 killed（主门跳 audience 维/共享到期账本/lease 原语删 audience/Portal logout 越界）+ E 恒等（副本缺 git 根伪影如实记录后 git init 复跑绿）；评审2 独立 M1–M5 5/5 killed（重启复用 audience/Open 带 lease/名丢 audience 维/登出越界/VerifyLease 去 expiry）；收口后评审2 复杀 M1–M7 含自加 M6（formatter 直传凭证→守卫 FAIL）/M7（凭证表删 t52Master→canary FAIL）——守卫有牙双向验证；F1 红绿自证（撤去重→RED 54s 路由探测 404→恢复 GREEN）。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE（F1–F8 info/ok）→ delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES（F1–F5）→ 收口后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）：F1 VALID/medium（主端口与 Portal 端口撞号永久冲突，backoff 不能治愈；端口去重+≥25s 等待+超时重启）；F2 VALID（credential 表补全+canary）；F3 VALID（改投 master 真钉旧版 mw_token 不迁移）；F4 VALID（合法 JSON 精确钉 403/401/200 三段对照）；F5 VALID（B 登录失败 Fatal 不静默跳维）；F6–F9 INVALID 登记（href panic 为鲁棒性改进且显红非假绿；无 Origin=sameOriginHost 生产接受形状；矩阵非全笛卡尔；LAN IP 运行时外发前脱敏）。
+- **登记口径**：WS 4401/SSE 字节级 teardown 归 T17/T19；真多进程沙盒/浏览器渲染/Portal holder 接管序列/双 daemon 并发登录交错（mw_csrf 非 audience 化共享）=T80–T84/后续域；LeaseClock 生产 nil；LAN IP 运行时输出外发前脱敏。
+- **隐私证据**：提交面私网 IP/主机名/账户名/绝对路径/sk-/Bearer/私钥 0 命中（仅 127.0.0.1 两处）；token 全合成；Cookie/lease 值零记录（digest+守卫 canary 双保险）；auth.json mtime/size/sha256 全程未变（夹具 SetPathForTest+XDG）。
+- **未验证项**：真多进程沙盒（T80–T84 专项）；浏览器真实渲染；byte 级 4401/SSE 拆连；Portal holder 接管序列；>100 轮长尾 flake。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE** ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → 收口后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）F1–F9 逐条裁定。

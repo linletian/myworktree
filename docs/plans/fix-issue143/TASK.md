@@ -493,7 +493,7 @@
   - **状态（2026-12-12，主集成者登记）**：builder（studio2207 首节点）完成：Config.LeaseClock 缝（生产 nil）；issuePortalLease（purpose=portal+audience=instance_id、now+24h、MaxAge=剩余秒、同 Path 尽力清 mw_token）；登录只种 portal lease 不再种 master token；authOutcome 状态矩阵（Bearer/query 优先且无状态 200 零 Set-Cookie；无显式凭证只验 portal lease；viaLease 才续期滑动 24h）；extractExplicitToken 不读 Cookie（旧 mw_token 不再认证）；clearPortalCookies 供 logout 只清 mw_token+当前 portal lease（不触 main/dsh/他 daemon、不触发全局撤销）；Open 链接/根页面零凭证；CSRF/400/401/503 矩阵（T50）与 dashboard.html 零改动。tester 同模型独立复跑 PASS（A–D 4/4 killed：先续后验/logout 越界/Bearer 状态化/跨 purpose）；首轮双评审 APPROVE（评审2 另报 F1 untracked 流程项/F2 lease 全值进测试输出 12 处/F3 空 Bearer 分歧/F4–F7 info）；仲裁裁定仅 F2 随批（digest helper 覆盖**所有**全值打印 23 处含未点名切片点+收口 nit :214 段数化，grep 残留 0；F1=提交方 git add -A 核对 staged 恰 3 tracked+1 新——已办；F3 驳回=空 Bearer 401 为基线既有语义有注释；F4–F7 驳回登记）。delta 双 APPROVE（评审2 复核断言零改动+3 变异复验 3/3 CAUGHT 证 F2 修复未掏空真牙）。最终 portal 全绿+race 干净+扩展门禁 10 PASS。证据见 [VALIDATION.md](VALIDATION.md) T51 节。
   - **登记口径**：① logout 后未撤销 lease 重放仍 200（无状态 lease+Portal 无 registry，T50 禁撤销——现象已 note 钉，属 D2-B 设计边界）；② 升级后旧浏览器仅 mw_token 401 需重登一次（PLAN §4.3.1 第 5 条已接受）；③ /api/logout 仍 CSRF-only 无 withAuth（既有）；④ 校验与铸造两次独立时钟读（续期窗口 µs 级，契约"认证成功续 24h"成立）；⑤ MaxAge 亚秒取整差与 T16 同公式先例一致。
 
-- [ ] **T52 — 多 daemon 与 Portal 会话隔离集成验收**
+- [x] **T52 — 多 daemon 与 Portal 会话隔离集成验收**
   - **执行者**：测试工程师/agent。
   - **依赖**：T16、T19、T27、T28、T45、T51。
   - **允许修改**：只新增/修改 app、dsh、Portal 的直接集成测试；生产失败退回所属任务，不启动额外真实 daemon。
@@ -501,6 +501,8 @@
   - **禁止**：不伪称启动了真实多进程沙盒，不引入自动 SSO，不修改生产代码，不记录 Cookie/lease 值。
   - **验证**：purpose + audience + Cookie 名称三维隔离，现有 revoked/expired 基线不回归。
   - **完成证据**：双 Server/Authority 与 Portal 组合测试全绿；任何失败重开所属生产任务，T52 不勾选。
+  - **状态（2026-12-12，主集成者登记）**：生产行为未发现失败、未退回。builder（studio2207 首节点）完成 internal/app/multi_daemon_test.go（收口后 1290 行 6 测试，同进程真 New()+Start()×2+双生产 ProxyStarter+双 Portal——诚实声明单进程，非伪称多进程；非 loopback bindIP+Skip 语义；XDG 隔离）：①六 Cookie 共存（mw_main/dsh/portal A/B 六名六值、purpose/audience 交叉验证、mw_token 清除）；②A 到期只断 A（A 新请求 401+A 既有 keep-alive 401；B 新请求 200+B 既有连接继续）；③A 重启换 audience 旧 main/dsh/portal lease 三面 401+B 三面不受影响+新登录共存；④Portal 只认 holder audience/用途隔离/Open 链接零凭证/无凭证登录必败/显式登录恢复/logout 只清 mw_token+自身 portal/沙盒 2s lease 自然到期行（T51 滑动重种按名+audience 校验兜底）；⑤22 行 purpose×audience×名称三维矩阵+真代理回源字节归属+到期抽验+set-auth 轮换杀两端旧凭证双恢复；⑥AST 守卫（禁 exec/syscall/signal+凭证标识禁入 formatter+canary 收口补 t52Master 等 5 标识）。tester 同模型独立复跑 PASS（A–D 4/4 killed）；首轮双评审 APPROVE/REQUEST_CHANGES（评审2 F1 medium：主端口与 Portal 端口撞号 1/3000→Portal EADDRINUSE backoff 10-15s>夹具 12.1s→4% 假红；F2–F5 low）；仲裁裁定 F1–F5 全 VALID 随批（端口进程级账本永不重发+路由探测 25s+超时重启重取、credential 表补 5 标识+canary、legacy 行改投 master、合法 JSON 精确钉 403/401/200、B 登录失败 Fatal）、F6–F9 驳回登记。收口后 delta 双 APPROVE（评审2 独立复杀 M1–M7 含自加 M6/M7 守卫牙口验证+TestT52 连跑 4 轮无假红）。最终 app 全绿+race 干净+6 PASS/0 SKIP。证据见 [VALIDATION.md](VALIDATION.md) T52 节。
+  - **登记口径**：WS 4401/SSE 字节级 teardown 归 T17/T19（本批文件如实声明）；真多进程沙盒/浏览器渲染/Portal holder 接管序列/双 daemon 并发登录交错（mw_csrf 非 audience 化共享）=T80–T84/后续域；LeaseClock 生产 nil（沙盒 2s lease 经生产铸造）；失败输出含本机 LAN IP（运行时，外发前脱敏）。
 
 ## 6. 当前产品文档
 
