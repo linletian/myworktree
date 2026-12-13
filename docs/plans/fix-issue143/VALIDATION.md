@@ -470,3 +470,16 @@
 - **flake 候选表现**：TestRuntimeHealthStopJoinsAndIsSticky ×2 PASS、TestExpiryAndRevocationRaceNotifyExactlyOnce ×2 PASS（FLAKE-01 稳定化生效）、TTY responsive peer 全族两轮全 PASS。
 - **证据**：/tmp/mw-ref-evidence/（plain/race 完整日志+exit 码+SUMMARY.md）；/dev/shm 缓存已自清、自有进程 0。
 - **口径**：本参考跑不勾选 T85；T85 在沙盒专项（T80–T84，owner 最后处理）之后对最终代码执行。
+
+## T80 — 真实轮换专项授权与沙盒/真实 token 基线（2026-12-13）
+
+- **授权解释（主集成者裁定，经收口仲裁框架）**：沙盒 daemon 以隔离 `XDG_CONFIG_HOME=/tmp/mw-t80-xdg` 运行，其读写的 auth.json 为沙盒副本（cp -p 自真实文件）；轮换只发生在副本上，真实 `~/.config/myworktree/auth.json` 全程零触碰——"真实轮换专项授权"的实质风险（改写生产凭证）不成立。工程师实核成立：非测试 `config.Save` 仅 4 处全在 cli.go（mw config 子命令×3+空 token 隐式生成，后者已被预置副本规避），internal/app 不写 auth.json。
+- **基线**：真实 auth.json mtime=2026-11-09 17:11:33.033463762+0800/size=54/mode=600/sha256=880c617…9ae8，首末两次比对完全一致；副本同哈希 0600。
+- **资源登记（/tmp/mw-t80-evidence/T80-RESOURCES.md）**：所有者=lead+T80-B1(node2)；worktree=/tmp/mw-t80-sandbox/wt（detached 39327c6）；二进制=/tmp/mw-t80-sandbox/mw；XDG=/tmp/mw-t80-xdg；端口=203.0.113.136:38547（非 loopback，试启动后已释放）；日志=/tmp/mw-t80-sandbox/daemon.log；清理命令=git worktree remove --force + rm -rf（T84 统一执行）。
+- **试启动**：1 个 daemon；`/`→302 /login；副本被实用于网关（副本 token→200、错误 token→302、无 token→302）。主站无 /api/csrf-token 路由（该端点在 Portal），以 / 与 /login 为可达证据。
+- **短 TTL 入口**：生产无 TTL 开关（MaxLeaseTTL 24h 硬编码、无环境变量）；沙盒 worktree 内加**不提交**入口 `MYWORKTREE_T80_LEASE_TTL`（未设置=24h 行为不变），实际 TTL=10s、实测 Max-Age=10、10s 窗口内 200→12s 后 302 且 master token 不变；patch 归档 t80-sandbox.patch.txt（sha256 797ac426…）。
+- **事件 A（token 明文入日志，owner 裁定：不轮换、已知悉）**：builder 首实例误跑 `mw start -h` 直接启动 daemon 读取真实配置根，真实 token 明文进入会话日志与 daemon.log；真实文件与进程 argv 未受影响；daemon.log 已等长占位脱敏、cookie jar/header 证据文件已删除。owner 2026-12-13 裁定不轮换（已知悉风险：轮换会使现有 6 个生产 daemon 会话失效）。
+- **事件 B（生产缺陷，owner 裁定：先登记）**：`mw start -listen … -portal-port …` 参数被静默忽略（startCmd 收到含 "start" 的 args，fs.Parse 在首个位置参数处停止），实际绑随机端口；沙盒内一行修复验证根因。登记为独立后续项，不在本计划范围。
+- **附带处置**：builder 误建到真实配置根的一条 portal 注册（pid 已死）已删除；生产两条注册完好。
+- **T83 待用户提供**：真实 Agent 任务连续性需用户侧提供真实执行中的 opencode/dsh 任务；沙盒只能观测 PID/进程存活，无法判定上游 continue/pause/cancel。
+- **验证工程师**：首实例 studio2207 技术失败→deepseek/deepseek-flash；GOCACHE/TMPDIR 已自清、自有进程 0、端口 38547 已释放、生产 daemon（6230/6243 等）未触碰。
