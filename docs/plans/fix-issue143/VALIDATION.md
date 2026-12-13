@@ -499,3 +499,13 @@
 - **变异证据**：M5b（调用点回退基线 printf）/M8/M10/M11（marker+片段绕过）/M12（Fprintf）/M14（前8）全转杀；M1/M2/M4/M7 死于 marker 断言（初版）→穷举后全部由窗口断言独立杀死。
 - **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES（R2-01 调用点假绿 M5b 全绿/R2-02 片段断言被 marker 遮蔽/R2-03 静态猜测括注）→ 仲裁（kimi-cn/k3.1-pro）三条 VALID 随批（护栏形状=AST 限定 startCmd 而非全文件正则（18 处误命中）→ 收口扩展为全文件+Fprint* 零误报；穷举窗口；仅删括注不扩重构）→ 两轮收口后 **APPROVE**（评审2 独立 M5b/M8/M10/M11/M14 复杀+AST 零误报核查）。残余登记：R2B-01 护栏绑标识符名 auth（改名需同步）、M13 下沉打印需数据流另议、:468 show-auth 前4后4/:510 regen-auth 完整值=基线既有另立登记。
 - **验证**：gofmt/vet/build 干净；cli 包全绿；三测定向 PASS。builder 链 studio2207 技术失败→deepseek/deepseek-flash。隐私：横幅零 token 字节；auth.json 未读未写。
+
+## F2-DRIVER 小卡 — driver ready 正则适配 opencode v2.4.4（2026-12-13，T82 仲裁事项二）
+
+- **基线/冻结对象**：`5d2653f`；修改 `internal/instance/opencode_web/driver.go`（正则 `^(?:opencode )?server listening on http://([^:\s]+):(\d+)`——前缀可选、host/port 严格、未泛化任意 "listening"；注释改实测字节）+ `driver_test.go`（17 例矩阵：新旧行/ANSI/CRLF/尾空白/负例 bare·vite·myopencode·缺端口·缺 scheme·https）+ 新增 `driver_smoke_test.go`（OPENCODE_SMOKE 门控真实冒烟）。Spawn/env/健康探测/manager.go 零改动。
+- **实现摘要**：输出兼容而非版本门控；冒烟=四 XDG 隔离（自检拒真实 HOME，UserHomeDir err 即 Fatal）+真实 Driver→running→host:port 非空→经代理 /api/__smoke_probe__ 404（证 Basic 注入生效）+直连无凭证 401 对照+/proc fd 无真实 HOME 路径；cleanup 兜底（mgr.Stop→/proc 判活→SIGKILL→等回收——M2 超时失败路径不再泄漏进程，复现 2 次修复前后对照 2 残留→0）。
+- **变异证据**：评审2 独立 M2（回退旧正则→冒烟 60.22s FAIL+单测 5 正例 FAIL）、M3（泛化→负例 FAIL）、M4（去 ^→prefix_glued FAIL）、M5（宽松 scheme/port→FAIL）全杀；delta 后评审2 复杀 M2 超时 0 残留、Basic 注入失效变异 FAIL（/api 401 want 404）、env -u HOME Fatal。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES（正则+矩阵 APPROVE，仅 smoke 测试 4 处窄返工）→ 仲裁（kimi-cn/k3.1-pro）：F-02/03/04/05 VALID 随批、F-01 流程（add -A）、F-06–10 INVALID 登记（mock 旧形态覆盖增强/上游再变另立/ANSI-CRLF 防御用例/IPv6 既有限制/正向隔离说明）→ 收口后 delta **APPROVE**（四项修复本机实跑验真）。
+- **登记口径**：上游 /api/* 语义依赖=大声失败而非静默绿；ready 超时丢 handle 的既有 manager 问题因兜底收敛为不泄漏；IPv6/非回环既有限制；mock 旧形态=覆盖增强待办。
+- **隐私**：冒烟进程内一次性假 token；auth.json mtime/size/sha256 未变；真实 HOME opencode 目录零触碰（fd 自检+find -newermt 双证）；评审2 自披露：一次未隔离的 opencode --version 向真实 opencode.log 追加 1 行（仅日志追加）。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE** ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → 收口后 **APPROVE**。

@@ -192,11 +192,28 @@ func TestExtractListeningAddress(t *testing.T) {
 		name, line, wantH, wantP string
 		wantOK                   bool
 	}{
+		// Old (<= v2.2) line: "opencode " prefix present.
 		{"normal", "opencode server listening on http://127.0.0.1:4096", "127.0.0.1", "4096", true},
 		{"trailing whitespace", "opencode server listening on http://127.0.0.1:4096  ", "127.0.0.1", "4096", true},
 		{"with ANSI", "\x1b[33mopencode server listening on http://127.0.0.1:4096\x1b[0m", "127.0.0.1", "4096", true},
+		// v2.4.4 non-TTY pipe stdout is "server listening on http://127.0.0.1:41241\n"
+		// (measured 2026-12-13): no "opencode " prefix.
+		{"v2.4.4 no prefix", "server listening on http://127.0.0.1:4096", "127.0.0.1", "4096", true},
+		{"v2.4.4 no prefix trailing ws", "server listening on http://127.0.0.1:4096   ", "127.0.0.1", "4096", true},
+		{"v2.4.4 no prefix CRLF", "server listening on http://127.0.0.1:4096\r\n", "127.0.0.1", "4096", true},
+		{"v2.4.4 no prefix ANSI", "\x1b[32mserver listening on http://127.0.0.1:4096\x1b[0m\r\n", "127.0.0.1", "4096", true},
+		{"old CRLF", "opencode server listening on http://127.0.0.1:4096\r\n", "127.0.0.1", "4096", true},
+		// Non-loopback hosts keep being parsed strictly.
+		{"v2.4.4 host 0.0.0.0", "server listening on http://0.0.0.0:8080", "0.0.0.0", "8080", true},
 		{"empty", "", "", "", false},
 		{"unrelated", "hello world", "", "", false},
+		// Negative: not the exact ready line — must NOT match.
+		{"bare listening", "listening on http://127.0.0.1:4096", "", "", false},
+		{"other tool listening", "vite listening on http://127.0.0.1:5173", "", "", false},
+		{"prefix glued", "myopencode server listening on http://127.0.0.1:4096", "", "", false},
+		{"missing colon port", "server listening on http://127.0.0.1", "", "", false},
+		{"missing scheme", "server listening on 127.0.0.1:4096", "", "", false},
+		{"https scheme", "server listening on https://127.0.0.1:4096", "", "", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
