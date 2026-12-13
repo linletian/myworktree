@@ -522,3 +522,16 @@
 - **沙盒 SOP 缺口与修正**：F1=四 XDG 须齐全（CONFIG/DATA/STATE/CACHE；opencode 子进程曾触碰真实 ~/.local/share/opencode shm/wal——如实登记：元数据变化、主库 mtime 未变、已停实例遏制、业务数据写入未证实）；F6/F7=宿主会话导出的 DSH_HOME 被 daemon 继承传给 dsh 子进程（读写真实 ~/.dsh）——显式覆盖 DSH_HOME=/tmp/… 后 /proc fd 零 $HOME/.dsh、真实 ~/.dsh（.credentials.yaml 2026-10-16）mtime 未变；SOP 固化=四 XDG+DSH_HOME 显式覆盖+子进程 environ/fd 复核。F3 修复核实：daemon 日志 "Remote access token: <redacted>"。
 - **事件与资源**：daemon 549547 已停、端口释放（不留保留口径）；真实 auth.json/opencode auth.json/真实 ~/.dsh 全程零触碰（前后 sha/mtime 三组一致）；证据扫描 0 token/0 lease 值。
 - **T83 衔接**：真实 Agent 任务连续性需用户侧提供真实执行中的任务（continue/pause/cancel 分别如实记 PASS/FAIL/INCONCLUSIVE，进程存活不能替代）——**待用户提供，未验收**。
+
+## T83 — 上游运行任务断链后连续性（2026-12-13，待用户提供，未验收）
+
+- **口径（收口仲裁）**：真实 Agent 任务的 continue/pause/cancel 连续性须以真实执行中的任务为证；**进程存活不能替代**；无任务则如实记 INCONCLUSIVE/未验收，不得伪称。
+- **状态**：**待用户提供真实执行中的 opencode/dsh 任务**——沙盒侧（daemon 39181、轮换/到期/重认证机制）已全部就绪并验收（T81/T82），缺用户侧真实任务接入观察。**未验收登记，T84 不因此受阻**。
+
+## T84 — 清理全部沙盒并复核真实 token 未变（2026-12-13）
+
+- **清理**：`git worktree remove /tmp/mw-t80-sandbox/wt --force` 完成；删除 /tmp/mw-t80-sandbox、/tmp/mw-t80-xdg、/tmp/mw-t81-xdg、/tmp/mw-t81-sandbox、/tmp/mw-t82-{sandbox,dshhome,xdg-data,xdg-state,xdg-cache,cache,tmp}（含沙盒凭证副本与 DSH_HOME 会话）；证据目录 /tmp/mw-t{80,81,82}-evidence/ 保留（台账引用）。
+- **端口**：39181/38547/42135/44371 无监听；daemon 549547 已停（T82 轮已停，无"保留"口径）。
+- **进程**：无本任务残留（现存 dsh web 13478/28833、opencode serve 41051、另一任务 e2e 550146/550455 均为 owner 既有实例，未触碰）。
+- **真实凭证复核**：auth.json 54B/mtime=1794215493/sha256=880c61733153428d ✓（全程未变）；~/.dsh/.credentials.yaml mtime=2026-10-16 ✓；~/.local/share/opencode 数据目录 12:00 后有改动=已登记的 T82 F1 事件（沙盒子进程触碰 shm/wal，已遏制、业务写入未证实）+ owner 常驻 opencode --service（pid 41051，09:34 起）自身正常写入——两者区分登记，后者为 owner 日常运行。
+- **执行者**：主集成者（lead）直接执行；主工作树 CLEAN @ 8ea4cbb+本批。
