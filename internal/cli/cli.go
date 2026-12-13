@@ -117,8 +117,10 @@ func startCmd(logger *log.Logger, prog string, args []string) error {
 	// Print a friendly message with the server URL
 	fmt.Println("Server running at:")
 	fmt.Printf("  %s\n", url)
-	if auth != "" {
-		fmt.Printf("\nRemote access token: %s\n", auth)
+	// Never echo the token value: stdout may be captured in terminals,
+	// scrollback or logs. Only the fact that a token is in use is printed.
+	if authLine := startupAuthTokenBanner(auth); authLine != "" {
+		fmt.Print(authLine)
 	}
 	fmt.Println("\nPress 'o' + Enter to open browser")
 
@@ -517,6 +519,19 @@ func readPassword() (string, error) {
 	}
 	fmt.Println()
 	return string(data), nil
+}
+
+// startupAuthTokenBanner renders the daemon startup line that tells the
+// operator a remote-access token is in effect. It deliberately never contains
+// the token value (not even a prefix/suffix fragment): the banner goes to
+// stdout, which easily ends up in scrollback, terminal capture or logs.
+// An empty token yields an empty string so the line is omitted, matching the
+// previous "only print when a token exists" behavior.
+func startupAuthTokenBanner(auth string) string {
+	if auth == "" {
+		return ""
+	}
+	return "\nRemote access token: <redacted>\n"
 }
 
 // resolveGlobalAuthToken returns the opencode upstream process credential.

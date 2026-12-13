@@ -491,3 +491,11 @@
 - **验收结果（7/7 PASS）**：①启动+登录换 lease：mw_main_<id>_lease HttpOnly/Max-Age=10/Lax/Path=/+mw_token Max-Age=0 清除、错 token 401；②TTY WS 撤销：101→ready→轮换副本 token→+371ms close 4401 "authentication revoked"（wire hex 1131…）→socket 关闭、close 后无帧、旧 token/lease 401；③SSE 撤销：+244ms `event: auth_expired`+`data: authentication revoked`→chunked 0 终止、无后续帧；④读失败：chmod 000→新 lease/新 token/POST /login 全 503 "auth config unavailable"、既有 WS+SSE 全程存活继续收帧、恢复 600→恢复服务；⑤自然到期（token 未变）：+9.75s WS 4401 "authentication expired"、SSE auth_expired+0、过期 lease 401 且 Set-Cookie=0（无自动续期）、1.2s 后仍 401、master token API 200；⑥禁止重连：3 个退避周期旧凭证全拒（旧 token 401、撤销 lease 401、WS 升级 302→/login、SSE 401、页面导航 302→/login 且 Set-Cookie=0 无新会话）。
 - **口径记录**：WS 升级无 API Accept ⇒ isAPIClient=false ⇒ 拒绝为 302 而非 401（401 只给 API/SSE）——既有契约；认证限流 20/min/IP 后 429 fail-closed（首轮步骤7 因前序拒绝累积触发，重启同 daemon 重置窗口后复跑通过）；T81 事件证据与 T20/T21/T19 的单元/变异证据互证。
 - **事件记录**：工程师自身客户端 bug 3 处自行修正（chunked 解析/ORIGIN 导出/go -mod=mod 误改 wt go.mod 已还原、patch sha 复核 797ac426…）。
+
+## F3-REDACT 小卡 — cli.go daemon 启动横幅 token 脱敏（2026-12-13，T82 仲裁事项三，先于沙盒重启）
+
+- **基线/冻结对象**：`0579dfa`；修改 `internal/cli/cli.go`（横幅改 `startupAuthTokenBanner` 函数：固定 "\nRemote access token: <redacted>\n"、空 token 不打印、删 "(source: …)" 静态猜测括注）+ `cli_test.go`（横幅脱敏测试+穷举窗口+全文件 AST 护栏）。裁定不依赖 redact.Text（不能识别任意 master token）。
+- **实现摘要**：横幅零 token 值/零片段（固定 <redacted>）；空 token 沿既有不打印；`TestStartupAuthTokenBanner_RedactsToken` 穷举长度 4..N 全部连续窗口+去分隔符整串比对+合成 token/marker 碰撞自检；`TestNoFmtPrintTakesAuthToken` go/ast 全文件护栏（fmt.Print*/Fprint* 实参引用 auth 标识符即红，评审2 实测全文件 36 处调用零误报；startCmd 调用 startupAuthTokenBanner 断言+非空洞防呆）。
+- **变异证据**：M5b（调用点回退基线 printf）/M8/M10/M11（marker+片段绕过）/M12（Fprintf）/M14（前8）全转杀；M1/M2/M4/M7 死于 marker 断言（初版）→穷举后全部由窗口断言独立杀死。
+- **评审与仲裁处置**：评审1（opencode-go/muse-spark-1.3-contributor）APPROVE → delta APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES（R2-01 调用点假绿 M5b 全绿/R2-02 片段断言被 marker 遮蔽/R2-03 静态猜测括注）→ 仲裁（kimi-cn/k3.1-pro）三条 VALID 随批（护栏形状=AST 限定 startCmd 而非全文件正则（18 处误命中）→ 收口扩展为全文件+Fprint* 零误报；穷举窗口；仅删括注不扩重构）→ 两轮收口后 **APPROVE**（评审2 独立 M5b/M8/M10/M11/M14 复杀+AST 零误报核查）。残余登记：R2B-01 护栏绑标识符名 auth（改名需同步）、M13 下沉打印需数据流另议、:468 show-auth 前4后4/:510 regen-auth 完整值=基线既有另立登记。
+- **验证**：gofmt/vet/build 干净；cli 包全绿；三测定向 PASS。builder 链 studio2207 技术失败→deepseek/deepseek-flash。隐私：横幅零 token 字节；auth.json 未读未写。

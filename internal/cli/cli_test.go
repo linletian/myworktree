@@ -3,11 +3,16 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
 	"io"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"myworktree/internal/config"
@@ -283,6 +288,156 @@ func TestConfigRegenAuth_YesConfirmationProceeds(t *testing.T) {
 	}
 	if len(cfg.AuthToken) != 32 {
 		t.Fatalf("expected 32-char hex token, got %d chars: %q", len(cfg.AuthToken), cfg.AuthToken)
+	}
+}
+
+// TestStartupAuthTokenBanner_RedactsToken pins T82/arb item 3: the daemon
+// startup banner must announce that a remote-access token is in effect
+// without printing the token value or any recognizable fragment of it.
+// Fragments are checked exhaustively: every contiguous window of length
+// 4..len(token), plus a delimiter-stripped copy of the whole token, so a
+// partial echo (e.g. first/last 4, or broken by inserted separators) fails.
+func TestStartupAuthTokenBanner_RedactsToken(t *testing.T) {
+	token := "authjson9f3c1e7b2a4d6c8e0b1a3d5f"
+	// Guard the counterexample-domain: a token fragment that happens to equal
+	// the placeholder would be unavoidable, so the synthetic token must not
+	// share any 4-char window with "<redacted>".
+	for _, marker := range []string{"<redacted>", "redacted"} {
+		for i := 0; i+4 <= len(marker); i++ {
+			if w := marker[i : i+4]; strings.Contains(token, w) {
+				t.Fatalf("test token collides with marker window %q; pick another token", w)
+			}
+		}
+	}
+	const minFrag = 4
+	line := startupAuthTokenBanner(token)
+	if line == "" {
+		t.Fatal("expected a banner line for a non-empty token, got empty")
+	}
+	if !strings.Contains(line, "<redacted>") {
+		t.Fatalf("expected <redacted> marker in banner, got %q", line)
+	}
+	if !strings.Contains(line, "Remote access token") {
+		t.Fatalf("expected banner to keep its prompt semantics, got %q", line)
+	}
+
+	windows := 0
+	for l := minFrag; l <= len(token); l++ {
+		for i := 0; i+l <= len(token); i++ {
+			windows++
+			if frag := token[i : i+l]; strings.Contains(line, frag) {
+				t.Fatalf("banner leaks token window len=%d %q: %q", l, frag, line)
+			}
+		}
+	}
+	if windows == 0 {
+		t.Fatal("no windows checked; assertion is vacuous")
+	}
+
+	stripped := strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\t', '\n', '\r', '-', ':', '/', '.', '(', ')', '<', '>':
+			return -1
+		}
+		return r
+	}, line)
+	compactToken := strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\t', '\n', '\r', '-', ':', '/', '.', '(', ')', '<', '>':
+			return -1
+		}
+		return r
+	}, token)
+	if strings.Contains(stripped, compactToken) {
+		t.Fatalf("banner leaks delimiter-stripped token: %q", line)
+	}
+}
+
+// printFuncs are the fmt output calls checked by the file-wide guard.
+var printFuncs = map[string]bool{
+	"Print": true, "Printf": true, "Println": true,
+	"Fprint": true, "Fprintf": true, "Fprintln": true,
+}
+
+// TestNoFmtPrintTakesAuthToken is a source-level guard (go/ast) for the T82
+// arb item 3 fix: no fmt.Print*/Fprint* call anywhere in cli.go may take the
+// `auth` identifier as an argument (directly or inside a composite
+// expression), so the daemon token cannot reach stdout/stderr through
+// printing. A plain text grep would hit unrelated help text; the scan is
+// AST-based over the whole file, and additionally requires startCmd to call
+// startupAuthTokenBanner so the token is still announced, not printed.
+func TestNoFmtPrintTakesAuthToken(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "cli.go", nil, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("parse cli.go: %v", err)
+	}
+
+	var startCmd *ast.FuncDecl
+	printCalls := 0
+	ast.Inspect(f, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || !printFuncs[sel.Sel.Name] {
+			return true
+		}
+		if pkg, ok := sel.X.(*ast.Ident); !ok || pkg.Name != "fmt" {
+			return true
+		}
+		printCalls++
+		for _, arg := range call.Args {
+			ast.Inspect(arg, func(a ast.Node) bool {
+				if id, ok := a.(*ast.Ident); ok && id.Name == "auth" {
+					t.Fatalf("cli.go line %d: fmt.%s must not receive the auth token (arg %q)",
+						fset.Position(call.Pos()).Line, sel.Sel.Name, exprString(arg))
+				}
+				return true
+			})
+		}
+		return true
+	})
+	if printCalls == 0 {
+		t.Fatal("no fmt.Print*/Fprint* call found in cli.go; guard is vacuous")
+	}
+
+	for _, d := range f.Decls {
+		fd, ok := d.(*ast.FuncDecl)
+		if ok && fd.Name.Name == "startCmd" && fd.Body != nil {
+			startCmd = fd
+			break
+		}
+	}
+	if startCmd == nil {
+		t.Fatal("startCmd declaration not found in cli.go")
+	}
+	calledBanner := false
+	ast.Inspect(startCmd.Body, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok {
+			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "startupAuthTokenBanner" {
+				calledBanner = true
+			}
+		}
+		return true
+	})
+	if !calledBanner {
+		t.Fatal("startCmd must call startupAuthTokenBanner so the token is announced, not printed")
+	}
+}
+
+func exprString(n ast.Node) string {
+	var b bytes.Buffer
+	if err := format.Node(&b, token.NewFileSet(), n); err != nil {
+		return "<expr>"
+	}
+	return b.String()
+}
+
+func TestStartupAuthTokenBanner_EmptyTokenOmitsLine(t *testing.T) {
+	if line := startupAuthTokenBanner(""); line != "" {
+		t.Fatalf("expected no banner line for empty token, got %q", line)
 	}
 }
 
