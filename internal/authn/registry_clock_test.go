@@ -532,15 +532,107 @@ func TestExpiryAndRevocationRaceNotifyExactlyOnce(t *testing.T) {
 		}
 		h.requirePending(0)
 	}
-	// Both branches must actually have been taken: a race that always resolves one
-	// way is a fixture, not a race.
-	if revokedRounds == 0 || expiredRounds == 0 {
-		t.Fatalf("both branches must occur: revoked %d, expired %d", revokedRounds, expiredRounds)
-	}
 	if revokedRounds+expiredRounds != 200 {
 		t.Fatalf("every round must end in one reason: %d + %d", revokedRounds, expiredRounds)
 	}
+	// Scope of the evidence, stated precisely (review F1): which branch won a
+	// given round is scheduler-dependent, so the concurrent split is RECORDED
+	// ONLY, never asserted — a mutant that forces every round down one branch
+	// leaves this test green. What is asserted here, every round, is
+	// at-most-once (calls == 1), the unique terminal reason, and
+	// live/pending == 0. The "both resolutions are reachable" property is
+	// pinned by the two ORDERED sub-tests below, not by this loop; an
+	// observed split of 4828/5172 over 50x200 rounds is a log line, not a
+	// contract.
 	t.Logf("revoked %d / expired %d over 200 rounds", revokedRounds, expiredRounds)
+}
+
+// TestExpiryAndRevocationRaceBranchByOrder pins the two ORDERED resolutions —
+// expiry-then-refresh and refresh-then-expiry — each fixed so its branch is
+// the only possible outcome. They do not and cannot witness that both
+// branches occur under CONCURRENCY; they pin the per-order outcome, so a
+// change that lets the loser branch win (or both fire) goes red
+// deterministically instead of flaking red under load.
+func TestExpiryAndRevocationRaceBranchByOrder(t *testing.T) {
+	// Order A: the expiry fires FIRST, then a refresh revokes the same
+	// generation. The expiry must be the single terminal reason, the
+	// revocation must not produce a second callback, and the dead connection
+	// must leave nothing pending or live.
+	t.Run("expiry-then-refresh", func(t *testing.T) {
+		h := newExpiryHarness(t)
+		expiry := h.base.Add(time.Hour)
+		tc, timer := h.registerExpiring(expiry)
+		h.clock.set(expiry)
+
+		timer.trigger()
+		if got := tc.calls.Load(); got != 1 {
+			t.Fatalf("the expiry must notify exactly once: calls = %d", got)
+		}
+		if reason := tc.rg.Reason(); reason != ReasonExpired {
+			t.Fatalf("terminal reason = %v, want %v", reason, ReasonExpired)
+		}
+		if tc.rg.Revoked() {
+			t.Fatal("an expiry must not report the revoked reason")
+		}
+
+		res := h.r.Refresh(constLoader(fakeToken(8101)))
+		if !res.Bumped {
+			t.Fatalf("the refresh after expiry must be a real revocation: %+v", res)
+		}
+		if got := tc.calls.Load(); got != 1 {
+			t.Fatalf("the refresh must not re-notify an expired connection: calls = %d", got)
+		}
+		if reason := tc.rg.Reason(); reason != ReasonExpired {
+			t.Fatalf("the revoked-late connection's reason moved to %v, want %v", reason, ReasonExpired)
+		}
+		if got := h.r.RegistryStats().Expired; got != 1 {
+			t.Fatalf("expired = %d, want 1", got)
+		}
+		if got := h.r.LiveRegistrations(); got != 0 {
+			t.Fatalf("live = %d, want 0", got)
+		}
+		h.requirePending(0)
+	})
+
+	// Order B: the refresh revokes the generation FIRST, then the expiry timer
+	// fires. The revocation is the single terminal reason and the late fire is
+	// a no-op — the mirror image of order A, with each assertion checking the
+	// other reason is absent.
+	t.Run("refresh-then-expiry", func(t *testing.T) {
+		h := newExpiryHarness(t)
+		expiry := h.base.Add(time.Hour)
+		tc, timer := h.registerExpiring(expiry)
+		h.clock.set(expiry)
+
+		res := h.r.Refresh(constLoader(fakeToken(8102)))
+		if !res.Bumped {
+			t.Fatalf("the refresh must be a real revocation: %+v", res)
+		}
+		if got := tc.calls.Load(); got != 1 {
+			t.Fatalf("the revocation must notify exactly once: calls = %d", got)
+		}
+		if reason := tc.rg.Reason(); reason != ReasonRevoked {
+			t.Fatalf("terminal reason = %v, want %v", reason, ReasonRevoked)
+		}
+		if got := h.r.RegistryStats().Expired; got != 0 {
+			t.Fatalf("a revocation must not count as an expiry: %+v", h.r.RegistryStats())
+		}
+
+		timer.trigger()
+		if got := tc.calls.Load(); got != 1 {
+			t.Fatalf("the late expiry fire must not re-notify: calls = %d", got)
+		}
+		if reason := tc.rg.Reason(); reason != ReasonRevoked {
+			t.Fatalf("the expired-late connection's reason moved to %v, want %v", reason, ReasonRevoked)
+		}
+		if got := h.r.RegistryStats().Expired; got != 0 {
+			t.Fatalf("a post-revocation fire must not move expired: %+v", h.r.RegistryStats())
+		}
+		if got := h.r.LiveRegistrations(); got != 0 {
+			t.Fatalf("live = %d, want 0", got)
+		}
+		h.requirePending(0)
+	})
 }
 
 func TestRepeatedFireAfterExpiryIsIdempotent(t *testing.T) {

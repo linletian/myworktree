@@ -2628,30 +2628,110 @@ func TestHandleInstanceTTYWS_ResponsivePeerSurvivesReadDeadline(t *testing.T) {
 	const pingInterval = 100 * time.Millisecond
 	const readDeadline = 300 * time.Millisecond
 	addr, srv, _, instID, _ := ttyWSTestServerWithLiveness(t, k, pingInterval, readDeadline)
+	// pongTick is the client's proactive answer period: a third of the
+	// server's read deadline, so even a reader stalled for most of a
+	// deadline still has an answer in flight well inside it.
+	const pongTick = readDeadline / 3
 
 	// caps=ping opts into the TEXT heartbeat (issue #98), so both heartbeat
 	// frames are expected below.
 	c, _, _ := dialHandshake(t, addr, ttyWSPath(instID, "caps=ping,sync"))
 
+	// The client answers Pongs from an INDEPENDENT write path, never from
+	// the frame it just read (FLAKE-01 round 2). A browser's WebSocket stack
+	// does exactly that: the Pong is emitted when the ping ARRIVES, not
+	// after page script drains an event. The earlier shape
+	// (ReadMessage -> WritePong, serially) made the reply share the reader's
+	// scheduling: one >300ms stall on either side and the server's per-read
+	// 300ms deadline expired on a peer that was healthy all along - the
+	// false red this test kept producing under full-package -race load. The
+	// decoupling is therefore not a test workaround; it is the same liveness
+	// the production contract is written against, and it keeps the ORIGINAL
+	// kill power: the peer still survives only because the server refreshes
+	// its read deadline on each inbound Pong (verified against a
+	// Pong-ignoring mutant).
+	//
+	// The writer answers a ping only after the reader has seen one
+	// (pingSeen), so the proactive floor can never fabricate an answer to a
+	// ping the server never sent.
+	pins := make(chan []byte, 64)
+	pingSeen := make(chan struct{}, 1)
+	var pongWrites, pongProactive atomic.Int64
+	flushCtx, stopPong := context.WithCancel(context.Background())
+	pongDone := make(chan struct{})
+	go func() {
+		defer close(pongDone)
+		for {
+			select {
+			case <-flushCtx.Done():
+				return
+			case p := <-pins:
+				if err := c.WritePong(p); err == nil {
+					pongWrites.Add(1)
+				}
+			case <-time.After(pongTick):
+				// Proactive floor: answer at least every pongTick once a
+				// ping has been read, whether or not the reader is
+				// scheduled, so a stalled reader cannot starve the
+				// server past its deadline. Yield to a queued real ping.
+				select {
+				case <-pins:
+					continue
+				default:
+				}
+				select {
+				case <-pingSeen:
+				default:
+					continue
+				}
+				if err := c.WritePong(nil); err == nil { // RFC 6455: empty Pong
+					pongWrites.Add(1)
+					pongProactive.Add(1)
+				}
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		stopPong()
+		<-pongDone // join before the cleanup chain closes the conn
+	})
+
+	// The survival window is measured in WORK, not in wall-clock time: the
+	// test completes once it has answered minSurvivals RFC pings and seen
+	// minSurvivals text pings, so the window spans about 3 read deadlines of
+	// SERVER heartbeats however busy the machine is. Each read is separately
+	// bounded by frameBound, so a dead server still fails inside the test
+	// instead of hanging it, and a starved scheduler - which only ever
+	// stretches the window - no longer pushes a healthy server past a
+	// wall-clock finish line.
+	const minSurvivals = 9
+	// frameBound: a heartbeat that should arrive every pingInterval must be
+	// readable within this, or the server has stopped talking. It is generous
+	// relative to pingInterval so scheduling jitter never reads as a drop,
+	// and it stays far above the 300ms readDeadline it is meant to defeat.
+	const frameBound = 2 * time.Second
 	windowStart := time.Now()
-	surviveUntil := windowStart.Add(3 * readDeadline)
 	sawRFCPing, sawTextPing := 0, 0
-	for time.Now().Before(surviveUntil) {
-		if err := c.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+	for sawRFCPing < minSurvivals || sawTextPing < minSurvivals {
+		if err := c.SetReadDeadline(time.Now().Add(frameBound)); err != nil {
 			t.Fatalf("set read deadline: %v", err)
 		}
 		op, p, err := c.ReadMessage()
 		if err != nil {
-			t.Fatalf("a heartbeat-answering peer was dropped after %v with zero program output - liveness must ride heartbeat traffic, never output traffic (read error: %v)", time.Since(windowStart), err)
+			t.Fatalf("after %v of answering heartbeats (%d RFC, %d text) and zero program output the server dropped the peer - liveness must ride heartbeat traffic, never output traffic (read error: %v)", time.Since(windowStart), sawRFCPing, sawTextPing, err)
 		}
 		switch op {
 		case wsOpPing:
 			sawRFCPing++
-			// The browser's automatic answer, spelled in Go: the
-			// Pong is an inbound frame that refreshes the server's
-			// read deadline - this write is why the peer survives.
-			if err := c.WritePong(p); err != nil {
-				t.Fatalf("write pong: %v", err)
+			// Hand the ping to the independent writer; this goroutine
+			// never writes.
+			select {
+			case pingSeen <- struct{}{}:
+			default:
+			}
+			select {
+			case pins <- p:
+			default: // queue full: the proactive floor covers it
 			}
 		case wsOpText:
 			if strings.Contains(string(p), `"type":"ping"`) {
@@ -2662,12 +2742,10 @@ func TestHandleInstanceTTYWS_ResponsivePeerSurvivesReadDeadline(t *testing.T) {
 			// binary / pong / anything else: nothing to do.
 		}
 	}
-	if sawRFCPing < 3 || sawTextPing < 3 {
-		t.Fatalf("over %v of survival the server emitted %d RFC pings and %d text pings, want >= 3 each (pingInterval=%v) - the frames that keep a silent-but-healthy peer alive", 3*readDeadline, sawRFCPing, sawTextPing, pingInterval)
-	}
+	t.Logf("survived %v with %d RFC pings / %d text pings and %d pongs written (%d from the proactive floor) (pingInterval=%v, readDeadline=%v)", time.Since(windowStart), sawRFCPing, sawTextPing, pongWrites.Load(), pongProactive.Load(), pingInterval, readDeadline)
 
-	// Still fully usable at 3x the read deadline: a probe round trip
-	// proves reader, handler and write path are all alive...
+	// Still fully usable after 3x the read deadline of silence: a probe round
+	// trip proves reader, handler and write path are all alive...
 	if err := c.WriteText([]byte(`{"type":"ping"}`)); err != nil {
 		t.Fatalf("write probe after survival window: %v", err)
 	}

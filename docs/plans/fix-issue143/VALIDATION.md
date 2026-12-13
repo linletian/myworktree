@@ -434,3 +434,15 @@
 - **偏差清单**：零新偏差；唯一注记=既有已批准项（notes 图头 APPROVED BASELINE df33142 为设计签署快照，PLAN §4.1.1/T05 owner 裁定不随提交漂移）。
 - **主线程目视抽查**：scene-web-ui-expired（T24 时已核）、scene-reauth-resume（本批核）与实现契约一致。
 - **验证工程师**：studio2207/Qwen3.8-Flash-Next-oQ4e-mtp；未启 GUI/--control/浏览器；自有进程 0；证据 /tmp/mw-t71-evidence/+export 产物。
+
+## FLAKE-01 — 既有不稳定用例稳定化（2026-12-13，收口仲裁授权独立卡）
+
+- **基线/冻结对象**：`baab2e2`；仅修改 3 个测试文件（收口后 +220/−29+注释修正）：`internal/app/runtime_health_test.go`、`internal/authn/registry_clock_test.go`、`internal/app/tty_ws_test.go`。生产代码零改动、无新 seam、未回开 T12/T17/T20 生产卡。
+- **裁定来源**：收口仲裁（kimi-cn/k3.1-pro，owner 授权"非需求问题直接找仲裁决定"）——三处多批复现既有不稳定用例立即开独立修复卡：①runtime_health 删全进程 NumGoroutine 辅证（负载下 2s 松弛线误红）；②authn 200 轮统计性"双分支必须出现"改日志+两确定性先后子用例（T17 C4 先例）；③TTY responsive peer 删 900ms 墙钟线改工作量活性门。
+- **实现摘要**：①确定性断言集：done 由 loop 自身关闭、Stop 等待 join、join 后 started/stopped 均真、sticky+幂等块（Stop 后再 Start 不复活 done/不重装通道，变异复杀@:1016）——无墙钟、无全进程计数；恒真断言（relaunched&&!stillStarted）删除、未证实失败的替换检查按诚实结论删除后由 sticky 正确形态补位。②`TestExpiryAndRevocationRaceBranchByOrder`：expiry→refresh 与 refresh→expiry 两个定序解各自确定性判红；200 轮循环保留 exactly-once/唯一原因/live=0/pending=0/sum==200；分支分布仅日志（50×200 轮实测 4828/5172 无单边）。③TTY：≥9 组 RFC ping/pong+≥9 text ping 工作量门+逐帧 2s 有界读+最终 probe；客户端 Pong 回复与读取解耦（独立回写 goroutine+pingSeen 后 ~readDeadline/3 主动兜底 ticker，不伪造未见 ping 的存活）。
+- **验证命令与结果**（builder/tester/两评审多方独立复跑，`-count=1`）：gofmt/vet/build 干净；**全包 `go test -race ./internal/app` 连跑 3 次+3 次全绿**（tester+评审2 各自独立 3 次）；authn 目标 `-race -count=50`（10000 轮 0 单边）、app 两目标 `-race -count=30` 全绿；两包 plain 全绿；3 个历史 flake 候选 `-race -count=20` ok。
+- **变异证据**：仲裁指定三负向变异全杀（漏 join 两种形态/双通知双发/忽略 Pong）+builder 追加 7 变异（2 存活=等价或冗余守卫，tester 独立复核成立+反向可达对照证明非灵敏度不足）；评审2 独立 M1a/M1b/M1c/M2/M2b/M3/M4full/M5 全杀（M1c 证 sticky 块非恒真有承重、M2b 证洪频伪造不了存活、M4full 证子用例负断言真牙）；tester 复核 2 存活变异等价结论成立。
+- **评审与仲裁处置**：builder 链 studio2207 技术失败→deepseek/deepseek-flash（tester 同）；tester 首轮 FAIL（全包 race 门禁仍红+恒真断言）→builder 修复轮 2/3；评审1（opencode-go/muse-spark-1.3-contributor）APPROVE；评审2（minimax-cn/MiniMax-M3.1-Flash）APPROVE（F1 LOW 注释证据不实+M3b 变异实证→nit 收口修正为如实口径：定序解由子用例钉、并发 split 仅观测）；F2–F5 INFO 登记（runtime_health 复活形态覆盖窄、tty pins 丢弃分支无害、sum 断言冗余非本次引入、子用例与既有用例重复非缺陷）。
+- **登记口径**：并发 split 由断言降为纯观测（产品契约 at-most-once/唯一原因仍逐轮钉死，产品面非假绿）；TTY 窗口仍≈900ms 等价（9×100ms）——真正修误报的是解耦而非阈值；authn 长期分布仅 50 次抽样。
+- **隐私证据**：diff 扫 13 类敏感串 0 命中；auth.json mtime/size/sha256 未变。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE**；评审2（minimax-cn/MiniMax-M3.1-Flash）**APPROVE**（nit 收口经主线程核验）。

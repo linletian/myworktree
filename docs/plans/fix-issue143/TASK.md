@@ -552,6 +552,7 @@
   - **禁止**：不并行重复重型测试、不对同一失败无条件重跑、不为让测试绿而改断言。
   - **验证**：每项记录命令、退出码、失败/跳过和环境限制。
   - **完成证据**：VALIDATION 的 targeted 矩阵；失败则相应实现任务重开。
+  - **状态（2026-12-13，主集成者登记，FLAKE-01 独立卡）**：收口仲裁裁定三处既有不稳定用例立即开独立修复卡（不回开生产卡）：runtime_health 删全进程 NumGoroutine 辅证→确定性断言集（done/join/sticky+幂等，变异复杀）；authn 200 轮统计性双分支断言改日志+两确定性先后子用例（T17 C4 先例；并发 split 降为纯观测，at-most-once/唯一原因仍逐轮钉死）；TTY 删 900ms 墙钟线改工作量门+客户端 Pong 回复解耦（全包 race 连跑 3+3 次全绿）。builder 链 studio2207 技术失败→deepseek；tester 首轮 FAIL（门禁仍红+恒真断言）两轮修复后过。评审双 APPROVE（评审2 F1 注释如实化 nit 收口）。[VALIDATION.md](VALIDATION.md) FLAKE-01 节。
   - **承接 T12 观察（仲裁 K7-INFO1，2026-12-09）**：authn 并发生命周期用例以 `runtime.NumGoroutine()` 精确值断言（poller_test.go requirePollerJoined/requireSinglePoller），第三方负载下存在"只会误红、不会假绿"的 flake 风险——T70 若实际遇到该类 flake，先隔离复跑确认再记录，不预先削弱泄漏断言，必要时重开 T12 调整采样策略。GOCACHE 需指向可写目录（~/.cache/go-build 在沙盒只读）。
 
 - [x] **T71 — 校验最终 UI、FigCraft、PNG 与冻结边界一致**
