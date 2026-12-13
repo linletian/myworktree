@@ -483,3 +483,11 @@
 - **附带处置**：builder 误建到真实配置根的一条 portal 注册（pid 已死）已删除；生产两条注册完好。
 - **T83 待用户提供**：真实 Agent 任务连续性需用户侧提供真实执行中的 opencode/dsh 任务；沙盒只能观测 PID/进程存活，无法判定上游 continue/pause/cancel。
 - **验证工程师**：首实例 studio2207 技术失败→deepseek/deepseek-flash；GOCACHE/TMPDIR 已自清、自有进程 0、端口 38547 已释放、生产 daemon（6230/6243 等）未触碰。
+
+## T81 — 沙盒验收主站 TTY/SSE 撤销、读失败与禁止重连（2026-12-13）
+
+- **性质**：真实进程端到端验收（沙盒 XDG 隔离、真实二进制、真实 WS/SSE 客户端 wire 观测）。工程师链 studio2207 技术失败→deepseek/deepseek-flash。证据 /tmp/mw-t81-evidence/（JSONL 逐条含命令/时间线/wire 字面）。
+- **资源**：daemon 203.0.113.136:39181、XDG=/tmp/mw-t81-xdg（隔离副本）、MYWORKTREE_T80_LEASE_TTL=10s（注意：该变量为 Go duration，裸数字静默回退 24h——须写 10s，已登记供 T82）、-portal-port 0；daemon pid 309818 保留给 T82。真实 auth.json 前后 size=54/mtime/sha256 完全一致（零触碰；未 set-auth/clear-auth/regen、未传 -auth）。
+- **验收结果（7/7 PASS）**：①启动+登录换 lease：mw_main_<id>_lease HttpOnly/Max-Age=10/Lax/Path=/+mw_token Max-Age=0 清除、错 token 401；②TTY WS 撤销：101→ready→轮换副本 token→+371ms close 4401 "authentication revoked"（wire hex 1131…）→socket 关闭、close 后无帧、旧 token/lease 401；③SSE 撤销：+244ms `event: auth_expired`+`data: authentication revoked`→chunked 0 终止、无后续帧；④读失败：chmod 000→新 lease/新 token/POST /login 全 503 "auth config unavailable"、既有 WS+SSE 全程存活继续收帧、恢复 600→恢复服务；⑤自然到期（token 未变）：+9.75s WS 4401 "authentication expired"、SSE auth_expired+0、过期 lease 401 且 Set-Cookie=0（无自动续期）、1.2s 后仍 401、master token API 200；⑥禁止重连：3 个退避周期旧凭证全拒（旧 token 401、撤销 lease 401、WS 升级 302→/login、SSE 401、页面导航 302→/login 且 Set-Cookie=0 无新会话）。
+- **口径记录**：WS 升级无 API Accept ⇒ isAPIClient=false ⇒ 拒绝为 302 而非 401（401 只给 API/SSE）——既有契约；认证限流 20/min/IP 后 429 fail-closed（首轮步骤7 因前序拒绝累积触发，重启同 daemon 重置窗口后复跑通过）；T81 事件证据与 T20/T21/T19 的单元/变异证据互证。
+- **事件记录**：工程师自身客户端 bug 3 处自行修正（chunked 解析/ORIGIN 导出/go -mod=mod 误改 wt go.mod 已还原、patch sha 复核 797ac426…）。
