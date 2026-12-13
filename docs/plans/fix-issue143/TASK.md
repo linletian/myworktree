@@ -506,7 +506,7 @@
 
 ## 6. 当前产品文档
 
-- [ ] **T60 — 更新 ARCHITECTURE 的认证撤销架构与边界**
+- [x] **T60 — 更新 ARCHITECTURE 的认证撤销架构与边界**
   - **执行者**：文档工程师/agent。
   - **依赖**：T06、T13、T15–T19、T20、T21、T25–T28、T32、T33、T40–T46、T50–T52。
   - **允许修改**：仅 `docs/ARCHITECTURE.md` 的直接相关认证/实例连接章节。
@@ -514,8 +514,9 @@
   - **禁止**：不改写历史章节事实，不在 cookie 验收未完成时提前宣称 D2-B 已解决，不宣称 issue 的登出偏差已解决，不把整体全局 HTTP 超时治理纳入本任务。
   - **验证**：与代码和 PLAN 状态矩阵逐项一致；主站第 2 变更单独 revert 后不留下它所不包含的代理协议声明。
   - **完成证据**：文档 diff 和一致性核对。
+  - **状态（2026-12-13，docs 链首节点登记）**：§6 统一动态 token/空 token/`-auth`/Portal lease 口径，新增 §6.1 代际原始值比较、1s 检测、在途写与 TTY/SSE deadline、读失败、loopback、代理双端关闭、进程/listener 保留与重认证边界，§6.2 per-daemon lease、purpose/audience/名称隔离、固定/滑动、跨 origin 同 audience/expiry、服务端到期、SameSite/Origin、Portal 与 Cookie 增长；同步清理 §8/§9 旧 `mw_token` 与“不同 origin Cookie 不可达”表述，并登记 Portal 横幅不输出 token 值/片段。真实轮换、短 TTL 浏览器和上游任务连续性仍待 T80–T84，不写作发布文档的已完成事实。证据见 [VALIDATION.md](VALIDATION.md) T60–T63 节。
 
-- [ ] **T61 — 更新 API 的 4401、SSE event 与 dsh gate 契约**
+- [x] **T61 — 更新 API 的 4401、SSE event 与 dsh gate 契约**
   - **执行者**：文档工程师/agent。
   - **依赖**：T06、T13、T15–T19、T20、T21、T25、T28、T40、T41、T45、T46、T51、T52。
   - **允许修改**：仅 `docs/API.md` 直接相关端点。
@@ -523,8 +524,10 @@
   - **禁止**：不改变其他 WS/SSE 帧和 API 契约描述。
   - **验证**：协议字段、状态码和 best-effort 边界与实现完全一致；第 2 变更不含尚未实现的代理文档。
   - **完成证据**：API diff 和协议核对。
+  - **状态（2026-12-13，docs 链首节点登记）**：通用认证节及 TTY/SSE/dsh/Portal/login 对应段已同步 4401 双 reason、`auth_expired` best-effort、401/503/空 token、per-daemon lease、一次性 `mw_lease`、master-token 与 Cookie 寿命差异、无 main lease 无远程 src、非导航不 Set-Cookie、显式书签/多标签页/Portal Open 边界。证据见 [VALIDATION.md](VALIDATION.md) T60–T63 节。
+  - **登记口径（收口仲裁事项四/五承接）**：事项四维持裸 `/api` 字面口径——它不是 `/api/` 前缀路径，满足 GET/HEAD 与其余导航条件时可按导航执行 query-token lease bootstrap，但不因此新增端点或改变路由；事项五维持条款 10——有效 master token 的显式书签/历史可在通过既有 Origin 检查的跨站顶层 GET 换 lease，`Sec-Fetch-Site` 不作 allowlist，主站 SameSite/Origin 对状态变更 POST 的防护不变；Sec-Fetch-Site 收紧仍为观察项，不在本批改代码。
 
-- [ ] **T62 — 同步中英文 README 的 hot auth reload 行为变更**
+- [x] **T62 — 同步中英文 README 的 hot auth reload 行为变更**
   - **执行者**：文档工程师/agent。
   - **依赖**：T06、T13、T19、T20、T25–T28、T32、T33、T40–T46、T50–T52。
   - **允许修改**：`README.md`、`README.zh-CN.md` 的现有认证热加载说明；`internal/cli/cli.go` 中 `-auth` flag 帮助/直接注释及必要 `cli_test.go`。不得改 CLI 配置写盘行为。
@@ -532,8 +535,9 @@
   - **禁止**：不顺带修正无关文档，不写真实命令输出或 token。
   - **验证**：中英文语义一致，原“`--auth` override takes precedence”客户端语义不得残留；`go test ./internal/cli/` 通过且 CLI 配置写盘不变；动态 token/CLI 说明随 PLAN 第 3 原子变更，cookie 说明随第 4，不提前宣称后续行为完成。
   - **完成证据**：双语文档 diff、CLI 帮助 diff 和针对性测试。
+  - **状态（2026-12-13，docs 链首节点登记）**：中英文 Remote access 均补 hot reload 断连/重登与原实例保留、`-auth` 仅 opencode 上游、空 token 入口差异、per-daemon 固定/滑动 lease、地址栏清理、显式书签、多标签页/多 daemon/重启/Portal 独立登录、master-token API 与 Cookie 寿命差异及强 token 提醒；Portal Cookie 段同步 lease-only。`internal/cli/cli.go` 仅改 `-auth` 帮助和 `resolveGlobalAuthToken` 直接注释，配置写盘行为未改。验证见 [VALIDATION.md](VALIDATION.md) T60–T63 节。
 
-- [ ] **T63 — 添加准确边界的 CHANGELOG 条目**
+- [x] **T63 — 添加准确边界的 CHANGELOG 条目**
   - **执行者**：主集成者或文档工程师。
   - **依赖**：T06、全部实现任务、T02。
   - **允许修改**：`CHANGELOG.md` 当前 Unreleased。
@@ -541,6 +545,8 @@
   - **禁止**：不得写“所有认证寿命问题均已解决”；测试数量没有实际统计就不写。
   - **验证**：条目只描述实际已验证行为。
   - **完成证据**：CHANGELOG diff 与 VALIDATION 一致。
+  - **状态（2026-12-13，docs 链首节点登记）**：Unreleased 新增撤销/恢复、进程/listener 保留、login 503、`-auth` 与空 token 行为、D2-B lease/到期/地址栏清理、dsh/Portal bootstrap、旧 Cookie/重启/多标签页/多 daemon/Portal 边界、Portal 根页面 query 不变、`/api/*?token=` 无会话与登出未覆盖偏差；明确建议升级重启全部旧 daemon，避免新旧 `mw_token` 种/清混跑反复要求登录。未写测试数量或宽泛完成声明。
+  - **登记口径（流程状态边界）**：本批四卡只登记已实现契约与自动验证事实；真实 token 轮换、5–15s 短 TTL 浏览器验收、真多进程/浏览器矩阵和上游运行任务连续性仍属 T80–T84（授权、T81/T82 验收、T83 独立连续性、T84 清理），未因此写成已完成，也不替代 T91 的最终收口判定。证据见 [VALIDATION.md](VALIDATION.md) T60–T63 节。
 
 ## 7. 自动验证与真实沙盒
 

@@ -85,7 +85,7 @@ func startCmd(logger *log.Logger, prog string, args []string) error {
 	// NOTE: Default listen changed from 127.0.0.1:0 to 0.0.0.0:0 (breaking change).
 	// This binds to all network interfaces to support remote access.
 	fs.StringVar(&listen, "listen", "0.0.0.0:0", "listen address")
-	fs.StringVar(&auth, "auth", "", "auth token for remote access (auto-generated once and persisted if not provided)")
+	fs.StringVar(&auth, "auth", "", "opencode upstream auth token (client gates use auth.json; auto-generated once and persisted if empty)")
 	fs.StringVar(&tlsCert, "tls-cert", "", "path to TLS certificate PEM")
 	fs.StringVar(&tlsKey, "tls-key", "", "path to TLS private key PEM")
 	fs.BoolVar(&open, "open", defaultOpen, "open browser")
@@ -519,8 +519,9 @@ func readPassword() (string, error) {
 	return string(data), nil
 }
 
-// resolveGlobalAuthToken returns the effective auth token.
-// If auth is provided via flag, it is used as-is.
+// resolveGlobalAuthToken returns the opencode upstream process credential.
+// An explicit flag is used as-is for that upstream purpose only; it never
+// overrides the main/dsh/Portal client gates, whose source is auth.json.
 // Otherwise, it reads from global config; if empty, a new 32-char hex token
 // is generated via crypto/rand and persisted to global config.
 func resolveGlobalAuthToken(auth string, logger *log.Logger) string {

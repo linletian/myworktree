@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/linletian/myworktree/main/scripts/i
 - **原生对无头环境友好** —— 放到服务器、虚拟机、CI 机器上都行；Tailscale 隧道打通远程访问。
 - **Portal 仪表板** —— 单一共享入口端口，自动发现本机所有仓库里正在跑的实例。
 - **开箱即用的全局认证 + CSRF** —— HttpOnly Cookie + double-submit CSRF，首次启动自动生成 32 字符 hex token。
-- **配置热加载** —— `mw config regen` 重新生成 token / 重新载入配置，无需重启 daemon。
+- **配置热加载** —— `mw config regen` 重新生成 token / 重新载入配置，无需重启 daemon；远程活跃页面会断开并要求重新登录，实例进程继续运行。
 - **Changes 面板里的文件预览 & 差异** —— 点击任意已变更或未跟踪文件即可看带行号的预览和 diff。
 - **dsh Web 实例** —— 把 DeepSeek Harness 浏览器 UI 作为受管实例内嵌（工作区注册表按 worktree 隔离、会话池共享、越界只提醒；见 `docs/plans/dsh-native-ui/`）。**需要 dsh 0.2.x**（`[0.2.0, 0.3.0)`；**不再支持 0.1.x**——0.2 起 RPC 方法名改为 `<namespace>/<method>` 斜线端点，参数嵌套在 `payload.args.request`）。支持远程访问（LAN/Tailnet）：每实例反代上的 WS↔SSE 桥（`/api/remote.mux`）+ 注入式连接 shim；loopback 访问在整个受支持的 0.2.x 区间均可用。
 - **分支 divergence 徽标** —— 一眼看清分支相对上游 ahead / behind 状态，支持定时刷新。
@@ -59,7 +59,7 @@ myworktree 只做管理，不碰项目具体内容：
 - 前端页面关闭/刷新后：后端 instance 继续运行；重新打开可回放输出并继续交互
 - UI 提供传输状态标记（websocket/sse/polling）和 WS 重连按钮
 - 服务重启后会自动把历史残留的 `running` 记录回收到 `stopped`
-- 可选内置 HTTPS（`--tls-cert/--tls-key`），非 loopback 监听必须 `--auth`
+- 可选内置 HTTPS（`--tls-cert/--tls-key`），非 loopback 客户端认证统一读取全局 `auth.json`
 - 回放落盘日志脱敏（覆盖常见 secret 与 `sk-...`）
 - MCP 接口（`/api/mcp/tools`、`/api/mcp/call`）
 - Portal 仪表板：共享入口端口，跨仓库自动发现运行实例
@@ -68,7 +68,7 @@ myworktree 只做管理，不碰项目具体内容：
 - **PTY 日志改为内存环形缓冲** — 每个实例的 PTY 日志存放在有界的内存环形缓冲（默认每实例 32 MB、硬上限 256 MB、全局预算不超过系统内存的 25%）而不是磁盘日志文件，消除长时间 PTY 重负载会话的磁盘写放大。`LogBufferBytes` 可覆盖单实例上限；启动后若超出全局预算，接口返回 `503` 及结构化 `log_buffer_budget_exceeded` 响应体。
 - **Changes 面板文件预览** — 点击任意已变更或未跟踪文件即可预览：带行号、格式化视图与差异视图（未跟踪文件提供合成 diff，已处理 `quotePath`）。
 - **分支 divergence 徽标** — 侧栏在分支相对上游 ahead/behind 时显示分歧徽标，支持定时刷新。
-- **`mw config regen` 与认证热加载** — 命令行重新生成配置；认证 token / 配置变更无需重启 daemon 即生效。
+- **`mw config regen` 与认证热加载** — 命令行重新生成配置；认证 token / 配置变更无需重启 daemon 即生效。轮换或 Cookie 到期会断开远程活跃页面并要求重新登录，但不会停止实例。
 - **Tags 配置目录** — 可直接从 UI 打开 tags 配置目录，开箱自带合理的默认 tags。
 - **daemon 资源监控** — 资源统计 API 现在把 mw daemon 进程本身计入全局合计，UI 中以独立行展示。
 
@@ -323,7 +323,15 @@ mw config
 # Token 存储在 ~/.config/myworktree/auth.json（0600 权限）
 ```
 
-当未提供 `--auth` 且 `auth.json` 中无已有 Token 时，CLI 会**自动生成一个随机的 32 字符 hex Token** 并持久化。这确保实例默认启用认证。实例级别 `--auth` 参数优先级高于全局 Token。
+当未提供 `--auth` 且 `auth.json` 中无已有 Token 时，CLI 会**自动生成一个随机的 32 字符 hex Token** 并持久化。显式 `--auth` 不再覆盖主站、dsh 或 Portal 的客户端认证 gate：这些 gate 统一读取 `auth.json`，该 flag 仅保留为 opencode 上游进程凭证来源。使用 `mw config set-auth` 自定义 Token 时必须选择足够强的随机值；泄露的签名 lease 可用于对弱 master token 做离线 HMAC 猜测。
+
+### 热加载与浏览器会话
+
+- daemon 无需重启即可发现 Token 变化；主站热加载只读取 `auth.json`，不会改写该文件。轮换会撤销旧远程连接，主站/dsh 固定 24 小时 Cookie 到期也会断开远程活跃页面。重新登录并刷新页面/iframe 后可连接**原实例**；实例进程、每实例 listener 和服务端历史保留，不会另起第二个实例。
+- 确认为空的 Token 只放开主站远程 gate。dsh 远程入口（`401`）与 Portal（受保护路由 `401`、`/api/auth` 返回 `400`）继续 fail-closed。浏览器重新登录和 master-token API 认证不受 Cookie 到期影响：显式 Bearer/query API 凭证在各端点支持的形式下持续有效，直到 Token 被撤销。
+- 浏览器只保存 per-daemon lease Cookie：`mw_main_<instance_id>_lease`、`mw_dsh_<instance_id>_lease`、`mw_portal_<instance_id>_lease`。主站/dsh 固定 24 小时；当前 Portal holder 的 lease 在每次 Cookie 认证成功后滑动续期 24 小时。旧版 `mw_token` 会被清除且不做迁移，因此升级后的浏览器或 daemon 重启（audience 更换）都需要重新登录。
+- 主站首次 Token bootstrap 成功后会清除地址栏 Token，后续同源 API/WS/SSE 使用 lease Cookie。显式保存的 `?token=` 书签仍可在 master token 有效时申请新 lease。同一 daemon 的多个标签页共享并替换同用途 Cookie，已建连接仍按原 expiry 断开；不同 daemon 使用不同 Cookie 名，不再相互覆盖。
+- Portal 登录保持独立。Open 链接只是不带 token/lease/handoff 的普通目标 daemon URL，不做自动 SSO，目标按需要求自己的登录。Portal holder 迁移后需重新登录 Portal；Portal 登出/到期不会撤销其他 daemon 的主站/dsh 会话。
 
 ### Portal 仪表板
 
@@ -331,9 +339,9 @@ mw config
 
 - 自动发现并列出所有跨仓库运行中的实例
 - 点击实例直接跳转到其 Web UI（通过实例端口直连——Portal 反向代理 `/s/<repo-hash>/` 计划中但尚未实现）
-- 使用 **HttpOnly Cookie**（`mw_token`）进行认证——Token 不出现在 URL 或 JS 中
+- 仅使用当前 holder 的 **HttpOnly lease Cookie**（`mw_portal_<instance_id>_lease`）认证仪表板；旧版 `mw_token` 会被清除且不再接受。`/api/*?token=` 仍是无状态 master-token API 调用，不建立浏览器会话；请通过显式仪表板登录建立会话。
 - 登录/登出端点采用 **CSRF 防护**（double-submit cookie 模式）
-- Cookie 具备 24 小时**滑动过期**机制（每次认证成功的请求自动刷新有效期）
+- Portal lease 具备 24 小时**滑动过期**机制（每次 Cookie 认证成功后刷新）；Bearer/query master-token API 调用不会续期。
 
 设置 `--portal-port 0` 可禁用 Portal。
 
