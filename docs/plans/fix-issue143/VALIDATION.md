@@ -509,3 +509,16 @@
 - **登记口径**：上游 /api/* 语义依赖=大声失败而非静默绿；ready 超时丢 handle 的既有 manager 问题因兜底收敛为不泄漏；IPv6/非回环既有限制；mock 旧形态=覆盖增强待办。
 - **隐私**：冒烟进程内一次性假 token；auth.json mtime/size/sha256 未变；真实 HOME opencode 目录零触碰（fd 自检+find -newermt 双证）；评审2 自披露：一次未隔离的 opencode --version 向真实 opencode.log 追加 1 行（仅日志追加）。
 - **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）**APPROVE** ×2；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES → 收口后 **APPROVE**。
+
+## T82 — 沙盒验收 opencode/dsh 双端撤销/到期及原实例重认证（2026-12-13，三轮完成）
+
+- **性质**：真实进程端到端验收（XDG+DSH_HOME 隔离、真实二进制、真实 WS/SSE/opencode v2.4.4）。工程师 deepseek/deepseek-flash 三轮；证据 /tmp/mw-t82-evidence/（24+ 文件 JSONL）。
+- **dsh 侧（全 PASS）**：mw_lease 引导（iframe_src len126 零 master token）→302 种 mw_dsh_<id>_lease（Max-Age=10/HttpOnly/Lax）+mw_token 清除→cookie 导航 200 零 Set-Cookie（不续期）→purpose/audience 隔离矩阵（dsh lease 打主站 401、main lease 打 dsh 代理 401、main lease 打主站 200）→轮换后 /api/remote.mux 101 连接 3.44s 内关闭（含 1s 检测窗；无 cookie 对照 401）→旧 dsh lease 401。
+- **opencode 侧**：F2 修复（driver 正则，4c2b6f3）解除阻塞——实例 running（真实 opencode v2.4.4）、?token= 导航 200+<base href>、/api/event SSE 200 经代理、轮换后 SSE +420ms 断开（连接关闭，非 auth_expired 帧——opencode 走 RevokeNotify→cancel）、轮换前 token 再请求 401。
+- **到期补验（仲裁要求，解除"14s 存活"疑点）**：新鲜 main lease（cookie-only，无 query/Bearer）→SSE 200 后 **9834ms 断开**（lease deadline 驱动，daemon 日志无 revoked/gen bump——到期不走 authGen，与 T26 opencode_expiry_test 一致）；同 cookie 请求 401 且 Set-Cookie=0；token sameValue、master token 200。**根因更正**：前轮 14s 存活的请求形态未含新鲜 lease/轮次口径差异——本轮按仲裁口径复测即按期断开；前轮结果登记为"到期未通过待归因"已被本轮推翻。
+- **重认证两组 PASS**：撤销后与到期后分别重新 POST /login→重载→同实例 ID/PID/host/port/worktree、经代理真实建 session（ses_d913513c…）后两次重登录读取 sameSessionIds=true、opencode 主进程恒 549713 零第二实例（ps 差集）。
+- **daemon 重启隔离**：停止后重建——daemonID ab9a453e→0a40d02f、重启前 dsh lease 重放 401、旧代理端口 ECONNREFUSED、旧 PID 退出。
+- **语义登记（仲裁裁定）**：F4=正确行为——main-cookie 通道直达 opencode 代理且随 main lease 到期（本轮已证 9834ms）；master-token/query 通道无自然到期（受 authGen 约束，轮换即断）——两通道分开记录，不得概括"opencode 无 lease"；F5=既有产品语义——UI Restart=新实例 ID+restarted_from、daemon 重启不自动拉起先前实例，T82"恢复原实例"仅指存活时重登录重连（同 ID/PID/port/worktree/历史）。
+- **沙盒 SOP 缺口与修正**：F1=四 XDG 须齐全（CONFIG/DATA/STATE/CACHE；opencode 子进程曾触碰真实 ~/.local/share/opencode shm/wal——如实登记：元数据变化、主库 mtime 未变、已停实例遏制、业务数据写入未证实）；F6/F7=宿主会话导出的 DSH_HOME 被 daemon 继承传给 dsh 子进程（读写真实 ~/.dsh）——显式覆盖 DSH_HOME=/tmp/… 后 /proc fd 零 $HOME/.dsh、真实 ~/.dsh（.credentials.yaml 2026-10-16）mtime 未变；SOP 固化=四 XDG+DSH_HOME 显式覆盖+子进程 environ/fd 复核。F3 修复核实：daemon 日志 "Remote access token: <redacted>"。
+- **事件与资源**：daemon 549547 已停、端口释放（不留保留口径）；真实 auth.json/opencode auth.json/真实 ~/.dsh 全程零触碰（前后 sha/mtime 三组一致）；证据扫描 0 token/0 lease 值。
+- **T83 衔接**：真实 Agent 任务连续性需用户侧提供真实执行中的任务（continue/pause/cancel 分别如实记 PASS/FAIL/INCONCLUSIVE，进程存活不能替代）——**待用户提供，未验收**。
