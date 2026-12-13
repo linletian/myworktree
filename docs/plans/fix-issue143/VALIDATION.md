@@ -460,3 +460,13 @@
 - **隐私与范围自查**：最终 diff 仅含允许的 8 个文件；扫描 token/lease 全值及片段、私钥、`sk-…`、私网/VPN IP、主机名、本机账户名和用户绝对路径，无真实敏感命中。正则对 `Bearer authentication`、`?token=` 文档占位及本自查行的命中经逐行复核为协议文字/扫描说明，不是凭证；未读取或变更真实 `auth.json`。
 - **未验证/流程边界**：本批是文档与帮助同步，不重跑 T10–T52 的行为矩阵，也不把文档一致性核对冒充真实沙盒。真实 token 轮换、5–15s 短 TTL 浏览器、真多进程/浏览器矩阵待 T80–T82；上游运行任务在断链后的连续性由 T83 独立判定；资源与真实 token 基线清理由 T84 复核。T80–T84 未完成前不得据此宣称真实轮换/浏览器验收完成或 T91 收口。
 - **自测后清理**：仅使用上述 `/dev/shm` 自建 cache/tmp 与 `/tmp/mw-t6063-evidence/`；测试未启动 daemon、浏览器或长期进程。缓存清理由本批收尾命令复核并删除，证据目录保留。
+
+## 收口参考跑 — 全仓 go test ./... + race（2026-12-13，非 T85）
+
+- **性质**：收口仲裁事项二裁定"FLAKE-01 与文档落位后执行一次全仓普通+race 作为编码收口参考；T85 仍须在沙盒返工及 T84 后对最终代码再跑，沙盒后代码变化使参考结果失效"。
+- **基线**：`dc43ad2`（工作树开跑干净、收尾复查干净）。验证工程师链 studio2207 技术失败→deepseek/deepseek-flash。
+- **结果**：`go test ./... -count=1` EXIT 0；`go test -race ./... -count=1` EXIT 0；两轮均 22/22 包 ok、RUN=1308/PASS=1303/FAIL=0/SKIP=5、DATA RACE=0；串行执行、无并行重型测试、无隔离复跑触发（0 失败）。
+- **SKIP 5 项（预期，同 T70 清单）**：TestRRFixtureChild、TestRuntimeHealthFaultHelper（子进程 helper）、TestTTYMetricsRingFieldsOnSummaryLine、TestTTYMetricsHandshakeLineCarriesWindowFields（-tags ttymetrics）、TestOpencodeUpstreamContract（opt-in 契约探针）。
+- **flake 候选表现**：TestRuntimeHealthStopJoinsAndIsSticky ×2 PASS、TestExpiryAndRevocationRaceNotifyExactlyOnce ×2 PASS（FLAKE-01 稳定化生效）、TTY responsive peer 全族两轮全 PASS。
+- **证据**：/tmp/mw-ref-evidence/（plain/race 完整日志+exit 码+SUMMARY.md）；/dev/shm 缓存已自清、自有进程 0。
+- **口径**：本参考跑不勾选 T85；T85 在沙盒专项（T80–T84，owner 最后处理）之后对最终代码执行。
