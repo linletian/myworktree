@@ -11,7 +11,6 @@ package authq
 import (
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 )
 
@@ -31,20 +30,23 @@ const CookiePrefix = "mw_"
 // without the lease it has to verify.
 const LeaseQueryParam = "mw_lease"
 
-// credentialSegRe matches one token=<value> or mw_lease=<value> segment at
-// the start of the query or after & / ; separators. The value is
-// everything up to the next separator, so it also matches values with
-// malformed %-escapes.
-var credentialSegRe = regexp.MustCompile(`(^|[&;])(token|mw_lease)=[^&;]*`)
-
 // StripToken removes the master token and the mw_lease bootstrap
 // parameters from rawQuery. When the query parses cleanly it round-trips
 // through url.Values (only touched when a credential is present, so
 // unrelated parameters keep their original encoding and order otherwise).
-// On a parse failure (e.g. a malformed %-escape) re-encoding would mangle
-// unrelated parameters, so the credential segments are stripped verbatim
-// instead; if no credential segment is recognizable, the query is dropped
-// entirely rather than forwarding a credential we cannot identify.
+// On a parse failure (e.g. a malformed %-escape) the whole query is dropped
+// — fail-closed: StripToken returns "". A query the parser could not
+// understand is never forwarded, because the credential it may carry cannot
+// be identified reliably from raw bytes.
+//
+// That fail-closed decision is the PR #166 review fix (arbitration VALID).
+// The previous fallback stripped token/mw_lease segments verbatim with a
+// regex over the raw query, which a percent-encoded credential key defeated:
+// `to%6ben=<value>` does not match the literal `token=` segment, so the
+// credential survived the fallback and a downstream decoder resolved the key
+// back to token and forwarded to upstream. Only a query that url.ParseQuery
+// understood can be proven credential-free, so a malformed query is dropped
+// as a whole rather than forwarded with an unidentifiable credential.
 //
 // Ordering constraint: callers must consume the INBOUND raw query first —
 // the dsh bootstrap validates the mw_lease it was handed off the original
@@ -56,20 +58,15 @@ func StripToken(rawQuery string) string {
 		return ""
 	}
 	q, err := url.ParseQuery(rawQuery)
-	if err == nil {
-		if !q.Has("token") && !q.Has(LeaseQueryParam) {
-			return rawQuery
-		}
-		q.Del("token")
-		q.Del(LeaseQueryParam)
-		return q.Encode()
-	}
-	if !credentialSegRe.MatchString(rawQuery) {
+	if err != nil {
 		return ""
 	}
-	cleaned := credentialSegRe.ReplaceAllString(rawQuery, "")
-	cleaned = strings.TrimLeft(cleaned, "&;")
-	return cleaned
+	if !q.Has("token") && !q.Has(LeaseQueryParam) {
+		return rawQuery
+	}
+	q.Del("token")
+	q.Del(LeaseQueryParam)
+	return q.Encode()
 }
 
 // StripMyworktreeCookies is the single shared Cookie-header filter every

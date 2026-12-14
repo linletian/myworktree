@@ -59,16 +59,29 @@ func TestStripToken(t *testing.T) {
 		{"directory=/x&token=secret123", "directory=%2Fx"},
 		{"token=secret123&session=abc", "session=abc"},
 		{"session=abc&token=secret123&plan=1", "plan=1&session=abc"},
-		// semicolon separators (url.Values accepts both).
-		{"a=1;token=sec;b=2", "a=1;b=2"},
-		// malformed %-escape: parse fails, token segments stripped
-		// verbatim so the credential cannot leak.
-		{"token=abc%zz&dir=x", "dir=x"},
-		{"dir=x&token=abc%zz", "dir=x"},
-		{"a=1;token=abc%zz;b=2", "a=1;b=2"},
-		// parse failure with no recognizable token segment: drop the
-		// query rather than forward a credential we cannot identify.
+		// semicolon separators: url.ParseQuery treats ";" as a separator and
+		// rejects the query as malformed ("; is not a valid separator"), so
+		// StripToken drops the whole query (fail-closed, PR #166).
+		{"a=1;token=sec;b=2", ""},
+		// malformed %-escape: parse fails, the whole query is dropped
+		// (fail-closed, PR #166) — a credential-free malformed query is
+		// dropped too, because it cannot be proven credential-free.
+		{"token=abc%zz&dir=x", ""},
+		{"dir=x&token=abc%zz", ""},
+		{"a=1;token=abc%zz;b=2", ""},
 		{"dir=%zz&x=1", ""},
+		// PR #166 review input: a percent-encoded credential key inside a
+		// malformed query must not survive the fail-closed path.
+		{"token=visible&to%6ben=encoded-secret&bad=%", ""},
+		{"mw%5flease=x&token=a&bad=%", ""},
+		// percent-encoded credential keys in a cleanly parsed query still
+		// decode to token/mw_lease and are deleted; unrelated parameters are
+		// preserved. (A clean parse with a credential-free decoded key set
+		// round-trips verbatim — see TestStripTokenCleanQueryWithoutCredentialRoundTrips.)
+		{"to%6ben=secret&keep=1", "keep=1"},
+		{"keep=1&to%6ben=secret", "keep=1"},
+		{"mw%5flease=x&keep=1", "keep=1"},
+		{"keep=1&mw%5flease=x&keep2=2&keep=3", "keep=1&keep=3&keep2=2"},
 
 		// mw_lease rides the same path as token (PLAN §5.F 第 9 条):
 		// both credentials go, unrelated parameters keep order and
@@ -85,12 +98,15 @@ func TestStripToken(t *testing.T) {
 		{"mw_other=keep&mw_lease=L1", "mw_other=keep"},
 		{"mw_leased=keep", "mw_leased=keep"},
 		{"MW_lease=keep&token=T", "MW_lease=keep"},
-		// semicolon separators with mw_lease (parse failure path).
-		{"a=1;mw_lease=L1;b=2", "a=1;b=2"},
-		{"a=1&mw_lease=L%zz;b=2", "a=1;b=2"},
-		{"a=1;mw_lease=L1&token=%zz", "a=1"},
-		// No recognizable credential segment → the whole query is dropped
-		// (unrelated malformed value alone is not a credential).
+		// semicolon separators with mw_lease: url.ParseQuery rejects ";"
+		// separators as malformed, so the whole query is dropped
+		// (fail-closed, PR #166).
+		{"a=1;mw_lease=L1;b=2", ""},
+		{"a=1&mw_lease=L%zz;b=2", ""},
+		{"a=1;mw_lease=L1&token=%zz", ""},
+		// Malformed query with no credential at all: still dropped
+		// (fail-closed, PR #166 — a query the parser rejects cannot be
+		// proven credential-free, so nothing about it is preserved).
 		{"dir=%zz&mw_other=1", ""},
 	}
 	for i, c := range cases {
@@ -120,6 +136,12 @@ func otherParamNames(raw string) []string {
 
 // TestStripTokenNoCredentialInOutput proves the return value carries
 // neither the master token nor the lease, whatever the shape of the query.
+//
+// The percent-encoded credential-key inputs are part of the PR #166 review
+// fix: credentialParamNames only recognizes the literal token/mw_lease
+// names, so an encoded key (`to%6ben`, `mw%5flease`) that a downstream
+// decoder would resolve is NOT a credential by its name test — the value
+// scan below is what must catch the leak for those shapes.
 func TestStripTokenNoCredentialInOutput(t *testing.T) {
 	token := "mw_secret_token_value_1234"
 	lease := "v1.main.audience.12345.sig"
@@ -130,6 +152,9 @@ func TestStripTokenNoCredentialInOutput(t *testing.T) {
 		"a=1;token=" + token + ";mw_lease=" + lease,
 		"token=" + token + "%zz&mw_lease=" + lease,
 		"dir=%zz&token=" + token,
+		// percent-encoded credential keys, in a malformed query (the PR #166
+		// review's bypass input) and alone.
+		"token=visible&to%6ben=" + token + "&mw%5flease=" + lease + "&bad=%",
 	} {
 		got := StripToken(in)
 		if strings.Contains(got, token) || strings.Contains(got, lease) {
@@ -138,6 +163,24 @@ func TestStripTokenNoCredentialInOutput(t *testing.T) {
 		}
 		if names := credentialParamNames(got); len(names) > 0 {
 			t.Fatalf("credential parameter(s) %v survived", names)
+		}
+	}
+}
+
+// TestStripTokenCleanQueryWithoutCredentialRoundTrips pins the other half of
+// the fail-closed change: a query that parses cleanly and carries no
+// credential is returned verbatim, so unrelated encoding and order survive.
+func TestStripTokenCleanQueryWithoutCredentialRoundTrips(t *testing.T) {
+	for _, in := range []string{
+		"directory=/x",
+		"mw_leased=keep",
+		"MW_lease=keep",
+		"mw_other=keep",
+		"a=1&b=%2F",
+	} {
+		if got := StripToken(in); got != in {
+			t.Fatalf("clean credential-free query must round-trip verbatim: got %s, want %s",
+				previewQuery(got), previewQuery(in))
 		}
 	}
 }
