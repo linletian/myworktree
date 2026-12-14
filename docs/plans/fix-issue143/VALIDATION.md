@@ -547,3 +547,16 @@
   - OBS-T83-4（观察边界）：dsh 会话无法动态观察——沙盒无可用模型凭据，owner 无法驱动 dsh 会话；dsh 侧连续性由 T82 沙盒验收（重认证恢复原会话历史）+T44/T46 单元证据代偿。
 - **资源与凭证**：T83 沙盒（worktree/daemon 663902/XDG/DSH_HOME）已全部清理（daemon 停止、端口 39183 释放、worktree 注销、隔离目录删除、凭证副本销毁）；仅 /tmp/mw-t83-evidence/ 保留。真实 auth.json 54B/mtime=1794215493/sha256=880c617… 未变 ✓；~/.dsh/.credentials.yaml 未变 ✓；~/.dsh/sessions 与 ~/.local/share/opencode 数据目录 17:00 后有写入=owner 自有常驻实例（dsh web 13478/28833、opencode serve 41051）的正常运行写入+owner 自身操作，沙盒侧实例为 XDG/DSH_HOME 隔离，精确逐笔归属不声明。
 - **结论**：T83 PASS。至此 T80–T84 全部完成（T83 以 owner 亲历方式闭环）。
+
+## T83UI — T83 观察到的三个前端细节缺陷修复（2026-12-14，owner 授权直接处理）
+
+- **基线/冻结对象**：`2c79a3c`；修改 `internal/ui/static/index.html`（三修复+F1 闩卫+注释口径）+ 新增 `internal/ui/testdata/t83_ui_defects.test.mjs`（6 测试）+ `internal/ui/t83_ui_defects_test.go` + 既有 `auth_revoke_teardown.test.mjs`/`connection_overlay_auth.test.mjs` 锚点更新（latch 计数 9→10 补函数名）。kinds/*.js 零改动（T24 latch 冻结不触）；iPadOS 冻结资产零触碰（Resource Monitor 不在冻结范围，builder 核对 IPADOS-UI-COMPATIBILITY.md:5）。
+- **根因与修复（双评审确认）**：
+  - **OBS-T83-1（已修）**：teardownAllTransportsOnAuthRevoke→disconnectTTY 先摘 ws.onclose 再 close，原"ws closed, retrying..."徽章重绘路径永不跑→徽章停留 "websocket live"。修复：teardown 末尾 updateStatus("disconnected")（绑 state.activeInst）。
+  - **OBS-T83-2（本批未修——机理待查，如实登记）**：500ms handshake 兜底窗口<backoff 下界 750–1250ms（TTY_RECONNECT_BASE 1000×0.75），主路径 onclose 接管不可能落进窗口，三条件让位在自动主路径为 no-op（探针：主序/退化序/基线 fallbackDialed 全 true）；owner 场景疑在 5s handshake 路径，本批不追。**保留三条件让位为窄防御语义**（500ms 内已被外部接管时避免重复传输），测试名/头注改为 defensive guard、明写 NOT FIXED/MECHANISM OPEN；无任何"已解决 owner 观察项"表述。
+  - **OBS-T83-3（已修）**：Resource Monitor 是 open `<dialog>`（top layer，任何 z-index 都压不过 #connection-overlay:9999）；showAuthExpired 只画遮罩不关 dialog；openModalMonitor/fetchMonitorStats 无闩卫。修复：showAuthExpired 关闭全部 dialog[open]+两函数加 authExpired 闩卫（STATUS 冻结行随对话框关闭消失、轮询拦截）。
+- **首轮评审发现并已修（双评审独立同发现 F1）**：新增"关闭全部 dialog"经 modal-monitor close 监听直调无闩卫的 fetchMonitorAlerts→放回一发死凭据 401（探针：基线 0 调用→首版 1 调用，计入 allowAuthAttempt 1/20 限额）。修复：fetchMonitorAlerts 首行闩卫+锚点 9→10+close 派发零请求回归用例（探针红绿：回退 guard 红/修后绿）。
+- **变异证据**：builder 自证 5 变异+tester 独立 7 变异（A–D+附加 C2/D2/G）全杀、survived=0；评审2 delta 独立抽验：F1 探针红绿、新用例有牙（撤闩卫 2 FAIL）、闩卫非恒真死卫（改 if(true)→6+ 既有用例 FAIL）、F2 口径核对（四路径无"已修复"表述）。
+- **登记口径**：OBS-T83-2 **未修**——机理待查（500ms<750ms 下界；owner 场景疑在 5s handshake 路径），后续卡处理；F3 LOW 残余登记（全量 close 绕过各 dialog 自身清理+prototype close 补丁 10ms 后 focusTerminal 可能抢焦点——清理状态随重登 reload 消失，未证成业务损害）；dialog[open] 全关对无关模态的影响=页面仅 monitor 一处 close 监听+revoke 后恢复即重载（评审2 INFO 判可接受）；latch 计数锚点为函数名级（新 guard 站点须同步）。
+- **验证**：gofmt/vet/build 干净；go test ./internal/ui ok；node 全量 **522 pass/0 fail**；t83 套件 6/6。builder 链 studio2207 技术失败→deepseek/deepseek-flash。隐私：auth.json 仅 stat 未读未写；diff 零命中。
+- **双评审结论**：评审1（opencode-go/muse-spark-1.3-contributor）REQUEST_CHANGES（F1）→ 收口后 **APPROVE**；评审2（minimax-cn/MiniMax-M3.1-Flash）REQUEST_CHANGES（F1/F2）→ 收口后 **APPROVE**。仲裁（kimi-cn/k3.1-pro）：F1 VALID 随批、F2 修复声明失实改诚实登记、F3 INVALID 登记、F4–F6 INFO。

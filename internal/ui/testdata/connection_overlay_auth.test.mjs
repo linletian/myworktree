@@ -301,10 +301,11 @@ test("issue #137: source anchors — the stop-retrying contract is still in the 
 
   assert.equal(
     count(script, "if (state.authExpired === true) return;"),
-    7,
-    "refresh(), startMonitorAlertsPolling(), the visibilitychange restart, connectTTY(), startSSE(), loadLog() " +
-    "and the legacy input POST all bail out (issue #143 T23 added the last two, so no session born after the " +
-    "revoke — or a click that survived the #137 mask — can put the dead credential back on the wire)",
+    10,
+    "refresh(), startMonitorAlertsPolling(), the visibilitychange restart, connectTTY(), startSSE(), loadLog(), " +
+    "the legacy input POST, openModalMonitor(), fetchMonitorStats() and fetchMonitorAlerts() all bail out " +
+    "(issue #143 T23 added loadLog and the input POST; T83 added the three monitor entries — the light badge poll " +
+    "included, because closing the dialog repaints the badge and that repaint is a request)",
   );
   assert.equal(
     count(script, "showConnectionFailure(e);"),

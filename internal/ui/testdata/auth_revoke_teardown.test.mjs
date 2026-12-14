@@ -436,19 +436,23 @@ test("issue #143 T22: connectTTY's closure timers cannot rebuild a transport onc
 
   const tick = new Function("session", "connectTTY", "setTimeout", "clearInterval", "console", "retries", "maxRetries",
     "return " + sliceArrowAfter(script, "session.ttyStateCheckInterval = setInterval(") + ";");
-  const handshakeArm = new Function("session", "ws", "state", "id", "updateStatus", "startSSE", "setTimeout", "console",
+  const handshakeArm = new Function("session", "ws", "state", "id", "updateStatus", "startSSE", "setTimeout", "console", "hasLiveTTYConnection",
     "return " + sliceArrowAfter(script, "handshakeTimeout = setTimeout(") + ";");
 
   // Control, before any revoke: both deferred callbacks do reach a dial.
   const c = makeHarness({ legacySessions: {} });
   const cs = c.sessions["inst-a"] = makeSession("inst-a", c);
   cs.ttyState = "HANDSHAKING";
+  // The deferred-fallback guard (issue #143 T83 OBS-T83-2) stands down when
+  // the session already holds a stream — this control is about the dial, so
+  // clear the fixture stream first (a HANDSHAKING session has none).
+  cs.logStream = null;
   const cScheduled = [];
   tick(cs, c.api.connectTTY, (cb) => { cScheduled.push(cb); return 1; }, () => {}, console, 10, 10)();
   cScheduled.forEach((cb) => cb());
   assert.deepEqual(c.dials, ["connectTTY:inst-a"], "control: the state-check tick dials while the credential is alive [sched=" + cScheduled.length + " fn=" + typeof c.api.connectTTY + " ttyState=" + cs.ttyState + "]");
   const cDeferred = [];
-  handshakeArm(cs, cs.ttySocket, c.state, "inst-a", (m) => c.statuses.push(m), c.api.startSSE, (cb, ms) => { cDeferred.push({ cb, ms }); return 1; }, console)();
+  handshakeArm(cs, cs.ttySocket, c.state, "inst-a", (m) => c.statuses.push(m), c.api.startSSE, (cb, ms) => { cDeferred.push({ cb, ms }); return 1; }, console, () => false)();
   assert.equal(cs.ttySocket.closed, 1, "control: the handshake arm closes its own dead socket");
   assert.equal(cDeferred.length, 1, "control: and defers an SSE dial by 500ms");
   assert.equal(cDeferred[0].ms, 500);
@@ -465,7 +469,7 @@ test("issue #143 T22: connectTTY's closure timers cannot rebuild a transport onc
 
   const ws = fakeSocket("ghost");
   const deferred = [];
-  handshakeArm(s, ws, h.state, s.id, (m) => h.statuses.push(m), h.api.startSSE, (cb, ms) => { deferred.push({ cb, ms }); return 3; }, console)();
+  handshakeArm(s, ws, h.state, s.id, (m) => h.statuses.push(m), h.api.startSSE, (cb, ms) => { deferred.push({ cb, ms }); return 3; }, console, () => false)();
   deferred.forEach((p) => p.cb());
   assert.equal(ws.closed, 0, "the arm's own session.ttySocket === ws identity check no longer matches");
   assert.equal(h.eventSources.length, 0, "and startSSE opened no stream — it bails at the latch guard");
@@ -529,7 +533,7 @@ test("issue #143 T22: source anchors — the closure-local timer inventory and t
   const sseBody = sliceBlock(script, "function startSSE(session) {");
   assert.match(connectBody, /let connectTimeout = setTimeout\(/, "connectTimeout is still closure-local");
   assert.match(connectBody, /handshakeTimeout = setTimeout\(/, "handshakeTimeout is still closure-local");
-  assert.match(connectBody, /setTimeout\(\(\) => startSSE\(session\), 500\)/, "the handshake arm's deferred SSE dial");
+  assert.match(connectBody, /setTimeout\(\(\) => \{\s*\n\s*if \(session\.ttyState === 'READY'\) return;\s*\n\s*if \(hasLiveTTYConnection\(session\.id\)\) return;\s*\n\s*if \(session\.logStream\) return;\s*\n\s*startSSE\(session\);\s*\n\s*\}, 500\)/, "the handshake arm's deferred SSE dial");
   assert.match(connectBody, /session\.ttyStateCheckInterval = setInterval\(/, "the state-check interval");
   assert.match(connectBody, /setTimeout\(\(\) => connectTTY\(session\), 50\)/, "its deferred reconnects");
   assert.match(sseBody, /es\.onerror = \(\) => \{ es\.close\(\); setTimeout\(\(\) => startSSE\(session\), 2000\); \};/, "startSSE's anonymous retry");

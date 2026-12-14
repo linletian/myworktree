@@ -3491,6 +3491,21 @@
             // fresh page load rebuilding window.state. No other overlay state
             // may clear it — see showConnectionLost/hideConnectionOverlay.
             state.authExpired = true;
+            // Issue #143 T83 OBS-T83-3: an open modal <dialog> is painted in
+            // the browser's TOP LAYER, which no z-index can outrank — the
+            // #137 overlay is z-index 9999 inside the normal layer, so a
+            // Resource Monitor dialog left open across the revoke stays
+            // VISIBLE ABOVE the mask (its 2s poll was stopped, so its rows
+            // freeze at the last "running"). Close every open dialog so the
+            // mask actually covers the page; a closed dialog's poll is
+            // already stopped, and recovery is the page reload after
+            // re-login. Only top-layer dialogs are affected; plain overlays
+            // and the status bar keep their existing stacking.
+            if (typeof document !== "undefined" && document && typeof document.querySelectorAll === "function") {
+                for (const dlg of document.querySelectorAll("dialog[open]")) {
+                    if (dlg && typeof dlg.close === "function") dlg.close();
+                }
+            }
             const overlay = document.getElementById("connection-overlay");
             if (overlay) {
                 const title = overlay.querySelector(".conn-title");
@@ -3697,6 +3712,15 @@
             // re-sets the latch and re-runs stopAuthPolling, both no-ops
             // here by construction.
             showAuthExpired(false);
+            // Issue #143 T83 OBS-T83-1: the status bar still reads "websocket
+            // live" after this teardown — disconnectTTY detaches ws.onclose
+            // BEFORE closing, so the "ws closed, retrying..." repaint that
+            // lives on the onclose path never runs, and step 4 touched only
+            // the overlay, not the transport badge. There is no socket left;
+            // flip the badge to dead explicitly, after the overlay (the #137
+            // classification copy is already painted, and this repaint is
+            // the last status word the session gets).
+            if (state.activeInst) updateStatus("disconnected");
             return true;
         }
 
@@ -9761,7 +9785,30 @@
                             if (state.activeInst === id) updateStatus("handshake timeout");
                             session.ttyState = 'DISCONNECTING';
                             ws.close();
-                            setTimeout(() => startSSE(session), 500);
+                            // T83 defensive guard (OBS-T83-2 itself is NOT
+                            // fixed in this batch; mechanism open): the
+                            // fallback is a ONE-SHOT dial, not a per-timeout
+                            // retry. ws.close()
+                            // above fires ws.onclose (code 1006 — the server
+                            // never sent the ready frame), which nulls the
+                            // socket, forces IDLE and arms a backoff reconnect;
+                            // that reconnect's own socket then gets ITS OWN 5s
+                            // handshake window, so if this branch fired on
+                            // every timeout the page would schedule one
+                            // startSSE per dead connection (and each startSSE
+                            // failure re-dials on its own 2s es.onerror). The
+                            // single deferred attempt is kept, but it stands
+                            // down when the session has been taken over in the
+                            // meantime: a READY socket, a live connection, or a
+                            // logStream already open for the session all mean
+                            // the fallback is stale — dialling again would
+                            // stack a second transport over the live one.
+                            setTimeout(() => {
+                                if (session.ttyState === 'READY') return;
+                                if (hasLiveTTYConnection(session.id)) return;
+                                if (session.logStream) return;
+                                startSSE(session);
+                            }, 500);
                         }
                     }, 5000);
                 };
@@ -10616,6 +10663,15 @@
         }
 
         async function fetchMonitorAlerts() {
+            // Issue #143 T83 (arbitration F1): the badge poll is the one
+            // monitor request that keeps running with the dialog CLOSED, so
+            // closeMonitorModal's own post-close repaint (handleMonitorDialogClose
+            // -> fetchMonitorAlerts) is exactly the "close the dialog onto a
+            // dead credential" path T83 adds: without this guard that repaint
+            // would put the revoked credential back on the wire and charge
+            // the per-IP auth limiter. Same sticky #137 latch as every other
+            // poller; recovery is the page reload after re-login.
+            if (state.authExpired === true) return;
             // While the Resource Monitor dialog is OPEN, its own 2s full
             // poll (renderMonitorStats) owns the status-bar badge and paints
             // the fresh FULL alert set on it; this ~10s light poll carries
@@ -10688,6 +10744,10 @@
         }
 
         function openModalMonitor() {
+            // Issue #143 T83 OBS-T83-3: a dead credential owns a full-page
+            // mask; the monitor has nothing to show and its poll would only
+            // 401 into the limiter. Refuse to open under the latch.
+            if (state.authExpired === true) return;
             const dlg = document.getElementById("modal-monitor");
             dlg.showModal();
             fetchMonitorStats();
@@ -10739,6 +10799,12 @@
         }
 
         async function fetchMonitorStats() {
+            // Issue #137/T83: a dead credential cannot refresh the monitor —
+            // release the poll loop and leave the last painted "running" rows
+            // alone (the page reloads after re-login). The dialog was already
+            // closed by showAuthExpired; this guard keeps a stray or
+            // re-opened dialog from hammering the auth limiter.
+            if (state.authExpired === true) return;
             // Defense in depth (F-N1): a stray or leaked tick must be a
             // no-op. This pre-await check is the BACKSTOP for a tick that
             // had NOT YET STARTED — one queued behind the dialog's own
