@@ -411,35 +411,30 @@ term.onData(data => {
 });
 ```
 
-The `isTerminalQueryResponse()` function detects:
-- Complete sequences with ESC prefix: `ESC]11;rgb:...`, `ESC[?1;2c`, `ESC[?2027;0$y`
-- Partial sequences (split or fragmented): `;1R`, `rgb:...`, `?2027;0$y`
+The `isTerminalQueryResponse()` function detects only complete, case-sensitive responses with an ESC prefix: CPR, DA, DECRPM, OSC colour reports and DECRPSS. Plain text and bare fragments such as `11R`, `1;2c`, `rgb:...` and `?2027;0$y` are preserved. OSC title input, DCS requests and lowercase `r` sequences such as DECSTBM are not responses and pass through.
 
-Additionally, output sanitization strips `ESC[?1007h` (DECSET alternate scroll mode) so wheel events are not translated into Up/Down key input when returning to shell contexts.
+Output sanitization follows the same boundary: response-shaped text without ESC is preserved because readline can emit indistinguishable fragments and ordinary content can have the same bytes. OSC responses must carry BEL or ST. Separately, output sanitization strips `ESC[?1007h` (DECSET alternate scroll mode) so wheel events are not translated into Up/Down key input when returning to shell contexts.
 
 #### Known Limitations & Risks
 
 **⚠️ This implementation has limitations documented in `docs/TERMINAL_FILTER_REVIEW.md`:**
 
-1. **Cannot distinguish user intent**: If a user intentionally sends `ESC[c` to query terminal attributes, it will be filtered as well.
+1. **Cannot distinguish identical bytes**: A user paste that is byte-for-byte a complete automatic response can still be filtered; public `term.onData()` exposes no source metadata.
 
-2. **Regex limitations**: CSI patterns may have edge cases not covered.
+2. **Chunk boundaries**: A response split across separate `onData` chunks is not reassembled by the input predicate. Output filtering is also chunk-local: an OSC response split before BEL/ST is deliberately preserved in full across both writes rather than partially removed or buffered, a trade-off accepted to stop ordinary-text loss.
 
-3. **False positives on small coordinates**: Cursor position reports with small coordinates may be incorrectly filtered.
+3. **Automatic response policy is unchanged**: Complete automatic responses are still dropped, even when a program might be waiting for one. Issue #163 does not settle that independent protocol question.
 
-4. **Incomplete coverage**: Some terminal response types (DSR, etc.) are not explicitly handled.
+4. **Incomplete coverage**: Some terminal response types are not explicitly handled.
 
 5. **Architecture consideration**: The filter is placed in the input path (`term.onData`), which handles user keystrokes. See the review document for detailed analysis of input vs output path considerations.
 
 #### Future Considerations
 
 If issues arise with the current filtering approach:
-1. Refer to `docs/TERMINAL_FILTER_REVIEW.md` for detailed analysis
-2. Consider alternative approaches:
-   - Move filtering to the output path (log filtering)
-   - Configure xterm.js to suppress automatic query responses
-   - Add user intent detection (keyed sequences vs automatic responses)
-3. Update `docs/TERMINAL_IO_ANALYSIS.md` with any new findings
+1. Refer to `docs/TERMINAL_FILTER_REVIEW.md` for detailed analysis.
+2. Do not reintroduce bare response-shaped matching on output; investigate source-aware response handling instead.
+3. Update `docs/TERMINAL_IO_ANALYSIS.md` with any new findings.
 
 #### Related Documents
 
