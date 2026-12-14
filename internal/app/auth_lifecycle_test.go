@@ -1736,11 +1736,12 @@ func TestRefreshRemoteGateTokenAndGenerationAreOneSnapshot(t *testing.T) {
 	// takes it too.
 	//
 	// There is deliberately no credential→generation ledger here. Over a mutable
-	// token source that direction is NOT sound: the loader runs outside the
-	// authority lock, so a refresh that read an older value can be applied after a
-	// newer one and lift that older credential onto a fresh generation. Pristine
-	// code does that routinely, and a ledger keyed by credential would report it
-	// as a torn read.
+	// token source that direction is NOT sound: before the PR #166 review fix
+	// (arbitration VALID) a refresh that read an older value could be applied
+	// after a newer one and lift that older credential onto a fresh generation;
+	// Refresh is now serialised by refreshMu so application order is load-start
+	// order, but a credential-keyed ledger would still be the wrong shape for a
+	// concurrent observer and is not added here.
 	record := func(who string, gen uint64, idx uint64) {
 		var msg string
 		mu.Lock()

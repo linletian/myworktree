@@ -929,10 +929,12 @@ func TestRaceConcurrentUnregisterDetachesExactlyOnce(t *testing.T) {
 }
 
 // TestRaceConcurrentRefreshPublishesNoDuplicateRevocation races several
-// refreshers that each produce a distinct token (last-writer-wins is the T12
-// observation, so extra bumps are expected) while connections keep registering.
-// The invariant is that no connection is ever notified twice and the ledger
-// drains.
+// refreshers that each produce a distinct token while connections keep
+// registering. Since the PR #166 review fix (arbitration VALID) Refresh calls
+// are serialised by refreshMu, so application order is load-start order and
+// the outcome is no longer last-writer-wins; the test deliberately asserts
+// only the quiescent invariant that survives either serialisation: no
+// connection is ever notified twice and the ledger drains.
 func TestRaceConcurrentRefreshPublishesNoDuplicateRevocation(t *testing.T) {
 	const rounds = 40
 	const refreshers = 4

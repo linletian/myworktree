@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"myworktree/internal/config"
 )
@@ -541,3 +543,187 @@ func TestConfigLoaderProductionWiringOnTempDir(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+// --- PR #166 review fix (arbitration VALID): Refresh load+apply serialisation ---
+
+// TestRefreshAppliesInLoadOrder pins the serialisation of Refresh calls (PR
+// #166 review fix, arbitration VALID). refreshMu makes load+apply one section,
+// so application order is load-start order and an older read cannot apply
+// after a newer one. The deterministic interleaving:
+//
+//  1. baseline = old (gen 0).
+//  2. the second Refresh reads old and then blocks inside its loader.
+//  3. the third Refresh reads new and must wait for the second's section.
+//  4. the second is released: it applies old (no change) and its section ends
+//     with gen still 0, bumping nothing.
+//  5. the third applies new: gen 1, bumping once.
+//
+// Final snapshot = new at gen 1. On the pre-fix code the third applied new
+// while the second was still blocked, then the second's apply of old overwrote
+// it and bumped again (gen 2, token old) — which this test catches.
+func TestRefreshAppliesInLoadOrder(t *testing.T) {
+	oldTok, newTok := "tok-old-fixture", "tok-new-fixture"
+
+	r := New()
+	if res := r.Refresh(func() (string, error) { return oldTok, nil }); !res.Initialized || res.Gen != 0 {
+		t.Fatalf("baseline: %+v", res)
+	}
+
+	// Second Refresh: reports it entered the loader, then blocks.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	secondDone := make(chan ApplyResult, 1)
+	go func() {
+		secondDone <- r.Refresh(func() (string, error) {
+			close(entered)
+			<-release
+			return oldTok, nil
+		})
+	}()
+	<-entered
+
+	// Third Refresh: must NOT overtake the blocked second; refreshMu is held
+	// by the second until its section ends.
+	thirdReturned := make(chan ApplyResult, 1)
+	go func() {
+		thirdReturned <- r.Refresh(func() (string, error) { return newTok, nil })
+	}()
+	select {
+	case <-thirdReturned:
+		t.Fatal("a later Refresh overtook an earlier blocked Refresh (load+apply is not serialised)")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Snapshot is readable while a load is blocked and still shows the
+	// baseline — the blocked refresh has not applied anything yet.
+	if snap := r.Snapshot(); snap.AuthGen != 0 || snap.LastLoadOK != true {
+		t.Fatalf("snapshot moved while the blocked refresh held the section: gen=%d", snap.AuthGen)
+	} else if snap.Token != oldTok {
+		t.Fatalf("blocked-refresh snapshot token changed (len %d)", len(snap.Token))
+	}
+
+	// A live registration of the current generation made while the second's
+	// load is blocked.
+	var oldHookCalls atomic.Int64
+	if _, err := r.Register(0, func() { oldHookCalls.Add(1) }); err != nil {
+		t.Fatalf("register gen 0: %v", err)
+	}
+
+	close(release)
+	secondRes := <-secondDone
+	if secondRes.Gen != 0 || secondRes.RevokedConns != 0 {
+		t.Fatalf("blocked refresh: %+v, want a no-op apply at gen 0", secondRes)
+	}
+
+	thirdRes := <-thirdReturned
+	if !thirdRes.Bumped || thirdRes.Gen != 1 || thirdRes.RevokedConns != 1 {
+		t.Fatalf("third refresh: %+v, want a single bump to gen 1 revoking 1 conn", thirdRes)
+	}
+
+	// Final state: the newer read survives at gen 1 and the gen-0 connection
+	// is revoked exactly once (by the third's bump, not by the blocked old
+	// apply).
+	snap := r.Snapshot()
+	if snap.AuthGen != 1 || !snap.LastLoadOK || snap.Token != newTok {
+		t.Fatalf("final snapshot gen=%d ok=%v, want gen 1 ok with the newer token", snap.AuthGen, snap.LastLoadOK)
+	}
+	if got := r.LiveRegistrations(); got != 0 {
+		t.Fatalf("live registrations after the bump = %d, want 0", got)
+	}
+	waitForPoll(t, settleBudget, "the revoked hook to be published", func() bool {
+		return oldHookCalls.Load() == 1
+	})
+	if n := oldHookCalls.Load(); n != 1 {
+		t.Fatalf("old-generation hook calls = %d, want 1", n)
+	}
+}
+
+// TestRefreshLockLeavesSnapshotAndRegisterFree proves refreshMu only guards
+// Refresh calls (PR #166 review fix, arbitration VALID). While a Refresh is
+// blocked inside its loader (holding refreshMu), Snapshot and Register must
+// complete within a bounded time and see the current generation; after the
+// blocked Refresh is released its bump still detaches a registration made
+// during the block.
+func TestRefreshLockLeavesSnapshotAndRegisterFree(t *testing.T) {
+	r := New()
+	if res := r.Refresh(func() (string, error) { return "tok-1", nil }); !res.Initialized || res.Gen != 0 {
+		t.Fatalf("baseline: %+v", res)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	blockedDone := make(chan ApplyResult, 1)
+	go func() {
+		blockedDone <- r.Refresh(func() (string, error) {
+			close(entered)
+			<-release
+			return "tok-2", nil
+		})
+	}()
+	<-entered
+
+	// The blocked Refresh holds refreshMu. Snapshot and Register must not
+	// block on it.
+	snap := make(chan Snapshot, 1)
+	go func() { snap <- r.Snapshot() }()
+	select {
+	case s := <-snap:
+		if s.AuthGen != 0 {
+			t.Fatalf("snapshot during block: gen=%d, want the pre-load baseline 0", s.AuthGen)
+		}
+	case <-time.After(settleBudget):
+		t.Fatal("Snapshot blocked while a Refresh held refreshMu")
+	}
+
+	var hookCalls atomic.Int64
+	registerDone := make(chan error, 1)
+	go func() {
+		_, err := r.Register(0, func() { hookCalls.Add(1) })
+		registerDone <- err
+	}()
+	select {
+	case err := <-registerDone:
+		if err != nil {
+			t.Fatalf("Register of the current generation must succeed during a blocked load: %v", err)
+		}
+	case <-time.After(settleBudget):
+		t.Fatal("Register blocked while a Refresh held refreshMu")
+	}
+
+	// An expiring registration of the current generation must be accepted
+	// during the block too.
+	registerExpiringDone := make(chan error, 1)
+	go func() {
+		_, err := r.RegisterExpiring(0, time.Now().Add(time.Hour), func() {})
+		registerExpiringDone <- err
+	}()
+	select {
+	case err := <-registerExpiringDone:
+		if err != nil {
+			t.Fatalf("RegisterExpiring of the current generation must succeed during a blocked load: %v", err)
+		}
+	case <-time.After(settleBudget):
+		t.Fatal("RegisterExpiring blocked while a Refresh held refreshMu")
+	}
+
+	if got := r.LiveRegistrations(); got != 2 {
+		t.Fatalf("live registrations during block = %d, want 2", got)
+	}
+
+	// Release the blocked Refresh: tok-2 bumps to gen 1 and must revoke both
+	// registrations made during the block.
+	close(release)
+	res := <-blockedDone
+	if !res.Bumped || res.Gen != 1 {
+		t.Fatalf("blocked refresh: %+v, want bump to gen 1", res)
+	}
+	if res.RevokedConns != 2 {
+		t.Fatalf("RevokedConns = %d, want 2 (the registrations made during the block)", res.RevokedConns)
+	}
+	if n := hookCalls.Load(); n != 1 {
+		t.Fatalf("hook calls = %d, want 1", n)
+	}
+	if got := r.LiveRegistrations(); got != 0 {
+		t.Fatalf("live registrations after bump = %d, want 0", got)
+	}
+}

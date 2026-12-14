@@ -1242,8 +1242,10 @@ func TestRecoveredPanicsKeepTheLoopAliveAndNeverPrint(t *testing.T) {
 
 // TestRaceConcurrentRefreshAgainstPollerTicks closes T10's deferred F2. The
 // semantics are the ones T10 fixed and the T12 card records: several callers may
-// refresh concurrently with the poller and the outcome is last-writer-wins, so the
-// test asserts the quiescent invariants instead of any particular order:
+// refresh concurrently with the poller. Since the PR #166 review fix
+// (arbitration VALID) Refresh calls are serialised by refreshMu, so the outcome
+// is load-start order rather than last-writer-wins; the test still asserts the
+// quiescent invariants instead of any particular order, so it covers both:
 //
 //   - every successful load published exactly one bump except the baseline, so
 //     authGen equals the number of successful loads minus one;

@@ -251,6 +251,7 @@
   - **完成证据**：authq 测试全绿，所有代理可复用同一脱敏路径。
   - **状态（2026-12-10，主集成者登记）**：builder（studio2207 首节点）完成 `StripToken` 双删（`credentialSegRe` 精确 `token|mw_lease`，保留原编码/顺序）+ 共享 `StripMyworktreeCookies`（逐 header/逐 Cookie 删 `mw_` 前缀、保序保值、空结果删 header，大小写敏感理由入注释）；tester 同模型独立复跑 PASS（3/3 变异 killed + 恒等对照）；双评审均 APPROVE（评审2 12 变异 11 杀、M8 空白归一化存活 + F1–F6）；仲裁裁定 F1–F5 VALID（注释-事实一致性：TrimSpace/重组口径修正、断言注释纠正、与 dsh Director EqualFold 有意差异注明、bootstrap 先读原始 query 顺序约束、"must call" 措辞）、F6 INVALID（非规范化键无实曝面）。收口仅注释+1 用例（`inner space run kept`，M8 转杀自证），生产逻辑零改动。最终 authq 21 RUN 全绿、race ok、opencode_web/dsh_web 回归 ok。**登记口径**：Director 接线属 T27/T32/T42 义务，本卡只交付可复用脱敏路径；query 形式遗留 `mw_token=` 按 PLAN 只删 token/mw_lease。证据见 [VALIDATION.md](VALIDATION.md) T18 节。
   - **承接（T27/T32/T42，2026-12-10）**：opencode_web/proxy.go 与 dsh_web/proxy.go 目前仅调 StripToken（dsh 另有自有 `mw_token`+`dsh-auth-*` 规则），两 Director 均须接到 `StripMyworktreeCookies`；dsh bootstrap 必须先消费入站原始 query 验 lease 再脱敏出站（authq.go 注释已注明顺序约束）。
+  - **修订（PR166-REWORK，2026-12-14）**：PR #166 评审发现解析失败 verbatim 正则回退会残留百分号编码凭证键（`to%6ben=` 解码即 `token`，下游转发上游，仲裁 VALID）；StripToken 解析失败行为改为 **fail-closed 整串丢弃**，`credentialSegRe` 与 regexp 回退分支已删除，成功解析路径（无凭证原样返回保序保编码、有凭证 Values.Encode 双删）不变。见 [VALIDATION.md](VALIDATION.md) PR166-REWORK 节。
 
 ## 4. 主站长连接与 Web UI
 

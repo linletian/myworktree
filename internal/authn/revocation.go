@@ -210,9 +210,26 @@ func applyLoadResult(prev state, raw string, loadErr error) (state, ApplyResult)
 // the detach/selection happens inside the lock; the fan-out, i.e. invoking the
 // revoke hooks, runs after the lock is dropped. It starts no goroutines; the
 // 1-second poller that calls Refresh arrives in T12.
+//
+// Refresh calls are serialised by refreshMu (PR #166 review fix, arbitration
+// VALID): the previous behaviour let two in-flight loads apply in load-finish
+// order rather than load-start order, so a read that observed an older token
+// could be applied after a newer one and lift that older credential onto a
+// fresh generation. refreshMu orders the whole load+apply section per call,
+// so application order equals load-start order and a superseded earlier read
+// can no longer overwrite a newer state. refreshMu guards nothing but Refresh
+// calls: Snapshot and Register/RegisterExpiring never acquire it, so a load
+// blocked inside the loader does not block snapshot reads or registration of
+// the current generation.
 type Revocation struct {
 	mu    sync.RWMutex
 	state state
+
+	// refreshMu serialises Refresh's load+apply section (PR #166). It is
+	// acquired before the loader runs and released after the state transition,
+	// and is never held across publishRevocation. Guarded order: refreshMu,
+	// then mu — nothing takes refreshMu while holding mu.
+	refreshMu sync.Mutex
 
 	// conns is the connection ledger guarded by mu. It is usable at its zero
 	// value; see registry in registry.go.
@@ -240,6 +257,13 @@ func New() *Revocation {
 // The returned ApplyResult is exactly what applyLoadResult computed for the
 // state that was current when the transition was applied.
 //
+// Refresh calls are serialised by refreshMu (PR #166 review fix): the load
+// and the apply happen as one section, so calls are applied in the order they
+// took their load, and a read that started earlier can no longer apply after
+// a later one (an apply whose raw token equals the current state's token
+// changes nothing and bumps nothing). Snapshot and Register do not take
+// refreshMu, so a load blocked in the loader leaves them free.
+//
 // When the apply bumps the generation, Refresh is also the single atomic
 // revocation publisher (T11, PLAN §5.A 第 4 条): the registrations of every
 // older generation are detached inside the same critical section that wrote the
@@ -247,6 +271,38 @@ func New() *Revocation {
 // between, and the collected hooks are invoked only after the lock is dropped
 // (§2.2 第 6 条). An initialization or an unchanged value publishes nothing.
 func (r *Revocation) Refresh(load Loader) ApplyResult {
+	// refreshMu.Lock/defer ensures the ordering lock is released even if the
+	// loader panics, so a panicking load cannot wedge every later Refresh,
+	// and publishRevocation still runs only after the section returned
+	// normally — outside every mutex.
+	var (
+		res     ApplyResult
+		revoked []*Registration
+	)
+	func() {
+		r.refreshMu.Lock()
+		defer r.refreshMu.Unlock()
+		res, revoked = r.loadAndApplyLocked(load)
+	}()
+
+	// Outside both mutexes: hooks may close channels or cancel contexts, and
+	// must not block (see RevokeHook).
+	r.publishRevocation(revoked)
+	return res
+}
+
+// loadAndApplyLocked is the load+apply section of Refresh, run while the
+// caller holds refreshMu. It returns the ApplyResult and the detached
+// registrations whose hooks the caller must publish after both refreshMu and
+// mu are released.
+//
+// The state transition and the detach of older-generation registrations are
+// still one critical section under r.mu, so "revoke then register an old
+// generation" can only ever be answered as a refusal; refreshMu only orders
+// the sections of concurrent Refresh calls against each other. The state
+// transition reads r.state under its write lock, so Snapshot always observes a
+// complete transition.
+func (r *Revocation) loadAndApplyLocked(load Loader) (ApplyResult, []*Registration) {
 	var (
 		raw     string
 		loadErr error
@@ -267,10 +323,7 @@ func (r *Revocation) Refresh(load Loader) ApplyResult {
 	}
 	r.mu.Unlock()
 
-	// Outside the mutex: hooks may close channels or cancel contexts, and must
-	// not block (see RevokeHook).
-	r.publishRevocation(revoked)
-	return res
+	return res, revoked
 }
 
 // Snapshot returns the current state as an immutable value.
