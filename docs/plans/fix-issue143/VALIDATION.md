@@ -535,3 +535,15 @@
 - **进程**：无本任务残留（现存 dsh web 13478/28833、opencode serve 41051、另一任务 e2e 550146/550455 均为 owner 既有实例，未触碰）。
 - **真实凭证复核**：auth.json 54B/mtime=1794215493/sha256=880c61733153428d ✓（全程未变）；~/.dsh/.credentials.yaml mtime=2026-10-16 ✓；~/.local/share/opencode 数据目录 12:00 后有改动=已登记的 T82 F1 事件（沙盒子进程触碰 shm/wal，已遏制、业务写入未证实）+ owner 常驻 opencode --service（pid 41051，09:34 起）自身正常写入——两者区分登记，后者为 owner 日常运行。
 - **执行者**：主集成者（lead）直接执行；主工作树 CLEAN @ 8ea4cbb+本批。
+
+## T83 — 上游运行任务断链后连续性（2026-12-14，owner 亲自观察，PASS）
+
+- **性质**：owner 用真实任务在沙盒实例（203.0.113.136:39183，四 XDG+DSH_HOME 隔离、24h lease、真实二进制含全部修复）上亲历 5 轮 token 轮换断链与重认证恢复。轮换由主集成者在沙盒副本上执行（daemon 1s poller 检测，每轮日志 `gen bump`+`[tty] auth teardown reason=authentication revoked`）。
+- **核心判定（PASS）**：5 轮轮换中 owner 的任务进程始终存活（pgrep PID 不变，无一轮报进程死亡）；每轮重登（新 token）+重开同一 worktree 会话均可恢复继续使用；未出现重复实例/第二进程。
+- **owner 观察项登记（前端细节，按 AGENTS "新反馈先记录等指令"处理，非本计划生产改动引入的回归，归对应前端卡后续处理）**：
+  - OBS-T83-1：TTY 断开后遮罩下 transport 状态徽章仍显示 "websocket live"（未随失效翻转）——间歇性。
+  - OBS-T83-2：重登录刷新页面后，首个显示的 TTY 实例 socket 持续失败直至切换实例——间歇性（第 2、5 轮复现，第 4 轮未复现；首个实例正常 live 并刷新）。
+  - OBS-T83-3：Resource Monitor 窗口浮于遮罩之上、数据停止刷新但 STATUS 仍显示 running（层级/状态未随认证失效联动）。
+  - OBS-T83-4（观察边界）：dsh 会话无法动态观察——沙盒无可用模型凭据，owner 无法驱动 dsh 会话；dsh 侧连续性由 T82 沙盒验收（重认证恢复原会话历史）+T44/T46 单元证据代偿。
+- **资源与凭证**：T83 沙盒（worktree/daemon 663902/XDG/DSH_HOME）已全部清理（daemon 停止、端口 39183 释放、worktree 注销、隔离目录删除、凭证副本销毁）；仅 /tmp/mw-t83-evidence/ 保留。真实 auth.json 54B/mtime=1794215493/sha256=880c617… 未变 ✓；~/.dsh/.credentials.yaml 未变 ✓；~/.dsh/sessions 与 ~/.local/share/opencode 数据目录 17:00 后有写入=owner 自有常驻实例（dsh web 13478/28833、opencode serve 41051）的正常运行写入+owner 自身操作，沙盒侧实例为 XDG/DSH_HOME 隔离，精确逐笔归属不声明。
+- **结论**：T83 PASS。至此 T80–T84 全部完成（T83 以 owner 亲历方式闭环）。
