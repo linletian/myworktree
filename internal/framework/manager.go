@@ -344,6 +344,12 @@ func (m *Manager) runLifecycle(ctx context.Context, inst store.ManagedInstance, 
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
+	// lastKindStatus is what the kind reported on the previous poll. The
+	// ready path above already wrote "running", so the loop starts from
+	// that state and writes only on a change: a kind stuck in a degraded
+	// state must not bump the store version every 2s.
+	lastKindStatus := StatusRunning
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -361,6 +367,29 @@ func (m *Manager) runLifecycle(ctx context.Context, inst store.ManagedInstance, 
 				delete(m.running, inst.ID)
 				m.mu.Unlock()
 				return
+			case StatusUnhealthy:
+				// Degraded, not terminal: keep ri (and therefore Stop)
+				// intact — the same reason the kinds report Unhealthy
+				// instead of Failed (issue #136). Only the record moves,
+				// so the store / API / UI can show the degradation and
+				// the reason behind it (issue #159: the poll previously
+				// handled terminal states only and the row kept reading
+				// "running" forever).
+				if lastKindStatus != StatusUnhealthy {
+					m.setStatus(inst.ID, StatusUnhealthy.String(), errStr)
+				}
+				lastKindStatus = StatusUnhealthy
+			case StatusRunning:
+				// A healed probe must clear the degraded row exactly once;
+				// without this the record would wedge at "unhealthy".
+				if lastKindStatus == StatusUnhealthy {
+					m.setStatus(inst.ID, StatusRunning.String(), errStr)
+				}
+				lastKindStatus = StatusRunning
+			default:
+				// StatusStarting / unknown: no write. The record is already
+				// past "starting" and the framework advances forward only
+				// through its explicit transition helpers (status.go).
 			}
 		}
 	}
@@ -712,6 +741,18 @@ func (m *Manager) setStatus(id, status, lastErr string) error {
 		inst.Status = status
 		if lastErr != "" {
 			inst.LastError = lastErr
+		} else if status == StatusRunning.String() {
+			// A Running transition carrying no new reason means no known
+			// fault: the last_error written by an earlier Unhealthy /
+			// Failed transition is stale and the API/UI would keep
+			// displaying it after the probe healed (issue #159 review
+			// R1). Every shipped kind returns an empty reason alongside
+			// StatusRunning (pty/dsh_web/opencode_web), so this never
+			// drops a reason that accompanied Running. Stopped / Failed /
+			// Exited keep the existing write-only-when-non-empty
+			// semantics: a blank reason there still preserves the reason
+			// the transition came with.
+			inst.LastError = ""
 		}
 		if status == StatusStopped.String() || status == StatusFailed.String() || status == StatusExited.String() {
 			inst.StoppedAt = time.Now().UTC().Format(time.RFC3339)

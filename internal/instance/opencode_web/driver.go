@@ -11,8 +11,8 @@
 //     signals the upstream port is ready
 //   - the reverse proxy at /__opencode/<id>/... that injects Basic
 //     auth and the ?directory=<worktree> query parameter
-//   - the periodic /global/health probe that surfaces transient
-//     failures as StatusFailed
+//   - the periodic JSON health probe (/api/info on v2, /global/health on
+//     v1) that surfaces transient failures as StatusUnhealthy
 //
 // This package does NOT import the pty kind, the framework manager,
 // or any other kind. The framework treats this as an opaque Kind
@@ -107,6 +107,13 @@ type Handle struct {
 	blob       Blob
 	instanceID string
 	failCount  atomic.Int32
+
+	// healthPath is the health endpoint pinned by the last probe round
+	// (issue #159). Empty until the first round. It only drives rounds
+	// while the probed version is unknown; a definite 404 on the default
+	// /api/info switches it to /global/health exactly once (bounded,
+	// sticky — never a second fallback, never two endpoints per round).
+	healthPath string
 
 	// publisher set by SetPublishers, called by kind to push state
 	// changes back to the framework. atomic.Pointer so SetPublishers
@@ -541,8 +548,14 @@ func (d Driver) healthLoop(ctx context.Context, h *Handle) {
 			if host == "" || port == "" {
 				continue
 			}
-			ok := probeHealth(ctx, host, port, h.authToken)
-			if ok {
+			// Endpoint selection (issue #159): one endpoint per round,
+			// decided by healthProbePath — the probed major version is
+			// authoritative, unknown versions default to /api/info with a
+			// single bounded switch on a definite 404.
+			path, pinnedByMajor := h.healthProbePath()
+			res := probeHealth(ctx, host, port, h.authToken, path)
+			h.recordHealthProbe(path, pinnedByMajor, res)
+			if res == probeOK {
 				h.failCount.Store(0)
 				continue
 			}
@@ -571,20 +584,106 @@ func (d Driver) wait(ctx context.Context, h *Handle) {
 	close(h.exited)
 }
 
-func probeHealth(ctx context.Context, host, port, authToken string) bool {
-	addr := "http://" + host + ":" + port + "/global/health"
+// Health endpoints (issue #159): v2 answers /api/info with JSON, while its
+// /global/health falls back to the SPA HTML shell; v1 keeps /global/health.
+const (
+	healthPathV2 = "/api/info"
+	healthPathV1 = "/global/health"
+)
+
+// probeResult is the outcome of one health request.
+type probeResult uint8
+
+const (
+	probeOK probeResult = iota
+	probeFail
+	// probeNotFound is a definite HTTP 404, reported separately so the
+	// caller can apply its bounded unknown-version endpoint fallback.
+	probeNotFound
+)
+
+// healthProbePath decides which single endpoint the current health round
+// probes (issue #159). A known major version from probeVersion is
+// authoritative (major >= 2 → /api/info, major == 1 → /global/health).
+// While the version is unknown the round uses the endpoint pinned on the
+// handle (default /api/info); recordHealthProbe keeps that choice sticky
+// so rounds never oscillate or hit both endpoints.
+func (h *Handle) healthProbePath() (path string, pinnedByMajor bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if parts, ok := splitVersion(h.blob.Version); ok {
+		if parts[0] >= 2 {
+			return healthPathV2, true
+		}
+		return healthPathV1, true
+	}
+	if h.healthPath != "" {
+		return h.healthPath, false
+	}
+	return healthPathV2, false
+}
+
+// recordHealthProbe persists the endpoint used by a round (issue #159).
+// While the major version is unknown, a definite 404 on the default
+// /api/info pins /global/health — exactly once, because every later
+// unknown-version round then probes /global/health and can no longer
+// match this switch condition. Once a major version is known it stays
+// authoritative and this is just a record of the last endpoint used.
+func (h *Handle) recordHealthProbe(path string, pinnedByMajor bool, res probeResult) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if res == probeNotFound && !pinnedByMajor && path == healthPathV2 {
+		h.healthPath = healthPathV1
+		return
+	}
+	h.healthPath = path
+}
+
+// probeHealth issues one health request against path. Success requires
+// HTTP 2xx AND an expected JSON payload (Content-Type application/json
+// with a parseable JSON object body, or — when no such type is declared —
+// a body that parses as a JSON object). A 200 text/html SPA fallback is
+// never healthy (issue #159); 401/403, 5xx, transport errors/timeouts and
+// unexpected payloads all fail. A definite 404 is reported as probeNotFound
+// for the caller's bounded fallback.
+func probeHealth(ctx context.Context, host, port, authToken, path string) probeResult {
+	addr := "http://" + host + ":" + port + path
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, addr, nil)
 	if err != nil {
-		return false
+		return probeFail
 	}
 	req.SetBasicAuth("opencode", authToken)
 	client := &http.Client{Timeout: healthTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
-		return false
+		return probeFail
 	}
 	defer resp.Body.Close()
-	return resp.StatusCode < 400
+	if resp.StatusCode == http.StatusNotFound {
+		return probeNotFound
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return probeFail
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, scanMaxLineBytes))
+	if err != nil {
+		return probeFail
+	}
+	ct := resp.Header.Get("Content-Type")
+	if strings.Contains(ct, "text/html") {
+		return probeFail
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		// `null` unmarshals into a nil map without error — it is not a
+		// JSON object, so it is not healthy.
+		return probeFail
+	}
+	// 2xx, not HTML, and the body parses as a JSON object — healthy. An
+	// explicit application/json Content-Type satisfies the plan's first
+	// success branch; without it the parsed JSON object above is the
+	// accepted fallback (text/html was rejected earlier either way).
+	return probeOK
 }
 
 func mustHandle(h framework.Handle) *Handle {

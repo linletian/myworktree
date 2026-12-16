@@ -48,7 +48,13 @@ func TestIsSupportedVersion(t *testing.T) {
 		{"1.17.19", false},
 		{"1.19.0", false},
 		{"2.0.0", false},
-		{"", true}, // unknown → tolerated
+		{"2.2.6", false},
+		{"2.2.7", true},  // verified point: T06 acceptance, bound to 75695f9 (acceptance-v2.2.7.md)
+		{"2.2.8", false}, // between verified points, not verified
+		{"2.4.3", false}, // between verified points, not verified
+		{"2.4.4", true},  // verified point: T06b acceptance, bound to 44908d4 (acceptance-v2.4.4.md)
+		{"2.4.5", false}, // upper bound of the 2.4.4 point range, not verified
+		{"", true},       // unknown → tolerated
 	}
 	for _, tt := range tests {
 		if got := isSupportedVersion(tt.in); got != tt.want {
