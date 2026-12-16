@@ -391,12 +391,15 @@ func withLoopbackNoProxy(seen map[string]string) {
 	seen["no_proxy"] = merged
 }
 
-// listeningAddrRe accepts the two known readiness-line forms (issue #159):
-// v1 `opencode server listening on http://<host>:<port>` and v2
-// `server listening on http://<host>:<port>` (no `opencode ` prefix). The
-// prefix is made optional via a non-capturing group so the capture-group
-// count (host, port) and all downstream handling stay unchanged.
-var listeningAddrRe = regexp.MustCompile(`(?:opencode )?server listening on http://([^:\s]+):(\d+)`)
+// listeningAddrRe matches the ready line `opencode serve` prints. The
+// `opencode ` prefix is OPTIONAL because the upstream output changed:
+// <= v2.2 printed "opencode server listening on http://HOST:PORT", while
+// opencode v2.4.4 (non-TTY pipe output) prints exactly
+// "server listening on http://127.0.0.1:41241\n" (measured 2026-12-13).
+// Both are accepted; anything
+// else (e.g. a bare "listening on ..." line from another tool) is not —
+// do not loosen this to a generic "listening" match.
+var listeningAddrRe = regexp.MustCompile(`^(?:opencode )?server listening on http://([^:\s]+):(\d+)`)
 
 func extractListeningAddress(line string) (host, port string, ok bool) {
 	clean := stripANSI(line)

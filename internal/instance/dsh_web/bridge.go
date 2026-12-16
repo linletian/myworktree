@@ -44,15 +44,49 @@ type bridgeConn struct {
 	bridge     *muxBridge
 	upstream   *ws.Conn
 	downstream net.Conn
-	writeMu    sync.Mutex
-	cleanup    sync.Once
+	// revoked is the T43 generation registration of THIS bridge connection
+	// (T43 卡 "每条 bridgeConn 绑定代际"; PLAN §5.C.3 第 1 条): the channel
+	// ProxyConfig.RemoteBind handed back at the proxy's own token gate, carried
+	// verbatim — the bridge owns no authority, re-reads no generation and
+	// publishes nothing (§2.2 第 4 条). nil means unbound (loopback, gate off,
+	// unwired bridge, or a direct mount through ServeHTTP) and is inert: a nil
+	// channel never fires, so the connection keeps today's exact lifetime.
+	//
+	// It is only ever CONSUMED here, and its single action is the existing
+	// idempotent close() — no second lifecycle, no listener close, no
+	// Handle/process stop (T43 卡 禁止项). close() ends both ends and wakes
+	// every parked goroutine of this conn: pump unblocks in upstream.ReadMessage
+	// (ws.Conn embeds net.Conn, so Close breaks the read), keepAlive and the
+	// downlink watcher unblock on the closed `done` that pump's return closes,
+	// watchDownstream unblocks in its Read on the closed downstream, and a pump
+	// parked on a stalled SSE write unblocks because close() closes that too.
+	revoked <-chan struct{}
+	writeMu sync.Mutex
+	cleanup sync.Once
 }
 
 func newMuxBridge(authority string, auth *upstreamAuth, logger *log.Logger) *muxBridge {
 	return &muxBridge{authority: authority, auth: auth, logger: logger, conns: make(map[string]*bridgeConn)}
 }
 
+// ServeHTTP is the UNBOUND entry point: it answers a `mwbridge=1` request with
+// no generation at all, which is the pre-T43 lifetime verbatim (a nil revoke
+// channel never fires). It exists for the http.Handler mount the fixtures use
+// and as the honest answer of "no authority wired"; production traffic reaches
+// the bridge through the proxy, which has already run its token gate and hands
+// that gate's channel to serveHTTP below.
 func (b *muxBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	b.serveHTTP(w, r, nil)
+}
+
+// serveHTTP is the T43 entry (T43 卡; PLAN §5.C.3 第 1 条): the same dispatch,
+// plus the ONE datum revocation needs — `revoke`, the channel RemoteBind
+// returned when THIS request's generation entered the auth centre's ledger at
+// the proxy's gate. The bridge never produces or interprets it (§2.2 第 4 条);
+// it only makes sure that when it closes, the connection it belongs to is
+// already closed (see bridgeConn.revoked for why close() also wakes pump,
+// keepAlive and watchDownstream). nil is unbound and inert.
+func (b *muxBridge) serveHTTP(w http.ResponseWriter, r *http.Request, revoke <-chan struct{}) {
 	connID := r.URL.Query().Get("conn")
 	if !bridgeConnPattern.MatchString(connID) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid bridge conn"})
@@ -60,16 +94,16 @@ func (b *muxBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		b.serveDownlink(w, r, connID)
+		b.serveDownlink(w, r, connID, revoke)
 	case http.MethodPost:
-		b.serveUplink(w, r, connID)
+		b.serveUplink(w, r, connID, revoke)
 	default:
 		w.Header().Set("Allow", "GET, POST")
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 	}
 }
 
-func (b *muxBridge) serveDownlink(w http.ResponseWriter, r *http.Request, connID string) {
+func (b *muxBridge) serveDownlink(w http.ResponseWriter, r *http.Request, connID string, revoke <-chan struct{}) {
 	b.mu.Lock()
 	old := b.conns[connID]
 	delete(b.conns, connID)
@@ -109,7 +143,9 @@ func (b *muxBridge) serveDownlink(w http.ResponseWriter, r *http.Request, connID
 		b.logf("dsh bridge dial %s: %v", b.authority, err)
 		return
 	}
-	conn := &bridgeConn{id: connID, bridge: b, upstream: upstream, downstream: downstream}
+	// The gate's channel rides the conn (T43 卡): the same registration the
+	// proxy already holds at this generation, no second read anywhere.
+	conn := &bridgeConn{id: connID, bridge: b, upstream: upstream, downstream: downstream, revoked: revoke}
 	b.mu.Lock()
 	b.conns[connID] = conn
 	b.mu.Unlock()
@@ -119,9 +155,17 @@ func (b *muxBridge) serveDownlink(w http.ResponseWriter, r *http.Request, connID
 	}
 
 	done := make(chan struct{})
+	// The single teardown watcher of this conn. T43 adds ONE case to it —
+	// `revoked` — instead of arming a second watcher or a second lifecycle: the
+	// action is identical to the client-gone case (the idempotent close), the
+	// goroutine is the one that already existed, and a closed channel fires
+	// immediately, so a revocation landing before this line still ends the conn
+	// here. `revoked` nil (unbound) never fires: today's exact behaviour.
 	go func() {
 		select {
 		case <-r.Context().Done():
+			conn.close()
+		case <-revoke:
 			conn.close()
 		case <-done:
 		}
@@ -174,12 +218,43 @@ func (b *muxBridge) dial(ctx context.Context) (*ws.Conn, error) {
 	return ws.Dial(ctx, b.authority, "/api/remote.mux", header)
 }
 
-func (b *muxBridge) serveUplink(w http.ResponseWriter, r *http.Request, connID string) {
+// serveUplink relays one uplink POST for a live conn. `revoke` is the same
+// gate channel the downlink conn carries (see the fail-closed check below).
+func (b *muxBridge) serveUplink(w http.ResponseWriter, r *http.Request, connID string, revoke <-chan struct{}) {
 	b.mu.Lock()
 	conn := b.conns[connID]
 	b.mu.Unlock()
 	if conn == nil {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "unknown bridge conn"})
+		return
+	}
+	// T43 fail-closed, the uplink half (T43 卡 "撤销…关闭 downstream/upstream"):
+	// a generation revoked after the gate's bind but before this relay ends the
+	// conn HERE, so not one byte reaches upstream. The answer is the bridge's
+	// own already-closed shape (409), not the gate's 401: the credential was
+	// valid when the gate checked it — the session it belongs to ended, which is
+	// exactly what `close=1` and the write failure below already report. A
+	// REFUSED bind never gets this far: the proxy answers 401 before dispatch
+	// (T42 R2-F2), so no conn exists to close. Two channels are consulted, one
+	// branch (R2-F1): the revocation that ended this CONN counts even when the
+	// ticket on THIS POST is still fresh.
+	var refused bool
+	select {
+	case <-revoke:
+		// This request's own ticket was revoked between the gate and here.
+		refused = true
+	case <-conn.revoked:
+		// R2-F1: the ticket that survives is THIS request's, but the CONN it
+		// wants to feed belongs to a session a revocation already ended. A fresh
+		// generation must not keep a revoked tunnel pumping bytes upstream, so
+		// the conn's own registration answers here too, through the SAME
+		// close/409 branch. Nil is inert (unbound conn).
+		refused = true
+	default:
+	}
+	if refused {
+		conn.close()
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "bridge conn closed"})
 		return
 	}
 	if r.URL.Query().Get("close") == "1" {

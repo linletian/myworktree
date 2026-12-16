@@ -3,6 +3,8 @@ package dsh_web
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log"
@@ -18,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"myworktree/internal/authn"
+	"myworktree/internal/authq"
 	"myworktree/internal/framework"
 )
 
@@ -113,7 +117,11 @@ func TestProxyLocalModeForwardsAndRewrites(t *testing.T) {
 }
 
 func TestProxyTokenGate(t *testing.T) {
-	cfg := ProxyConfig{BindHost: "127.0.0.1", RequireToken: true, AuthToken: "sekret"}
+	// T40: the gate answers from the shared dynamic source. AuthToken here is
+	// a deliberate decoy (the startup snapshot / explicit -auth shape): the
+	// gate must never read it, so a client presenting it gets 401 below.
+	src := newDynToken("sekret")
+	cfg := ProxyConfig{BindHost: "127.0.0.1", RequireToken: true, AuthToken: "startup-snapshot-decoy", ClientToken: src.source}
 	ph, _, _, _ := newProxyFixture(t, cfg, "/wt")
 
 	// No token, non-loopback client → 401, nothing forwarded.
@@ -121,12 +129,22 @@ func TestProxyTokenGate(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("status without token = %d, want 401", resp.StatusCode)
 	}
+	assertRefusalIsTokenFree(t, resp, "sekret", "startup-snapshot-decoy")
 
 	// Wrong token → 401.
 	resp, _ = doProxy(t, ph, http.MethodGet, "/", nil, "wrong")
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("status with wrong token = %d, want 401", resp.StatusCode)
 	}
+	assertRefusalIsTokenFree(t, resp, "sekret", "startup-snapshot-decoy")
+
+	// T40: the startup snapshot an explicit -auth produced is NOT a credential
+	// for this gate any more — only the shared dynamic source is.
+	resp, _ = doProxy(t, ph, http.MethodGet, "/", nil, "startup-snapshot-decoy")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status with the startup snapshot token = %d, want 401", resp.StatusCode)
+	}
+	assertRefusalIsTokenFree(t, resp, "sekret", "startup-snapshot-decoy")
 
 	// Query token (first navigation) → 302 to the token-free URL, cookie
 	// synced, nothing forwarded upstream. The embedded document must
@@ -138,24 +156,25 @@ func TestProxyTokenGate(t *testing.T) {
 	if loc := resp.Header.Get("Location"); loc != "/" {
 		t.Errorf("redirect Location = %q, want token-free %q", loc, "/")
 	}
-	cookies := resp.Cookies()
-	found := false
-	for _, c := range cookies {
-		if c.Name == "mw_token" && c.Value == "sekret" {
-			found = true
-		}
-	}
-	if !found {
-		t.Error("mw_token cookie not set on query-token success")
+	// T45 (§5.F 第 5 条): the master token is no longer planted as a cookie.
+	// The credential that opens a browser session here is the dsh lease, and
+	// the query master token authenticates its own request only — so a
+	// token-bearing navigation redirects WITHOUT any Set-Cookie at all.
+	if sc := resp.Cookies(); len(sc) != 0 {
+		t.Errorf("query-token navigation planted %d cookie(s), want none (lease-only cookies, T45)", len(sc))
 	}
 
-	// Cookie → 200 without query token (the redirected navigation).
+	// The legacy mw_token COOKIE no longer authenticates: the redirected
+	// navigation has no lease, so it 401s and plants nothing (§5.F 第 2/5 条).
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:39999/", nil)
 	req.AddCookie(&http.Cookie{Name: "mw_token", Value: "sekret"})
 	rec := httptest.NewRecorder()
 	ph.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status with cookie = %d, want 200", rec.Code)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status with the legacy mw_token cookie = %d, want 401", rec.Code)
+	}
+	if sc := rec.Result().Header.Values("Set-Cookie"); len(sc) != 0 {
+		t.Errorf("a cookie refusal planted %d cookie(s), want none", len(sc))
 	}
 
 	// Loopback client bypasses the gate entirely — a local browser must
@@ -170,11 +189,438 @@ func TestProxyTokenGate(t *testing.T) {
 	}
 }
 
-// TestProxyStripsMwTokenCookieUpstream pins the credential-leak fix:
-// checkToken syncs mw_token onto the PROXY origin, and the Director
-// must strip that cookie before forwarding so the unauthenticated dsh
-// subprocess never sees the main token — while other cookies (set by
-// the SPA itself) still ride through.
+// dynToken is the T40 test stand-in for the daemon-wide authn centre behind
+// ProxyConfig.ClientToken: a mutable (token, loadOK) pair read per request
+// from memory. It performs no file I/O — the real bridge is
+// app.dshClientTokenSource over authn.Revocation.Snapshot, whose load
+// semantics (error freezes the value, empty is a successful empty load) are
+// pinned in internal/authn; what lives here is only the shape the dsh gate
+// consumes.
+type dynToken struct {
+	mu     sync.Mutex
+	token  string
+	loadOK bool
+	// gen rides along since R2-F1: the real bridge answers the generation from
+	// the SAME Snapshot as the token, so this stand-in bumps it on a token
+	// change and keeps it otherwise — no T40 assertion depends on its value.
+	gen uint64
+}
+
+func newDynToken(token string) *dynToken { return &dynToken{token: token, loadOK: true} }
+
+// set publishes a new state (rotation, empty, or a failed load).
+func (d *dynToken) set(token string, loadOK bool) {
+	d.mu.Lock()
+	if token != d.token {
+		d.gen++ // a rotation is a generation bump, as authn does it
+	}
+	d.token, d.loadOK = token, loadOK
+	d.mu.Unlock()
+}
+
+// source is the bridge handed to ProxyConfig.ClientToken.
+func (d *dynToken) source() (string, uint64, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.token, d.gen, d.loadOK
+}
+
+// remoteGateFixture is newProxyFixture with the mandatory remote token gate
+// on, a non-loopback bind and an explicit upstream, so a test can watch what
+// the upstream sees while the shared gate state changes underneath it.
+func remoteGateFixture(t *testing.T, src *dynToken, authToken string, upstream *httptest.Server) *proxyHandler {
+	t.Helper()
+	u, _, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	return &proxyHandler{
+		upstreamHost: u,
+		upstreamPort: portOf(t, upstream.URL),
+		worktree:     "/wt",
+		instanceID:   "inst-1",
+		cfg: ProxyConfig{
+			BindHost:     "0.0.0.0",
+			RequireToken: true,
+			AuthToken:    authToken,
+			ClientToken:  src.source,
+			// T45: the lease audience of this fixture daemon; a lease only ever
+			// verifies for the process that minted it (§2.5 第 4 条).
+			DaemonInstanceID: remoteAudience,
+		},
+		tracker: NewScopeTracker(),
+		h:       &Handle{instanceID: "inst-1", cwd: "/wt"},
+	}
+}
+
+// remoteAudience is the fixture daemon audience of the remote gate rows.
+const remoteAudience = "remote-gate-fixture-aud"
+
+// remoteGet serves one non-loopback request through ph carrying the dsh lease
+// cookie MINTED UNDER `credential` (T45 §5.F 第 5 条: the browser credential is
+// a lease, never the master token — so a row that names a superseded, foreign or
+// decoy credential presents a lease signed with that same key and must be
+// refused, while a row naming the current credential gets a valid lease). The
+// loopback bypass never applies, so RemoteAddr stays in the documentation range.
+func remoteGet(t *testing.T, ph *proxyHandler, path, credential string) *http.Response {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:39999"+path, nil)
+	if credential != "" {
+		name, err := authn.CookieName(authn.PurposeDsh, remoteAudience)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease, err := authn.IssueLease(credential, authn.PurposeDsh, remoteAudience, time.Hour, nil)
+		if err != nil {
+			t.Fatalf("mint fixture lease: %v", err)
+		}
+		req.AddCookie(&http.Cookie{Name: name, Value: lease})
+	}
+	rec := httptest.NewRecorder()
+	ph.ServeHTTP(rec, req)
+	return rec.Result()
+}
+
+// assertRefusalIsTokenFree pins the shape of a REFUSAL (401 or 503): the
+// body carries the classification only — never the startup / explicit -auth
+// value, never the current or superseded dynamic token — and a refusal never
+// plants a cookie on the proxy origin, because only a query-token SUCCESS may
+// sync mw_token (§2.2 第 8 条, PLAN §5.C.3 第 1 条). The forbidden values are
+// deliberately never printed into the failure message.
+func assertRefusalIsTokenFree(t *testing.T, resp *http.Response, forbidden ...string) {
+	t.Helper()
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	body := string(b)
+	for _, f := range forbidden {
+		if f != "" && strings.Contains(body, f) {
+			t.Errorf("refusal body (status %d) carries a token value", resp.StatusCode)
+		}
+	}
+	if sc := resp.Header.Values("Set-Cookie"); len(sc) != 0 {
+		t.Errorf("refusal (status %d) sent %d Set-Cookie header(s), want none", resp.StatusCode, len(sc))
+	}
+}
+
+// TestProxyTokenGateDynamicRotation pins the core T40 behaviour: the gate
+// reads the shared dynamic source per request, so a token rotated after the
+// proxy was built authenticates new sessions and retires the old credential
+// with 401 — no restart, no reload, no startup snapshot involved (PLAN
+// §5.C.3 第 1 条). The first navigation with the NEW token still performs the
+// existing cookie sync (302 to the token-free URL, cookie carrying the new
+// value, never the superseded one).
+func TestProxyTokenGateDynamicRotation(t *testing.T) {
+	src := newDynToken("token-A")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"path": r.URL.Path})
+	}))
+	t.Cleanup(upstream.Close)
+	ph := remoteGateFixture(t, src, "startup-snapshot-decoy", upstream)
+
+	if resp := remoteGet(t, ph, "/", "token-A"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("status with the current token = %d, want 200", resp.StatusCode)
+	}
+
+	// Rotation by another process (`mw config set-auth`) — visible through the
+	// shared snapshot, nothing re-created here.
+	src.set("token-B", true)
+
+	// The superseded credential is refused, and the refusal itself carries no
+	// token value and plants no cookie.
+	rejected := remoteGet(t, ph, "/", "token-A")
+	if rejected.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status with the superseded token = %d, want 401", rejected.StatusCode)
+	}
+	assertRefusalIsTokenFree(t, rejected, "token-A", "token-B", "startup-snapshot-decoy")
+	if resp := remoteGet(t, ph, "/", "token-B"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("status with the rotated token = %d, want 200", resp.StatusCode)
+	}
+
+	// First navigation with ?token=B: 302 to the token-free URL and the
+	// proxy-origin cookie synced to the CURRENT token.
+	resp, _ := doProxy(t, ph, http.MethodGet, "/", nil, "token-B")
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status with query token = %d, want 302", resp.StatusCode)
+	}
+	if loc := resp.Header.Get("Location"); loc != "/" {
+		t.Errorf("redirect Location = %q, want token-free %q", loc, "/")
+	}
+	// T45 (§5.F 第 5 条): the master token is never planted as a cookie any
+	// more, so this navigation answers 302 with NO Set-Cookie at all.
+	if sc := resp.Cookies(); len(sc) != 0 {
+		t.Errorf("the query-token navigation planted %d cookie(s), want none", len(sc))
+	}
+	// The bootstrap credential after the rotation is a dsh lease minted under
+	// the CURRENT token: 302 to the credential-free URL, and the proxy-origin
+	// lease cookie planted with the remaining MaxAge (lengths and attributes
+	// only — no lease or token value reaches test output, §2.2 第 8 条).
+	freshLease, err := authn.IssueLease("token-B", authn.PurposeDsh, remoteAudience, 90*time.Minute, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:39999/?"+authq.LeaseQueryParam+"="+freshLease, nil)
+	rec2 := httptest.NewRecorder()
+	ph.ServeHTTP(rec2, req2)
+	resp2 := rec2.Result()
+	if resp2.StatusCode != http.StatusFound || resp2.Header.Get("Location") != "/" {
+		t.Errorf("post-rotation lease bootstrap = %d Location %q, want 302 to %q", resp2.StatusCode, resp2.Header.Get("Location"), "/")
+	}
+	name, err := authn.CookieName(authn.PurposeDsh, remoteAudience)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planted := ""
+	maxAge := 0
+	for _, c := range resp2.Cookies() {
+		if c.Name == name {
+			planted, maxAge = c.Value, c.MaxAge
+		}
+	}
+	if planted == "" || maxAge <= 0 || maxAge > 90*60 {
+		t.Errorf("planted lease cookie unusable (present=%v MaxAge=%d)", planted == "", maxAge)
+	}
+	// And the same lease minted under the SUPERSEDED token is refused: the
+	// rotation retires every lease signed with the old key, no restart needed.
+	staleLease, err := authn.IssueLease("token-A", authn.PurposeDsh, remoteAudience, 90*time.Minute, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp3 := remoteGet(t, ph, "/?"+authq.LeaseQueryParam+"="+staleLease, ""); resp3.StatusCode != http.StatusUnauthorized {
+		t.Errorf("a lease minted under the superseded token = %d, want 401", resp3.StatusCode)
+	}
+}
+
+// TestProxyTokenGateEmptyTokenKeepsRemoteClosed pins the DELIBERATE
+// divergence from the main site (PLAN §5.C.3 第 1 条, T40 卡): when the
+// shared token goes empty while RequireToken=true, the remote embed stays
+// closed — every non-loopback new session answers 401, including a request
+// presenting no credential at all, which the main site would pass through.
+// The gate never degrades into unauthenticated remote access.
+func TestProxyTokenGateEmptyTokenKeepsRemoteClosed(t *testing.T) {
+	src := newDynToken("token-A")
+	var mu sync.Mutex
+	hits := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"path": r.URL.Path})
+	}))
+	t.Cleanup(upstream.Close)
+	ph := remoteGateFixture(t, src, "token-A", upstream)
+
+	// Non-empty → empty through the shared source.
+	src.set("", true)
+
+	for _, tc := range []struct{ name, path, cookie string }{
+		{"no credential", "/", ""},
+		{"superseded cookie", "/", "token-A"},
+	} {
+		resp := remoteGet(t, ph, tc.path, tc.cookie)
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("%s with an empty dynamic token = %d, want 401", tc.name, resp.StatusCode)
+		}
+		assertRefusalIsTokenFree(t, resp, "token-A")
+	}
+	// An empty ?token= navigation must 401 too, never 302 + cookie sync.
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:39999/?token=", nil)
+	rec := httptest.NewRecorder()
+	ph.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("empty query token = %d, want 401", rec.Code)
+	}
+	assertRefusalIsTokenFree(t, rec.Result(), "token-A")
+	mu.Lock()
+	if hits != 0 {
+		t.Errorf("upstream saw %d requests while the dynamic token was empty, want 0", hits)
+	}
+	mu.Unlock()
+
+	// Loopback still bypasses the gate — the divergence is about remote
+	// clients only, and the local browser keeps its existing behaviour.
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:39999/", nil)
+	req.RemoteAddr = "127.0.0.1:53123"
+	rec = httptest.NewRecorder()
+	ph.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("loopback client with an empty dynamic token = %d, want 200 (bypass)", rec.Code)
+	}
+}
+
+// TestProxyTokenGateEmptyToNonEmptyReopens pins the other half of the
+// empty-token cycle: once a non-empty token is set again the gate reopens on
+// the CURRENT value only — the credential accepted while the source was empty
+// (none) and the superseded pre-empty one both stay 401.
+func TestProxyTokenGateEmptyToNonEmptyReopens(t *testing.T) {
+	src := newDynToken("token-A")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"path": r.URL.Path})
+	}))
+	t.Cleanup(upstream.Close)
+	ph := remoteGateFixture(t, src, "startup-snapshot-decoy", upstream)
+
+	src.set("", true)
+	if resp := remoteGet(t, ph, "/", "token-A"); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status while empty = %d, want 401", resp.StatusCode)
+	}
+
+	// Empty → non-empty through the shared source.
+	src.set("token-C", true)
+	if resp := remoteGet(t, ph, "/", "token-A"); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("pre-empty token after reopening = %d, want 401", resp.StatusCode)
+	}
+	if resp := remoteGet(t, ph, "/", "startup-snapshot-decoy"); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("startup snapshot after reopening = %d, want 401", resp.StatusCode)
+	}
+	if resp := remoteGet(t, ph, "/", "token-C"); resp.StatusCode != http.StatusOK {
+		t.Errorf("current token after reopening = %d, want 200", resp.StatusCode)
+	}
+}
+
+// TestProxyTokenGateLoadFailureAnswersNewSessions503 pins the error
+// classification of PLAN §5.C.3 第 1 条 against the main site (§2.1 读取失败
+// row): once the shared centre has OBSERVED a refresh failure the token is
+// unknown, so a new non-loopback session answers 503 — not 401 (the
+// credential may be perfectly valid) and never a pass-through on the last
+// successfully loaded token. A connection already established through the gate
+// is untouched: the gate rules at session entry only.
+func TestProxyTokenGateLoadFailureAnswersNewSessions503(t *testing.T) {
+	src := newDynToken("token-A")
+	entered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fl, _ := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: one\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		_, _ = io.WriteString(w, "data: two\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	ph := remoteGateFixture(t, src, "startup-snapshot-decoy", upstream)
+
+	// An established stream that passed the gate on the healthy snapshot.
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:39999/api/stream", nil)
+	streamLease, err := authn.IssueLease("token-A", authn.PurposeDsh, remoteAudience, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamName, err := authn.CookieName(authn.PurposeDsh, remoteAudience)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.AddCookie(&http.Cookie{Name: streamName, Value: streamLease})
+	rec := httptest.NewRecorder()
+	done := make(chan *http.Response, 1)
+	go func() {
+		ph.ServeHTTP(rec, req)
+		done <- rec.Result()
+	}()
+	<-entered // the gate let it through and the upstream is mid-body
+
+	// The centre now observes a read/parse failure: token UNKNOWN.
+	src.set("token-A", false)
+
+	close(release)
+	resp := <-done
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("in-flight stream status = %d, want 200 (old connections unaffected)", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), "data: two") {
+		t.Errorf("in-flight stream was cut short: %q", body)
+	}
+
+	// New sessions while the state is unknown: 503, whatever they present,
+	// including the still-retained token — no fallback to the last good value.
+	for _, tc := range []struct{ name, path, cookie string }{
+		{"retained valid cookie", "/", "token-A"},
+		{"no credential", "/", ""},
+	} {
+		got := remoteGet(t, ph, tc.path, tc.cookie)
+		if got.StatusCode != http.StatusServiceUnavailable {
+			t.Errorf("%s with an unknown token state = %d, want 503", tc.name, got.StatusCode)
+		}
+		assertRefusalIsTokenFree(t, got, "token-A", "startup-snapshot-decoy")
+	}
+	// A query-token navigation is refused as well: no cookie sync, no 302.
+	got, _ := doProxy(t, ph, http.MethodGet, "/", nil, "token-A")
+	if got.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("query token with an unknown token state = %d, want 503", got.StatusCode)
+	}
+	assertRefusalIsTokenFree(t, got, "token-A", "startup-snapshot-decoy")
+
+	// Recovery: the next successful load reopens the gate on the same value.
+	src.set("token-A", true)
+	if got := remoteGet(t, ph, "/", "token-A"); got.StatusCode != http.StatusOK {
+		t.Errorf("status after recovery = %d, want 200", got.StatusCode)
+	}
+}
+
+// TestProxyTokenGateNoBridgeIsUnknownNotUnauthorized pins the fail-closed
+// shape of an uninstalled bridge (a hand-assembled handler, never production,
+// where app.New always installs the centre): unknown is 503, and the gate
+// does NOT fall back to the AuthToken startup snapshot it no longer reads.
+func TestProxyTokenGateNoBridgeIsUnknownNotUnauthorized(t *testing.T) {
+	var mu sync.Mutex
+	hits := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"path": r.URL.Path})
+	}))
+	t.Cleanup(upstream.Close)
+	u, _, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	ph := &proxyHandler{
+		upstreamHost: u,
+		upstreamPort: portOf(t, upstream.URL),
+		worktree:     "/wt",
+		instanceID:   "inst-1",
+		cfg:          ProxyConfig{BindHost: "0.0.0.0", RequireToken: true, AuthToken: "sekret"},
+		tracker:      NewScopeTracker(),
+		h:            &Handle{instanceID: "inst-1", cwd: "/wt"},
+	}
+	got := remoteGet(t, ph, "/", "sekret")
+	if got.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("status without a bridge = %d, want 503", got.StatusCode)
+	}
+	assertRefusalIsTokenFree(t, got, "sekret")
+	mu.Lock()
+	gatedHits := hits
+	mu.Unlock()
+	if gatedHits != 0 {
+		t.Errorf("upstream saw %d gated requests without a token authority, want 0", gatedHits)
+	}
+	// Loopback bypass is unaffected by the missing bridge.
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:39999/", nil)
+	req.RemoteAddr = "127.0.0.1:53123"
+	rec := httptest.NewRecorder()
+	ph.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("loopback status without a bridge = %d, want 200 (bypass)", rec.Code)
+	}
+}
+
+// TestProxyStripsMwTokenCookieUpstream pins the credential-leak fix at the
+// Director (T45 shape, PLAN §5.F 第 9 条): the browser authenticates this
+// origin with mw_dsh_<audience>_lease — planted only by a verified lease
+// bootstrap, which also clears the legacy mw_token — and the Director removes
+// EVERY myworktree cookie (the lease, the legacy mw_token and any other mw_
+// name) before forwarding, so the unauthenticated dsh subprocess never sees a
+// myworktree credential — while unrelated cookies the SPA itself set still ride
+// through in their original order.
 func TestProxyStripsMwTokenCookieUpstream(t *testing.T) {
 	cfg := ProxyConfig{BindHost: "127.0.0.1", RequireToken: true, AuthToken: "sekret"}
 	ph, _, _, _ := newProxyFixture(t, cfg, "/wt")
@@ -215,10 +661,12 @@ func TestProxyStripsMwTokenCookieUpstream(t *testing.T) {
 	}
 }
 
-// TestProxyStripsRefererUpstream pins the Referer credential-leak fix:
-// after the token-strip 302, same-origin follow-ups carry
-// `Referer: http://<proxy>/?token=<mw_token>` — the Director must
-// delete the header so the dsh subprocess never sees the mw token.
+// TestProxyStripsRefererUpstream pins the Referer credential-leak fix: the
+// first navigation may carry the legacy `?token=<master token>` or the T45
+// one-shot `?mw_lease=<dsh lease>`, and the browser then replays that full URL
+// in `Referer` on its same-origin follow-ups. The Director deletes the header
+// outright, so BOTH credential shapes — the legacy token and the lease — are
+// stripped and the dsh subprocess never sees either (§5.F 第 5/9 条).
 func TestProxyStripsRefererUpstream(t *testing.T) {
 	cfg := ProxyConfig{BindHost: "127.0.0.1", RequireToken: true, AuthToken: "sekret"}
 	ph, _, _, _ := newProxyFixture(t, cfg, "/wt")
@@ -1165,4 +1613,130 @@ func TestProxyAuthRelaySlowExchange(t *testing.T) {
 	if rec := getViaProxy(t, ph, "/api/ok"); rec.Code != http.StatusOK {
 		t.Fatalf("post-heal status = %d, want 200 (retry recovers)", rec.Code)
 	}
+}
+
+// === T28: the daemon audience travels with the proxy config ===
+//
+// The dsh proxy has TWO identities and they must never be confused:
+// proxyHandler.instanceID names the dsh-web FRAMEWORK instance inside this
+// daemon, while ProxyConfig.DaemonInstanceID names the myworktree PROCESS that
+// owns the lease audience (mw_dsh_<audience>_lease, PLAN §2.5 第 3 条).
+// dsh_web mints nothing: it carries whatever app.New minted.
+
+// fixtureDaemonID is the test-only stand-in for app.New's mint (TASK T28:
+// the generation fallback lives in _test.go files only).
+func fixtureDaemonID(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatalf("fixture daemon id: %v", err)
+	}
+	return hex.EncodeToString(b)
+}
+
+func TestProxyConfigCarriesDaemonAudienceIntoHandler(t *testing.T) {
+	audience := fixtureDaemonID(t)
+	ph, _, _, _ := newProxyFixture(t, ProxyConfig{
+		BindHost:         "127.0.0.1",
+		DaemonInstanceID: audience,
+	}, "/wt")
+
+	if ph.cfg.DaemonInstanceID != audience {
+		t.Fatalf("proxy audience = %q, want the injected daemon id", ph.cfg.DaemonInstanceID)
+	}
+	if ph.instanceID == ph.cfg.DaemonInstanceID {
+		t.Fatal("the framework instance id and the daemon audience are the same value; they name different things")
+	}
+
+	name, err := authn.CookieName(authn.PurposeDsh, ph.cfg.DaemonInstanceID)
+	if err != nil {
+		t.Fatalf("authn.CookieName(dsh, daemon audience): %v", err)
+	}
+	if want := "mw_dsh_" + audience + "_lease"; name != want {
+		t.Fatalf("dsh cookie name = %q, want %q", name, want)
+	}
+
+	// Another daemon's audience yields another, non-colliding name — the
+	// per-daemon cookie coexistence of §2.5 第 3/13 条.
+	other, err := authn.CookieName(authn.PurposeDsh, fixtureDaemonID(t))
+	if err != nil {
+		t.Fatalf("authn.CookieName(dsh, other daemon): %v", err)
+	}
+	if other == name {
+		t.Fatal("two daemons derived the same dsh cookie name")
+	}
+}
+
+// TestProxyStarterSnapshotStillServesWithAudience pins that T28's new field
+// changed no proxy behaviour: a listener started through ProxyStarterFn with an
+// audience-bearing config still binds and still proxies, and a fixture without
+// an audience still starts — dsh_web deliberately adds no identity gate here,
+// because the driver fixtures in integration_test.go / integration_remote_test.go
+// (off-limits to this task) build ProxyConfig without one, and the authority on
+// the audience is the minting daemon plus authn's own validation.
+func TestProxyStarterSnapshotStillServesWithAudience(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("up"))
+	}))
+	t.Cleanup(upstream.Close)
+	u, _, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+
+	audience := fixtureDaemonID(t)
+	drv := &Driver{
+		DataDir: t.TempDir(),
+		Tracker: NewScopeTracker(),
+	}
+	drv.Proxy = ProxyConfig{BindHost: "127.0.0.1", DaemonInstanceID: audience}
+	starter := drv.ProxyStarterFn()
+
+	h := &Handle{instanceID: "inst-aud", cwd: t.TempDir()}
+	// F3: the narrow observation seam (proxy.go observeProxyHandler) lets this
+	// test read the handler the REAL startup path built, so the assertion is
+	// about the production copy of ProxyConfig and not about a fixture-built
+	// handler. Restored immediately — the package's other tests must not see
+	// the hook.
+	var seen *proxyHandler
+	origObserver := observeProxyHandler
+	observeProxyHandler = func(ph *proxyHandler) { seen = ph }
+	defer func() { observeProxyHandler = origObserver }()
+
+	host, port, closeFn, err := starter(h, u, portOf(t, upstream.URL))
+	if err != nil {
+		t.Fatalf("starter: %v", err)
+	}
+	defer closeFn()
+	if host != "127.0.0.1" || port == "" || port == "0" {
+		t.Fatalf("proxy bound %s:%s", host, port)
+	}
+
+	if seen == nil {
+		t.Fatal("startProxyListener never built a handler for the observer")
+	}
+	if seen.cfg.DaemonInstanceID != audience {
+		t.Fatalf("started handler audience = %q, want the injected daemon id", seen.cfg.DaemonInstanceID)
+	}
+	if seen.instanceID != "inst-aud" {
+		t.Fatalf("started handler framework instance id = %q, want the Handle's instance id", seen.instanceID)
+	}
+	if seen.instanceID == seen.cfg.DaemonInstanceID {
+		t.Fatal("the framework instance id leaked into the daemon audience slot")
+	}
+
+	resp, err := http.Get("http://" + net.JoinHostPort(host, port) + "/")
+	if err != nil {
+		t.Fatalf("GET through the started listener: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "up" {
+		t.Fatalf("proxied through the audience-bearing listener: status %d body %q", resp.StatusCode, body)
+	}
+
+	// The audience-less fixture keeps starting: no new gate in this package.
+	h2 := &Handle{instanceID: "inst-bare", cwd: t.TempDir()}
+	_, _, closeBare, err := startProxyListener(h2, ProxyConfig{BindHost: "127.0.0.1"}, u, portOf(t, upstream.URL), NewScopeTracker(), nil)
+	if err != nil {
+		t.Fatalf("audience-less fixture listener must still start: %v", err)
+	}
+	closeBare()
 }

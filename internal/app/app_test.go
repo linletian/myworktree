@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,8 +19,8 @@ import (
 	"myworktree/internal/gitx"
 	"myworktree/internal/instance/opencode_web"
 	"myworktree/internal/instance/pty"
-	"myworktree/internal/instance/reasonix"
 	"myworktree/internal/store"
+	"myworktree/internal/ui"
 )
 
 func TestParseInt64Default(t *testing.T) {
@@ -237,8 +238,6 @@ func newIsolatedTestServer(t *testing.T, st store.State) (*Server, store.FileSto
 	reg := framework.NewRegistry()
 	reg.Register(pty.Driver{})
 	reg.Register(opencode_web.Driver{})
-	rxDriver := &reasonix.Driver{DataDir: dataDir}
-	reg.Register(reasonix.NewKind(rxDriver))
 	m := framework.NewManager(reg, fs, log.New(os.Stderr, "", 0))
 	m.DataDir = dataDir
 	m.Root = dataDir
@@ -249,7 +248,6 @@ func newIsolatedTestServer(t *testing.T, st store.State) (*Server, store.FileSto
 		root:        dataDir,
 		store:       fs,
 		instanceMgr: m,
-		rxDriver:    rxDriver,
 		mux:         http.NewServeMux(),
 		authFails:   map[string]authFail{},
 	}, fs
@@ -328,39 +326,64 @@ func TestHandleInstanceUpdate(t *testing.T) {
 	}
 }
 
-func TestPatchReturnsWebURLForReasonixInstance(t *testing.T) {
-	// PATCH must render through instanceView (like GET/POST) so reasonix
-	// instances keep their web_url in the response; previously it wrote the
-	// bare ManagedInstance and dropped web_url.
-	srv, _ := newIsolatedTestServer(t, store.State{
+func TestCreateInstanceWithRemovedReasonixKindReturns400(t *testing.T) {
+	// Issue #160: the reasonix kind is no longer registered; POST
+	// /api/instances with kind="reasonix" must fall through to the existing
+	// unknown-kind rejection in framework.Registry and return 400 — no
+	// record created, no process started. The DoD anchor is the status code
+	// only, so this pins 400 + empty state, not a specific error string.
+	srv, fs := newIsolatedTestServer(t, store.State{
 		Version: 3,
 		Worktrees: []store.ManagedWorktree{
 			{ID: "wt1", Name: "wt1", Path: t.TempDir()},
 		},
-		Instances: []store.ManagedInstance{
-			{ID: "rx-1", WorktreeID: "wt1", Name: "orig", Kind: store.KindReasonix, Status: "running"},
-		},
 	})
-	srv.rxAddr = "127.0.0.1:9999"
-
-	body := map[string]any{"id": "rx-1", "name": "renamed"}
+	body := map[string]any{"worktree_id": "wt1", "kind": store.KindReasonix, "name": "rx-try"}
 	bodyBytes, _ := json.Marshal(body)
-	req := httptest.NewRequest(http.MethodPatch, "/api/instances", bytes.NewReader(bodyBytes))
+	req := httptest.NewRequest(http.MethodPost, "/api/instances", bytes.NewReader(bodyBytes))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	srv.handleInstances(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("PATCH: expected 200, got %d", w.Code)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("POST kind=reasonix: expected 400 from the existing unknown-kind path, got %d: %s", w.Code, w.Body.String())
 	}
-	var resp map[string]any
-	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("invalid JSON: %v", err)
+	st, err := fs.Load()
+	if err != nil {
+		t.Fatalf("load state after rejected create: %v", err)
 	}
-	if resp["name"] != "renamed" {
-		t.Fatalf("name = %v, want renamed", resp["name"])
+	if len(st.Instances) != 0 {
+		t.Fatalf("instances after rejected create = %d, want 0 — no record may be persisted", len(st.Instances))
 	}
-	if got, want := resp["web_url"], "http://127.0.0.1:9999/rx/rx-1/"; got != want {
-		t.Fatalf("web_url = %v, want %v", got, want)
+}
+
+// TestRemovedReasonixProxyReturns404 pins the `/rx/` half of the issue #160
+// API-deletion anchor (PLAN §4.1「API 删除结果」: 「`/rx/` 和旧 JS 返回 404」;
+// the 「旧 JS」 leg is a UI-asset assertion and is NOT covered here).
+// The deleted reasonix_proxy.go owned the `/rx/<id>/` reverse proxy; nothing
+// in the Go tests proved the route was actually gone. The mux is rebuilt the
+// way New() wires production — registerAPIs + ui.Register — so the pin covers
+// the REAL routing table: the UI catch-all must 404 a `/rx/` path instead of
+// serving the SPA shell, and no future re-registration may pass silently.
+func TestRemovedReasonixProxyReturns404(t *testing.T) {
+	srv, _ := newIsolatedTestServer(t, store.State{})
+	mux := http.NewServeMux()
+	srv.registerAPIs(mux)
+	// Same wiring order as New(); isRemote is nil-safe inside ui.Register.
+	if err := ui.Register(mux, filepath.Base(filepath.Clean(srv.root)), nil); err != nil {
+		t.Fatalf("ui.Register: %v", err)
+	}
+	for _, path := range []string{
+		"/rx/",
+		"/rx/rxlegacy0001/",
+		"/rx/rxlegacy0001",
+		"/rx/rxlegacy0001/api/session",
+	} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404 — the reasonix proxy route must stay removed: %s", path, w.Code, truncateText(w.Body.String(), 120))
+		}
 	}
 }
 
@@ -997,29 +1020,50 @@ func TestWithAuth_CookieToken(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
+	// T16 §5.F 第 2 条: the cookie credential is the signed main lease — the
+	// legacy mw_token cookie is never migrated and must force a re-login.
+	// Mint a real lease through POST /login so the gate faces production bytes.
+	loginRec := httptest.NewRecorder()
+	lreq := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(url.Values{"token": {"test-token"}}.Encode()))
+	lreq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	lreq.RemoteAddr = "192.168.1.5:12345"
+	srv.handleLogin(loginRec, lreq)
+	var lease string
+	var names []string
+	for _, c := range loginRec.Result().Cookies() {
+		names = append(names, c.Name)
+		if strings.HasPrefix(c.Name, "mw_main_") && strings.HasSuffix(c.Name, "_lease") {
+			lease = c.Value
+		}
+	}
+	if lease == "" {
+		t.Fatalf("POST /login must mint a main lease cookie, got cookie names only: %v", names)
+	}
+	leaseName := "mw_main_" + srv.DaemonInstanceID() + "_lease"
+
 	tests := []struct {
 		name       string
 		cookie     string
 		wantStatus int
 	}{
 		{
-			name:       "valid cookie token",
-			cookie:     "mw_token=test-token",
+			name:       "valid lease cookie",
+			cookie:     leaseName + "=" + lease,
 			wantStatus: http.StatusOK,
 		},
 		{
-			name:       "cookie with other values",
-			cookie:     "foo=bar; mw_token=test-token; baz=qux",
+			name:       "lease among other cookies",
+			cookie:     "foo=bar; " + leaseName + "=" + lease + "; baz=qux",
 			wantStatus: http.StatusOK,
 		},
 		{
-			name:       "wrong cookie token",
-			cookie:     "mw_token=wrong-token",
+			name:       "tampered lease",
+			cookie:     leaseName + "=" + lease + "AA",
 			wantStatus: http.StatusFound,
 		},
 		{
-			name:       "empty cookie token",
-			cookie:     "mw_token=",
+			name:       "legacy mw_token cookie is not migrated",
+			cookie:     "mw_token=test-token",
 			wantStatus: http.StatusFound,
 		},
 	}
@@ -1101,11 +1145,11 @@ func TestExtractAuthToken(t *testing.T) {
 			want: "url-token",
 		},
 		{
-			name: "cookie mw_token",
+			name: "cookie mw_token is no longer a credential",
 			setup: func(r *http.Request) {
 				r.Header.Set("Cookie", "mw_token=cookie-token")
 			},
-			want: "cookie-token",
+			want: "",
 		},
 		{
 			name: "priority Authorization over cookie",
@@ -1161,11 +1205,12 @@ func TestIsValidRedirectPath(t *testing.T) {
 	}
 }
 
-// TestWithAuth_SyncsURLTokenToCookie pins the remote-access bridge: a
-// browser request authenticated by the address-bar token must receive
-// the mw_token cookie in the response, so same-origin iframes (reasonix
-// /rx/, opencode /__opencode/) authenticate on their plain relative
-// navigations without ever carrying the token in their own URL.
+// TestWithAuth_SyncsURLTokenToCookie pins the remote-access bridge after
+// T16 (§5.F 第 2 条): a PAGE NAVIGATION authenticated by the address-bar
+// token must receive the per-daemon main LEASE cookie — never the master
+// token in a cookie again — so same-origin iframes (opencode /__opencode/)
+// authenticate on their plain relative navigations without ever carrying the
+// token in their own URL. The response also clears the legacy mw_token.
 func TestWithAuth_SyncsURLTokenToCookie(t *testing.T) {
 	tmpDir := t.TempDir()
 	testConfigPath := filepath.Join(tmpDir, "myworktree", "auth.json")
@@ -1191,6 +1236,8 @@ func TestWithAuth_SyncsURLTokenToCookie(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/?token=test-token", nil)
 	req.RemoteAddr = "192.168.1.5:12345"
 	req.Host = "192.168.1.5:8080"
+	req.Header.Set("Accept", "text/html")
+	req.Header.Set("Sec-Fetch-Mode", "navigate")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
@@ -1198,19 +1245,24 @@ func TestWithAuth_SyncsURLTokenToCookie(t *testing.T) {
 		t.Fatalf("expected 200 with address-bar token, got %d", rec.Code)
 	}
 	var got *http.Cookie
+	var names []string
 	for _, c := range rec.Result().Cookies() {
-		if c.Name == "mw_token" {
+		names = append(names, c.Name)
+		if c.Name == "mw_main_"+srv.DaemonInstanceID()+"_lease" {
 			got = c
 		}
 	}
 	if got == nil {
-		t.Fatalf("response must sync the address-bar token into an mw_token cookie; got %v", rec.Result().Cookies())
+		t.Fatalf("response must mint the per-daemon main lease cookie; got cookie names only: %v", names)
 	}
-	if got.Value != "test-token" {
-		t.Fatalf("mw_token cookie = %q, want %q", got.Value, "test-token")
+	if got.Value == "test-token" || strings.Contains(got.Value, "test-token") {
+		t.Fatal("the lease cookie must never carry the master token")
+	}
+	if !strings.HasPrefix(got.Value, "v1.main."+srv.DaemonInstanceID()+".") {
+		t.Fatalf("lease cookie must be a v1 main lease for this audience (prefix checked, value not printed)")
 	}
 	if !got.HttpOnly {
-		t.Fatalf("mw_token cookie must be HttpOnly (embedded documents must not read it via JS)")
+		t.Fatalf("lease cookie must be HttpOnly (embedded documents must not read it via JS)")
 	}
 }
 

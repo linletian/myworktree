@@ -85,7 +85,7 @@ func startCmd(logger *log.Logger, prog string, args []string) error {
 	// NOTE: Default listen changed from 127.0.0.1:0 to 0.0.0.0:0 (breaking change).
 	// This binds to all network interfaces to support remote access.
 	fs.StringVar(&listen, "listen", "0.0.0.0:0", "listen address")
-	fs.StringVar(&auth, "auth", "", "auth token for remote access (auto-generated once and persisted if not provided)")
+	fs.StringVar(&auth, "auth", "", "opencode upstream auth token (client gates use auth.json; auto-generated once and persisted if empty)")
 	fs.StringVar(&tlsCert, "tls-cert", "", "path to TLS certificate PEM")
 	fs.StringVar(&tlsKey, "tls-key", "", "path to TLS private key PEM")
 	fs.BoolVar(&open, "open", defaultOpen, "open browser")
@@ -117,8 +117,10 @@ func startCmd(logger *log.Logger, prog string, args []string) error {
 	// Print a friendly message with the server URL
 	fmt.Println("Server running at:")
 	fmt.Printf("  %s\n", url)
-	if auth != "" {
-		fmt.Printf("\nRemote access token: %s\n", auth)
+	// Never echo the token value: stdout may be captured in terminals,
+	// scrollback or logs. Only the fact that a token is in use is printed.
+	if authLine := startupAuthTokenBanner(auth); authLine != "" {
+		fmt.Print(authLine)
 	}
 	fmt.Println("\nPress 'o' + Enter to open browser")
 
@@ -519,8 +521,22 @@ func readPassword() (string, error) {
 	return string(data), nil
 }
 
-// resolveGlobalAuthToken returns the effective auth token.
-// If auth is provided via flag, it is used as-is.
+// startupAuthTokenBanner renders the daemon startup line that tells the
+// operator a remote-access token is in effect. It deliberately never contains
+// the token value (not even a prefix/suffix fragment): the banner goes to
+// stdout, which easily ends up in scrollback, terminal capture or logs.
+// An empty token yields an empty string so the line is omitted, matching the
+// previous "only print when a token exists" behavior.
+func startupAuthTokenBanner(auth string) string {
+	if auth == "" {
+		return ""
+	}
+	return "\nRemote access token: <redacted>\n"
+}
+
+// resolveGlobalAuthToken returns the opencode upstream process credential.
+// An explicit flag is used as-is for that upstream purpose only; it never
+// overrides the main/dsh/Portal client gates, whose source is auth.json.
 // Otherwise, it reads from global config; if empty, a new 32-char hex token
 // is generated via crypto/rand and persisted to global config.
 func resolveGlobalAuthToken(auth string, logger *log.Logger) string {

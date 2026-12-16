@@ -3,6 +3,7 @@ package portal
 import (
 	"context"
 	cryptorand "crypto/rand"
+	"crypto/subtle"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +23,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"myworktree/internal/authn"
 )
 
 //go:generate go run gen.go
@@ -56,16 +59,80 @@ type Config struct {
 	PortalPort   int
 	InstancePort int
 	Host         string
-	AuthToken    string
+	// AuthToken is RETAINED FOR COMPATIBILITY ONLY (T50, PLAN §5.C.4 第 1 条,
+	// §2.1 显式 -auth 新语义): internal/app's portalConfig still assigns it
+	// and the field must keep compiling until that assignment is retired on
+	// the app side. NO auth path reads it any more — login (handleAuth),
+	// route checks (checkAuthStatus) and the cookie refresh
+	// (refreshAuthCookie) answer from the ClientToken bridge below, so
+	// neither the startup snapshot nor an explicit -auth can mask the shared
+	// auth.json state any more.
+	AuthToken string
+	// ClientToken is the portal's ONLY client-token source (T50, PLAN §5.C.4
+	// 第 1 条, §2.2 第 1/2/4 条): the SAME narrow bridge shape T40 installed
+	// for the dsh gate (internal/app.dshClientTokenSource), so ONE app-side
+	// helper wires both surfaces to the daemon-wide authn centre's CURRENT
+	// in-memory snapshot. The gate performs no file I/O here — freshness comes
+	// from the centre's single 1-second poller, which is what makes a token
+	// rotated by any process visible on the Portal without a restart, and
+	// what removes the startup snapshot the T50 card forbids.
+	//
+	// The answers map onto the same classification as the main site and the
+	// dsh gate (§2.1 状态矩阵):
+	//   - nil bridge or loadOK=false — the current token is UNKNOWN: login and
+	//     every protected route answer 503, never 401 for a "unknown", and
+	//     the last successfully loaded token is deliberately NOT reused to
+	//     let anything through (§5.C.4 第 1 条);
+	//   - loadOK=true + empty token — fail-closed on every protected route
+	//     (401); POST /api/auth keeps its existing "not configured" 400 —
+	//     the intentional status difference pinned by its own test (T50 第 2
+	//     条); an empty token NEVER means unauthenticated pass-through;
+	//   - loadOK=true + non-empty token — exact raw comparison against the
+	//     presented credential, identical to the main site (完成证据).
+	//
+	// The generation field mirrors the T40/R2-F1 bridge verbatim so the same
+	// function can be assigned here; the Portal consumes only token and
+	// loadOK — it owns no connection ledger and registers nothing (T50 禁止:
+	// no long-connection registry).
+	ClientToken  func() (token string, gen uint64, loadOK bool)
 	RegistryDir  string
 	DataDir      string
 	RepoName     string
 	RepoHash     string
 	WorktreePath string
+	// InstanceID is the opaque instance_id of the daemon that owns this
+	// Portal — the process identity T28 mints in app.New and the lease
+	// audience of PLAN §2.5 第 1/3/11 条 and §4.3.1 第 8 条. It is the name
+	// of this Portal's registration file, the instance_id the Dashboard
+	// shows, and the audience of the holder's `mw_portal_<InstanceID>_lease`
+	// Cookie, so the Dashboard entry and the dashboard session name the same
+	// process: a Portal that migrated to another daemon has a different ID
+	// and must log in again. It is NOT generated here — the owning daemon is
+	// the single producer of that identity (§4.3.1 第 1 条: no per-subsystem
+	// identity), and an empty value is refused by New rather than invented
+	// (a generated fallback would let a Portal register under an audience no
+	// main/dsh lease can ever match).
+	InstanceID string
+	// LeaseClock is the T51 injectable clock seam over the T15 authn.Clock
+	// (PLAN §5.F 第 1/8 条, the same shape as the main site's Server field
+	// authLeaseClock in T16): production leaves it nil and every portal lease
+	// mint, verify and Max-Age read the real clock, a test injects a fake to
+	// pin the sliding 24h renewal, the remaining Max-Age and the natural
+	// expiry of a session nobody refreshed (§2.5 第 2 条). No TTL is read
+	// from the environment and no debug route consults it (§5.F 第 8 条).
+	LeaseClock authn.Clock
 }
 
 type Portal struct {
-	cfg        Config
+	cfg Config
+	// instanceID is cfg.InstanceID verbatim (T28): the owning daemon's opaque
+	// audience. New refuses an empty one, so every registration file, every
+	// Dashboard row and every portal lease of this holder are named by the
+	// same process identity the daemon minted. Nothing here generates or
+	// rewrites it — the previous generator baked the PID, a nanosecond
+	// timestamp and a random suffix into the ID, which made the Portal's
+	// identity a per-subsystem secret no lease audience could agree with;
+	// the audience must come from the process that owns the leases.
 	instanceID string
 	mu         sync.Mutex
 	srv        *http.Server
@@ -158,10 +225,24 @@ type portalStatus struct {
 	UpdatedAt  string `json:"updated_at"`
 }
 
-func New(cfg Config) *Portal {
-	return &Portal{
+// errMissingInstanceID is the fail-closed answer of New when the caller does
+// not inject the owning daemon's instance_id (T28). A Portal with no audience
+// would register a file named ".json", show up on the Dashboard under an empty
+// ID and mint an `mw_portal__lease` Cookie that belongs to no process — i.e.
+// the exact cross-process ambiguity PLAN §4.3.1 第 8 条 closes. The message is
+// static: it echoes no token, no path and no PID.
+var errMissingInstanceID = errors.New("portal: instance id is required (inject the owning daemon's instance_id)")
+
+func New(cfg Config) (*Portal, error) {
+	// The blank check, not just the empty one: a whitespace ID would pass a
+	// `!= ""` test and then fail every authn audience validation, so the
+	// caller would get a 500 far from the wiring mistake this guards.
+	if strings.TrimSpace(cfg.InstanceID) == "" {
+		return nil, errMissingInstanceID
+	}
+	p := &Portal{
 		cfg:        cfg,
-		instanceID: generateInstanceID(),
+		instanceID: cfg.InstanceID,
 		done:       make(chan struct{}),
 		ready:      make(chan struct{}),
 		csrfState:  newCSRFState(),
@@ -170,17 +251,18 @@ func New(cfg Config) *Portal {
 		// override: production always gets defaultHeartbeatInterval.
 		heartbeatInterval: defaultHeartbeatInterval,
 	}
-}
-
-func generateInstanceID() string {
-	pid := os.Getpid()
-	timestamp := time.Now().UnixNano()
-	randBytes := make([]byte, 4)
-	cryptorand.Read(randBytes)
-	return fmt.Sprintf("%d-%d-%s", pid, timestamp, hex.EncodeToString(randBytes))
+	return p, nil
 }
 
 func (p *Portal) Start() error {
+	// Fail-closed on a missing audience even for a hand-assembled Portal
+	// (New above is the normal entry and already refuses it): registration,
+	// heartbeat and cleanup semantics are unchanged by T28, but none of them
+	// may run under an empty instance_id, because an empty one would name a
+	// registration file no lease can ever be addressed to.
+	if p.instanceID == "" {
+		return errMissingInstanceID
+	}
 	// The registration file is this daemon's only claim on the Dashboard list,
 	// so the FIRST write reports its own failure: the heartbeat self-heal that
 	// is supposed to recover a vanished registration does not exist yet at this
@@ -284,8 +366,7 @@ func (p *Portal) claimerLoop() {
 		if isTakeover {
 			log.Printf("[portal] Took over portal port %d (previous holder exited)", p.cfg.PortalPort)
 		}
-		log.Printf("[portal] Portal dashboard at: http://0.0.0.0:%d/", p.cfg.PortalPort)
-		log.Printf("[portal] Remote access token: %s", p.cfg.AuthToken)
+		p.logAccessBanner()
 
 		p.writePortalStatus()
 
@@ -308,6 +389,21 @@ func (p *Portal) claimerLoop() {
 	}
 }
 
+// logAccessBanner prints the holder banner of the portal server. T50
+// removed the plaintext remote access token it used to print (PLAN §4.2.1
+// owner 裁定: 彻底移除 token 值输出, and §2.2 第 8 条: the full value AND
+// any fragment must never reach a log). A removal, not an equal-length
+// placeholder, is the deliberate choice here: a placeholder would still leak
+// the token LENGTH, and the whole point of the owner ruling is to drop the
+// "copy the token out of the banner" affordance entirely — the line now
+// points the operator at auth.json and carries zero token bytes. Banner
+// structure is pinned by TestPortalStartupBannerCarriesNoToken, which scans
+// both this output and the whole source file for token-printf regressions.
+func (p *Portal) logAccessBanner() {
+	log.Printf("[portal] Portal dashboard at: http://0.0.0.0:%d/", p.cfg.PortalPort)
+	log.Printf("[portal] remote access token: read it from auth.json (value not logged)")
+}
+
 func (p *Portal) newServer() *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", p.handleDashboard)
@@ -322,22 +418,37 @@ func (p *Portal) newServer() *http.Server {
 	}
 }
 
-// withAuth guards a portal route and syncs the credential into the
-// HttpOnly mw_token cookie — the portal-side mirror of the daemon's
-// withAuth: the address-bar ?token= (portal jump / remote access) is
-// accepted AND written to the cookie, so same-origin embeds and any
-// future portal route authenticate via the cookie alone. The cookie is
-// refreshed on every authenticated request (24h sliding expiration).
-// Kept in exactly one place per side so auth tightening cannot drift
-// between the daemon and the portal: when one side's token handling
-// changes, update the other's withAuth in the same change.
+// withAuth guards a portal route and slides the holder's own lease cookie —
+// the portal-side counterpart of the daemon's lease gate (T16 main site, T45
+// dsh): an explicit Bearer/query master token authenticates STATELESS and
+// never mints or refreshes a cookie, so /api/*?token= cannot bootstrap a
+// browser session any more and the dashboard requires an explicit login
+// (§5.F 第 6 条, T51 第 3 条); a request carrying this holder's
+// mw_portal_<instance_id>_lease authenticates against purpose=portal +
+// audience=this instance_id and refreshes THAT cookie to a fresh 24h (§2.5
+// 第 2/4 条, §4.3.1 第 3 条). Kept in exactly one place per side so auth
+// tightening cannot drift between the daemon and the portal.
+//
+// The verdict comes from checkAuthStatus, i.e. the shared authn centre's
+// CURRENT snapshot (§5.C.4 第 1 条): a mismatch is 401, an unknown (nil
+// bridge / failed refresh) is 503, and the refreshed cookie replants from
+// the VERIFIED credential itself, never a startup snapshot. Route scope,
+// CSRF and the 400/401/503 matrix are untouched (T50 禁止); the legacy
+// mw_token cookie is neither consulted nor planted (T51 第 1 条).
 func (p *Portal) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !p.checkAuth(r) {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		res := p.checkAuthStatus(r)
+		if res.status != http.StatusOK {
+			if res.status == http.StatusServiceUnavailable {
+				http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
+			} else {
+				http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			}
 			return
 		}
-		p.refreshAuthCookie(w, r)
+		if res.viaLease {
+			p.refreshAuthCookie(w, r, res.master)
+		}
 		next(w, r)
 	}
 }
@@ -893,7 +1004,26 @@ func (p *Portal) handleAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if p.cfg.AuthToken == "" {
+	// T50 resolves the SHARED dynamic token before anything else can consume
+	// it (PLAN §5.C.4 第 1 条): a nil bridge or a failed refresh means the
+	// current token is UNKNOWN and answers 503 — never 401, and the last
+	// successfully loaded token is deliberately NOT reused to mint a session
+	// (§2.1 状态矩阵读失败行, T01 勘误 401→503). A CONFIRMED empty token keeps
+	// the pre-existing "not configured" 400 (T50 第 2 条) — the deliberate
+	// status difference against the 401 a protected route answers in the
+	// same state, pinned by TestPortalEmptyTokenStatusDifferenceIsIntentional.
+	if p.cfg.ClientToken == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]string{"error": "auth token state unavailable"})
+		return
+	}
+	master, _, loadOK := p.cfg.ClientToken()
+	if !loadOK {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]string{"error": "auth token state unavailable"})
+		return
+	}
+	if strings.TrimSpace(master) == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]string{"error": "auth token not configured on server"})
 		return
@@ -925,23 +1055,24 @@ func (p *Portal) handleAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.Token != p.cfg.AuthToken {
+	// Mismatch against the CURRENT centre token is 401 (T50 第 2 条) — the
+	// constant-time shape matches the dsh gate and the main site (完成证据);
+	// the pre-T50 comparison against the startup snapshot / explicit -auth
+	// value is gone, so a flag value can no longer mask auth.json (第 1 条).
+	if subtle.ConstantTimeCompare([]byte(req.Token), []byte(master)) != 1 {
 		http.Error(w, "Invalid token", http.StatusUnauthorized)
 		return
 	}
 
-	cookie := &http.Cookie{
-		Name:     "mw_token",
-		Value:    p.cfg.AuthToken,
-		Path:     "/",
-		MaxAge:   86400,
-		SameSite: http.SameSiteLaxMode,
-		HttpOnly: true,
-	}
-	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
-		cookie.Secure = true
-	}
-	http.SetCookie(w, cookie)
+	// T51 §5.F 第 6 条 / §2.5 第 3 条: a successful dashboard login plants
+	// ONLY this holder's mw_portal_<instance_id>_lease (sliding now+24h) and
+	// the Max-Age=0 clear of the legacy mw_token — the master token never
+	// enters a cookie again, so a stolen jar expires with the lease. The
+	// minted lease carries purpose=portal and THIS daemon's audience, so it
+	// opens no main/dsh session on this or any other process (§2.5 第 4 条).
+	// A mint failure changes neither the 200 nor the JSON body: the same
+	// never-blocks rule T16/T45 apply to issuance and legacy cleanup.
+	p.issuePortalLease(w, r, master)
 
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
@@ -1025,56 +1156,259 @@ func (p *Portal) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cookie := &http.Cookie{
-		Name:     "mw_token",
-		Value:    "",
-		Path:     "/",
-		MaxAge:   0,
-		SameSite: http.SameSiteLaxMode,
-		HttpOnly: true,
-	}
-	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
-		cookie.Secure = true
-	}
-	http.SetCookie(w, cookie)
+	// T51 §5.F 第 6 条 / §2.5 第 9 条: logout clears the legacy mw_token AND
+	// this holder's own portal lease cookie, nothing else — no main/dsh cookie
+	// of this or any other daemon, and no server-side revocation at all (the
+	// Portal registers no connections, so existing long-lived channels and
+	// other daemons are untouched, §4.3.1 第 3 条). The CSRF gate above is
+	// unchanged.
+	p.clearPortalCookies(w, r)
 
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
 
-func (p *Portal) checkAuth(r *http.Request) bool {
-	token := extractToken(r)
-	if token == "" {
+// legacyTokenCookie is the pre-T51 browser cookie that carried the raw
+// master token (§2.5 第 3 条). T51 never sets it again: the dashboard
+// session lives in the per-daemon mw_portal_<instance_id>_lease instead,
+// every successful portal login clears the legacy cookie on the matching Path
+// as a best-effort cleanup, and that cleanup can never block the new session
+// because it is a plain header write with no state behind it — the same shape
+// as the main site's T16 authIssueMainLease and the dsh gate's T45.
+const legacyTokenCookie = "mw_token"
+
+// cookieIsSecure mirrors the pre-existing Secure rule of this package's
+// cookies verbatim: TLS in-process, or the reverse proxy said https.
+func cookieIsSecure(r *http.Request) bool {
+	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
+}
+
+// leaseNow reads the injected lease clock behind the T51 Config.LeaseClock
+// seam (authn.Clock, the T15/T16 precedent): production leaves the seam nil
+// and stays on the real clock, a test injects a fake to pin the sliding 24h
+// window and its exact boundary (§5.F 第 8 条). ONE read per mint so the
+// lease expiry and its Max-Age are computed against the same instant.
+func (p *Portal) leaseNow() time.Time {
+	if p.cfg.LeaseClock != nil {
+		return p.cfg.LeaseClock()
+	}
+	return time.Now()
+}
+
+// portalLeaseCookieName resolves mw_portal_<instance_id>_lease for THIS
+// holder audience (authn.CookieName, §2.5 第 3/11 条). ok=false means the
+// Portal has no cookie-name-safe audience — a hand-assembled fixture the
+// fail-closed New normally refuses — so it can neither mint nor look up a
+// portal lease, and the caller then writes no cookie at all.
+func (p *Portal) portalLeaseCookieName() (string, bool) {
+	name, err := authn.CookieName(authn.PurposePortal, p.instanceID)
+	if err != nil {
+		return "", false
+	}
+	return name, true
+}
+
+// issuePortalLease mints the holder's portal lease of PLAN §5.F 第 6 条 and
+// writes exactly two Set-Cookie headers: the per-daemon lease cookie (HttpOnly,
+// SameSite=Lax, Secure per the existing rule, Path=/, MaxAge = remaining
+// lifetime) and the Max-Age=0 clear of the legacy mw_token on the same Path.
+// The master token itself never enters a cookie again (§2.5 第 3 条), so a
+// stolen cookie jar expires with the lease instead of outliving every rotation.
+//
+// Refusal branches, none of which touches the caller's status:
+//   - empty master token — no lease is minted and no cookie is written at
+//     all (authn refuses both mint and verify on an empty key, §5.F 第 1 条;
+//     the reachable caller already answered its 400 before this point);
+//   - no cookie-name-safe audience — logged once with static text: no token,
+//     no cookie.
+//
+// A mint failure never echoes the token or the lease (§2.2 第 8 条).
+func (p *Portal) issuePortalLease(w http.ResponseWriter, r *http.Request, masterToken string) bool {
+	if authn.IsTokenEmpty(masterToken) {
 		return false
 	}
-	return token == p.cfg.AuthToken
-}
-
-func (p *Portal) refreshAuthCookie(w http.ResponseWriter, r *http.Request) {
-	cookie := &http.Cookie{
-		Name:     "mw_token",
-		Value:    p.cfg.AuthToken,
+	name, ok := p.portalLeaseCookieName()
+	if !ok {
+		log.Printf("[portal] warning: portal lease mint refused: audience is not cookie-name safe")
+		return false
+	}
+	now := p.leaseNow()
+	lease, err := authn.IssueLease(masterToken, authn.PurposePortal, p.instanceID, authn.MaxLeaseTTL, func() time.Time { return now })
+	if err != nil {
+		log.Printf("[portal] warning: portal lease mint refused: %v", err)
+		return false
+	}
+	// MaxAge = remaining lifetime. The lease expiry is wholeSecond(now+24h),
+	// so against the same whole-second floor of now the remainder is exact
+	// (86400). This is the Portal's SLIDING window — every cookie-authenticated
+	// request re-mints a fresh 24h (§2.5 第 2 条, §4.3.1 第 3 条) — while the
+	// main/dsh lease stays fixed and is never refreshed by ordinary traffic;
+	// the sliding stops the moment the holder stops presenting a valid lease,
+	// which is what makes the natural expiry observable (§5.F 第 6 条).
+	maxAge := int(now.Add(authn.MaxLeaseTTL).Unix() - now.Unix())
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    lease,
 		Path:     "/",
-		MaxAge:   86400,
+		MaxAge:   maxAge,
 		SameSite: http.SameSiteLaxMode,
 		HttpOnly: true,
-	}
-	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
-		cookie.Secure = true
-	}
-	http.SetCookie(w, cookie)
+		Secure:   cookieIsSecure(r),
+	})
+	// Best-effort legacy clear (§5.F 第 6 条): same host, same Path,
+	// Max-Age=0. Go renders MaxAge<0 on the wire as Max-Age=0.
+	http.SetCookie(w, &http.Cookie{
+		Name:     legacyTokenCookie,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		SameSite: http.SameSiteLaxMode,
+		HttpOnly: true,
+		Secure:   cookieIsSecure(r),
+	})
+	return true
 }
 
-func extractToken(r *http.Request) string {
+// clearPortalCookies writes the Max-Age=0 pair logout owes: the legacy
+// mw_token kept by pre-T51 browsers and THIS holder's portal lease cookie
+// (§5.F 第 6 条, §2.5 第 9 条, §4.3.1 第 3 条). It clears nothing else — no
+// mw_main_*/mw_dsh_* of this or any other daemon, and no server-side state at
+// all: the Portal owns no connection registry, so logout ends this browser's
+// dashboard session and triggers no global revocation.
+func (p *Portal) clearPortalCookies(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     legacyTokenCookie,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		SameSite: http.SameSiteLaxMode,
+		HttpOnly: true,
+		Secure:   cookieIsSecure(r),
+	})
+	name, ok := p.portalLeaseCookieName()
+	if !ok {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		SameSite: http.SameSiteLaxMode,
+		HttpOnly: true,
+		Secure:   cookieIsSecure(r),
+	})
+}
+
+// authOutcome is the verdict of checkAuthStatus. viaLease marks the ONE
+// credential class that may slide the session — this holder's own portal
+// lease (§2.5 第 2 条); a master-token match stays stateless and carries the
+// zero session (§5.F 第 6 条, §2.5 第 4 条), so no cookie is written for it
+// and its lifetime is the authGen revocation alone. master is the centre
+// token the request was JUST verified against: the refresh replants from it
+// without a second bridge read, so a mid-request rotation can never land in
+// a cookie the client was not checked against (T50 review F4).
+type authOutcome struct {
+	status   int
+	viaLease bool
+	master   string
+}
+
+// checkAuthStatus classifies a presented credential against the SHARED
+// dynamic token (T50, PLAN §5.C.4 第 1 条): the authn centre's CURRENT
+// in-memory snapshot through cfg.ClientToken — never cfg.AuthToken, the
+// startup snapshot / explicit -auth value this task disconnects, and no
+// file I/O on this hot path (§2.2 第 4 条). The classification is the same
+// as the main site's and the dsh gate's (§2.1 状态矩阵) except for the
+// empty-token row, which the T50 card pins for the portal:
+//
+//   - nil bridge, or loadOK=false (refresh failed) → 503: the current
+//     token is UNKNOWN — never answered as 401, never bypassed with the
+//     last successfully loaded token (§5.C.4 第 1 条);
+//   - loadOK=true + empty centre token → 401 for every protected route,
+//     whatever was presented: fail-closed, an empty auth.json never turns
+//     the remote portal into an unauthenticated surface (T50 第 2/4 条);
+//   - an explicit Bearer/query master token → exact constant-time
+//     comparison against the centre, 200 STATELESS: no cookie is minted or
+//     refreshed, so /api/*?token= never builds a browser session and the
+//     dashboard needs an explicit login (§5.F 第 6 条, T51 第 3 条). A
+//     rotation makes the new token pass and the old one 401 without any
+//     restart, exactly like the main site (完成证据);
+//   - with no explicit credential → the ONLY browser credential is this
+//     holder's mw_portal_<instance_id>_lease, verified through
+//     authn.VerifyLease with purpose=portal and audience=p.instanceID on the
+//     injected clock (§2.5 第 4 条): expired, tampered, wrong purpose, wrong
+//     audience, another daemon's lease, a lease signed before a token
+//     rotation and the legacy mw_token-only cookie all answer 401, and a
+//     natural expiry is never resurrected by a later request (§5.F 第 6 条).
+//     A pass here is the sole trigger of the sliding renewal.
+//
+// http.StatusOK is the only passing answer. The token and the lease never
+// leave this function: not logged, not echoed (§2.2 第 8 条).
+func (p *Portal) checkAuthStatus(r *http.Request) authOutcome {
+	if p.cfg.ClientToken == nil {
+		return authOutcome{status: http.StatusServiceUnavailable} // unknown, not unauthorized
+	}
+	master, _, loadOK := p.cfg.ClientToken()
+	if !loadOK {
+		return authOutcome{status: http.StatusServiceUnavailable} // refresh failed, not invalid
+	}
+	if strings.TrimSpace(master) == "" {
+		return authOutcome{status: http.StatusUnauthorized} // empty centre verifies nothing
+	}
+	if token, explicit := extractExplicitToken(r); explicit {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(master)) != 1 {
+			return authOutcome{status: http.StatusUnauthorized}
+		}
+		return authOutcome{status: http.StatusOK} // master-token API: stateless, no cookie
+	}
+	name, ok := p.portalLeaseCookieName()
+	if !ok {
+		return authOutcome{status: http.StatusUnauthorized}
+	}
+	c, err := r.Cookie(name)
+	if err != nil || c.Value == "" {
+		return authOutcome{status: http.StatusUnauthorized}
+	}
+	if _, err := authn.VerifyLease(master, c.Value, authn.PurposePortal, p.instanceID, p.cfg.LeaseClock); err != nil {
+		return authOutcome{status: http.StatusUnauthorized}
+	}
+	return authOutcome{status: http.StatusOK, viaLease: true, master: master}
+}
+
+// refreshAuthCookie slides the holder's portal lease: it replants
+// mw_portal_<instance_id>_lease with a FRESH now+24h lease minted from the
+// credential JUST VERIFIED by checkAuthStatus against the shared centre
+// (§2.5 第 2 条, §5.F 第 6 条). The verified value equals the centre's
+// current master at check time, so the renewal is anchored to the shared
+// source by construction, can never plant a startup snapshot, and never
+// re-reads the bridge to swap a mid-request rotation into a cookie the
+// client was not verified against (T50 review F4). The fixed cookie name
+// means the browser keeps exactly ONE portal session cookie per daemon and
+// the renewal replaces it instead of accumulating a second one (§2.5 第 13
+// 条). It is called ONLY on the cookie-session branch of withAuth: the
+// master-token branch mints nothing, so a Bearer/query API call stays
+// stateless until revoked. Cookie attributes are unchanged from the pre-T51
+// sliding cookie.
+func (p *Portal) refreshAuthCookie(w http.ResponseWriter, r *http.Request, verifiedMaster string) {
+	p.issuePortalLease(w, r, verifiedMaster)
+}
+
+// extractExplicitToken returns the master token an API client presented
+// EXPLICITLY — the Authorization Bearer header or the address-bar/query
+// token — and whether either was presented at all (an empty `Bearer ` still
+// counts as presented, so it verifies as a mismatch instead of reading as
+// "no credential"). Since T51 it reads NO cookie: the browser credential is
+// the portal lease alone, and the legacy mw_token neither authenticates nor
+// is refreshed any more (§2.5 第 3/4 条, §5.F 第 6 条 — the same shape as
+// the main site's extractAuthToken after T16).
+func extractExplicitToken(r *http.Request) (string, bool) {
 	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-		return auth[7:]
+		return auth[7:], true
 	}
 	if token := r.URL.Query().Get("token"); token != "" {
-		return token
+		return token, true
 	}
-	if cookie, err := r.Cookie("mw_token"); err == nil {
-		return cookie.Value
-	}
-	return ""
+	return "", false
 }
 
 func getIP(r *http.Request) string {

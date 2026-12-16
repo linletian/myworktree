@@ -540,22 +540,36 @@ func TestExtractListeningAddress(t *testing.T) {
 		name, line, wantH, wantP string
 		wantOK                   bool
 	}{
-		// v1 form: `opencode server listening on http://<host>:<port>`.
-		{"v1 normal", "opencode server listening on http://127.0.0.1:4096", "127.0.0.1", "4096", true},
-		{"v1 trailing whitespace", "opencode server listening on http://127.0.0.1:4096  ", "127.0.0.1", "4096", true},
-		{"v1 with ANSI", "\x1b[33mopencode server listening on http://127.0.0.1:4096\x1b[0m", "127.0.0.1", "4096", true},
+		// Old (<= v2.2) line: "opencode " prefix present.
+		{"normal", "opencode server listening on http://127.0.0.1:4096", "127.0.0.1", "4096", true},
+		{"trailing whitespace", "opencode server listening on http://127.0.0.1:4096  ", "127.0.0.1", "4096", true},
+		{"with ANSI", "\x1b[33mopencode server listening on http://127.0.0.1:4096\x1b[0m", "127.0.0.1", "4096", true},
 		{"v1 localhost host", "opencode server listening on http://localhost:1234", "localhost", "1234", true},
-		{"v1 leading log token", "INFO  opencode server listening on http://127.0.0.1:4096", "127.0.0.1", "4096", true},
-		// v2.2.7 real form (issue #159): no `opencode ` prefix.
-		{"v2 no prefix", "server listening on http://127.0.0.1:4096", "127.0.0.1", "4096", true},
-		{"v2 trailing whitespace", "server listening on http://127.0.0.1:4096  ", "127.0.0.1", "4096", true},
-		{"v2 with ANSI", "\x1b[32mserver listening on http://127.0.0.1:4096\x1b[0m", "127.0.0.1", "4096", true},
+		// v2.4.4 non-TTY pipe stdout is "server listening on http://127.0.0.1:41241\n"
+		// (measured 2026-12-13): no "opencode " prefix.
+		{"v2.4.4 no prefix", "server listening on http://127.0.0.1:4096", "127.0.0.1", "4096", true},
+		{"v2.4.4 no prefix trailing ws", "server listening on http://127.0.0.1:4096   ", "127.0.0.1", "4096", true},
+		{"v2.4.4 no prefix CRLF", "server listening on http://127.0.0.1:4096\r\n", "127.0.0.1", "4096", true},
+		{"v2.4.4 no prefix ANSI", "\x1b[32mserver listening on http://127.0.0.1:4096\x1b[0m\r\n", "127.0.0.1", "4096", true},
+		{"old CRLF", "opencode server listening on http://127.0.0.1:4096\r\n", "127.0.0.1", "4096", true},
+		// Non-loopback hosts keep being parsed strictly.
+		{"v2.4.4 host 0.0.0.0", "server listening on http://0.0.0.0:8080", "0.0.0.0", "8080", true},
 		{"v2 localhost host", "server listening on http://localhost:1234", "localhost", "1234", true},
-		{"v2 leading log token", "INFO  server listening on http://127.0.0.1:4096", "127.0.0.1", "4096", true},
-		// Negative cases: must fail under both prefix forms.
 		{"empty", "", "", "", false},
 		{"whitespace only", "   ", "", "", false},
 		{"unrelated", "hello world", "", "", false},
+		// Negative: not the exact ready line — must NOT match.
+		{"bare listening", "listening on http://127.0.0.1:4096", "", "", false},
+		{"other tool listening", "vite listening on http://127.0.0.1:5173", "", "", false},
+		{"prefix glued", "myopencode server listening on http://127.0.0.1:4096", "", "", false},
+		{"missing colon port", "server listening on http://127.0.0.1", "", "", false},
+		{"missing scheme", "server listening on 127.0.0.1:4096", "", "", false},
+		{"https scheme", "server listening on https://127.0.0.1:4096", "", "", false},
+		// A leading log token (e.g. "INFO  ...") is NOT a ready line: the
+		// anchored semantics (develop, measured 2026-12-13) deliberately
+		// reject it — the earlier tolerance from T01 is retired.
+		{"v1 leading log token", "INFO  opencode server listening on http://127.0.0.1:4096", "", "", false},
+		{"v2 leading log token", "INFO  server listening on http://127.0.0.1:4096", "", "", false},
 		{"unrelated startup", "Starting migration of storage", "", "", false},
 		{"v1 no url", "opencode server listening", "", "", false},
 		{"v2 no url", "server listening", "", "", false},
@@ -563,14 +577,10 @@ func TestExtractListeningAddress(t *testing.T) {
 		{"v2 missing port", "server listening on http://127.0.0.1:", "", "", false},
 		{"v1 missing host", "opencode server listening on http://:4096", "", "", false},
 		{"v2 missing host", "server listening on http://:4096", "", "", false},
-		{"v1 no scheme", "opencode server listening on 127.0.0.1:4096", "", "", false},
-		{"v2 no scheme", "server listening on 127.0.0.1:4096", "", "", false},
 		{"v1 non-numeric port", "opencode server listening on http://127.0.0.1:abcd", "", "", false},
 		{"v2 non-numeric port", "server listening on http://127.0.0.1:abcd", "", "", false},
 		{"wrong verb", "server listens on http://127.0.0.1:4096", "", "", false},
 		{"missing server word", "opencode listening on http://127.0.0.1:4096", "", "", false},
-		// https is not part of the two accepted forms (unchanged v1 boundary).
-		{"v2 https rejected", "server listening on https://127.0.0.1:4096", "", "", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

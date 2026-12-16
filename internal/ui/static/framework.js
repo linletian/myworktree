@@ -3,7 +3,7 @@
 // Owns:
 //   - global application state (worktrees, instances, tags, active
 //     worktree + instance, tab order, diverged data)
-//   - API helper (csrf / auth token injection)
+//   - API helper (csrf header injection; cookie-only auth since #143 T25)
 //   - refresh() loop that polls /api/worktrees + /api/instances
 //   - selectWorktree(id) and selectInstance(id) flow
 //   - render() dispatch that calls the legacy render hooks
@@ -67,22 +67,24 @@ window.isRemoteAccess = function () {
 
 // ---- API helper ------------------------------------------------------
 
+// Cookie-only bootstrap (issue #143 T25, PLAN 5.F clause 7 / 2.5 clauses 3 and 7):
+// this helper adds NO master credential any more. The session is the HttpOnly
+// `mw_main_<instance_id>_lease` cookie the server minted on the first HTML
+// navigation and that fetch attaches by itself (default `credentials:
+// 'same-origin'`). The two old fallbacks are gone on purpose: reading the
+// legacy `mw_token` cookie out of `document.cookie` (that cookie is cleared at
+// lease-issue time and must never be re-injected by the page), and reading the
+// address-bar `?token=`, which this page strips at load. A master token kept in
+// JS outranks the cookie server-side (extractAuthToken), so a stale one would
+// keep 401'ing after a successful re-login instead of letting the new lease
+// take over. A 401 below therefore goes to /login?next=… and nothing here
+// re-mints a lease from an old token. Non-browser API clients are unaffected —
+// they never run this file and keep their Authorization/query semantics.
 window.api = async function (path, opts = {}) {
     const headers = Object.assign({
         'Content-Type': 'application/json',
         'X-CSRF-Token': window._csrfToken || '',
     }, opts.headers || {});
-    let token = '';
-    // Try cookie first, then URL query param (portal access pattern).
-    if (document.cookie) {
-        const m = document.cookie.match(/(?:^|;\s*)mw_token=([^;]*)/);
-        if (m) token = m[1];
-    }
-    if (!token) {
-        const p = new URLSearchParams(window.location.search);
-        token = p.get('token') || '';
-    }
-    if (token) headers['Authorization'] = 'Bearer ' + token;
     if (window._csrfToken) headers['X-CSRF-Token'] = window._csrfToken;
 
     const resp = await fetch(path, Object.assign({}, opts, { headers }));

@@ -652,7 +652,12 @@
 					fetchList();
 					return;
 				}
-				fail('Invalid token. Try again.');
+				// T50 review F1: 401 keeps the existing "Invalid token"
+				// verdict wording verbatim; 503 is the centre's UNKNOWN
+				// token state (PLAN §5.C.4 第 1 条) — a transient service
+				// state, never a bad credential — and reuses this page's
+				// existing unreachable wording below instead.
+				fail(r.status === 503 ? 'Could not reach the server. Try again.' : 'Invalid token. Try again.');
 			}).catch(function() {
 				fail('Could not reach the server. Try again.');
 			}).then(function() {
@@ -670,6 +675,20 @@
 						document.getElementById('empty-hint').classList.add('hidden');
 						document.getElementById('loading').classList.remove('hidden');
 						document.getElementById('loading').textContent = 'Please login to view instances';
+						return null;
+					}
+					if (r.status === 503) {
+						// T50 review F1: 503 is the centre's UNKNOWN token
+						// state — transient, NOT unauthorized. It never enters
+						// r.json() (the body is plain text) and never shows
+						// the login overlay: the list area keeps the Loading
+						// card with this page's existing unreachable wording,
+						// and the next fetchList retries on its own cadence.
+						document.getElementById('token-form').classList.remove('visible');
+						document.getElementById('instances-table').classList.add('hidden');
+						document.getElementById('empty-hint').classList.add('hidden');
+						document.getElementById('loading').classList.remove('hidden');
+						document.getElementById('loading').textContent = 'Could not reach the server. Try again.';
 						return null;
 					}
 					return r.json();

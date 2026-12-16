@@ -113,21 +113,40 @@ func TestLoginPostContractUnchanged(t *testing.T) {
 	}
 
 	good := httptest.NewRecorder()
-	(&Server{}).handleLogin(good, postForm("/login", url.Values{"token": {"right-token"}, "next": {"/worktrees"}}.Encode()))
+	goodSrv := &Server{daemonID: "loginfoo-aud"}
+	goodSrv.handleLogin(good, postForm("/login", url.Values{"token": {"right-token"}, "next": {"/worktrees"}}.Encode()))
 	if good.Code != http.StatusFound {
 		t.Fatalf("POST /login with a good token = %d, want 302", good.Code)
 	}
 	if loc := good.Header().Get("Location"); loc != "/worktrees" {
 		t.Fatalf("redirect target = %q, want /worktrees", loc)
 	}
-	var found bool
+	// T16 §5.F 第 2 条: the byte-level success contract evolved from
+	// "302 + mw_token" to "302 + per-daemon main lease + mw_token clear";
+	// the master token never enters a cookie again (§2.5 第 3 条).
+	var leaseFound, legacyCleared bool
+	var names []string
 	for _, c := range good.Result().Cookies() {
-		if c.Name == "mw_token" && c.Value == "right-token" {
-			found = true
+		names = append(names, c.Name)
+		switch c.Name {
+		case "mw_main_loginfoo-aud_lease":
+			leaseFound = strings.HasPrefix(c.Value, "v1.main.loginfoo-aud.") && c.HttpOnly
+		case "mw_token":
+			legacyCleared = c.Value == "" && c.MaxAge <= 0
+		default:
+			t.Fatalf("unexpected cookie %q on a successful login", c.Name)
 		}
 	}
-	if !found {
-		t.Fatalf("a successful login must set mw_token, got %v", good.Result().Cookies())
+	if !leaseFound {
+		t.Fatalf("a successful login must set the per-daemon main lease cookie, got cookie names only: %v", names)
+	}
+	if !legacyCleared {
+		t.Fatalf("a successful login must clear the legacy mw_token cookie, got cookie names only: %v", names)
+	}
+	for _, c := range good.Result().Cookies() {
+		if strings.Contains(c.Value, "right-token") {
+			t.Fatal("no cookie may carry the master token")
+		}
 	}
 }
 

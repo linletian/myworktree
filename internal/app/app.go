@@ -29,13 +29,14 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"myworktree/internal/authn"
+	"myworktree/internal/authq"
 	"myworktree/internal/config"
 	"myworktree/internal/framework"
 	"myworktree/internal/gitx"
 	"myworktree/internal/instance/dsh_web"
 	"myworktree/internal/instance/opencode_web"
 	"myworktree/internal/instance/pty"
-	"myworktree/internal/instance/reasonix"
 	"myworktree/internal/llm"
 	"myworktree/internal/mcp"
 	"myworktree/internal/monitor"
@@ -73,19 +74,24 @@ type Server struct {
 	serverRev string
 	isSecure  bool
 
+	// daemonID is this Server instance's opaque per-process identifier — the
+	// lease audience of PLAN §2.5 第 1/3 条 and §4.3.1 第 1 条 (T28). It is
+	// minted ONCE in New() from crypto/rand and never rewritten, so it is
+	// stable for the lifetime of THIS Server and different for every other
+	// Server in the same process or in a later process. It is not a secret,
+	// not a credential, and carries no PID / hostname / timestamp: the
+	// persistent repo-level ID in server.json (serverConfig.InstanceID) is a
+	// different identifier and is deliberately NOT reused here, because a
+	// stable per-repo ID would survive a restart and therefore could not
+	// retire the previous process's leases. The same value is the audience
+	// for main auth (this field), the dsh reverse proxy (ProxyConfig
+	// .DaemonInstanceID) and the Portal (portal.Config.InstanceID), so the
+	// three subsystems mint mw_main_/mw_dsh_/mw_portal_<daemonID>_lease
+	// Cookies for one and the same audience (authn.CookieName).
+	daemonID string
+
 	portal  *portal.Portal
 	httpSrv *http.Server
-
-	// Independent loopback listener serving only the reasonix reverse proxy,
-	// so embedded reasonix pages are cross-origin with the myworktree API
-	// (issue #44). Empty when not enabled (TLS mode → mixed content, falls
-	// back to the same-origin /rx/ route).
-	rxAddr string
-	rxSrv  *http.Server
-
-	// rxDriver owns the reasonix serve subprocesses and is shared by the
-	// reasonix kind (registered below) and the /rx/ reverse proxy.
-	rxDriver *reasonix.Driver
 
 	store       store.FileStore
 	worktreeMgr worktree.Manager
@@ -132,6 +138,34 @@ type Server struct {
 	// the real setter.
 	setPanicOnFault func(bool) bool
 	authMu          sync.Mutex
+	// authRev is the daemon-wide authentication authority (T13): the single
+	// client-token truth, authGen holder and connection ledger of this daemon
+	// (internal/authn). withAuth and POST /login gate through it, validateSecurity
+	// uses its initial client token, and Start/Shutdown own the single poller
+	// that feeds it. Exported through AuthnCenter so dsh (T40) and Portal (T50)
+	// share THIS source instead of keeping drifting copies; this task wires
+	// neither. The dsh iframe src reads it through the Proxy.ClientToken
+	// bridge installed at the dsh injection point (T41); the opencode
+	// upstream keeps reading cfg.AuthToken — that is the upstream process
+	// credential (§4.2 第 7 条), not a client gate, and untouched here.
+	authRev    *authn.Revocation
+	authPoller *authn.Poller
+	// authLoader and authPollInterval are the construction-time seams of the
+	// authority and its poller: production gets authn.ConfigLoader and
+	// authn.DefaultPollInterval (1s), tests inject a loader and a compressed
+	// period. Both are written before the server serves and never mutated
+	// afterwards, so the poller goroutine and the request path read them freely.
+	authLoader       authn.Loader
+	authPollInterval time.Duration
+	// authLeaseClock is the T16 injectable clock seam over the T15 authn.Clock
+	// for main-lease minting and verification (§5.F 第 2 条): production leaves
+	// it nil (real clock, fixed now+24h expiry), tests inject a fake to pin
+	// the expiry and its exact boundary. Written before the server serves and
+	// never mutated afterwards — the same discipline as authLoader above.
+	authLeaseClock authn.Clock
+	// authLifeMu guards only the lazy creation and the lookup of the two
+	// handles above; the poller's Start/Stop joins run outside it.
+	authLifeMu sync.Mutex
 	// authFails is keyed by client IP; authFailsNextSweep is the wall-clock
 	// instant at which the next piggybacked eviction of closed windows is
 	// due (see sweepExpiredAuthFailsLocked). Both are guarded by authMu, and
@@ -219,8 +253,8 @@ const alertSampleEvery = 10 * time.Second
 //
 // The budget is a byte count and NOT a write deadline, and the two are
 // different instruments on this path: the budget bounds how much one
-// handshake may write in total, while ttyWriteTimeout (armed directly after
-// the ready frame, before this loop runs) bounds how long any ONE of those
+// handshake may write in total, while ttyWriteTimeout (armed before the ready
+// frame, before this loop runs) bounds how long any ONE of those
 // writes may block. Neither is redundant with the other, and neither
 // livelocks a slow-but-progressing consumer: the budget defers the
 // remainder to the next reconnect, and the per-write deadline re-arms on
@@ -296,6 +330,149 @@ func numericPort(p string) bool {
 	return true
 }
 
+// dshClientTokenSource is the T40 client-token bridge handed to the dsh-web
+// reverse proxy (PLAN §5.C.3 第 1 条, §2.2 第 1/2/4 条): it reads the auth
+// centre's CURRENT in-memory Snapshot and nothing else — no config.Load, no
+// file, no second cache. Freshness comes from the ONE poller the centre
+// already owns (plus the main site's retained request-level refresh), so the
+// gate's detection ceiling is that polling interval and scheduling slack,
+// never a per-request read of auth.json.
+//
+// It carries the centre's trust state alongside the value: loadOK=false means
+// the last load failed, i.e. the token is UNKNOWN, which the proxy answers as
+// 503 for a new session instead of 401 or a pass-through on the retained
+// value. The token crosses this boundary and stops there — the proxy compares
+// it constant-time and never logs it (§2.2 第 8 条).
+//
+// R2-F1 adds the THIRD field: the Snapshot already carries authGen, so one
+// read answers value, generation and trust state together. The gate compares
+// the token and hands the generation to RemoteBind verbatim, which is what
+// makes the credential and its ledger entry come from one read of one authority
+// (a rotation landing between the two is then refused by authn as stale,
+// instead of silently binding a superseded credential at the new generation).
+//
+// nil in, nil out: a proxy built without an authority keeps a nil bridge,
+// which the gate reports as unknown (503) rather than falling back to the
+// startup snapshot this task removes.
+func dshClientTokenSource(rev *authn.Revocation) func() (token string, gen uint64, loadOK bool) {
+	if rev == nil {
+		return nil
+	}
+	return func() (string, uint64, bool) {
+		snap := rev.Snapshot()
+		return snap.Token, snap.AuthGen, snap.LastLoadOK
+	}
+}
+
+// dshRemoteBind is the T42 generation-bind bridge handed to the dsh-web
+// reverse proxy (PLAN §5.C.3 第 1/3 条, §2.2 第 7 条; ProxyConfig.RemoteBind
+// in internal/instance/dsh_web/proxy.go). It is the app-side counterpart of
+// the main site's authBindRemoteRequestContext: same centre, same ledger, same
+// notification-channel shape, minus the *http.Request — the dsh proxy owns its
+// own listener and its requests never traverse withAuth, so there is no
+// request context to hang a binding on and the bridge hands the channels back
+// to the caller instead.
+//
+// R2-F1 is the reason for the `gen` parameter. The generation arrives from the
+// gate, read from the SAME Snapshot that produced the token the gate just
+// compared, so this function does exactly one thing with it:
+// Register(gen, …) — no Snapshot of its own, no clamp up or down, no retry on
+// refusal. Re-reading the centre here was the fail-open shape this replaced:
+// two reads meant a rotation landing between them bound a superseded
+// credential at the NEW generation, and only the NEXT bump would end it.
+// authn owns the generation decision inside the same critical section that
+// inserts the entry (§2.2 第 7 条), so a stale gen is refused there and this
+// side only has to report the refusal honestly.
+//
+// Register or RegisterExpiring, decided by the expiry the GATE verified (T45,
+// PLAN §5.F 第 3/4/5 条 — the main site's authBindRemoteRequestContext shape
+// verbatim): a dsh lease session carries the expiry inherited from the main
+// lease, so the ledger arms ONE timer at that absolute deadline and the
+// connection ends there even with no traffic and an unchanged token; a legacy
+// query master-token request carries the zero time and keeps the plain T14
+// bind — no clock read, no timer, retired by authGen alone (§2.5 第 4 条).
+// Neither branch bumps authGen, so a dsh session ending never revokes another
+// session's still-valid lease.
+//
+// hook = close-once of the notification channel (sync.Once, mirroring
+// authRequestBinding.notifyRevoked): the ledger already invokes a hook at most
+// once per registration, the latch additionally makes the refusal-close below
+// idempotent, and the hook carries no token, address or payload (§2.2 第 8 条).
+//
+// Refusal is fail closed AND loud: the channel comes back ALREADY CLOSED,
+// which is the datum the proxy checks non-blockingly before it arms a
+// forwarder, wraps a writer or forwards a byte — it answers 401 there
+// (R2-F2). Returning a live channel on refusal would be the fail-open bug.
+//
+// unregister is Registration.Unregister — idempotent, nil-handle-safe, never
+// invokes the hook — so the proxy may run it on every return path and it only
+// ever detaches the ledger entry, never a listener and never the instance
+// (§5.C.3 第 5 条禁止项).
+//
+// nil in, nil out: no authority, no bridge — the proxy then takes its
+// untouched pre-T42 path (no ledger entry, no forwarder, no wrapper).
+func dshRemoteBind(rev *authn.Revocation) func(gen uint64, expiry time.Time) (<-chan struct{}, func()) {
+	if rev == nil {
+		return nil
+	}
+	return func(gen uint64, expiry time.Time) (<-chan struct{}, func()) {
+		notify := make(chan struct{})
+		var once sync.Once
+		notifyRevoked := func() { once.Do(func() { close(notify) }) }
+		// Verbatim: the gate's generation, read nowhere else. T45 adds the
+		// expiry the gate verified, and the T19 branch shape is the main site's
+		// authBindRemoteRequestContext verbatim (§5.F 第 3/4/5 条).
+		var (
+			reg *authn.Registration
+			err error
+		)
+		if expiry.IsZero() {
+			reg, err = rev.Register(gen, notifyRevoked)
+		} else {
+			reg, err = rev.RegisterExpiring(gen, expiry, notifyRevoked)
+		}
+		if err != nil {
+			// Refused (stale generation, stopped registry): fail closed. The
+			// nil handle keeps unregister a documented no-op, so the proxy's
+			// deferred unregister stays symmetric.
+			notifyRevoked()
+		}
+		return notify, func() { reg.Unregister() }
+	}
+}
+
+// dshBootstrapLease mints the one-shot dsh purpose lease of PLAN §5.F 第 5
+// 条 for the CALLER's current main lease: the audience is always this daemon's
+// own (s.daemonID, T28), and the expiry is inherited from the verified main
+// lease — NEVER a fresh 24h. The mint therefore cannot outlive, extend or
+// replace the main session it was born from, and after a restart (a new
+// audience) or a token rotation every previously handed-out lease fails the
+// gate's verification.
+//
+// ok=false — no lease, remote iframe_src omitted — on every fail-closed row:
+// empty master token (§5.F 第 1 条), no cookie-name-safe audience, no MAIN
+// purpose lease on THIS request (§5.F 第 2/5 条), a lease that fails to verify
+// for purpose/audience/signature/expiry, a main lease with less than a second
+// left (authn refuses a sub-second mint), and a mint failure of any kind.
+// Errors are logged with authn's static text only — never a token, never a
+// lease, never the audience-derived secret (§2.2 第 8 条).
+func (s *Server) dshBootstrapLease(r *http.Request, masterToken string) (string, bool) {
+	ac, ok := s.authMainLeaseContext(r, masterToken)
+	if !ok || ac.Purpose != authn.PurposeMain || ac.Expiry.IsZero() {
+		return "", false
+	}
+	now := s.authLeaseNow()
+	ttl := ac.Expiry.Sub(now)
+	lease, err := authn.IssueLease(masterToken, authn.PurposeDsh, s.daemonID, ttl, func() time.Time { return now })
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Printf("[authn] dsh lease mint refused: %v", err)
+		}
+		return "", false
+	}
+	return lease, true
+}
+
 // dshProxyConfig derives the dsh-web reverse-proxy settings from the
 // main listener: loopback bind + no token locally; the main listener's
 // host + a mandatory token gate when non-loopback or TLS (the proxy is
@@ -304,11 +481,23 @@ func numericPort(p string) bool {
 // auth.go — so the mandatory myworktree token gate layers on top of
 // dsh's own auth rather than replacing it). TLS mirrors the main
 // certificate so an https page never embeds a mixed-content iframe.
-func dshProxyConfig(cfg Config, isSecure bool) dsh_web.ProxyConfig {
+//
+// daemonInstanceID is the owning daemon's opaque audience (T28): the
+// proxy inherits it so its future dsh-purpose lease and its
+// `mw_dsh_<audience>_lease` Cookie belong to THIS daemon and never to
+// another one (§4.3.1 第 6 条). It is passed in by New() from the one
+// value the Server minted — this function never invents or derives an
+// identity of its own, and it does not validate it: the producer owns
+// that guarantee (authn's audience charset rules are enforced where the
+// lease is minted).
+func dshProxyConfig(cfg Config, isSecure bool, daemonInstanceID string) dsh_web.ProxyConfig {
 	pc := dsh_web.ProxyConfig{
 		BindHost: "127.0.0.1",
 		TLSCert:  cfg.TLSCert,
 		TLSKey:   cfg.TLSKey,
+		// The daemon audience travels with the proxy config, which the
+		// proxy snapshots in ProxyStarterFn (proxy.go).
+		DaemonInstanceID: daemonInstanceID,
 	}
 	host, _, err := net.SplitHostPort(cfg.ListenAddr)
 	if err != nil || !isLoopbackHost(host) {
@@ -324,14 +513,133 @@ func dshProxyConfig(cfg Config, isSecure bool) dsh_web.ProxyConfig {
 		pc.RequireToken = true
 	}
 	if pc.RequireToken {
+		// AuthToken is the startup snapshot: kept ONLY as a defensive copy of
+		// the listener settings — neither the gate (T40) nor the remote
+		// iframe_src (T41) reads it any more; iframe_src now reads the same
+		// dynamic bridge Proxy.ClientToken the gate answers from. The caller
+		// installs ProxyConfig.ClientToken from the auth centre right after
+		// this builder, because the authority lives on the Server, not on the
+		// listener settings derived here (T40).
 		pc.AuthToken = cfg.AuthToken
 	}
 	return pc
 }
 
+// newDaemonInstanceID mints the opaque per-process instance_id that is the
+// lease audience of every cookie this daemon issues (T28, PLAN §2.5 第 1/3
+// 条, §4.3.1 第 1 条, §5.F 第 1 条).
+//
+// 32 bytes from crypto/rand, hex-encoded: 64 characters drawn from
+// [0-9a-f], which is inside the Cookie-name-safe set authn requires of an
+// audience (authn.validateAudience, [A-Za-z0-9_-], 1..128 bytes), so the
+// same string appears verbatim in `mw_<purpose>_<audience>_lease` and inside
+// the signed lease.
+//
+// There is NO fallback. A crypto/rand failure returns an error and the
+// caller refuses to start: a daemon that runs under an invented, empty or
+// reused audience would mint leases that another process could present, which
+// is exactly the isolation PLAN §2.5 第 4 条 promises. The same reasoning
+// forbids deriving the value from anything stable or identifiable — not the
+// persistent server.json ID (it survives a restart), not the PID, not a
+// package-level global (two Servers in one process must differ).
+func newDaemonInstanceID() (string, error) {
+	return newDaemonInstanceIDFrom(rand.Reader)
+}
+
+// newDaemonInstanceIDFrom is the reader seam above: production always comes
+// through newDaemonInstanceID (crypto/rand), while the test of the
+// fail-closed branch injects a reader that fails — swapping crypto/rand's own
+// global Reader would poison every parallel test in this package.
+func newDaemonInstanceIDFrom(r io.Reader) (string, error) {
+	buf := make([]byte, 32)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return "", fmt.Errorf("app: generate daemon instance id: %w", err)
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+// DaemonInstanceID returns this Server's opaque per-process audience (T28).
+// It is the single value main auth, the dsh reverse proxy and the Portal
+// mint their `mw_<purpose>_<audience>_lease` Cookies for (authn.CookieName),
+// so a caller outside this package — the dsh driver's lease path, a Portal
+// lease path — can prove it is speaking for the same process without reaching
+// into Server state. It is empty ONLY on a Server that was never built by
+// New() (a hand-assembled test fixture); New() mints it or fails, and every
+// consumer refuses an empty audience before it signs anything.
+func (s *Server) DaemonInstanceID() string { return s.daemonID }
+
+// errDaemonInstanceIDMissing is Start's fail-closed answer when a Portal is
+// asked for but this Server has no audience (T28). Static text: no token, no
+// path, no PID (AGENTS.md §9).
+var errDaemonInstanceIDMissing = errors.New("daemon instance id is empty")
+
+// portalConfig assembles the Portal settings of THIS daemon, including the
+// identity that ties the Dashboard registration to the lease audience
+// (`InstanceID`, T28): the registration row and the holder's
+// `mw_portal_<audience>_lease` therefore name the same process, and a Portal
+// that migrated to another daemon presents a different ID and has to log in
+// again (§2.5 第 11 条, §4.3.1 第 8 条). The identity is read from this
+// Server only — never generated here, never taken from server.json.
+//
+// Everything else is the pre-existing shape (bind host, registry dir, repo
+// attribution); a failing os.UserConfigDir still degrades to the same
+// warn-and-empty-base behaviour it had before this extraction.
+func (s *Server) portalConfig(instancePort int) (portal.Config, error) {
+	if s.daemonID == "" {
+		return portal.Config{}, errDaemonInstanceIDMissing
+	}
+	base, err := os.UserConfigDir()
+	if err != nil {
+		s.logger.Printf("[portal] warning: UserConfigDir failed: %v", err)
+		base = ""
+	}
+	return portal.Config{
+		PortalPort:   s.cfg.PortalPort,
+		InstancePort: instancePort,
+		Host:         "0.0.0.0",
+		AuthToken:    s.cfg.AuthToken,
+		// T50: the Portal's ONLY client-token source is the SAME bridge the
+		// dsh gate got in T40 over the SAME centre handle (s.authRev), so
+		// main/dsh/portal answer from one live snapshot; nil authRev ⇒ nil
+		// bridge ⇒ portal login and every protected route 503 (fail closed).
+		// AuthToken above stays assigned only until its retirement: no auth
+		// path reads it any more (portal.go Config.AuthToken, T50).
+		ClientToken:  dshClientTokenSource(s.authRev),
+		RegistryDir:  filepath.Join(base, "myworktree", "portal"),
+		DataDir:      s.dataDir,
+		RepoName:     filepath.Base(filepath.Clean(s.root)),
+		RepoHash:     gitx.HashPath(s.root),
+		WorktreePath: s.root,
+		InstanceID:   s.daemonID,
+	}, nil
+}
+
+// New builds a daemon Server and mints its per-process lease audience.
+//
+// The mint is injected through newServerWithMint so the fail-closed branch
+// (no audience → no Server) has a direct test without touching crypto/rand's
+// global Reader, which would break this package's parallel tests. Production
+// always passes newDaemonInstanceID (crypto/rand).
 func New(cfg Config, logger *log.Logger) (*Server, error) {
+	return newServerWithMint(cfg, logger, newDaemonInstanceID)
+}
+
+func newServerWithMint(cfg Config, logger *log.Logger, mint func() (string, error)) (*Server, error) {
 	if logger == nil {
 		return nil, errors.New("logger is required")
+	}
+	// T28: the daemon's per-process identity, minted before anything that
+	// could consume it. This is the production entry point and it is
+	// fail-closed: no ID, no Server — the error is returned verbatim so the
+	// caller sees the mint's own failure. The value is then handed to the
+	// three consumers of the same audience — main auth (Server.daemonID,
+	// below), the dsh reverse proxy (dshProxyConfig) and the Portal
+	// (portalConfig in Start) — so main/dsh/portal Cookies of one daemon
+	// share one audience and two Servers, in this or any later process,
+	// never do.
+	daemonID, err := mint()
+	if err != nil {
+		return nil, err
 	}
 	root, err := gitx.GitRoot(".")
 	if err != nil {
@@ -348,6 +656,9 @@ func New(cfg Config, logger *log.Logger) (*Server, error) {
 		WorktreesDir: cfg.WorktreesDir,
 		Store:        st,
 	}
+	// T13 rework M6: this load feeds LogBufferBytes ONLY — it is NOT an
+	// authentication decision. Every client-token gate (withAuth, /login,
+	// validateSecurity) goes through the authn centre, never through here.
 	globalCfg, _ := config.Load()
 	isSecure := cfg.TLSCert != "" && cfg.TLSKey != ""
 	// Dedicated kind registry per server: registering into framework.Default
@@ -357,13 +668,6 @@ func New(cfg Config, logger *log.Logger) (*Server, error) {
 	reg.Register(pty.Driver{})
 	reg.Register(opencode_web.Driver{})
 
-	// The reasonix serve driver and its framework kind.
-	rxDriver := &reasonix.Driver{
-		DataDir: dataDir,
-		Logger:  logger,
-	}
-	reg.Register(reasonix.NewKind(rxDriver))
-
 	// The dsh web driver and its framework kind. The per-instance
 	// reverse proxy binds 127.0.0.1 locally (loopback trust model, no
 	// token); when the main listener is non-loopback or TLS it binds
@@ -372,13 +676,42 @@ func New(cfg Config, logger *log.Logger) (*Server, error) {
 	// `dsh-auth-*` cookie, auth.go), so this gate layers on top of
 	// dsh's own browser-session auth as the only boundary between the
 	// LAN and the upstream's credential.
+	// T13 + T40: the authentication centre is created before its consumers so
+	// the dsh token gate is bound to the SAME handle as Server.authRev below —
+	// main site and remote embed answer from one client-token truth
+	// (§2.2 第 1 条). It starts unbaselined exactly as before; the initial
+	// Refresh of authInitialize still establishes the baseline.
+	authRev := authn.New()
 	dshDrv := &dsh_web.Driver{
 		DataDir: dataDir,
 		Logger:  logger,
 	}
 	dshScope := dsh_web.NewScopeTracker()
 	dshDrv.Tracker = dshScope
-	dshDrv.Proxy = dshProxyConfig(cfg, isSecure)
+	dshDrv.Proxy = dshProxyConfig(cfg, isSecure, daemonID)
+	// T40 (§5.C.3 第 1 条, §2.2 第 1/4 条): the dsh remote gate's ONLY
+	// client-token source becomes the centre's in-memory snapshot — no per
+	// request file I/O here, no startup token snapshot, no explicit -auth
+	// value (cfg.AuthToken survives in the listener settings only as a
+	// defensive copy — neither the gate nor iframe_src reads it any more; T41
+	// migrated that reader to this bridge). The bridge MUST be installed
+	// BEFORE ProxyStarterFn below, which snapshots ProxyConfig for every
+	// per-instance listener — fixtures must capture the starter in the same
+	// order (T40/T41).
+	dshDrv.Proxy.ClientToken = dshClientTokenSource(authRev)
+	// T42 (§5.C.3 第 1/3 条, §2.2 第 7 条): the matching generation bind for
+	// every request that PASSES that gate. The dsh proxy owns its own listener
+	// and its own token gate, so unlike opencode's there is no withAuth
+	// binding for it to read — the bind happens where the gate happens, and
+	// this is the only production site that arms it (dshRemoteBind). Same
+	// centre handle as ClientToken above, so the ledger entry and the gate
+	// answer from one authority: a rotation revokes the entry, the channel
+	// reaches the proxy's forwarder, and both ends of the stream end
+	// (dsh_web/proxy.go). Loopback clients never call it — the proxy gate
+	// skips them, so loopback is never registered (T42 卡); this side needs no
+	// branch. Installed BEFORE ProxyStarterFn for the same reason as
+	// ClientToken: the starter snapshots ProxyConfig per instance listener.
+	dshDrv.Proxy.RemoteBind = dshRemoteBind(authRev)
 	dshDrv.ProxyStarter = dshDrv.ProxyStarterFn()
 	// Foreign-activity advisory over the shared sessions pool (dsh
 	// single-writer boundary, see
@@ -414,6 +747,7 @@ func New(cfg Config, logger *log.Logger) (*Server, error) {
 		root:        root,
 		dataDir:     dataDir,
 		serverRev:   computeServerRevision(),
+		daemonID:    daemonID,
 		store:       st,
 		worktreeMgr: worktreeMgr,
 		instanceMgr: instanceMgr,
@@ -421,7 +755,6 @@ func New(cfg Config, logger *log.Logger) (*Server, error) {
 		dshScope:    dshScope,
 		dshWatch:    dshWatch,
 		dshDrv:      dshDrv,
-		rxDriver:    rxDriver,
 		mcpAdapter: mcp.Adapter{
 			Worktrees: worktreeMgr,
 			Instances: instanceMgr,
@@ -437,11 +770,30 @@ func New(cfg Config, logger *log.Logger) (*Server, error) {
 		// cannot silently change the cadence of a running daemon's evidence.
 		runtimeHealth:   newRuntimeHealth(logger),
 		setPanicOnFault: debug.SetPanicOnFault,
-		authFails:       map[string]authFail{},
-		viewportDebug:   newViewportDebugStore(),
-		isSecure:        isSecure,
+		// T13: the unified authentication centre. Created here (NOT in Start) so
+		// every client-token decision from the first request onward reads one
+		// source; the initial Refresh below establishes the authGen baseline
+		// AND the initial client token validateSecurity answers with.
+		authRev:          authRev,
+		authLoader:       authn.ConfigLoader(),
+		authPollInterval: authn.DefaultPollInterval,
+		authFails:        map[string]authFail{},
+		viewportDebug:    newViewportDebugStore(),
+		isSecure:         isSecure,
 	}
 	s.registerAPIs(mux)
+	// T13 §5.B 第 1 条: the ONE initial refresh of the authentication centre,
+	// through authn.ConfigLoader. It sets the baseline and the initial client
+	// token (the auth.json successfully-loaded value) that validateSecurity
+	// requires for a non-loopback listener — a flag-only `--auth` can no longer
+	// mask an empty or unreadable file. A failed load is NOT fatal at this
+	// point: the authority stays unbaselined, remote requests answer 503 and a
+	// non-loopback Start fails in validateSecurity. The line is token-free and
+	// path-free: config's own error text embeds auth.json's absolute path,
+	// which carries the account name (AGENTS.md §9).
+	if res := s.authInitialize(); !res.OK {
+		logger.Printf("[authn] initial token load failed; remote requests answer 503 and non-loopback startup is refused until auth.json loads")
+	}
 	if err := ui.Register(mux, filepath.Base(filepath.Clean(s.root)), func(r *http.Request) bool {
 		return !isLoopbackRequest(r)
 	}); err != nil {
@@ -615,6 +967,27 @@ func (s *Server) Start() (string, error) {
 	if err := s.validateSecurity(); err != nil {
 		return "", err
 	}
+	// T13 §5.A 第 6 条 / §2.2 第 2 条: the daemon's ONE token poller
+	// (default 1s, authn.ConfigLoader — and only when this server actually has a
+	// loader, see startAuthPoller) starts here, BEFORE any listener is bound, so
+	// a refused start (the authority's single poller slot already held by another
+	// poller — a wiring bug with no sane fallback) fails without leaving a socket
+	// behind.
+	if err := s.startAuthPoller(); err != nil {
+		return "", err
+	}
+	// T13 rework M1/M7: from this line to the bound listener every failure
+	// return MUST roll the poller back, otherwise a Start that failed on
+	// mkdir / listen address resolution / bind would leave the daemon's only
+	// revocation detector running on a half-built server — goroutine, poller
+	// slot and log surface all orphaned, and Shutdown may never be reached
+	// because the caller treats Start's error as "nothing happened". One single
+	// rollback point, so a future branch cannot forget it by omission alone; the
+	// join semantics live in authn.Poller.Stop (T12).
+	stopPollerOnErr := func(err error) (string, error) {
+		s.stopAuthPoller()
+		return "", err
+	}
 	// Issue #130: resolve the fault switch, arm the goroutine that calls
 	// Start(), and log the resolved setting once. What this call does NOT
 	// arm is the accept loop or any connection: `Serve` runs on a goroutine
@@ -626,8 +999,9 @@ func (s *Server) Start() (string, error) {
 	// below — on BOTH listeners.
 	s.applyPanicOnFault()
 	if err := os.MkdirAll(s.dataDir, 0o755); err != nil {
-		return "", err
+		return stopPollerOnErr(err) // M1: poller already runs — roll it back
 	}
+	s.retireLegacyReasonixOnStartup() // issue #160 one-time retirement; must precede the reconcile below
 	if n, err := s.instanceMgr.ReconcileRunningOnStartup(); err != nil {
 		s.logger.Printf("reconcile running instances failed: %v", err)
 	} else if n > 0 {
@@ -641,7 +1015,7 @@ func (s *Server) Start() (string, error) {
 
 	listenAddr, err := resolveRepoListenAddr(s.cfg.ListenAddr, s.dataDir, s.logger)
 	if err != nil {
-		return "", err
+		return stopPollerOnErr(err) // M1: the poller runs already — roll it back
 	}
 	s.cfg.ListenAddr = listenAddr
 	ln, err := net.Listen("tcp", s.cfg.ListenAddr)
@@ -656,80 +1030,40 @@ func (s *Server) Start() (string, error) {
 		}
 	}
 	if err != nil {
-		return "", err
+		// M1/M7: the bind failed — the last rollback point. After `s.ln = ln`
+		// Start only logs (portal, Serve) and never returns an error, which is
+		// what makes "every failure between the poller start and the bound
+		// listener rolls the poller back" a checkable property.
+		return stopPollerOnErr(err)
 	}
 	s.ln = ln
 
-	// Independent loopback listener serving only /rx/ (issue #44): embedded
-	// reasonix pages become cross-origin with the myworktree API, so content
-	// rendered inside the chat iframe cannot silently call /api/* with the
-	// user's session.
-	//
-	// It is enabled only when the main listener is loopback-only: the
-	// reported web_url is an absolute http://127.0.0.1:<port>, which is only
-	// reachable from the same machine. When the main listener is open to the
-	// network (default 0.0.0.0, or an explicit LAN IP) a remote browser would
-	// resolve that 127.0.0.1 to ITSELF and the iframe would fail — so we fall
-	// back to the same-origin /rx/ route (the frontend then uses the relative
-	// path /rx/<id>/, which follows whatever host the browser is on, and LAN
-	// access works). TLS mode also falls back (an http iframe inside an https
-	// page is blocked as mixed content). In both fallback cases web_url stays
-	// empty and the frontend keeps working via /rx/<id>/.
-	listenHost, _, _ := net.SplitHostPort(s.cfg.ListenAddr) // "" on error → not loopback → fallback
-	if s.cfg.TLSCert == "" && s.cfg.TLSKey == "" && isLoopbackHost(listenHost) {
-		rxLn, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			s.logger.Printf("[reasonix] warning: independent listener failed, falling back to same-origin /rx/: %v", err)
-		} else {
-			rxMux := http.NewServeMux()
-			rxMux.Handle("/rx/", &reasonixProxy{manager: s.instanceMgr, driver: s.rxDriver})
-			// Issue #130 (review P3): the rx listener gets the SAME two
-			// middlewares as the main listener, at the top of ITS chain —
-			// withPanicOnFault so rx connection goroutines are armed too,
-			// and withRuntimeHealth keyed by rxMux itself (NOT s.mux: rx
-			// requests dispatch against rxMux's table, which registers only
-			// /rx/, so every rx traffic lands in the /rx/ bucket). Both
-			// listeners share the one runtimeHealth — one 64-key cap, one
-			// meter, one sampling loop, no second ticker. Auth/CORS/cookie
-			// and proxy behaviour are untouched; this only meters and arms.
-			s.rxSrv = &http.Server{Handler: s.withPanicOnFault(s.withRuntimeHealthOn(rxMux, rxMux))}
-			s.rxAddr = rxLn.Addr().String()
-			go func() {
-				// A non-ErrServerClosed failure would leave web_url pointing
-				// at a dead port with the iframe failing silently — log it.
-				if err := s.rxSrv.Serve(rxLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
-					s.logger.Printf("[reasonix] independent listener error: %v", err)
-				}
-			}()
-			s.logger.Printf("[reasonix] independent web-ui listener on %s", s.rxAddr)
-		}
-	}
-
 	if s.cfg.PortalPort > 0 {
-		base, err := os.UserConfigDir()
-		if err != nil {
-			s.logger.Printf("[portal] warning: UserConfigDir failed: %v", err)
-			base = ""
-		}
 		instancePort := 0
 		if tcpAddr, ok := s.ln.Addr().(*net.TCPAddr); ok {
 			instancePort = tcpAddr.Port
 		}
-		cfg := portal.Config{
-			PortalPort:   s.cfg.PortalPort,
-			InstancePort: instancePort,
-			Host:         "0.0.0.0",
-			AuthToken:    s.cfg.AuthToken,
-			RegistryDir:  filepath.Join(base, "myworktree", "portal"),
-			DataDir:      s.dataDir,
-			RepoName:     filepath.Base(filepath.Clean(s.root)),
-			RepoHash:     gitx.HashPath(s.root),
-			WorktreePath: s.root,
-		}
-		s.portal = portal.New(cfg)
-		if err := s.portal.Start(); err != nil {
-			s.logger.Printf("[portal] warning: portal.Start failed: %v", err)
+		// T28: the Portal registers under THIS daemon's audience, and the
+		// empty case is refused instead of being handed to portal.New. The
+		// warn-and-drop shape is the pre-existing one — a Portal that cannot
+		// start must not take the daemon's main listener down with it, and
+		// registration / heartbeat / cleanup semantics are untouched here.
+		cfg, cfgErr := s.portalConfig(instancePort)
+		if cfgErr != nil {
+			s.logger.Printf("[portal] warning: portal start refused: %v", cfgErr)
 			s.portal = nil
+		} else if p, err := portal.New(cfg); err != nil {
+			s.logger.Printf("[portal] warning: portal.New failed: %v", err)
+			s.portal = nil
+		} else {
+			// Same assignment order as before T28: the handle is published
+			// first and dropped only if Start fails, so Shutdown sees exactly
+			// what it saw before.
+			s.portal = p
+			if err := p.Start(); err != nil {
+				s.logger.Printf("[portal] warning: portal.Start failed: %v", err)
+				s.portal = nil
+			}
 		}
 	}
 
@@ -823,16 +1157,20 @@ func waitForServer(port int, timeout time.Duration) error {
 }
 
 func (s *Server) Shutdown() {
+	// T13 §5.A 第 6 条: stop and JOIN the authentication poller FIRST, on the
+	// same contract as the samplers below — Shutdown returning is the proof
+	// that no tick, no goroutine and no held poller slot survives it. First,
+	// because its event hook logs: a tick writing into a log the process is
+	// closing is exactly the leak this ordering removes. Idempotent, so a
+	// double Shutdown is free.
+	s.stopAuthPoller()
 	if s.portal != nil {
 		s.portal.Stop()
 	}
-	// Stop reasonix serve processes first (behavior parity with tty
+	// Stop dsh-web serve processes first (behavior parity with tty
 	// instances, which die when their PTY hangs up): their SSE connections
-	// then close, so the HTTP servers below shut down promptly. State dirs
-	// (token/port/pid/serve.log) are kept; sessions live in the shared
-	// ~/.reasonix pool and are unaffected by instance lifecycle.
+	// then close, so the HTTP servers below shut down promptly.
 	if s.instanceMgr != nil {
-		s.instanceMgr.StopAllKind(store.KindReasonix)
 		s.instanceMgr.StopAllKind(store.KindDsh)
 	}
 	if s.dshWatch != nil {
@@ -850,11 +1188,6 @@ func (s *Server) Shutdown() {
 	// no goroutine-profile dump survives it. A dump in flight during
 	// Shutdown would otherwise write into a log the process is closing.
 	s.runtimeHealth.Stop()
-	if s.rxSrv != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = s.rxSrv.Shutdown(ctx)
-	}
 	if s.httpSrv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -928,13 +1261,53 @@ func (s *Server) validateSecurity() error {
 		// We'll validate after Listen in later iteration.
 		return nil
 	}
-	if !isLoopbackHost(host) && strings.TrimSpace(s.cfg.AuthToken) == "" {
-		return errors.New("--auth is required when listening on a non-loopback address")
+	if !isLoopbackHost(host) {
+		// T13 §5.B 第 7 条 / §2.1 显式 -auth 新语义: the non-loopback safety
+		// check is answered by the authentication centre's INITIAL client token
+		// — the value auth.json loaded successfully at New() — and no longer by
+		// s.cfg.AuthToken. So a non-empty `--auth` cannot mask an empty or
+		// unreadable auth.json and expose an unauthenticated main site: an empty
+		// load, or no successful load at all, refuses the listener. cfg.AuthToken
+		// keeps its other role untouched — it stays the opencode upstream
+		// process credential (and cli.go's resolveGlobalAuthToken write
+		// behaviour is unchanged).
+		token, ok := s.authClientToken()
+		if !ok {
+			return errors.New("auth token unavailable: auth.json could not be read at startup, and a non-loopback address requires it")
+		}
+		if strings.TrimSpace(token) == "" {
+			return errors.New("auth token required: auth.json holds no token, and --auth no longer substitutes for it on a non-loopback address")
+		}
 	}
 	if (s.cfg.TLSCert == "") != (s.cfg.TLSKey == "") {
 		return errors.New("--tls-cert and --tls-key must be provided together")
 	}
 	return nil
+}
+
+// opencodeProxyAuth is the T32 authentication bridge handed to the opencode-web
+// reverse proxy (PLAN §5.C.2 第 1/2 条): it reads ONLY what the request already
+// carries after it passed withAuth — app.AuthRevokeNotify plus
+// app.AuthRequestContext — and translates nothing. It registers no connection,
+// polls nothing and holds no credential: the authority stays in the T14/T19
+// bind behind it (T31 承接 ①).
+//
+// It reads the request alone, never *Server, so it is stateless and a second
+// Server in the same process installs an equivalent resolver — no "last server
+// wins" ambiguity across the bridge.
+//
+// An unbound request (loopback bypass, /login, gate-off pass-through) yields
+// the ZERO ProxyAuth: a nil RevokeNotify is inert in the proxy's select and
+// takes the untouched pre-T32 path, so the transparent semantics of those
+// requests are unchanged.
+func opencodeProxyAuth(r *http.Request) opencode_web.ProxyAuth {
+	ac, _ := AuthRequestContext(r)
+	return opencode_web.ProxyAuth{
+		RevokeNotify: AuthRevokeNotify(r),
+		Purpose:      string(ac.Purpose),
+		Audience:     ac.Audience,
+		Expiry:       ac.Expiry,
+	}
 }
 
 func (s *Server) registerAPIs(mux *http.ServeMux) {
@@ -965,7 +1338,6 @@ func (s *Server) registerAPIs(mux *http.ServeMux) {
 	mux.HandleFunc("/api/instances/dsh/launch", s.handleInstanceDshLaunch)
 	mux.HandleFunc("/api/instances/dsh/install", s.handleInstanceDshInstall)
 	mux.HandleFunc("/api/dsh/capability", s.handleDshCapability)
-	mux.Handle("/rx/", &reasonixProxy{manager: s.instanceMgr, driver: s.rxDriver})
 	mux.HandleFunc("/api/tags", s.handleTags)
 	mux.HandleFunc("/api/tags/open-dir", s.handleTagsOpenDir)
 	mux.HandleFunc("/api/branches", s.handleBranches)
@@ -985,6 +1357,13 @@ func (s *Server) registerAPIs(mux *http.ServeMux) {
 	// The handler extracts <id>, looks up the instance, reads host:port
 	// from the kind blob, and proxies <rest> to the opencode server with
 	// Basic auth injection and ?directory=<worktree> for API paths.
+	//
+	// T32: the bridge goes in at the SAME mount step, before the handler can
+	// ever serve, and on every Server construction (NOT a package init, so a
+	// build with no authority mounted is not silently left bridged to some
+	// other server's state). SetAuthBridge is the proxy's single install seam
+	// and this is its only production call site.
+	opencode_web.SetAuthBridge(opencodeProxyAuth)
 	mux.Handle("/__opencode/", http.StripPrefix("/__opencode", opencode_web.ProxyHandler(s.instanceMgr, s.cfg.AuthToken, s.ocScope)))
 }
 
@@ -1021,10 +1400,15 @@ func (s *Server) handleMain(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		token := extractAuthToken(r)
-		if token != "" {
-			cfg, _ := config.Load()
-			if cfg != nil && token == cfg.AuthToken {
+		// T16 §5.F 第 2 条: the "already logged in" auto-redirect of GET /login
+		// validates the main LEASE — a carried master token (query, Authorization
+		// or the legacy mw_token cookie) no longer implies an existing browser
+		// session and must never auto-redirect without a valid lease. The centre
+		// is consulted ONLY when a lease cookie is present, keeping the pre-T16
+		// no-credential-no-load shape, and a failed load stays "unknown" and
+		// serves the form (§2.1 读取失败行).
+		if s.authRequestCarriesMainLease(r) {
+			if current, ok := s.authRefreshForRequest(); ok && s.authMainLeaseValid(r, current) {
 				http.Redirect(w, r, "/", http.StatusFound)
 				return
 			}
@@ -1173,8 +1557,21 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		token := strings.TrimSpace(r.FormValue("token"))
-		cfg, err := config.Load()
-		if err != nil || token != cfg.AuthToken {
+		// T13 §4.2 第 4 条 / §5.B 第 1 条 — EXPLICIT behaviour change, the one
+		// status code this task alters: a config/centre read failure used to be
+		// reported as 401 next to a wrong token, and is now 503, because "we
+		// could not load auth.json" is not "your credential is invalid" (§2.1
+		// 读取失败行). A wrong token still answers the pinned 401 body, and the
+		// success path still sets mw_token and redirects (login_page_test.go is
+		// the tripwire for both). The failure is not logged: config's error text
+		// embeds auth.json's absolute path (AGENTS.md §9) and this endpoint is
+		// unauthenticated, so it is a log-spam surface.
+		current, ok := s.authRefreshForRequest()
+		if !ok {
+			http.Error(w, "auth config unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if token != current {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -1182,18 +1579,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		if nextURL == "" || !isValidRedirectPath(nextURL) {
 			nextURL = "/"
 		}
-		cookie := &http.Cookie{
-			Name:     "mw_token",
-			Value:    token,
-			Path:     "/",
-			MaxAge:   86400,
-			SameSite: http.SameSiteLaxMode,
-			HttpOnly: true,
-		}
-		if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
-			cookie.Secure = true
-		}
-		http.SetCookie(w, cookie)
+		// T16 §5.F 第 2 条: a successful login plants ONLY the per-daemon
+		// mw_main_<instance_id>_lease (fixed now+24h, non-sliding) and the
+		// Max-Age=0 clear of the legacy mw_token — it never stores the master
+		// token in a cookie again (§2.5 第 3 条). An empty master token mints
+		// no lease (§5.F 第 2 条); both branches keep the redirect untouched,
+		// and no mint failure or clean-up failure blocks the new session.
+		s.authIssueMainLease(w, r, current)
 		http.Redirect(w, r, nextURL, http.StatusFound)
 		return
 	}
@@ -1857,9 +2249,7 @@ func (s *Server) handleWorktreeDiverged(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"items": result})
 }
 
-// instanceView renders a ManagedInstance for the API, attaching a web_url for
-// reasonix instances pointing at the independent listener (issue #44). The
-// field is intentionally not part of the persisted store schema.
+// instanceView renders a ManagedInstance for the API.
 //
 // The map is built explicitly (no JSON round-trip) so the API response shape
 // stays stable and cheap; keep the keys and the omitempty conditions in sync
@@ -1906,23 +2296,7 @@ func (s *Server) instanceView(it store.ManagedInstance) map[string]any {
 	if it.StoppedAt != "" {
 		m["stopped_at"] = it.StoppedAt
 	}
-	if it.Kind == store.KindReasonix {
-		if u := s.reasonixWebURL(it.ID); u != "" {
-			m["web_url"] = u
-		}
-	}
 	return m
-}
-
-// reasonixWebURL returns the cross-origin base for a reasonix instance's web
-// UI, or "" when the independent listener is not enabled (TLS mode, or a
-// non-loopback main listener — see Server.Start), in which case the frontend
-// falls back to the same-origin /rx/<id>/ route.
-func (s *Server) reasonixWebURL(id string) string {
-	if s.rxAddr == "" {
-		return ""
-	}
-	return "http://" + s.rxAddr + "/rx/" + id + "/"
 }
 
 func (s *Server) handleInstances(w http.ResponseWriter, r *http.Request) {
@@ -2192,24 +2566,54 @@ func (s *Server) handleInstanceDshInfo(w http.ResponseWriter, r *http.Request) {
 				scheme = "https"
 			}
 			src := scheme + "://" + net.JoinHostPort(proxyHost, b.ProxyPort) + "/"
-			// Remote mode: the per-instance proxy's token gate requires
-			// the FIRST iframe navigation to carry ?token= (the embed is
-			// a dedicated origin — the main-origin HttpOnly mw_token
-			// cookie cannot travel to it, and JS can never read that
-			// cookie to append the token itself). The server owns both
-			// facts — the gate is on (RequireToken) and the token value —
-			// so it appends the token here. The token read is the PROXY's
-			// own AuthToken (Proxy.AuthToken), not cfg.AuthToken: that is
-			// exactly the credential checkToken validates against, so the
-			// URL stays correct even if the main token and the proxy
-			// token are ever split. This handler sits behind withAuth
-			// (loopback bypass included), so only authenticated clients
-			// receive it; the proxy then validates, syncs its own HttpOnly
-			// cookie, and 302-redirects to the token-free URL, so the
-			// embedded document never retains the token in its
-			// location.search (ARCHITECTURE §9 checklist).
-			if s.dshDrv != nil && s.dshDrv.Proxy.RequireToken && strings.TrimSpace(s.dshDrv.Proxy.AuthToken) != "" {
-				src += "?token=" + url.QueryEscape(s.dshDrv.Proxy.AuthToken)
+			// Remote mode: the per-instance proxy's gate requires the FIRST iframe
+			// navigation to carry a credential (the embed is a dedicated origin —
+			// the main-origin HttpOnly cookie cannot travel to it, and JS can
+			// never read that cookie to append anything itself), so the server
+			// owns both the decision and the value.
+			//
+			// T45 (§5.F 第 5 条) replaces T41's ?token= with a one-shot dsh
+			// purpose LEASE minted from the CALLER's own main lease: the URL
+			// carries no master token at all. Audience and expiry are inherited,
+			// never invented — same daemon audience, and the dsh lease's expiry is
+			// the main lease's expiry, so the dsh session can neither outlive the
+			// main session nor renew it (禁止项 "不把主站固定会话续成新 24h").
+			//
+			// Fail-closed, three rows (§5.F 第 1/5 条, T40 divergence kept):
+			//   - the dynamic token is UNKNOWN (last load failed) or empty, or the
+			//     bridge is unwired → no lease, so iframe_src is EMPTY: the remote
+			//     embed stays unavailable and 401s at the gate until a non-empty
+			//     token and a real main lease exist;
+			//   - the request carries no valid MAIN lease (an unauthenticated
+			//     loopback bypass, a superseded token, an expired or foreign
+			//     lease) → empty src: a remote response without a valid main lease
+			//     omits it;
+			//   - a valid main lease whose remaining TTL is under a second →
+			//     authn refuses the mint, and the src is empty.
+			// Loopback mode is untouched: with the gate off no credential is
+			// appended at all, so the local src keeps its pre-T45 shape.
+			//
+			// The read is the gate's OWN bridge Proxy.ClientToken (the same
+			// dynamic source the proxy's checkToken compares against, snapshot
+			// only, no file I/O — §2.2 第 4 条), and like T41 it is a SEPARATE,
+			// NON-ATOMIC read from the gate's later one: a rotation landing in
+			// between leaves the minted lease unverifiable, which RELOADING the
+			// iframe (a fresh info call rebuilding the src) recovers. Neither the
+			// token nor the lease value is ever written to a log or a response
+			// error, and the Director strips both from the query upstream
+			// (§2.2 第 8 条, §5.F 第 9 条).
+			if s.dshDrv != nil && s.dshDrv.Proxy.RequireToken {
+				lease := ""
+				if s.dshDrv.Proxy.ClientToken != nil {
+					if master, _, loadOK := s.dshDrv.Proxy.ClientToken(); loadOK {
+						lease, _ = s.dshBootstrapLease(r, master)
+					}
+				}
+				if lease == "" {
+					src = ""
+				} else {
+					src += "?" + authq.LeaseQueryParam + "=" + url.QueryEscape(lease)
+				}
 			}
 			resp["iframe_src"] = src
 			resp["proxy_host"] = proxyHost
@@ -2755,13 +3159,16 @@ const (
 	// measures is one blocked write, never the gap between two frames, and
 	// the heartbeat frames themselves are a handful of bytes.)
 	//
-	// Arming sits right after the ready frame rather than after the
+	// Arming sits before the ready frame rather than after the
 	// subscription because the replay is the larger exposure: up to 8 MB
 	// (ttyHandshakeReplayBudget) written to a socket whose peer may already
 	// be gone, with no subscription yet to bound it. A dead consumer there
 	// pinned the handler and ws.Conn's mutex for as long as the OS let the
 	// write block — the review's amplifier — and "armed after SubscribeOutput"
-	// left that whole window unbounded. Per-write semantics are unchanged
+	// left that whole window unbounded. Issue #143 T20 moved the first point
+	// of application one frame earlier still, onto ready itself, so that no
+	// write this handler makes — including the revoked connection's 4401 —
+	// sits outside the bound (§5.B 第 3 条). Per-write semantics are unchanged
 	// (writeFrame re-arms at now+d on EVERY frame), so a slow but progressing
 	// replay is never mistaken for a stall: only a peer that stops taking
 	// bytes for a full timeout period trips. The explicit 5 s teardown
@@ -2857,6 +3264,18 @@ const (
 
 	// defaultTTYReplayWindowBytes is 1 MiB, the W of decision 4.
 	defaultTTYReplayWindowBytes int64 = 1 << 20 // 1048576
+)
+
+// ttyCloseAuthRevoked is the private WS close code this endpoint uses when the
+// authentication generation the request was bound at has been revoked (issue
+// #143 T20, PLAN §2.2 第 5 条). It is deliberately NOT 1013: 1013 belongs to
+// the existing retry contract (busy / subscriber overflow) and a browser that
+// sees it reconnects, which is the one thing a revoked session must not do.
+// ttyAuthRevokedReason is a fixed non-sensitive literal — it never carries a
+// token, a lease, an address or any other credential fragment (§2.2 第 5/8 条).
+const (
+	ttyCloseAuthRevoked  uint16 = 4401
+	ttyAuthRevokedReason        = "authentication revoked"
 )
 
 // ttyWriteTimeout resolves the per-write deadline for ONE connection from
@@ -3362,6 +3781,51 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 	if ttyMetricsBuild {
 		conn.m.compress = compressCap
 	}
+	// Issue #143 T20 (PLAN §5.B 第 3 条): the revocation signal for THIS
+	// connection. AuthRevokeNotify is the channel the authentication centre
+	// closes when the generation this request bound at is revoked (T14) AND,
+	// since T19, when the lease expiry it bound with elapses (T17's expiry timer
+	// publishes through the same hook and the same latch): one non-blocking read
+	// therefore covers BOTH terminal reasons at every write, with no extra write
+	// bound and no moved latch position (§5.F 第 4 条). It is deliberately NOT
+	// r.Context(), so an authority teardown (revoked or expired) and a peer that
+	// simply went away stay distinguishable. nil means unbound (a
+	// loopback request, or one that never passed the gate) and is inert in
+	// every select and every revokedNow() below — the correct answer for a
+	// connection the authority does not revoke. revokedNow() is a
+	// non-blocking latch read, never a poll: no timer, no goroutine, no
+	// ledger call, so it can be placed in front of every write on this path.
+	revokeNotify := AuthRevokeNotify(r)
+	revokedNow := func() bool {
+		select {
+		case <-revokeNotify:
+			return true
+		default:
+			return false
+		}
+	}
+	// closeRevoked writes the fixed 4401 frame and nothing else. Every
+	// detection point calls it and returns immediately, so exactly one frame
+	// ever goes out per connection. It is BEST-EFFORT under the per-write
+	// deadline armed below: a healthy peer receives it, a stalled peer gets a
+	// bounded write and then the abnormal close the defers already produce
+	// (§2.2 第 3 条). Nothing calls the bare conn.Close ahead of this frame
+	// (§5.B 第 5 条) — the deferred Close below is the ordinary teardown.
+	//
+	// T19 (§2.2 第 5 条, §2.5 第 6 条): the REASON is read from the ledger at
+	// the moment of the close, so a revoked session still writes the byte-exact
+	// "authentication revoked" frame of T20 while a cookie whose lease deadline
+	// the registry reached writes "authentication expired" — same code, one
+	// frame, one latch, two honest reasons. The reason comes from the authority,
+	// never from a guess at the call site: whichever path detached the entry
+	// owns the reason, so the two can never both fire.
+	closeRevoked := func() {
+		reason := authCloseReason(r)
+		if s.logger != nil {
+			s.logger.Printf("[tty] auth teardown id=%s reason=%s", id, reason)
+		}
+		_ = conn.WriteClose(ws.CloseMessage(ttyCloseAuthRevoked, reason))
+	}
 	clientHandle, resizeUpdates, err := s.newTTYClientHandle(id)
 	if err != nil {
 		_ = conn.WriteClose(ws.CloseMessage(1013, err.Error()))
@@ -3420,25 +3884,43 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 			readyMsg = b
 		}
 	}
-	if err := conn.WriteText(readyMsg); err != nil {
+	// Issue #114 (decision 3, revised by the Phase A review; the arming
+	// point moved once more by issue #143 T20): arm the per-write deadline
+	// HERE — before ANY write this handler makes, the revoked connection's
+	// 4401 included. The #114 wording ("after the ready frame") left exactly
+	// one gap: ready itself was written deadline-free; T20 then closed it by
+	// moving the first point of application ahead of ready, and the
+	// arbitration closed the last half-gap (F1) by moving it ahead of the
+	// pre-ready revocation check too — that check answers with a WriteClose,
+	// and a close that can block without a bound is precisely the unbounded
+	// teardown §5.B 第 3 条 forbids. The NUMBER is unchanged —
+	// ttyWriteTimeout(), 15 s default, MYWORKTREE_TTY_WRITE_TIMEOUT_MS to
+	// adjust — only its first point of application moved earlier; the close
+	// semantics of every path are untouched. The replay is up to 8 MB
+	// (ttyHandshakeReplayBudget) written to a socket whose peer may already
+	// be gone; armed only after SubscribeOutput, that whole window left a dead
+	// consumer free to pin this goroutine, ws.Conn's mutex and every frame
+	// queued behind it indefinitely, which is the amplification the #114
+	// evidence chain names. Arming is per-write (writeFrame re-arms at now+d
+	// on every frame), so this costs a slow but progressing replay nothing — it
+	// only bounds the stall. SetWriteTimeout lives on ws.Conn, promoted
+	// through the metered wrapper untouched.
+	conn.SetWriteTimeout(ttyWriteTimeout())
+	// A revocation that is already published by the time this handler is
+	// about to announce itself gets 4401 and no ready frame: a client that
+	// cannot act on the session must not be told it has one. The upgrade
+	// itself already happened, so the socket exists — the close frame is the
+	// only honest answer left, it is bounded by the deadline armed immediately
+	// above, and the defers below tear everything else down exactly as they do
+	// on every other exit.
+	if revokedNow() {
+		closeRevoked()
 		return
 	}
 
-	// Issue #114 (decision 3, revised by the Phase A review): arm the
-	// per-write deadline HERE — after the ready frame, before completeHandshake
-	// is ever called — so the handshake replay writes are covered too. The
-	// replay is up to 8 MB (ttyHandshakeReplayBudget) written to a socket
-	// whose peer may already be gone; armed only after SubscribeOutput, that
-	// whole window left a dead consumer free to pin this goroutine, ws.Conn's
-	// mutex and every frame queued behind it indefinitely, which is the
-	// amplification the #114 evidence chain names. Arming is per-write
-	// (writeFrame re-arms at now+d on every frame), so this costs a slow but
-	// progressing replay nothing — it only bounds the stall. The ready frame
-	// itself, and the writes before it, stay deadline-free exactly as they
-	// shipped: they are one small frame each, and a peer that cannot take the
-	// ready frame has no session to lose. SetWriteTimeout lives on ws.Conn,
-	// promoted through the metered wrapper untouched.
-	conn.SetWriteTimeout(ttyWriteTimeout())
+	if err := conn.WriteText(readyMsg); err != nil {
+		return
+	}
 
 	// Step 2: Start single goroutine to read all messages
 	type wsMessage struct {
@@ -3682,6 +4164,15 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 				return false
 			}
 			if body != "" {
+				// T20: the latch is read before EVERY replay write, not once
+				// per handshake. A replay may run to 8 MB across hundreds of
+				// frames, so treating it as one uninterruptible operation
+				// would hold a revoked connection open for the whole of it
+				// (§5.B 第 3 条).
+				if revokedNow() {
+					closeRevoked()
+					return false
+				}
 				if err := conn.WriteBinary([]byte(body)); err != nil {
 					return false
 				}
@@ -3802,6 +4293,10 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 					return true
 				}
 				payload := []byte(`{"type":"sync","offset":` + strconv.FormatInt(start, 10) + `,"start":true}`)
+				if revokedNow() {
+					closeRevoked()
+					return false
+				}
 				return conn.WriteText(payload) == nil
 			}
 			// for !pureTail (R1): when W_eff == 0 and the clamp's head
@@ -3812,6 +4307,14 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 			// and the live subscription below. The loop body is verbatim
 			// unchanged for every other route.
 			for !pureTail {
+				// T20: checked at the top of every iteration and again in
+				// front of both writes below, so a revocation landing in the
+				// middle of a multi-megabyte catch-up stops this loop at the
+				// next write instead of at the end of the replay.
+				if revokedNow() {
+					closeRevoked()
+					return false
+				}
 				if streamed >= ttyHandshakeReplayBudget {
 					// Budget exhausted — the hard backstop, checked before the
 					// read so no further read is issued once the
@@ -4011,6 +4514,10 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 							if !emitStartSync(head - int64(len(tail))) {
 								return false
 							}
+							if revokedNow() {
+								closeRevoked()
+								return false
+							}
 							if err := conn.WriteBinary([]byte(tail)); err != nil {
 								return false
 							}
@@ -4078,6 +4585,10 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 						return false
 					}
 				}
+				if revokedNow() {
+					closeRevoked()
+					return false
+				}
 				if err := conn.WriteBinary([]byte(body)); err != nil {
 					return false
 				}
@@ -4115,9 +4626,22 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 		// comment above); v0.5.0 does neither and never receives it.
 		if syncCap {
 			syncPayload := []byte(`{"type":"sync","offset":` + strconv.FormatInt(endOffset, 10) + `}`)
+			if revokedNow() {
+				closeRevoked()
+				return false
+			}
 			if err := conn.WriteText(syncPayload); err != nil {
 				return false
 			}
+		}
+
+		// T20: a revoked connection is never handed a live subscription.
+		// Nothing published after this point could be written anyway, and
+		// taking the subscription would leave output accumulating behind a
+		// handler that has already decided to leave.
+		if revokedNow() {
+			closeRevoked()
+			return false
 		}
 
 		// Subscribe per negotiated overflow policy (issue #114): a client
@@ -4193,8 +4717,9 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 		}
 		cancel = cancelFn
 		outputChan = ch
-		// No SetWriteTimeout here: the per-write deadline is armed earlier,
-		// directly after the ready frame (Step 1 above), and stays armed
+		// No SetWriteTimeout here: the per-write deadline is armed earlier —
+		// ahead of the revocation check and of the ready frame (Step 1 above),
+		// so the revoked connection's 4401 is bounded too (F1) — and stays armed
 		// through this subscription and every live write after it. Arming
 		// here — "once the subscription is established", the plan's original
 		// wording — was the gap the Phase A review caught: everything this
@@ -4231,15 +4756,37 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 
 	for {
 		select {
+		case <-revokeNotify:
+			// Revocation (issue #143 T20, PLAN §5.B 第 3 条). This branch is
+			// independent of every other exit on purpose: r.Context() still
+			// only says "the peer went away", so 4401 would be indistinguishable
+			// from a network drop if the teardown rode on that instead. From
+			// here the handler accepts no further input and writes no further
+			// output — it returns, and the existing defers cancel the output
+			// subscription, drop the ttyClients entry and close the socket,
+			// waking the reader. The one frame it does write is the fixed 4401
+			// close, best-effort under the per-write deadline armed before the
+			// ready frame: a healthy peer receives it, a peer that stopped
+			// reading is released when that deadline bites (§2.2 第 3 条). No
+			// other close code is touched and no second teardown path exists.
+			closeRevoked()
+			return
 		case msg, ok := <-msgChan:
 			if !ok {
+				return
+			}
+			// T20: an inbound frame is input, pong, resize or the handshake
+			// trigger — every one of them either reaches the PTY or produces
+			// a write, so all of them are refused once revoked.
+			if revokedNow() {
+				closeRevoked()
 				return
 			}
 
 			if ws.IsClose(msg.op) {
 				// The answer to the client's close is a best-effort close
 				// of our own. Since this phase it also runs under the
-				// per-write deadline armed after the ready frame, so a peer
+				// per-write deadline armed before the ready frame, so a peer
 				// that has already stopped reading cannot pin the handler
 				// here forever — the write errors at ttyWriteTimeout and the
 				// defers unwind the connection, which is the outcome this
@@ -4319,10 +4866,22 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 			// A failed write means the peer is gone: return and let the
 			// existing defers unwind (same treatment as the binary output
 			// write below).
+			//
+			// T20: the latch is read in front of EACH write this tick can
+			// make — ping, TEXT ping, pending-notice flush — so a revocation
+			// landing between two frames of one tick cannot buy another write.
+			if revokedNow() {
+				closeRevoked()
+				return
+			}
 			if err := conn.WritePing(nil); err != nil {
 				return
 			}
 			if textPingCap {
+				if revokedNow() {
+					closeRevoked()
+					return
+				}
 				if err := conn.WriteText([]byte(`{"type":"ping"}`)); err != nil {
 					return
 				}
@@ -4348,6 +4907,10 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 			// write, a failed write takes the existing return path.
 			if dropStats != nil && (pendingNoticeChunks > 0 || pendingNoticeBytes > 0) {
 				if lastOverflowNoticeAt.IsZero() || time.Since(lastOverflowNoticeAt) >= ttyOverflowNoticeInterval {
+					if revokedNow() {
+						closeRevoked()
+						return
+					}
 					noticeChunks, noticeBytes := pendingNoticeChunks, pendingNoticeBytes
 					pendingNoticeChunks, pendingNoticeBytes = 0, 0
 					lastOverflowNoticeAt = time.Now()
@@ -4384,7 +4947,7 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 				// contract). The 5 s deadline below is deliberately
 				// BOUNDED, and it bounds exactly one thing: THIS close-frame
 				// write, on this teardown path — tighter than the 15 s
-				// per-write timeout armed after the ready frame (issue
+				// per-write timeout armed before the ready frame (issue
 				// #114 / decision 3, the write deadline #83 deliberately
 				// scoped out of its own contract and #114 landed here), so
 				// the timeout is DISARMED first: writeFrame re-arms its
@@ -4459,6 +5022,15 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 				conn.SetWriteTimeout(0)
 				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 				_ = conn.WriteClose(ws.CloseMessage(1013, "subscriber overflow: slow consumer"))
+				return
+			}
+			// T20: live output is refused the moment the latch is closed —
+			// checked here and again in front of both writes below, so a
+			// revocation landing between the notice and the chunk it precedes
+			// suppresses the chunk (§5.B 第 3 条: at most one in-flight write
+			// covers the WHOLE handler, not just the select).
+			if revokedNow() {
+				closeRevoked()
 				return
 			}
 			// Overflow notice (issue #114, drop-oldest subscribers only —
@@ -4540,6 +5112,10 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 				}
 				if pendingNoticeChunks > 0 || pendingNoticeBytes > 0 {
 					if lastOverflowNoticeAt.IsZero() || time.Since(lastOverflowNoticeAt) >= ttyOverflowNoticeInterval {
+						if revokedNow() {
+							closeRevoked()
+							return
+						}
 						noticeChunks, noticeBytes := pendingNoticeChunks, pendingNoticeBytes
 						// Cleared BEFORE the write, not after: a client that
 						// dies on this write never gets the frame, and the
@@ -4555,6 +5131,10 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 						}
 					}
 				}
+			}
+			if revokedNow() {
+				closeRevoked()
+				return
 			}
 			if err := conn.WriteBinary([]byte(chunk)); err != nil {
 				return
@@ -4574,6 +5154,10 @@ func (s *Server) handleInstanceTTYWSLiveness(w http.ResponseWriter, r *http.Requ
 				Rows: size.Rows,
 			})
 			if err != nil {
+				return
+			}
+			if revokedNow() {
+				closeRevoked()
 				return
 			}
 			if err := conn.WriteText(payload); err != nil {
@@ -4643,6 +5227,36 @@ func (s *Server) handleInstanceLog(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, body)
 }
 
+// sseWriteDeadline is the FIXED per-write deadline of the log SSE endpoint
+// (issue #143 T21, PLAN §5.B 第 4 条, §2.2 第 3 条). It is a constant on
+// purpose: unlike the TTY's ttyWriteTimeout() there is deliberately no
+// environment variable and no global http.Server timeout behind it. Every
+// write on this endpoint arms it again, so the bound is per frame and the
+// stream may live forever while no single write may block forever.
+const sseWriteDeadline = 15 * time.Second
+
+// armSSEWriteDeadline arms the fixed deadline for the NEXT write on w.
+//
+// A failure ends the connection — it is never ignored. An error here means
+// the ResponseWriter no longer exposes a deadline, which in production means
+// the underlying connection is gone (or was hijacked), i.e. the write that
+// would follow could block unbounded; returning is the only honest answer.
+// A healthy peer never observes this path: the real server's ResponseWriter
+// always supports SetWriteDeadline.
+//
+// Premise of that last sentence (arbitration F4): the middleware chain in
+// front of this handler passes the server's ResponseWriter through, so the
+// controller reaches the real connection. Any wrapper added later MUST either
+// implement SetWriteDeadline itself or expose Unwrap() http.ResponseWriter —
+// http.ResponseController walks nothing else. A wrapper that does neither makes
+// every SSE request end immediately without a single frame; that is the
+// established behaviour of this endpoint (fail closed, never stream without a
+// bound), so such a wrapper would break streaming visibly on the first request
+// instead of silently unbounding it.
+func armSSEWriteDeadline(w http.ResponseWriter) error {
+	return http.NewResponseController(w).SetWriteDeadline(time.Now().Add(sseWriteDeadline))
+}
+
 func (s *Server) handleInstanceLogStream(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -4708,6 +5322,64 @@ func (s *Server) handleInstanceLogStream(w http.ResponseWriter, r *http.Request)
 	cleanupSSE := s.instanceMgr.RegisterSSEConnection(id)
 	defer cleanupSSE()
 
+	// Issue #143 T21 (PLAN §5.B 第 4 条, §2.2 第 3/5 条): the revocation
+	// signal for THIS stream. AuthRevokeNotify is the channel the authentication
+	// centre closes when the generation this request bound at is revoked (T14)
+	// AND, since T19, when the lease expiry it bound with elapses (T17's timer
+	// publishes through the same hook, §5.F 第 4 条), and it is deliberately NOT
+	// r.Context() — that still only says "the peer
+	// went away", so an auth_expired teardown and an ordinary client disconnect
+	// stay distinguishable (§5.B 第 4 条 禁止项). nil means unbound (loopback,
+	// or a request that never passed the gate) and is inert in every select and
+	// every revokedNow() below. revokedNow() is a non-blocking latch read: no
+	// timer, no goroutine, no ledger call, no auth.json read (§2.2 第 4 条).
+	revokeNotify := AuthRevokeNotify(r)
+	revokedNow := func() bool {
+		select {
+		case <-revokeNotify:
+			return true
+		default:
+			return false
+		}
+	}
+	// sendAuthExpired emits the fixed non-sensitive frame and flushes it, then
+	// the handler returns — the cursor is never advanced past this point and no
+	// further log frame is ever written on this connection. The frame carries a
+	// literal event name and a literal reason and nothing else: no token, no
+	// lease, no instance payload (§2.2 第 5/8 条). It is best-effort under the
+	// deadline armed for it: a healthy peer receives it, a stalled peer is
+	// released when that deadline bites (§2.2 第 3 条). A failure to arm the
+	// deadline ends the connection without the frame rather than risking an
+	// unbounded write.
+	//
+	// T19 note: the frame text stays T21's fixed literal for BOTH reasons.
+	// PLAN §2.2 第 5 条 and §2.5 第 6 条 spell the SSE contract as one event
+	// name — `event: auth_expired` — with no revoked/expired split, unlike the
+	// TTY close reason; the reason stays server-side (the ledger, and the log
+	// line the TTY teardown writes) rather than branching the wire format the
+	// client already parses.
+	sendAuthExpired := func() {
+		if err := armSSEWriteDeadline(w); err != nil {
+			return
+		}
+		if _, err := io.WriteString(w, "event: auth_expired\ndata: authentication revoked\n\n"); err != nil {
+			return
+		}
+		flusher.Flush()
+	}
+
+	// Every write on this endpoint — initial frame, ping, log frame, auth
+	// frame — is preceded by its own 15 s deadline and its own revocation
+	// check. When a revocation races a ticker iteration, that iteration may
+	// still deliver at most one ordinary log/ping frame; the auth_expired frame
+	// follows it, and after the authentication event no frame may follow at all.
+	if revokedNow() {
+		sendAuthExpired()
+		return
+	}
+	if err := armSSEWriteDeadline(w); err != nil {
+		return
+	}
 	if err := writeSSELogEventWithPreamble(w, initial, next, preamble); err != nil {
 		return
 	}
@@ -4718,15 +5390,35 @@ func (s *Server) handleInstanceLogStream(w http.ResponseWriter, r *http.Request)
 	cursor := next
 	for {
 		select {
+		case <-revokeNotify:
+			// Revocation. Independent branch by design (§5.B 第 4 条): the
+			// teardown must not ride on r.Context(), and the ordinary exits
+			// below (peer disconnect, ReadSince error) must not be recast as
+			// an authentication failure. Nothing is read, no cursor moves.
+			sendAuthExpired()
+			return
 		case <-r.Context().Done():
 			return
 		case <-ticker.C:
+			// A revocation that races this iteration may still let this one
+			// ordinary log/ping frame be delivered, because the check sits ahead
+			// of both the read and the write; the auth_expired frame follows on
+			// the next iteration and after it no frame may follow at all.
+			if revokedNow() {
+				sendAuthExpired()
+				return
+			}
 			chunk, n, err := s.instanceMgr.ReadSince(id, cursor, 64*1024)
 			if err != nil {
 				return
 			}
+			if err := armSSEWriteDeadline(w); err != nil {
+				return
+			}
 			if chunk == "" {
-				_, _ = io.WriteString(w, ": ping\n\n")
+				if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+					return
+				}
 				flusher.Flush()
 				continue
 			}
@@ -5049,17 +5741,50 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		cfg, err := config.Load()
-		if err != nil {
+		// T13 §5.B 第 1/2 条: the request-level refresh is RETAINED (the main
+		// site's hot-reload behaviour) but it now runs through the unified
+		// authentication centre, so this call site no longer decides a gate from
+		// its own config.Load — the centre's snapshot is the only client-token
+		// truth, and a change observed here also bumps authGen and feeds T14's
+		// revocation fan-out. Order preserved exactly: loopback bypass, then
+		// same-origin, then the /login + csrf-token passthrough, then the gate.
+		// Status codes preserved: load failure 503 (unknown ≠ invalid), empty
+		// token = remote gate off (§2.1 空 token 行), mismatch = 429/401/redirect.
+		//
+		// T14 §5.B 第 2 条: the same snapshot also supplies the GENERATION this
+		// request binds to, so the credential it was gated on and the ledger
+		// entry it registers live or die together. Both paths that pass the gate
+		// bind — the token match below AND the empty-token pass-through, so a
+		// later set-auth revokes connections established while the gate was off.
+		// The loopback bypass above and the /login + csrf-token passthrough bind
+		// nothing. authBindAndServeRemote unregisters on the way out, and maps a
+		// bind refusal (revoked generation / future generation) to a rejection
+		// instead of serving it (§2.2 第 7 条, 仲裁 H4).
+		current, gen, ok := s.authRefreshRemoteGate()
+		if !ok {
 			http.Error(w, "auth config unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		if strings.TrimSpace(cfg.AuthToken) == "" {
-			next.ServeHTTP(w, r)
+		if authn.IsTokenEmpty(current) {
+			s.authBindAndServeRemote(w, r, gen, next)
 			return
 		}
-		token := extractAuthToken(r)
-		if token != cfg.AuthToken {
+		// T16 §5.F 第 2 条 / §2.5 第 4 条: the browser cookie credential is now
+		// the signed main lease ONLY — the cookie never carries the master token
+		// any more, so extractAuthToken returns explicit credentials (Bearer or
+		// query token) and nothing else. The decision is:
+		//   - explicit token: matched → serve; a PAGE NAVIGATION carrying ?token=
+		//     bootstraps the per-daemon lease cookie (isPageNavigation is the
+		//     fixed ruling of §5.F 第 2 条; non-navigation API query auth never
+		//     Set-Cookie, and a Bearer header never does either);
+		//   - no explicit token: a valid main-purpose lease for THIS audience
+		//     passes; anything else — expired, forged, wrong purpose, wrong
+		//     audience, post-rotation, or the legacy mw_token-only cookie, which
+		//     is not migrated — takes the existing re-login path. Ordinary
+		//     requests never re-mint, so the lease never slides (§2.5 第 2 条).
+		// Limiter, 401-for-API/302-for-browser and bind shapes are preserved
+		// verbatim; only the credential they decide on changed.
+		reject := func() {
 			if !s.allowAuthAttempt(clientIP(r.RemoteAddr)) {
 				http.Error(w, "too many unauthorized attempts", http.StatusTooManyRequests)
 				return
@@ -5073,31 +5798,47 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 				redirectURL = "/login?next=" + url.QueryEscape(r.URL.Path)
 			}
 			http.Redirect(w, r, redirectURL, http.StatusFound)
+		}
+		token := extractAuthToken(r)
+		// T19 §5.F 第 3 条: the credential that passed also decides the request's
+		// authentication context. A master-token match (and the empty-token
+		// pass-through above) keeps the ZERO context — no purpose, no audience,
+		// no expiry — because an API token is bounded by authGen alone and must
+		// not acquire a 24h lifetime it never had (§2.5 第 4 条). A cookie-session
+		// request carries the purpose/audience/expiry its lease verification just
+		// vouched for, and §5.F 第 4 条 then arms a server-side deadline for it.
+		ac := AuthContext{}
+		switch {
+		case token != "" && token == current:
+			s.resetAuthAttempts(clientIP(r.RemoteAddr))
+			if r.URL.Query().Get("token") != "" && isPageNavigation(r) {
+				s.authIssueMainLease(w, r, current)
+			}
+		case token == "":
+			leaseCtx, lok := s.authMainLeaseContext(r, current)
+			if !lok {
+				// Same shape as the old `token == "" && !valid` fall-through: the
+				// expired / forged / wrong-purpose / wrong-audience / post-rotation /
+				// legacy-mw_token-only cookie all take the existing re-login path.
+				reject()
+				return
+			}
+			ac = leaseCtx
+			s.resetAuthAttempts(clientIP(r.RemoteAddr))
+		default:
+			reject()
 			return
 		}
-		s.resetAuthAttempts(clientIP(r.RemoteAddr))
-		// Sync the address-bar token into the session cookie (remote
-		// access / portal pattern). Same-origin iframes (reasonix /rx/,
-		// opencode /__opencode/) navigate with relative URLs that carry
-		// no query, so they can only authenticate via the cookie — the
-		// server must hand it out. Refreshing it on every page
-		// navigation that carries ?token= also makes auth-token
-		// rotation self-heal without a re-login. (The token is never
-		// appended to iframe URLs, so embedded documents never see it in
-		// location.search; both reverse proxies additionally strip any
-		// stray token before forwarding upstream.)
-		if r.URL.Query().Get("token") != "" {
-			http.SetCookie(w, &http.Cookie{
-				Name:     "mw_token",
-				Value:    token,
-				Path:     "/",
-				MaxAge:   86400,
-				SameSite: http.SameSiteLaxMode,
-				HttpOnly: true,
-				Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
-			})
-		}
-		next.ServeHTTP(w, r)
+		// Authenticated remote request: bind the generation this token was gated
+		// on, serve, and detach again when the handler returns (§5.B 第 2 条).
+		// Long-lived handlers (TTY, log SSE) read the revocation context off the
+		// request they are handed — app.AuthRevokeNotify / app.AuthRevoked —
+		// which is deliberately NOT r.Context(), so they can tell a revocation
+		// apart from the peer going away. Since T19 the bind also carries the
+		// lease expiry of a cookie session, so the SAME channel and the SAME
+		// teardown report an expiry, with app.AuthTerminalReason telling the two
+		// reasons apart (§5.F 第 4 条, §2.5 第 6 条).
+		s.authBindAndServeRemoteContext(w, r, gen, ac, next)
 	})
 }
 
@@ -5122,17 +5863,18 @@ func isValidRedirectPath(path string) bool {
 	return true
 }
 
+// extractAuthToken returns the EXPLICIT master token of a request — the
+// Authorization Bearer or the ?token= query value — and nothing else. Since
+// T16 it never consults cookies: the browser credential is the signed main
+// lease, verified separately through authMainLeaseValid, and the master
+// token is no longer stored in mw_token (§2.5 第 3/4 条, §5.F 第 2 条).
+// Authorization/query master-token APIs keep their old lifetime until
+// revocation (§5.F 第 2 条 禁止项).
 func extractAuthToken(r *http.Request) string {
 	if token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")); token != "" {
 		return token
 	}
-	if token := strings.TrimSpace(r.URL.Query().Get("token")); token != "" {
-		return token
-	}
-	if cookie, err := r.Cookie("mw_token"); err == nil {
-		return strings.TrimSpace(cookie.Value)
-	}
-	return ""
+	return strings.TrimSpace(r.URL.Query().Get("token"))
 }
 
 func (s *Server) withServerRevision(next http.Handler) http.Handler {

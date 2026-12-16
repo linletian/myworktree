@@ -6,6 +6,13 @@
 
 [iPadOS 前端 UI 兼容性机制](docs/IPADOS-UI-COMPATIBILITY.md) 以提交 `5268869` 为冻结基线。没有用户新的明确需求指令，不得调整该文档所述产品实现、样式、诊断、测试、设计稿或验收口径；新反馈先记录并等待指令，不自动回退或试修。
 
+## FigCraft 调用约定
+
+- Agent 读写 `.figcraft` 默认使用 **`figcraft-cli mcp --headless`（MCP over stdio）**，不以 GUI 点击作为常规接口；确定性批处理用 `run`，整页或分层导出用 `render` / `export`。
+- 本机直接调用 `${HOME}/.local/share/flatpak/app/ai.storyteller.figcraft/x86_64/stable/active/files/bin/figcraft-cli`，不要为项目路径另改 Flatpak override。直接运行脱离 Flatpak 隔离，必须同时指定已存在的 `--automation-read-root` 与 `--automation-write-root`，写根尽量只覆盖设计输出目录。
+- 仅在需要观察当前窗口时使用 `figcraft --control <port>` 配合 `figcraft-cli mcp --attach <port>`；否则不额外启动 GUI 或长期进程。
+- 交付前至少用 `figcraft-cli info` 重新打开并检查；有视觉改动时再实际 `render` / `export` 验证。
+
 ## 1. 先限定范围，再开始修改
 
 开始实现前，用一句话明确目标，并确定：
@@ -42,6 +49,7 @@
 - 所有长期任务必须有可追踪的所有者、超时和清理路径；结束后确认进程树及监听端口已释放。
 - 不重复拉起已有服务，不启动“临时替代”服务来绕过验证；需要替换时先明确停止旧实例。
 - 发现高负载、大量残留进程或内存不足时，不继续增加浏览器/进程；记录并报告，不误杀无关进程。
+- 每次测试构建后及时清理可再生构建缓存（如 `GOCACHE`/`TMPDIR` 下的 go build 缓存与临时目录）；共享 tmpfs（如 `/tmp`）有用户配额时尤其如此，证据目录除外。任务收尾时自查并清空本任务自建的缓存目录。
 
 ## 5. Sub-agent 必须有明确边界
 

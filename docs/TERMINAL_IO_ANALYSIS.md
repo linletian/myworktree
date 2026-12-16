@@ -58,7 +58,7 @@ myworktree provides a web-based terminal interface using xterm.js. The key chall
 │      │                                                               │
 │      │ Filter anomalous strings from logs                           │
 │      ▼                                                               │
-│  filterResponses() ──► term.write()                                │
+│  sanitizeTerminalOutput() ──► term.write()                                │
 │                                                                      │
 └─────────────────────────────────────────────────────────────────────┘
 
@@ -154,7 +154,7 @@ TUI programs send legitimate control sequences that MUST be preserved:
 
 ### Anomalous Strings (Filtered)
 
-When xterm.js gains focus, it sends query sequences. The responses appear as garbage:
+When PTY output contains terminal queries, xterm.js generates responses. A late response delivered to bash/readline can be redrawn as a bare fragment:
 
 | Source | Format | Example |
 |--------|--------|---------|
@@ -190,14 +190,14 @@ term.onData(data => {
 **Location**: `loadLog()`, `loadLogSince()`, WebSocket `onmessage`
 
 ```javascript
-// Filter anomalous strings from all log content
-text = text.replace(/\x1b?\]11;[^\x07\x1b]*(\x07|\x1b\\|($|[\r\n]))/g, '');
-text = text.replace(/\x1b?\]4;[^\x07\x1b]*(\x07|\x1b\\|($|[\r\n]))/g, '');
-text = text.replace(/\x1b?\](\d+;)?rgb:[^\x07\x1b\r\n]+/g, '');
-// ... more patterns
+// Filter complete ESC-prefixed responses; preserve bare lookalike text.
+text = text.replace(/\x1b\]11;[^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+text = text.replace(/\x1b\]4;[^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+text = text.replace(/\x1b\](?:\d+;)?rgb:[^\x07\x1b\r\n]+(?:\x07|\x1b\\)/g, '');
+// ... complete DECRPM, DA and CPR patterns
 ```
 
-**Purpose**: Clean up historical logs containing garbage strings.
+**Purpose**: Clean up complete response control sequences in historical logs. Bare readline fragments are preserved because ordinary text can contain exactly the same bytes; filtering them caused issue #163's silent data loss. Filtering is chunk-local, so an OSC response split before BEL/ST is preserved across both writes rather than partially removed or buffered.
 
 ### Layer 3: State Machine
 
@@ -266,7 +266,7 @@ All display correctly without anomalous strings.
 
 > xterm.js responses don't go through `term.onData()`.
 
-**Reality**: xterm.js DOES send responses through `term.onData()` when it gains focus.
+**Reality**: xterm.js sends responses through `term.onData()` when its parser handles a query from PTY output.
 
 ### Correct Understanding (PROVEN)
 

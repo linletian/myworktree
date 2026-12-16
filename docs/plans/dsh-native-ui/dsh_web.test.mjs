@@ -40,11 +40,15 @@ test('server-tokenized src is accepted as-is (no warning, no double-append)', ()
   assert.equal(renderer._remoteAuthMissing, false);
 });
 
-test('address-bar token is appended when the src lacks one', () => {
+test('a token in the address bar is NEVER read or appended (T24)', () => {
+  // Issue #143 T25 stripped the master token from the address bar at load,
+  // so the page can no longer mint a credential URL from location.search;
+  // T24 removed the dead fallback. Even a hand-restored ?token= stays out of
+  // the iframe src — the server owns that parameter.
   const renderer = loadRenderer({ hostname: '192.168.1.5', search: '?token=addrbar' });
-  const out = renderer._tokenizeIframeSrc('https://192.168.1.5:40002/');
-  assert.equal(out, 'https://192.168.1.5:40002/?token=addrbar');
-  assert.equal(renderer._remoteAuthMissing, false);
+  const src = 'https://192.168.1.5:40002/';
+  assert.equal(renderer._tokenizeIframeSrc(src), src);
+  assert.equal(renderer._remoteAuthMissing, true);
 });
 
 test('remote page with token-less src and no address-bar token warns', () => {

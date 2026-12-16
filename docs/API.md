@@ -6,12 +6,10 @@ Base URL: printed when starting `myworktree` or `mw`, e.g. `http://127.0.0.1:500
 `mw` opens the browser automatically by default; `myworktree` prints the URL unless you pass `-open=true`.
 
 Auth:
-- If `--auth <token>` is set, send `Authorization: Bearer <token>`.
-- Alternatively, pass `?token=<token>` for simple clients.
-- For Portal dashboard access, the `mw_token` HttpOnly Cookie is used as the third token source (automatically sent by browser after `/api/auth` login).
-- Token priority: `Authorization` header → `?token=` query → `mw_token` Cookie.
-- Prefer the `Authorization` header when possible so tokens do not end up in browser history or shell history.
-- **Auto-generate token**: When `--auth` is not provided and no token exists in `auth.json`, the CLI automatically generates a random 32-char hex token, persists it to `~/.config/myworktree/auth.json`, and uses it as the instance auth token. This ensures instances always have auth enabled by default.
+- Main/dsh/Portal client gates read the current `auth.json` token. Explicit `--auth` no longer overrides those gates; it only supplies the opencode upstream process credential.
+- Main and Portal API clients may send `Authorization: Bearer <token>` or `?token=<token>` (explicit-credential priority: header, then query); dsh retains only the direct-API `?token=` form and adds no Bearer support. Prefer the header where supported so tokens do not enter browser or shell history.
+- Browser sessions use per-daemon signed lease Cookies, never the master-token `mw_token` Cookie: `mw_main_<instance_id>_lease`, `mw_dsh_<instance_id>_lease`, or `mw_portal_<instance_id>_lease`.
+- **Auto-generate token**: When `--auth` is not provided and no token exists in `auth.json`, the CLI generates and persists a random 32-char hex token. Custom tokens must be equally strong: a captured signed lease allows offline HMAC guesses of a weak master token.
 
 Common response header:
 - `X-Myworktree-Server-Rev: <rev>` is returned by API and UI responses.
@@ -22,6 +20,20 @@ Version commands:
 - `myworktree version`
 - `mw --version`
 - `mw version`
+
+### Authentication state, browser bootstrap, and lease lifetime
+
+- A successful token change revokes the old generation, including transitions to/from an empty token. Old explicit credentials and leases signed by the old token fail with `401`. A configuration read/parse failure does **not** revoke existing connections, but new gated main/dsh/Portal sessions return `503` rather than treating an unknown token as invalid.
+- Empty-token behavior is entry-specific: the main site's remote gate is open, a dsh gate with `RequireToken=true` returns `401`, Portal protected routes return `401`, and Portal `POST /api/auth` retains its `400 auth token not configured on server` response. No empty-token path mints a lease.
+- Main and dsh browser leases have a fixed 24-hour expiry and are never renewed by ordinary requests. Portal's current-holder lease slides to 24 hours after each successful Cookie-authenticated request. Cookie expiry disconnects that lease's established remote transports without incrementing the token generation; explicit master-token API requests have no Cookie expiry and remain valid until token revocation.
+- A successful main-site `POST /login` or qualifying page-navigation `?token=` bootstrap plants only the current daemon's main lease and best-effort clears legacy `mw_token`. Non-navigation API query authentication and Bearer authentication never emit those session `Set-Cookie` headers. A browser holding only legacy `mw_token`, an expired lease, or a lease for another purpose/audience receives `401` for API requests or the existing login redirect for browser navigation.
+- Navigation bootstrap is deliberately narrower than token authentication: `GET`/`HEAD`, a path not beginning `/api/`, `Sec-Fetch-Mode: navigate` when that header is present, or `Accept` containing `text/html` only when the header is absent. The literal `/api` path does not begin `/api/` and therefore qualifies when the other navigation conditions hold; this is only the Cookie-bootstrap classifier, not a new `/api` endpoint or a change to normal routing. `/api/...` never bootstraps a Cookie.
+- An explicit saved `?token=` bookmark or history entry can exchange a still-valid master token for a lease at its **target daemon**, including on a cross-site top-level GET that satisfies the navigation rule and the existing `Origin` gate (such navigations ordinarily carry no `Origin`). `Sec-Fetch-Site` is not an allowlist for this explicit exchange. This retains the master-token/API boundary; it does not relax the main site's `SameSite=Lax` or same-origin-host `Origin` check, under which a cross-site Cookie-authenticated POST returns `403` before mutation.
+- After a successful main-site bootstrap, the UI removes the address-bar token with `history.replaceState` and same-origin API/WS/SSE traffic uses the lease Cookie rather than repeatedly presenting the master token. Re-login is required after lease expiry or rotation; an old URL is not an automatic renewal channel.
+- Multiple tabs on one daemon share that purpose's Cookie, so a new login replaces it for all tabs while existing connections keep their original expiry. Distinct daemons use distinct audience-bearing Cookie names and do not overwrite one another's same-purpose lease. Restarting a daemon creates a new audience, so its old main/dsh/Portal leases require re-login without affecting other daemons.
+- For the dsh remote iframe, a valid main lease is mandatory: without one (or with an empty/unknown token), `iframe_src` is empty. With one, the response carries a one-shot dsh-purpose `mw_lease` with the same daemon audience and exact main-lease expiry; the dsh gate plants its fixed, non-sliding Cookie and redirects to a credential-free URL. Direct-API query master tokens do not plant Cookies or bootstrap the iframe, and token-bearing `GET`/`HEAD` requests still redirect to a credential-free address, which can then require login.
+- Portal login is independent of main/dsh sessions. Dashboard Open links are plain target-daemon URLs without token/lease/handoff or automatic SSO; the target daemon asks for its own login when needed. Portal Bearer/query master-token API calls are stateless until revocation, emit no session Cookie, and do not renew a lease. Portal holder migration requires a new Portal login.
+- The browser handles TTY `4401`, log-SSE `auth_expired` and API `401` through the same sticky reauthentication path and does not automatically reconnect revoked/expired transports. Re-login and a page/iframe reload establish new connections to the original instance; its process and per-instance listener are not stopped by authentication teardown.
 
 ## 1) Main Workspace
 ### Get main repo info
@@ -416,7 +428,7 @@ Body:
 ```
 
 - `worktree_id` can be a regular worktree ID, or `"__main__"` to run an instance in the main (host) git repository. For `"__main__"`, the instance starts in the main repo root directory.
-- `kind`: `""`/`"pty"` (default) starts a PTY terminal instance; `"opencode-web"` starts an `opencode serve` subprocess embedded via `/__opencode/<id>/` (see section 5.11); `"reasonix"` starts a `reasonix serve` subprocess in the worktree and exposes its web chat UI under `/rx/<id>/` (see section 5.10). For `"reasonix"` the tag's `command` is ignored; tag `env` / `preStart` are applied.
+- `kind`: `""`/`"pty"` (default) starts a PTY terminal instance; `"opencode-web"` starts an `opencode serve` subprocess embedded via `/__opencode/<id>/` (see section 5.11); `"dsh-web"` starts a `dsh web` subprocess embedded through its per-instance proxy (see section 5.14 and `docs/ARCHITECTURE.md` §9). Any other value — including the retired `"reasonix"` (issue #160) — is refused by the existing unknown-kind path with `400`; no record is created and no process starts.
 
 If both `tag_id` and `command` are empty, the server starts an **interactive shell** instance in the worktree.
 If `command` is provided, it is sent to the shell as the initial command and the shell remains available for further input.
@@ -1070,6 +1082,7 @@ conflate them:
 - `1013` with a dynamic error reason — handshake/setup failures on this endpoint
   (upgrade, replay-read or subscribe errors); the connection is closed rather than
   served half-configured, and the client retries like any other abnormal close.
+- `4401` with reason `authentication revoked` — the token generation was revoked — or `authentication expired` — the connection's Cookie lease reached its server-side expiry. The close frame is **best-effort on a healthy writable connection**. At most one already-in-flight ordinary write can precede it; a stalled peer may instead see the per-write timeout or an abnormal disconnect. The shipped UI treats `4401` as terminal for that transport, enters the sticky reauthentication path and does not run ordinary reconnect backoff.
 
 **Timeout & Fallback:**
 - Client should implement handshake timeout (recommended: 5s)
@@ -1148,6 +1161,7 @@ Response: `text/plain`
 - Same in-memory backing as the tail endpoint above. Without `since` (or with any negative `since` other than the `-2` sentinel below), the stream starts from the tail (newest bytes), same as the log endpoint. The cursor `next` is the same monotonic byte counter; clients should echo it as `since` on the next request to receive only new chunks.
 - **`since=-2` — follow from the live end (issue #86).** For a client whose screen ALREADY holds the tail but which never learned its end offset (a reverse proxy stripped `X-Log-Offset` off the tail response): the server sends NO body, opens the stream with one EMPTY `log` event carrying the current head — `{"chunk":"","next":<head>}` — and then delivers only bytes produced after that instant. A tail here would be painted a second time under the screen that already shows it, which was the bug. The sentinel is branched on explicitly, ahead of the `since < 0` tail branch (`parseInt64Default` passes any negative value through untouched), so it can never be mistaken for an omitted `since`. Client side: `CURSOR_FOLLOW_LIVE_END` in `index.html`; its only assignment site is `loadLog`, and it is taken only after tail content actually reached the screen — `writeSanitizedTerminalOutput` returns the number of characters it wrote (`.length`, not bytes) and is consumed only as a `> 0` gate, and an empty tail (or one that sanitizing emptied) keeps `CURSOR_UNKNOWN` and keeps asking for the tail, because there is nothing on screen to duplicate and suppressing the replay would hide output instead. Server side: `sinceFollowLiveEnd` in `internal/app/app.go`, with the head read by `Manager.EndOffset` (a zero-length tail read, not a 64KB copy that gets thrown away). Because this endpoint polls from the published cursor rather than subscribing, nothing produced AFTER that read is lost — it arrives as an ordinary frame. What is lost is the window BEFORE it: `[H1, <head>)`, where `H1` is the end of the tail the client actually painted. That range is in no replay, no painted body and no frame, and the client's cursor now sits past it, so no reconnect asks for it again — it is gone from that client's screen for good. See the TTY WebSocket section above for the same asymmetry, its size, and why it is accepted. A cursor of exactly `0` is still treated as "no cursor" by the client's `> 0` guards, so a proxy that REWROTE the header to `0` instead of stripping it gets the tail again; that is harmless only if the `0` is truthful (a genuine head of 0 means the ring is empty), and a fabricated `0` over a non-empty ring does restore the duplicate — no client-side rule can distinguish them without a second, independently sourced length, which is the very datum the proxy is already lying about.
 - Polling cadence: 1 s. When no new data is available, the server emits an SSE comment line (`: ping`) as a keep-alive — no `log` event, no cursor update. Clients should treat the absence of a `log` event as "no progress" and keep using the last `next` they saw.
+- On token revocation or Cookie-lease expiry, a healthy writable stream makes a best-effort final write of `event: auth_expired` with fixed non-sensitive data `data: authentication revoked`, flushes and returns without advancing the cursor or sending further logs. The event name and data do not distinguish revoked from expired. Each initial/ping/log/authentication write has a fixed 15 s deadline, so a stalled peer can instead terminate by timeout or abnormal close; the notification is not a guaranteed delivery. The shipped UI closes `EventSource`, enters the sticky reauthentication path and does not use the ordinary SSE retry.
 - Stopped / unknown / never-started instance IDs return `200 OK` and emit one empty `log` event followed by `: ping` keep-alives — the stream stays open; clients decide when to give up. The cursor in that first event is `0` for a tail read (omitted / negative `since`), echoes the requested `since` for an incremental read, and is `0` for `since=-2` as well (`Manager.EndOffset` reports `0` for a non-running instance, exactly as `Manager.Tail` returns an empty body and `0`).
 
 ### Instance resource stats
@@ -1324,24 +1338,20 @@ All page close/refresh/navigation events trigger a browser-native confirmation d
 - **No backend involvement**: Instances continue running regardless of the user's choice
 - **Condition**: Always triggered on any close action — no dependency on instance state
 
-### 5.10 Reasonix web UI proxy
+### 5.10 Reasonix web UI proxy (removed — issue #160)
 
-For `kind: "reasonix"` instances the web chat UI is served under:
+The dedicated Reasonix web instance is **removed**; there is no `/rx/` route any more.
 
 ```
-GET /rx/<instanceId>/...
+GET /rx/<instanceId>/...   → 404
 ```
 
-- **Independent origin (loopback only)**: when the main listener is loopback-only (`127.0.0.1` / `localhost`, and no TLS), the proxy is mounted on a dedicated loopback listener (`127.0.0.1:<random>`), reported to the frontend as `web_url` in `GET/POST /api/instances` responses (view-only field, not persisted). The iframe loads that URL, so the embedded reasonix page is **cross-origin** with the myworktree API — a script inside the chat iframe cannot silently call `/api/*` with the user's session (issue #44).
-- **Same-origin fallback (network / TLS)**: when TLS is configured (`--tls-cert/--tls-key`, an `http://127.0.0.1` iframe inside an https page would be blocked as mixed content) **or the main listener is open to the network** (default `0.0.0.0`, or an explicit LAN IP — a remote browser would resolve `127.0.0.1` to itself and the iframe would fail), the independent listener is skipped; `web_url` is empty and the frontend falls back to the **relative** same-origin path `/rx/<id>/`, which follows the browser's current origin — so LAN/remote access works (same as the pre-#44 behavior).
-- The proxy forwards to the instance's `reasonix serve` at `http://127.0.0.1:<port>` (port/token cached in memory by the driver — issue #46), injecting `Cookie: reasonix_token=<token>` (name from `reasonix.CookieName`, single source — issue #45) for auth.
-- HTML responses get a script injected (single injection point before `</head>`) that prefixes the page's root-relative `fetch` / `EventSource` / `XMLHttpRequest` calls with `/rx/<id>/`, plus the issue #48 layout injection: the 220px sidebar is **collapsed by default** on desktop with a dedicated toggle button (`--mw-sidebar-w` CSS var makes the expanded width configurable); narrow screens keep the native mobile sidebar.
-- The `Accept-Encoding` header is forced to `identity`; only the myworktree auth `?token=` parameter is stripped from the query before forwarding upstream (`authq.StripToken` — every other query parameter, e.g. `?session=`, passes through; parse-failed queries are still token-scrubbed rather than forwarded raw).
-- **Remote-access authentication**: when the UI is opened with `?token=` in the address bar (portal jump / remote access), the server syncs the token into the HttpOnly `mw_token` cookie on the response (`withAuth`); the iframe then navigates with a plain relative `/rx/<id>/` URL and authenticates via the cookie — the token never appears in the embedded document's `location.search`, and a rotated token self-heals on the next cookie refresh.
-- SSE (`/events`) is streamed through (`FlushInterval=-1`); the upstream sends its own 15s `: ping` keepalive.
-- Returns `404` for unknown/non-reasonix instance ids, `503` when the instance is not running, `502` when the backend is unreachable.
-- Driver version gate: `Start` runs `reasonix --version` and rejects CLIs older than `1.22.0` (configurable via `Driver.MinVersion`); readiness failures include the tail of the instance `serve.log` (issue #45).
-- Tag semantics apply like other kinds: `tag.Env` is injected into the serve environment, `tag.preStart` runs before serve (with `REASONIX_HOME` / `REASONIX_STATE_HOME` stripped exactly like serve), and `tag.Command` is ignored (a reasonix instance runs the agent, not a shell command).
+- **No handler, no listener, no cookie**: `/rx/` is not registered on any mux, so every path under it returns `404`. There is no dedicated loopback listener, no `reasonix_token` cookie injection, no URL-prefix / layout script injection, no SSE passthrough, and no upstream `http://127.0.0.1:<port>` forward — the `503` / `502` responses this section used to document no longer occur, because nothing is proxied.
+- **Creating one fails**: `POST /api/instances` with `kind: "reasonix"` goes through the existing registry lookup, which answers with its unknown-kind error, and the endpoint returns `400`. No record is written and no process is started; `POST /api/instances/restart` resolves the kind through the same registry, so a retired kind cannot be brought back.
+- **No `web_url`**: instance responses (`GET/POST/PATCH /api/instances`, `POST /api/instances/restart`) no longer carry a reasonix `web_url`; that field existed only for the retired kind, and the remaining web kinds report their iframe source through their own info endpoints (sections 5.11 and 5.14).
+- **Frontend asset**: `GET /static/kinds/reasonix.js` returns `404` and the main page no longer references it.
+- **Legacy records**: `kind: "reasonix"` entries persisted before the removal are retired once on the next daemon start (local `state.json.reasonix-removal.backup` first, bounded stop of a serve whose own pid + port both validate, only the known management files deleted); `~/.reasonix` and any custom Reasonix home are never touched. The contract and its failure semantics are in `docs/ARCHITECTURE.md` §4.2.
+- **What still works**: a Reasonix CLI/TUI you installed yourself runs as an ordinary PTY instance (a Tag with the command you want). Only the dedicated web integration is gone.
 
 ### 5.11 opencode-web info (instance proxy metadata)
 
@@ -1373,7 +1383,7 @@ Reverse proxy to the opencode HTTP server backing the given instance. Protected 
 - Returns `404` if the instance does not exist or `kind` is not `"opencode-web"`
 - Returns `503` if the opencode server is not yet listening
 - Returns `502` if the opencode server is unreachable during proxying
-- The myworktree auth `?token=` parameter is stripped from the query before forwarding upstream (`authq.StripToken`, shared with the `/rx/` proxy) — the opencode subprocess never sees the credential. Remote-access iframe navigations authenticate via the `mw_token` cookie synced by `withAuth` (see §5.10), so the token is not needed in the iframe URL.
+- The myworktree `token` and `mw_lease` query credentials are stripped before forwarding upstream (`authq.StripToken`), and `authq.StripMyworktreeCookies` removes every `mw_` Cookie while preserving unrelated Cookies. Remote-access iframe navigations authenticate with the current daemon's `mw_main_<instance_id>_lease`; no master token is needed in the iframe URL. On revocation or lease expiry, the proxy closes both downstream and upstream data paths while retaining the opencode process and instance.
 
 ### 5.13 opencode-web scope (out-of-scope state)
 
@@ -1436,7 +1446,8 @@ Failed instance — `missing_dsh` is present **only** when spawn failed because 
 ```
 
 - `host`/`port` are the upstream `dsh web` server's bound address; `proxy_host`/`proxy_port` are the per-instance myworktree reverse-proxy listener (a **dedicated loopback origin** — the dsh SPA hardcodes its API base to `location.origin + '/api'`, so same-origin subpath mounting is not possible). `iframe_src` is what the iframe loads (plain `http://127.0.0.1:<proxyPort>/` locally).
-- **Remote access**: when the main listener is non-loopback or TLS, the proxy binds the main listener's host with a **mandatory token gate** — `?token=` or the `mw_token` cookie, validated on every **non-loopback client** request including WebSocket upgrades (loopback clients bypass the gate, the same trust model as the main UI). The embed is a dedicated origin, so the main-origin HttpOnly `mw_token` cookie cannot travel to it — **the server appends `?token=` to `iframe_src` itself** (page JS can never read the HttpOnly cookie, and portal/login flows carry no address-bar token); the frontend only falls back to an address-bar token for a src that somehow lacks one. The proxy validates the first navigation, sets the HttpOnly `mw_token` cookie on the proxy origin, and 302-redirects to the token-free URL so the embedded document never retains the token in its own `location.search`. The token is stripped (`authq.StripToken`) before anything is forwarded upstream (see `docs/ARCHITECTURE.md` §9).
+- **Remote access**: when `RequireToken=true`, every non-loopback request, including WebSocket upgrades, must pass the current dynamic gate; loopback bypass remains. The browser credential is `mw_dsh_<instance_id>_lease`, verified for dsh purpose and this daemon audience. Same-host Cookies do cross ports, so a main/portal/other-daemon lease can be sent here but is rejected with `401` rather than being "unreachable". A remote response without a valid main lease, or with empty/unknown token state, returns an **empty `iframe_src`** and never substitutes a master-token URL. Otherwise the server appends a one-shot `?mw_lease=` carrying the same audience and exact main-lease expiry. The proxy validates it, plants the dsh lease Cookie with only the remaining lifetime, best-effort clears legacy `mw_token`, and 302-redirects to a URL without `mw_lease` or `token`. Ordinary Cookie-authenticated requests do not Set-Cookie or extend expiry.
+- **Direct master-token API boundary**: dsh accepts legacy `?token=` for direct API clients until token revocation, with no Cookie expiry and no `Set-Cookie`; it does not add Bearer support. Such a token cannot bootstrap an iframe session. Token-bearing `GET`/`HEAD` still receives a 302 to a credential-free address, after which the absence of a lease can yield `401`. Stale/expired/wrong-purpose/wrong-audience leases and legacy `mw_token` Cookies return `401`; an unreadable token configuration returns `503`; a confirmed empty token keeps the remote gate `401`. Both query credentials and all `mw_` Cookies are stripped before upstream forwarding (see `docs/ARCHITECTURE.md` §9). Revocation/expiry closes ordinary and bridge downstream/upstream connections without stopping the dsh process or its per-instance proxy listener; re-login reloads the iframe against the original instance.
 - `version` is the installed `dsh --version` probed at spawn — the **parsed core** (`x.y.z`; npx mode records the raw pinned version instead); `version_supported` is `false` when it is outside the `[0.2.0, 0.3.0)` range the restrict overlay and the slash-style RPC wire target (advisory — the instance still starts; the hard gate below `0.2.0` blocks startup — 0.1.x is out of support). `overlay_verified` (L2 check) is `false` when a spawn-time `dsh web --dump-config --patch <restrict.yml>` run did not confirm the four overlay rows (`storage-json` root redirect, `directory-picker` composer disabled, `directory-picker-browse` host backend inserted and not disabled, `client-hmr` disabled) — the frontend then shows the "裁剪失效" (restriction not effective) warning. `missing_dsh` belongs to the **failed instance only** (second example above): it is present only when the `dsh` executable was not found at spawn (instance `failed`, `host`/`port`/`version` empty — never alongside a live `version`); `npm_available` tells the frontend whether the install option is offered, `suggested_pin` is the pinned npx version.
 - Design: `docs/plans/dsh-native-ui/FEASIBILITY.md`; threat model: `docs/ARCHITECTURE.md` §9.
 
@@ -1514,7 +1525,7 @@ Supported tool names:
 ### `instance_log_tail`
 Args: `{ "id": "<instanceId>", "n": 65536 }` — `n` is the max bytes to return (defaults to `4096` when absent or non-positive).
 
-Returns the **newest** `n` bytes of the instance's ring buffer (tail semantics, same bytes as `GET /api/instances/log` without `since`), not the oldest. Instances that are stopped, exited, or unknown return an empty string, since the buffer is released with the running instance. Instances whose kind does not capture logs (`reasonix`, `opencode-web`, `dsh-web`) also return an empty string.
+Returns the **newest** `n` bytes of the instance's ring buffer (tail semantics, same bytes as `GET /api/instances/log` without `since`), not the oldest. Instances that are stopped, exited, or unknown return an empty string, since the buffer is released with the running instance. Instances whose kind does not capture logs (`opencode-web`, `dsh-web`) also return an empty string.
 
 ## 7) Portal Dashboard
 
@@ -1522,7 +1533,7 @@ The Portal dashboard provides a shared entry point for discovering and accessing
 
 Base URL: `http://<host>:<portal-port>/` (default portal port: 12345).
 
-**Auth model**: Portal uses `mw_token` HttpOnly Cookie for authentication. The token is obtained via the CSRF-protected `/api/auth` endpoint. Once authenticated, the Cookie is automatically sent by the browser on all subsequent requests. Cookie has 24-hour sliding expiration (refreshed on each successful auth request).
+**Auth model**: a successful CSRF-protected `/api/auth` login plants only the current holder's `mw_portal_<instance_id>_lease` HttpOnly Cookie and best-effort clears legacy `mw_token`. The lease is valid only for portal purpose and that holder audience, and slides to 24 hours after each successful Cookie-authenticated request. Bearer/query master-token API calls are stateless until revocation and neither plant nor renew a Cookie; in particular `/api/*?token=` does not establish a browser dashboard session. Legacy `mw_token` is not accepted. The Portal startup banner prints no token value or fragment and points to `auth.json`.
 
 **CSRF protection**: `/api/auth` and `/api/logout` endpoints use double-submit cookie pattern. Client must fetch a CSRF token from `/api/csrf-token`, then include it in the request body. CSRF tokens are single-use with a 5-minute TTL.
 
@@ -1561,7 +1572,7 @@ Body:
 
 Rate limit: 20 attempts per minute per IP.
 
-Success (200): Sets `mw_token` HttpOnly Cookie (`Max-Age=86400, SameSite=Lax`) and returns:
+Success (200): Sets `mw_portal_<instance_id>_lease` HttpOnly Cookie (`Max-Age=86400, SameSite=Lax`, `Secure` on HTTPS), best-effort clears legacy `mw_token`, and returns:
 ```json
 { "status": "ok" }
 ```
@@ -1571,13 +1582,14 @@ Errors:
 - `401`: Invalid token
 - `403`: CSRF token invalid/expired/used
 - `429`: Rate limit exceeded
+- `503`: Current auth-token state is unavailable (including a configuration read failure); Portal does not fall back to a startup/last-success token to issue a session.
 
 ### List instances
 `GET /api/list`
 
-**Authentication required** (Cookie `mw_token` or Bearer token).
+**Authentication required**: the current holder's `mw_portal_<instance_id>_lease`, or an explicit Bearer/query master token for a stateless API call. Empty token state returns `401`, stale/invalid credentials return `401`, and unavailable token configuration returns `503`.
 
-Returns JSON with all running instances and Portal status. Each successful request refreshes the `mw_token` Cookie's expiration (sliding).
+Returns JSON with all running instances and Portal status. Each successful **lease-Cookie** request refreshes that Portal lease to a new 24-hour expiry; a Bearer/query request emits no session `Set-Cookie`.
 
 Response:
 ```json
@@ -1616,7 +1628,7 @@ Response:
 ### Logout
 `POST /api/logout`
 
-**CSRF required**. Clears the `mw_token` Cookie.
+**CSRF required**. Clears legacy `mw_token` and the current holder's `mw_portal_<instance_id>_lease` only. It does not clear main/dsh/other-daemon Cookies or trigger token-generation revocation. Portal has no long-connection registry and logout does not actively disconnect main/dsh transports; an already-issued stateless Portal lease can still authenticate until it expires or the token rotates.
 
 Body:
 ```json
@@ -1638,7 +1650,7 @@ Errors:
 
 > **Status: Planned but not yet implemented.** Currently the Portal dashboard links directly to instance ports (`http://<host>:<port>/`) instead of using the reverse proxy path. The `/s/<repo-hash>/*` route handler is not registered in the Portal HTTP server.
 
-**Authentication required** (Cookie `mw_token` or Bearer token). Each successful request refreshes the `mw_token` Cookie's expiration (sliding).
+**Authentication required** (the current holder's Portal lease Cookie, or an explicit Bearer/query master token). Only successful lease-Cookie authentication refreshes the Portal lease's sliding expiration.
 
 Proxies the request to the corresponding instance at `http://127.0.0.1:<port>`. Since the proxy connects via loopback, the instance's auth middleware automatically bypasses token validation.
 
@@ -1658,11 +1670,12 @@ Errors:
 
 The instance server serves an HTML login form at `/login` for browser-based authentication (separate from the Portal JSON API). Non-loopback browser requests that lack valid auth are redirected to this page.
 
-- `GET /login` — Returns an HTML login page with password input and form. If the user already has a valid `mw_token` Cookie that matches the global auth config, they are redirected to `/` immediately.
-- `POST /login` — Accepts `token` and optional `next` form fields. On successful auth, sets `mw_token` HttpOnly Cookie (Max-Age=86400, SameSite=Lax, Secure on HTTPS) and redirects to the `next` path (or `/` if not provided). **Note**: `/login` is explicitly exempt from `withAuth` middleware rate limiting; no per-IP rate limits apply to this endpoint.
+- `GET /login` — Returns an HTML login page with password input and form. If the user already has a valid current-daemon `mw_main_<instance_id>_lease`, they are redirected to `/` immediately; a legacy `mw_token`, an expired lease, or a lease for another purpose/audience does not count as logged in.
+- `POST /login` — Accepts `token` and optional `next` form fields. On successful auth, sets only `mw_main_<instance_id>_lease` (fixed 24-hour expiry, Max-Age=86400, SameSite=Lax, Secure on HTTPS), best-effort clears legacy `mw_token`, and redirects to the `next` path (or `/` if not provided). Ordinary subsequent requests do not renew the main lease. **Note**: `/login` is explicitly exempt from `withAuth` middleware rate limiting; no per-IP rate limits apply to this endpoint.
 
 Errors:
-- `401`: Invalid token
+- `401`: Invalid token (including a mismatch against the current `auth.json` token)
+- `503`: Auth configuration could not be read/parsed; this is deliberately distinct from an invalid token and does not reuse a last-success token.
 
 ## 8) LLM 配置
 ### 获取当前配置
