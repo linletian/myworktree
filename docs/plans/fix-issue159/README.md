@@ -1,17 +1,18 @@
 # issue159：opencode v2.2.7 兼容性复现与修复方案
 
-> 状态：T01–T06 已完成（T06 用户裁定整体通过，真机未覆盖项保留 Not verified 边界）；T07 进行中。验收记录：[evidence/acceptance-v2.2.7.md](./evidence/acceptance-v2.2.7.md)。
+> 状态：T01–T06 已完成（T06 用户裁定整体通过，真机未覆盖项保留 Not verified 边界）；T06b 待开始，T07 待 T06b/计划修订。验收记录：[evidence/acceptance-v2.2.7.md](./evidence/acceptance-v2.2.7.md)。
 >
 > 上游问题：[myworktree#159](https://github.com/linletian/myworktree/issues/159)  
 > 工程分配与执行清单：[TASKS.md](./TASKS.md)  
 > 本仓库基线：`f9e8615`（`v0.6.0-beta.2`）  
-> 本机上游：`opencode v2.2.7`
+> 本机上游：`opencode v2.4.4`；T06 验收对象：`v2.2.7`；上游最新 release 已核为 `v2.5.1`（仅登记，不纳入本任务）
+> 2026-12-16 用户改向授权：依据双 tag 源码差异分析新增 T06b，先验收 v2.4.4，再决定精确白名单。
 
 ## 1. 范围与结论
 
 ### 目标
 
-恢复 `opencode-web` 在 opencode v2.2.7 下的可用性，并保证单 worktree 防误操作机制在失效时**不会假绿**；同时保留既有 v1.18.x 行为。
+恢复 `opencode-web` 在 opencode v2.2.7 下的可用性，并保证单 worktree 防误操作机制在失效时**不会假绿**；同时保留既有 v1.18.x 行为。按 2026-12-16 用户改向，另以 T06b 复做本机 v2.4.4 的同口径适配验收，不外推到其他版本。
 
 ### 本轮只做
 
@@ -278,10 +279,10 @@ anchorsPresent 因 home-session-search 而通过
 
 修改 `version.go`、`version_test.go`：
 
-- 只有阶段 A–E 的定向测试和真实 iframe 验收都完成后，才把 **2.2.7** 标为已验证；
-- 保留 `[1.18.0,1.19.0)`，新增只覆盖 `2.2.7` 的范围（例如 `[2.2.7,2.2.8)`）；不能用单个连续区间把 1.19–2.2.6 或其他 v2 一起标记支持；
-- `2.2.6`、`2.2.8`、其他未知版本继续 `VersionSupported=false`；未知空版本的既有容忍策略不变；
-- 版本白名单表示注入/隐藏已验证，不只是进程能启动。
+- 只有阶段 A–E 的定向测试和对应真实 iframe 验收完成后，才把实际验收版本标为已验证；2.2.7 绑定 T06，2.4.4 绑定 T06b；
+- 保留 `[1.18.0,1.19.0)`，每个新版使用独立点范围（例如 2.4.4 为 `[2.4.4,2.4.5)`）；不能用单个连续区间把 1.19–2.4.3 或其他 v2 一起标记支持；
+- 未验收版本继续 `VersionSupported=false`；未知空版本的既有容忍策略不变。若 T06b 返工改变适配代码，2.2.7 必须重建同版本环境复验后才能保留支持；
+- 版本白名单表示注入/隐藏已验证，不只是进程能启动；各版本的验收 commit 绑定见 `TASKS.md` T06b/T07（2026-12-16 用户改向修订）。
 
 ## 5. 验证与验收
 
@@ -318,9 +319,11 @@ OPENCODE_CONTRACT=1 go test ./internal/instance/opencode_web/ \
 
 有 v1.18.16 可用二进制时，再做同一组关键回归；没有则明确写“v1 仅自动测试/源码验证，未做浏览器复测”。
 
+**2026-12-16 用户改向补充：**上述 v2.2.7 清单已由 T06 按既有记录闭环，不再倒填。T06b 必须以 v2.4.4 复做同口径验收，并新增 `home-project-scope` 的 tablet/consolidated 挂载路径、新 window/navigation 持久化键、`/api/location` 实际 JSON 形状和新版资产/CSP 行为检查，详见 `TASKS.md` T06b。
+
 ### 5.3 完成标准
 
-- v2.2.7 的启动、代理、健康检查、当前 worktree 使用和防误操作均有直接证据；
+- v2.2.7（T06）与 v2.4.4（T06b）的启动、代理、健康检查、当前 worktree 使用和防误操作均分别有直接证据，不跨版本复用结论；
 - 缺锚点或执行失败不再出现 `ok`；
 - v1.18.x 没有已观察到的回归；
 - 版本支持仅覆盖实际验收版本；
@@ -341,7 +344,7 @@ OPENCODE_CONTRACT=1 go test ./internal/instance/opencode_web/ \
 
 ### 明确非目标
 
-- 不支持整个 v2.x，不追平所有新功能；
+- 不支持整个 v2.x，不追平所有新功能；上游最新 release `v2.5.1` 仅登记其存在，不属于本轮验收或白名单目标；
 - 不处理 `/sw.js`/PWA 离线能力；现有根路径 404 虽可能有 console 噪音，但本轮不改变 portal 路由；
 - 不处理主题/窗口等 localStorage 外观串扰；
 - 不引入通用上游兼容框架、新的诊断平台或新依赖；
@@ -357,16 +360,16 @@ OPENCODE_CONTRACT=1 go test ./internal/instance/opencode_web/ \
 3. L3 拒绝假绿；
 4. v2 项目存储与 DOM 防误操作；
 5. 目录契约；
-6. 2.2.7 白名单。
+6. 按 T06/T06b 实际验收版本分别设置精确白名单（2026-12-16 用户改向修订）。
 
 每个提交只带自己的直接测试。若 v2 隐藏验收失败，可独立回退阶段 D/F，同时保留阶段 A–C，让功能至少可启动且失效有警告。
 
 ## 7. 当前状态与剩余验证
 
-最新行为记录以 [T06-PROCESS.md](./T06-PROCESS.md) 为准，正式验收判定以 [evidence/acceptance-v2.2.7.md](./evidence/acceptance-v2.2.7.md) 为准。T01–T05 已完成，T06 的 v2.2.7 核心功能已经用户确认，包括进入当前 worktree、创建并回复会话，以及按实例目录隔离会话列表。
+最新行为记录以 [T06-PROCESS.md](./T06-PROCESS.md) 为准，v2.2.7 正式验收判定以 [evidence/acceptance-v2.2.7.md](./evidence/acceptance-v2.2.7.md) 为准。T01–T05 已完成，T06 的 v2.2.7 核心功能已经用户确认，包括进入当前 worktree、创建并回复会话，以及按实例目录隔离会话列表；最终实测代码绑定 `75695f9`，Not verified 边界不追认。
 
-验收记录已按用户裁定口径归档（2026-12-16）：token 不轮换；沙盒污染的真实 opencode 全局库条目不清理；Pass / Fail→已修复 / Not verified 分开记录，不追认。当前本机 opencode 已升至 v2.4.4，验收结果不可在当前环境按 v2.2.7 复算；v2.4.4 的静态契约对照（2026-12-16）显示既有注入面七项机制兼容，但新增 `home-project-scope` 等入口与 `/api/location` 响应包裹待真机/沙盒确认，v2.4.4 适配不在本 issue 范围。
+验收记录已按用户裁定口径归档（2026-12-16）：token 不轮换；沙盒污染的真实 opencode 全局库条目不清理；Pass / Fail→已修复 / Not verified 分开记录。当前本机 opencode 已升至 v2.4.4，T06 结果不可在当前环境按 v2.2.7 复算；复算必须重建同版本环境，v2.4.4 结果也不得倒填该记录。
 
-用户裁定（2026-12-16）：T06 整体通过，真机未覆盖项保留 Not verified 边界，T07 解锁。当前本机 opencode 已升至 v2.4.4，验收结果不可在当前环境按 v2.2.7 复算；v2.4.4 的静态契约对照（2026-12-16）显示既有注入面七项机制兼容，但新增 `home-project-scope` 等入口与 `/api/location` 响应包裹待真机/沙盒确认，v2.4.4 适配不在本 issue 范围。
+**2026-12-16 用户改向修订（本轮双 tag 源码分析）：**v2.4.4 新增 `home-project-scope` 及 tablet/consolidated 挂载路径，并新增 window/navigation 持久化键，已经影响本任务 DOM 与多实例适配面，故在 T07 前加入 T06b；不能维持“v2.4.4 不在本 issue 范围”的旧口径。健康、就绪、server store schema、目录 wire schema 与 `/_assets/` 前缀未见实质漂移；`/api/location` 两版 handler 都直接返回 `Location.Info`，此前“响应包裹”只保留为运行时核对项，不写成已确认差异。完整 file:line 依据见 `TASKS.md` T06b。
 
-T07 进行中：精确加入 2.2.7 版本白名单。T08 集成复核待 T07 完成。PWA/service worker、主题串扰和其他旁支问题继续保持非目标；没有证据的项目不得写成通过。
+T07 当前为“待 T06b/计划修订”：默认只写 T06b 实际验收通过的 v2.4.4 点区间；2.2.7 仅在 T06 的代码绑定仍有效时同时保留，若适配代码返工则须重建 v2.2.7 环境复验。T08 待 T06b 与 T07 完成。PWA/service worker、主题串扰、v2.5.1 和其他旁支问题继续作为非目标；没有证据的项目不得写成通过。

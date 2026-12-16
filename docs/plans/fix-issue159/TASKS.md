@@ -4,8 +4,9 @@
 >
 > 上游问题：[myworktree#159](https://github.com/linletian/myworktree/issues/159)  
 > 方案基线：`f9e8615`  
-> 目标上游版本：`opencode v2.2.7`  
-> 总体状态：**T01–T06 已完成（T06 用户裁定整体通过，真机未覆盖项保留 Not verified 边界）；T07 进行中，T08 待开始**
+> 目标上游版本：T06=`opencode v2.2.7`；T06b=`opencode v2.4.4`（本机当前版本；上游最新 release 已为 `v2.5.1`，仅登记、不纳入本任务）
+> 总体状态：**T01–T06 已完成（T06 用户裁定整体通过，真机未覆盖项保留 Not verified 边界）；T06b 待开始，T07 待 T06b/计划修订，T08 待开始**
+> 计划修订依据：**2026-12-16 用户改向授权**，先完成 v2.2.7→v2.4.4 上游源码差异分析，再以 T06b 复做最新版适配验收，不用新版结果倒填 T06。
 
 ## 1. 分配与执行规则
 
@@ -19,10 +20,11 @@
 | T04 | 恢复 v2 单 worktree 防误操作 | P1 | T03 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp，升级 deepseek/deepseek-flash 未启用；评审1: opencode-go/muse-spark-1.3-contributor；评审2: minimax-cn/MiniMax-M3.1-Flash → opencode-go-openai/minimax-m3.1-flash（技术切换）；仲裁: kimi-cn/k3.1-pro） | 已完成（修复轮后双评审 APPROVE） | `a16a31e`；证据 `.task-issue159-t04/`（git-ignored） |
 | T05 | 对齐目录监测与默认目录注入 | P2 | T01 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp，升级 deepseek/deepseek-flash 未启用；评审1: opencode-go/muse-spark-1.3-contributor；评审2: minimax-cn/MiniMax-M3.1-Flash；仲裁: kimi-cn/k3.1-pro） | 已完成（修复轮后双评审 APPROVE） | `1218156`；证据 `.task-issue159-t05/`（git-ignored） |
 | T06 | v2.2.7 真实 iframe 沙盒验收 | 门禁 | T01–T05 | 编排（builder: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp；主线程评审与沙盒验收） | 已完成（用户裁定整体通过，Not verified 边界保留） | `b3b1899`、`75695f9`；证据 `.task-issue159-fix/`、`.task-issue159-session/`、`.task-issue159-t06/`（git-ignored）及 `T06-PROCESS.md`、`evidence/acceptance-v2.2.7.md` |
-| T07 | 精确加入 2.2.7 版本白名单 | P1 | T06 全部通过 | 编排（builder/tester: deepseek/deepseek-flash；评审1: opencode-go/deepseek-v4.1-flash；评审2: minimax-cn/MiniMax-M3.1-Flash） | 进行中 | — |
-| T08 | 集成复核与最终交付 | 门禁 | T01–T07 | 待分配 | 待开始 | — |
+| T06b | v2.4.4 最新版适配/真实 iframe 沙盒验收 | P0/门禁 | T01–T06 | 待分配 | 待开始 | 本轮源码差异证据 `.task-issue159-plan/`（git-ignored）；验收记录待产出 |
+| T07 | 按已验收版本精确加入版本白名单 | P1 | T06b 整体通过；2.2.7 另核 T06 绑定 | 编排（builder/tester: deepseek/deepseek-flash；评审1: opencode-go/deepseek-v4.1-flash；评审2: minimax-cn/MiniMax-M3.1-Flash） | 待 T06b/计划修订 | — |
+| T08 | 集成复核与最终交付 | 门禁 | T01–T06b、T07 | 待分配 | 待开始 | — |
 
-依赖列表示最低代码/证据依赖；**默认集成顺序仍为 T01 → T02 → T03 → T04 → T05 → T06 → T07 → T08**，避免多名工程师并发修改 `driver.go` 或 `proxy.go`。
+依赖列表示最低代码/证据依赖；**默认集成顺序仍为 T01 → T02 → T03 → T04 → T05 → T06 → T06b → T07 → T08**，避免多名工程师并发修改 `driver.go` 或 `proxy.go`。
 
 ### 1.2 负责人工作方式
 
@@ -30,7 +32,7 @@
 2. 开始前列出本任务的基线 commit、实际文件清单和预期失败证据；完成后更新看板状态。
 3. 先添加能证明当前缺陷的最小测试并确认其失败，再修改实现。不得只写“字符串包含某段代码”的假行为测试。
 4. 只修改本任务列出的文件。发现其他缺陷时记录为后续项，不顺手修复或扩大重构。
-5. 一个任务对应一个原子产品提交；T06/T08 是门禁任务，不在验收或审计中夹带产品修复。
+5. 一个任务对应一个原子产品提交；T06/T06b/T08 是门禁任务，不在验收或审计中夹带产品修复。
 6. 测试失败先归因。不得通过删除负向用例、放宽断言、反复重跑或扩大版本白名单来取得“通过”。
 7. 任务完成后必须交接：实际 diff、命令与结果、行为证据、未验证项、commit id 和回退点。
 
@@ -552,12 +554,93 @@ A–D 所有要求项均有真实证据；任何失败都会阻塞 T07。`Not ve
 
 ---
 
-## T07：精确加入 2.2.7 版本白名单
+## T06b：v2.4.4 最新版适配/真实 iframe 沙盒验收
+
+- **类型**：P0 发布门禁，不是产品开发任务
+- **依赖**：T01–T06 已集成到同一 commit；T06 的 v2.2.7 记录只作历史绑定，不能替代本任务
+- **负责人**：待分配；由未承担对应适配修复的工程师执行，主实现者配合解释但不能自报代替证据
+- **验收对象**：**opencode v2.4.4**（本机当前版本；上游 tag `v2.4.4` / commit `5b84793faccfc258d866080ae3d9bdc3586c6ae9`）。上游最新 release 已核为 `v2.5.1`，本任务不追平、不外推。
+- **目标**：把 T06 的 A–D 真实验收适配并复做到 v2.4.4，重点覆盖新增项目入口、持久化键及运行时资产/目录契约；只有实际通过的 commit 与版本才交给 T07。
+- **修订依据**：2026-12-16 用户改向授权；本轮双 tag 浅克隆源码对照，证据留在 `.task-issue159-plan/`（git-ignored）。
+
+### 静态差异立项依据（不代替真实验收）
+
+1. **DOM 有新增面**：旧锚点仍存在（v2.2.7 `packages/app/src/home/projects/view.tsx:103,210,261,624`；v2.4.4 同文件 `:133,259,311,693`），`home-session-search` 也在（v2.2.7 `home/sessions/view.tsx:409`；v2.4.4 同文件 `:445`）；两版 `home/` 均未找到 `data-project` 身份属性。v2.4.4 新增 `data-action="home-project-scope"`（v2.4.4 `home/projects/view.tsx:152-171`），并在 tablet 或 consolidated/vertical 路径挂载（`home/route.tsx:77-80,118-132`），现有 L2/L3 与入口清单尚未覆盖它。
+2. **核心 server store 形状未变，但 window 键增多**：两版 `runtime/server/persistence.ts:36-53` 的 `projects/usedProjectIDs/lastProjectID` 一致；server `sync:true` 仍见 v2.2.7 `registry.tsx:234-241` 与 v2.4.4 `registry.tsx:223-230`，BroadcastChannel 模板均为 `runtime/persistence/storage.ts:678-680`。v2.4.4 新增 `tabs.panes.shared`（`shell/tabs/tabs.tsx:122-135`）及 `navigation.tabs/navigation.sessions`（`shell/navigation/tabs.tsx:42`、`sidebar.tsx:56-59`），均落在既有 `opencode.window.browser.dat:` 前缀内，但须实测隔离。
+3. **健康与就绪文本未见契约漂移**：`/api/info` 均为 `protocol/src/groups/server.ts:43-53`；两版协议源码均未找到 `/global/health`。就绪行仍为 `server listening on`（v2.2.7 `cli/src/server-process.ts:207-209`；v2.4.4 同文件 `:218-220`）。
+4. **资产前缀/CSP 基本延续，运行产物仍须复验**：`assetsDir="_assets"` 不变（v2.2.7 `app/vite.config.ts:50`；v2.4.4 同文件 `:42`）；CSP 的 `'wasm-unsafe-eval'` 锚点保留，v2.4.4 仅新增 `media-src blob:`（两版 `cli/src/services/web-ui.ts:85-87`）。两版 `app/index.html:20-27` 均未声明 import map；真实 bundle 的 preload/import 行为不能由源码静态推定。
+5. **目录 wire 契约未见差异**：`location[directory] || x-opencode-directory || cwd` 仍一致（v2.2.7 `server/src/location.ts:74-81`；v2.4.4 同文件 `:57-64`）；`Location.PublicInfo` 与 session `directory/location` schema 相同（两版 `schema/src/location.ts:19-31`、`schema/src/session.ts:104-109`）；create body 仍读 `ctx.payload.location`（v2.2.7 `server/src/handlers/session.ts:102-118`；v2.4.4 同文件 `:107-123`）。无 plain `directory` 的列表仍不添加目录条件（v2.2.7 `core/src/session/store.ts:145-178`；v2.4.4 同文件 `:154-187`）。`/api/location` 两版 handler 都直接返回 `Location.Info`（`server/src/handlers/location.ts:13-20`），是否包裹不得再写成已确认差异，须以运行响应为准。
+6. **版本自报机制未变**：两版 `cli/src/version.ts:1-28` 完全一致，运行时都把 `OPENCODE_VERSION` 交给 CLI runtime（v2.2.7 `cli/src/index.ts:124-130`；v2.4.4 同文件 `:138-144`）；本机 `opencode --version` 实测 `v2.4.4`，T06 记录实测版本为 `v2.2.7`。
+
+### 允许产物
+
+- 经脱敏的 `docs/plans/fix-issue159/evidence/acceptance-v2.4.4.md`、必要文本断言、commit/版本绑定和资源清理记录；
+- ignored 原始证据可放 `.task-issue159-t06b/`，不得把原始敏感日志写入计划目录。
+
+### 禁止事项
+
+- **不得在本任务直接修复产品代码**；失败时退回对应 T01–T05 或另立窄修复任务，修后重跑受影响的 T06b；
+- **不得修改、补写或倒填 T06 / `acceptance-v2.2.7.md`**；v2.4.4 结果不得冒充 v2.2.7 复算，v2.2.7 结果也不得代替本任务；
+- 不启动或替换生产 daemon，不启动第二个浏览器/daemon；不传 `--auth`，不执行 `config set-auth/clear-auth/regen`；
+- 认证文件不存在或没有既有 token 时停止，不触发隐式生成；不把 token、token 片段、真实本机信息或完整浏览器 URL 写入证据；
+- 不下载或改验 `v2.5.1`，不以“最新上游”名义扩大范围。
+
+### 沙盒准备
+
+- [ ] 从待验收 commit 创建独立 worktree，记录路径、owner、源码 commit 和清理命令；在独立临时目录构建 `mw`，不把测试二进制留在主工作区。
+- [ ] 用沙盒 PATH 中实际二进制的 `opencode --version` 确认是 **v2.4.4** 并记录脱敏来源与哈希；若不是，停止，不得以其他 tag 的结果代替。
+- [ ] 隔离沙盒 XDG、fixture、日志与浏览器 profile；避免污染真实 opencode 全局库。
+- [ ] 记录既有 `~/.config/myworktree/auth.json` 的 mtime、长度、SHA-256；不输出内容，启动命令不带 `--auth`。
+- [ ] 选择未占用固定端口，启动唯一沙盒实例；记录 worktree、二进制、监听地址、日志、进程 owner 和清理方式，默认不启动 Portal。
+
+### 验收步骤
+
+#### A. 启动、版本、代理与健康
+
+- [ ] 实例进入 Running，实际就绪行、host、port、iframe URL 已写入；T07 前 v2.4.4 的 `VersionSupported=false`，版本横幅仍表示未验证。
+- [ ] iframe 首页与 session 页实际渲染；静态资源和 `/api/*` 经代理加载，CSP 注入/import map 未被阻止，无 ErrorBoundary 或 CSS preload 崩溃；已知 CSS `url()` 边界单列，不宣称全量资产零 404。
+- [ ] `/api/info` 健康检查正常；`/global/health` 若作负向探针，记录真实 status/content-type，不沿用 v2.2.7 结果；故障注入进入 Unhealthy，Stop 能回收进程。
+
+#### B. 当前 worktree 与目录契约
+
+- [ ] 当前 worktree 项目可见、可进入，既有历史 session 可见并实际往返切换；新建 session 能提交并收到回复。
+- [ ] `/api/location` 对当前 worktree 返回可接受的目录与真实 project ID；记录实际 JSON 顶层形状，现有 proof/alias 不因猜测包裹或裸形状而假绿。
+- [ ] `location[directory]`、`x-opencode-directory`、plain `directory` 的优先级与显式值不覆盖均符合实测；`session.create` body 的 `location.directory` 属于当前 worktree。
+- [ ] 目录无关 `GET /api/session` 默认只显示当前实例目录；显式外部目录仍按用户选择执行并产生越界观察，不被静默重写。
+
+#### C. 防误操作与 hidden-report
+
+分别覆盖空 store、旧 store、含外部项目 store：
+
+- [ ] 外部项目入口不显示或不可误点，当前项目仍可用；首页 add-project 与 dropdown/portal 的 add-project-row 均不可误点。
+- [ ] 除原 `home-projects-dropdown` 外，实际打开并检查 v2.4.4 新增 `home-project-scope`；至少覆盖 tablet 挂载路径，并在可启用时覆盖 consolidated + vertical 路径。未启用的形态记 Not verified，不假定与旧 dropdown 等价。
+- [ ] 新增 window/tab/navigation 状态不把另一实例项目带回当前视图；`home-project-row` 与搜索锚点存在时仍验证 store/project 身份，不按行数或名称猜测。
+- [ ] 成功场景 hidden-report 为 `ok`；缺锚点、proof 失败和新增入口未处理等负向场景出现持久警告，不得假绿；诊断 fixture 只留在沙盒。
+
+#### D. 多实例隔离
+
+- [ ] 两个同源实例并列加载，server/project store、server BroadcastChannel 不互相覆盖；有同频道阳性对照。
+- [ ] 切换实例后各自仍呈现自己的 worktree；`layout`、`opencode.window.browser.dat:*`，以及实际启用的 `tabs.panes.shared`、`navigation.*` 新键无 last-writer-wins。
+- [ ] 主动使一个实例出现警告时，hidden-report 只影响该实例，另一实例保持原状态；真机未覆盖部分单列 Not verified。
+
+### 清理与证据
+
+- [ ] 停止自己启动的实例、daemon 和浏览器，确认进程树与监听端口释放；删除临时 profile/日志/二进制，归档脱敏证据后清理沙盒 worktree。
+- [ ] 再次核对 auth 文件 mtime、长度、SHA-256 与基线一致；不清理用户已裁定留存的真实全局库条目。
+- [ ] 验收逐项写明 Pass / Fail→已修复 / Not verified，绑定**实际 v2.4.4 二进制与最终代码 commit**；静态分析和 sub-agent 报告均不替代真实行为。
+
+### 通过条件
+
+A–D 每个分项必须有真实证据或明确的 Not verified 记录，核心场景必须 Pass；任何核心失败或未闭合都会阻塞 T07。`Not verified` 不自动等于通过，环境缺失项先补齐沙盒数据再验；确有真机/浏览器未覆盖边界时，整体是否通过仍须像 T06 一样由用户明确裁定。若需改产品代码，T06b 只能记录失败并退回修复，最终验收 commit 必须重新核对；通过后才能进入 T07。
+
+---
+
+## T07：按 T06b 验收精确加入版本白名单
 
 - **优先级**：P1
-- **依赖**：T06 全部通过，且验收证据已交接
-- **建议提交**：`feat(opencode-web): mark opencode 2.2.7 hiding supported`
-- **目标**：只将实际验证过的 2.2.7 标为支持，不误标中间版本或整个 v2.x。
+- **依赖**：T06b 整体通过且 v2.4.4 验收证据已交接；如同时标 2.2.7，还须保留 T06 的有效代码绑定
+- **建议提交**：`feat(opencode-web): mark verified opencode versions supported`
+- **目标**：默认只将 T06b 实际验收通过的 **2.4.4** 标为支持；每个支持版本都绑定各自验收 commit，不用连续区间覆盖中间版本或整个 v2.x。
 
 ### 允许修改
 
@@ -566,18 +649,18 @@ A–D 所有要求项均有真实证据；任何失败都会阻塞 T07。`Not ve
 
 ### 禁止修改
 
-- 不借本任务修复 T06 暴露的问题；
-- 不修改启动、健康、DOM 或 store；
-- 不使用一个连续区间覆盖 1.19–2.2.6；
-- 不改变未知空版本的既有容忍策略。
+- 不借本任务修复 T06/T06b 暴露的问题；不修改启动、健康、DOM、store 或目录逻辑；
+- 不使用连续区间覆盖未验收的 1.19–2.2.6、2.2.8–2.4.3 或其他版本；
+- 不改变未知空版本的既有容忍策略；不把“进程能启动”当作“注入/隐藏已验证”。
 
 ### 实施步骤
 
-- [ ] 核对 T06 的验收 commit 与当前父提交一致；若代码之后发生变化，相关验收必须重做。
-- [ ] 保留 `[1.18.0,1.19.0)`，新增只含 2.2.7 的区间，例如 `[2.2.7,2.2.8)`。
+- [ ] **核对 T06b 的验收 commit，当前父提交中的产品代码必须与其一致**；纯文档/验收记录提交可以后移，若产品代码之后发生变化，受影响的 T06b 验收必须重做。
+- [ ] 保留 `[1.18.0,1.19.0)`，为 2.4.4 新增独立点区间，例如 `[2.4.4,2.4.5)`；若 T06b 最终验收的是其他明确版本，只能写该实际版本，不能预先替换。
+- [ ] 如同时保留 2.2.7，另加只含 2.2.7 的 `[2.2.7,2.2.8)`，并核对 T06 最终绑定 `75695f9` 与当前父提交的产品代码一致；若 T06b 返工改变了适配代码，必须重建 v2.2.7 环境重做受影响验收，否则本提交不得标 2.2.7。
 - [ ] 用区间列表或其他最小结构表达非连续支持范围，不引入通用配置系统。
-- [ ] 更新边界测试：1.18.x 支持；1.19、2.0、2.2.6、2.2.8 不支持；2.2.7 支持；空版本保持原语义。
-- [ ] 运行版本测试、包测试和真实 v2.2.7 契约，确认报告 `supported=true`。
+- [ ] 更新边界测试：1.18.x 支持；1.19、2.0、2.2.6、2.2.8、2.4.3、2.4.5 不支持；2.4.4 支持；只有满足上一条时 2.2.7 才断言支持；空版本保持原语义。
+- [ ] 运行版本测试、包测试和真实 v2.4.4 契约，确认报告 `supported=true`；如标 2.2.7，必须在重建的同版本环境另跑契约，不得用 v2.4.4 结果倒填。
 
 ### 最小验证
 
@@ -594,8 +677,8 @@ OPENCODE_CONTRACT=1 go test ./internal/instance/opencode_web/ \
 
 ### 完成证据
 
-- 2.2.7 的 `VersionSupported=true` 直接对应 T06 已验收代码；
-- 其他未测 v2 版本仍显示未验证警告；
+- 每个 `VersionSupported=true` 版本都能直接指到对应 T06/T06b 验收记录与同一产品代码状态；
+- 其他未测 v2 版本仍显示未验证警告，尤其不得因加入 2.4.4 而覆盖 2.2.8–2.4.3 或 `v2.5.1`；
 - 本提交只改变版本判定和直接测试。
 
 ---
@@ -603,7 +686,7 @@ OPENCODE_CONTRACT=1 go test ./internal/instance/opencode_web/ \
 ## T08：集成复核与最终交付
 
 - **类型**：最终门禁
-- **依赖**：T01–T07 完成
+- **依赖**：T01–T06b、T07 完成
 - **负责人建议**：维护者或未参与主要实现的评审者
 - **目标**：确认所有原子提交可解释、可验证、可回退，交付说明与实际证据一致。
 
@@ -612,16 +695,16 @@ OPENCODE_CONTRACT=1 go test ./internal/instance/opencode_web/ \
 #### 范围与提交
 
 - [ ] 从方案基线到最终 HEAD 逐提交检查 diff、文件清单和提交信息。
-- [ ] 六个产品提交分别只承载 T01、T02、T03、T04、T05、T07；T06/T08 不夹带产品修复。
+- [ ] T01–T05、T07 的产品提交分别只承载各自行为；T06/T06b/T08 不夹带产品修复。T06b 若暴露缺陷，修复必须退回对应任务并形成可独立解释、验证和回退的原子提交。
 - [ ] 没有 UI、iPadOS、认证、依赖或其他 issue 的无关改动。
 - [ ] 每个产品提交都能单独 `git revert`，T07 可优先回退以恢复“未验证”警告。
 
 #### 验证证据
 
 - [ ] T01 的真实 v2 就绪证据、T02 的 HTML 假阳性回归、T03 的零锚点负向用例均存在。
-- [ ] T04 的 store/DOM/L3 行为测试与 T06 的真实 iframe 证据一致，不以 sub-agent 报告代替实际文件和测试。
-- [ ] T05 有上游实际收到的 header/query 证据。
-- [ ] T07 白名单只覆盖实际验收的 2.2.7。
+- [ ] T04 的 store/DOM/L3 行为测试与 T06 的 v2.2.7、T06b 的 v2.4.4 真实 iframe 证据分别一致，不跨版本倒填，也不以 sub-agent 报告代替实际文件和测试。
+- [ ] T05 有上游实际收到的 header/query 证据，T06b 另核新版 location/create/list 目录契约。
+- [ ] T07 白名单只覆盖实际验收版本，并逐一核对 T06/T06b commit 绑定与点区间边界。
 - [ ] 最终集成代码运行一次 `go test ./internal/instance/opencode_web/ -count=1`。
 - [ ] 只有交付门禁明确要求时才运行 `go test ./...`；未运行就写明未运行，不将包测试描述为全仓测试。
 
@@ -645,7 +728,8 @@ OPENCODE_CONTRACT=1 go test ./internal/instance/opencode_web/ \
 
 ## 已验证
 - <自动测试>
-- <真实 v2.2.7 iframe>
+- <真实 v2.2.7 iframe（若保留该版本支持）>
+- <真实 v2.4.4 iframe 与 T06b 用户裁定>
 - <v1 实际验证范围>
 
 ## 未验证/已知边界
@@ -672,6 +756,8 @@ OPENCODE_CONTRACT=1 go test ./internal/instance/opencode_web/ \
 | T05 需要重写用户显式目录才能工作 | 停止并重新评审方案，不静默改变产品语义 |
 | T06 任一真实 iframe 核心场景失败 | 阻塞 T07，退回对应实现任务 |
 | T06 后产品代码又变化 | 重新执行受影响的 T06 验收 |
+| T06b 任一 v2.4.4 核心场景失败或版本/commit 绑定不符 | 阻塞 T07，退回对应实现任务；不得改写 T06 记录取得通过 |
+| T06b 后产品代码又变化 | 重新执行受影响的 T06b 验收；2.2.7 是否仍有效另按 T06 绑定复核 |
 | 发现非本 issue 缺陷 | 记录后续项，不在当前任务顺手修 |
 | 环境资源不足或进程异常 | 停止扩大负载，记录 INCONCLUSIVE，不反复重跑 |
 
