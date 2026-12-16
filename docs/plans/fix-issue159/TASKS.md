@@ -5,7 +5,7 @@
 > 上游问题：[myworktree#159](https://github.com/linletian/myworktree/issues/159)  
 > 方案基线：`f9e8615`  
 > 目标上游版本：T06=`opencode v2.2.7`；T06b=`opencode v2.4.4`（本机当前版本；上游最新 release 已为 `v2.5.1`，仅登记、不纳入本任务）
-> 总体状态：**T01–T06 已完成（T06 用户裁定整体通过，真机未覆盖项保留 Not verified 边界）；T06b 待开始，T07 待 T06b/计划修订，T08 待开始**
+> 总体状态：**T01–T06 已完成（T06 用户裁定整体通过，真机未覆盖项保留 Not verified 边界）；T06b 已完成（沙盒自动验收+真机用户裁定通过）；T07 解锁，T08 待开始**
 > 计划修订依据：**2026-12-16 用户改向授权**，先完成 v2.2.7→v2.4.4 上游源码差异分析，再以 T06b 复做最新版适配验收，不用新版结果倒填 T06。
 
 ## 1. 分配与执行规则
@@ -20,7 +20,7 @@
 | T04 | 恢复 v2 单 worktree 防误操作 | P1 | T03 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp，升级 deepseek/deepseek-flash 未启用；评审1: opencode-go/muse-spark-1.3-contributor；评审2: minimax-cn/MiniMax-M3.1-Flash → opencode-go-openai/minimax-m3.1-flash（技术切换）；仲裁: kimi-cn/k3.1-pro） | 已完成（修复轮后双评审 APPROVE） | `a16a31e`；证据 `.task-issue159-t04/`（git-ignored） |
 | T05 | 对齐目录监测与默认目录注入 | P2 | T01 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp，升级 deepseek/deepseek-flash 未启用；评审1: opencode-go/muse-spark-1.3-contributor；评审2: minimax-cn/MiniMax-M3.1-Flash；仲裁: kimi-cn/k3.1-pro） | 已完成（修复轮后双评审 APPROVE） | `1218156`；证据 `.task-issue159-t05/`（git-ignored） |
 | T06 | v2.2.7 真实 iframe 沙盒验收 | 门禁 | T01–T05 | 编排（builder: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp；主线程评审与沙盒验收） | 已完成（用户裁定整体通过，Not verified 边界保留） | `b3b1899`、`75695f9`；证据 `.task-issue159-fix/`、`.task-issue159-session/`、`.task-issue159-t06/`（git-ignored）及 `T06-PROCESS.md`、`evidence/acceptance-v2.2.7.md` |
-| T06b | v2.4.4 最新版适配/真实 iframe 沙盒验收 | P0/门禁 | T01–T06 | 待分配 | 待开始 | 本轮源码差异证据 `.task-issue159-plan/`（git-ignored）；验收记录待产出 |
+| T06b | v2.4.4 最新版适配/真实 iframe 沙盒验收 | P0/门禁 | T01–T06 | 待分配 | 已完成（用户裁定整体通过） | `44908d4`（沙盒实测绑定）；本轮源码差异证据 `.task-issue159-plan/`、沙盒证据 `.task-issue159-t06b/`（均 git-ignored）；`evidence/acceptance-v2.4.4.md` |
 | T07 | 按已验收版本精确加入版本白名单 | P1 | T06b 整体通过；2.2.7 另核 T06 绑定 | 编排（builder/tester: deepseek/deepseek-flash；评审1: opencode-go/deepseek-v4.1-flash；评审2: minimax-cn/MiniMax-M3.1-Flash） | 待 T06b/计划修订 | — |
 | T08 | 集成复核与最终交付 | 门禁 | T01–T06b、T07 | 待分配 | 待开始 | — |
 
@@ -562,6 +562,7 @@ A–D 所有要求项均有真实证据；任何失败都会阻塞 T07。`Not ve
 - **验收对象**：**opencode v2.4.4**（本机当前版本；上游 tag `v2.4.4` / commit `5b84793faccfc258d866080ae3d9bdc3586c6ae9`）。上游最新 release 已核为 `v2.5.1`，本任务不追平、不外推。
 - **目标**：把 T06 的 A–D 真实验收适配并复做到 v2.4.4，重点覆盖新增项目入口、持久化键及运行时资产/目录契约；只有实际通过的 commit 与版本才交给 T07。
 - **修订依据**：2026-12-16 用户改向授权；本轮双 tag 浅克隆源码对照，证据留在 `.task-issue159-plan/`（git-ignored）。
+- **当前状态**：已完成（沙盒自动验收 + 2026-12-16 真机用户裁定整体通过），T07 解锁；记录见 `evidence/acceptance-v2.4.4.md`。
 
 ### 静态差异立项依据（不代替真实验收）
 

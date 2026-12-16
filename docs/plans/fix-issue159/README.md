@@ -1,6 +1,6 @@
 # issue159：opencode v2.2.7 兼容性复现与修复方案
 
-> 状态：T01–T06 已完成（T06 用户裁定整体通过，真机未覆盖项保留 Not verified 边界）；T06b 待开始，T07 待 T06b/计划修订。验收记录：[evidence/acceptance-v2.2.7.md](./evidence/acceptance-v2.2.7.md)。
+> 状态：T01–T06、T06b 已完成（T06/T06b 均由用户裁定整体通过，真机未覆盖项保留 Not verified 边界）；T07 解锁（白名单=2.4.4+2.2.7 双点），T08 待开始。验收记录：[evidence/acceptance-v2.2.7.md](./evidence/acceptance-v2.2.7.md)、[evidence/acceptance-v2.4.4.md](./evidence/acceptance-v2.4.4.md)。
 >
 > 上游问题：[myworktree#159](https://github.com/linletian/myworktree/issues/159)  
 > 工程分配与执行清单：[TASKS.md](./TASKS.md)  
