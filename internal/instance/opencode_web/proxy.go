@@ -636,15 +636,30 @@ func ProxyHandler(m *framework.Manager, authToken string, tracker *ScopeTracker)
 			// reach ModifyResponse uncompressed — force identity. SSE streams
 			// (text/event-stream) are also forced to identity: gzip buys
 			// nothing for an already-compressed event stream and can add
-			// buffering latency on a live channel. Everything else
-			// (JS/CSS/JSON) asks for gzip; without an explicit
+			// buffering latency on a live channel. The two display endpoints
+			// (/api/location, /api/project) rank ABOVE the gzip branch for
+			// the same byte-level reason: the display alias rewrites their
+			// JSON in ModifyResponse, an explicit "gzip" disables the
+			// Transport's transparent decompression (it only unwraps headers
+			// IT added), compressed bytes would reach aliasDisplayJSONBody
+			// which must skip them (rewriting compressed bytes would corrupt
+			// them), and the alias would silently die — canonical keeps
+			// naming the main checkout and a session created from that
+			// answer lands in the wrong directory. Identity is a demand,
+			// not a guarantee: an upstream that compresses anyway is
+			// honestly covered by that same Content-Encoding skip (bytes
+			// pass through untouched, nothing half-rewritten). Everything
+			// else (JS/CSS/JSON) asks for gzip; without an explicit
 			// Accept-Encoding Go's Transport negotiates gzip, transparently
 			// decompresses, and strips Content-Encoding, wasting the
 			// negotiated compression.
 			accept := req.Header.Get("Accept")
-			if strings.Contains(accept, "text/html") || strings.Contains(accept, "text/event-stream") {
+			switch {
+			case isDisplayAliasPath(rest) != "":
 				req.Header.Set("Accept-Encoding", "identity")
-			} else {
+			case strings.Contains(accept, "text/html") || strings.Contains(accept, "text/event-stream"):
+				req.Header.Set("Accept-Encoding", "identity")
+			default:
 				req.Header.Set("Accept-Encoding", "gzip")
 			}
 		}

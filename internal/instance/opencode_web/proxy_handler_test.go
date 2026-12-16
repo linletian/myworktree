@@ -2,6 +2,7 @@ package opencode_web
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1119,6 +1120,213 @@ func TestProxyHandlerDisplayDirectoriesFollowTheInstanceWorktree(t *testing.T) {
 		}
 		if !sent {
 			t.Fatal("the create request never reached upstream")
+		}
+	})
+}
+
+// ── issue159 PR#168 review R2: the display alias needs uncompressed bytes ──
+//
+// The Director explicitly asked for "Accept-Encoding: gzip" on every
+// non-HTML/SSE request. An explicit Accept-Encoding DISABLES the Go
+// Transport's transparent decompression, so a compressing upstream shipped
+// gzip bytes straight into ModifyResponse, where aliasDisplayJSONBody —
+// correctly, rewriting compressed bytes would corrupt them — skips any
+// non-identity Content-Encoding. The display alias then silently died on
+// /api/location and /api/project: the canonical kept naming the main
+// checkout and a session created from that answer landed in the wrong
+// directory. The two alias paths must therefore negotiate identity; an
+// upstream that compresses anyway stays an honest skip (byte-for-byte
+// passthrough, nothing half-rewritten).
+
+func TestProxyHandlerDisplayAliasSurvivesCompressingUpstream(t *testing.T) {
+	const pid = "470c8549ef01a2a9d3c85b22965766cefc874134"
+	wt := t.TempDir()
+	canonical := filepath.Join(filepath.Dir(wt), "host-main-checkout")
+
+	locationPayload := func(dir string) string {
+		return fmt.Sprintf(`{"directory":%q,"project":{"id":%q,"directory":%q,"canonical":%q}}`, dir, pid, dir, canonical)
+	}
+	projectPayload := func() string {
+		return fmt.Sprintf(`[{"id":%q,"directory":%q,"canonical":%q},{"id":"otherpid","directory":%q,"canonical":%q}]`, pid, wt, canonical, canonical, canonical)
+	}
+	gzipBytes := func(payload string) []byte {
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		if _, err := zw.Write([]byte(payload)); err != nil {
+			t.Fatalf("gzip write: %v", err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("gzip close: %v", err)
+		}
+		return buf.Bytes()
+	}
+
+	t.Run("alias paths must negotiate identity, not gzip", func(t *testing.T) {
+		// The upstream honors what the proxy asks: gzip answer iff the
+		// request carries a gzip-accepting Accept-Encoding.
+		var mu sync.Mutex
+		var locAE, projAE []string
+		h, _, _ := newDisplayAliasUpstream(t, wt, canonical, pid, func(w http.ResponseWriter, r *http.Request) {
+			compress := strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
+			switch r.URL.Path {
+			case "/api/location":
+				dir := r.URL.Query().Get("location[directory]")
+				if dir == "" {
+					dir = canonical
+				}
+				mu.Lock()
+				locAE = append(locAE, r.Header.Get("Accept-Encoding"))
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				if compress {
+					w.Header().Set("Content-Encoding", "gzip")
+					_, _ = w.Write(gzipBytes(locationPayload(dir)))
+					return
+				}
+				_, _ = w.Write([]byte(locationPayload(dir)))
+			case "/api/project":
+				mu.Lock()
+				projAE = append(projAE, r.Header.Get("Accept-Encoding"))
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				if compress {
+					w.Header().Set("Content-Encoding", "gzip")
+					_, _ = w.Write(gzipBytes(projectPayload()))
+					return
+				}
+				_, _ = w.Write([]byte(projectPayload()))
+			default:
+				w.Header().Set("Content-Type", "text/html")
+				w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'")
+				_, _ = w.Write([]byte(`<html><head></head><body>shell</body></html>`))
+			}
+		})
+
+		// Navigation proves the worktree (fetchLocationProof runs on its
+		// own client: the Transport adds gzip itself and transparently
+		// decompresses, so a compressing probe answer still proves OK).
+		req := httptest.NewRequest(http.MethodGet, "http://x/__opencode/inst1/", nil)
+		req.Header.Set("Accept", "text/html")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("navigation status %d", rec.Code)
+		}
+
+		// The page's own GET /api/location (Accept: application/json, the
+		// SDK/SPA shape). With the old explicit gzip the answer came back
+		// compressed, the alias skipped it, and these three fields still
+		// named the main checkout — the exact defect.
+		req = httptest.NewRequest(http.MethodGet, "http://x/__opencode/inst1/api/location?location[directory]="+url.QueryEscape(wt), nil)
+		req.Header.Set("Accept", "application/json")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var o struct {
+			Directory string `json:"directory"`
+			Project   struct {
+				ID        string `json:"id"`
+				Directory string `json:"directory"`
+				Canonical string `json:"canonical"`
+			} `json:"project"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &o); err != nil {
+			t.Fatalf("location body is not plain JSON (alias skipped by compression?): encoding=%q body=%q: %v", rec.Header().Get("Content-Encoding"), rec.Body.Bytes(), err)
+		}
+		if rec.Code != http.StatusOK || o.Directory != wt || o.Project.Directory != wt || o.Project.Canonical != wt {
+			t.Fatalf("compressing upstream disabled the location alias: status=%d directory=%q project.directory=%q project.canonical=%q, want all %q",
+				rec.Code, o.Directory, o.Project.Directory, o.Project.Canonical, wt)
+		}
+
+		// Same for the project list: the proven row aliases, the foreign
+		// row survives.
+		req = httptest.NewRequest(http.MethodGet, "http://x/__opencode/inst1/api/project", nil)
+		req.Header.Set("Accept", "application/json")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var items []struct {
+			ID        string `json:"id"`
+			Directory string `json:"directory"`
+			Canonical string `json:"canonical"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &items); err != nil {
+			t.Fatalf("project body is not plain JSON (alias skipped by compression?): encoding=%q body=%q: %v", rec.Header().Get("Content-Encoding"), rec.Body.Bytes(), err)
+		}
+		if len(items) != 2 || items[0].ID != pid || items[0].Canonical != wt || items[0].Directory != wt {
+			t.Fatalf("compressing upstream disabled the project alias: %+v", items)
+		}
+		if items[1].ID != "otherpid" || items[1].Canonical != canonical {
+			t.Fatalf("foreign project row must stay untouched: %+v", items[1])
+		}
+
+		// Mechanism pin: the Director forwarded identity on BOTH alias
+		// routes (the probe request observed gzip from its own Transport
+		// and is the first entry, not the last).
+		mu.Lock()
+		defer mu.Unlock()
+		if len(locAE) < 2 || locAE[len(locAE)-1] != "identity" {
+			t.Fatalf("Director did not force identity on GET /api/location: observed %v", locAE)
+		}
+		if len(projAE) < 1 || projAE[len(projAE)-1] != "identity" {
+			t.Fatalf("Director did not force identity on GET /api/project: observed %v", projAE)
+		}
+	})
+
+	t.Run("an upstream that ignores identity stays an honest untouched skip", func(t *testing.T) {
+		// The boundary of the identity demand: a server that compresses
+		// regardless. The alias must skip and the upstream bytes — gzip
+		// payload AND Content-Encoding header — must reach the client
+		// byte-for-byte, never half-rewritten.
+		payload := locationPayload(wt)
+		gz := gzipBytes(payload)
+		var mu sync.Mutex
+		var sawIdentity bool
+		h, _, _ := newDisplayAliasUpstream(t, wt, canonical, pid, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/location":
+				if strings.Contains(r.URL.RawQuery, url.QueryEscape(wt)) {
+					mu.Lock()
+					sawIdentity = strings.Contains(r.Header.Get("Accept-Encoding"), "identity")
+					mu.Unlock()
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Encoding", "gzip")
+				_, _ = w.Write(gz)
+			default:
+				w.Header().Set("Content-Type", "text/html")
+				w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'")
+				_, _ = w.Write([]byte(`<html><head></head><body>shell</body></html>`))
+			}
+		})
+
+		// The proof probe still lands (its own Transport decompresses
+		// transparently), so this isolates exactly the display path.
+		req := httptest.NewRequest(http.MethodGet, "http://x/__opencode/inst1/", nil)
+		req.Header.Set("Accept", "text/html")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("navigation status %d", rec.Code)
+		}
+
+		req = httptest.NewRequest(http.MethodGet, "http://x/__opencode/inst1/api/location?location[directory]="+url.QueryEscape(wt), nil)
+		req.Header.Set("Accept", "application/json")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status %d", rec.Code)
+		}
+		if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
+			t.Fatalf("compressed answer must keep its Content-Encoding, got %q", got)
+		}
+		if !bytes.Equal(rec.Body.Bytes(), gz) {
+			t.Fatalf("compressed answer was altered:\n got %d bytes %x\nwant %d bytes %x", len(rec.Body.Bytes()), rec.Body.Bytes(), len(gz), gz)
+		}
+		// The skip was the alias declining to touch bytes it cannot
+		// verify, not the Director having asked for anything but identity.
+		mu.Lock()
+		defer mu.Unlock()
+		if !sawIdentity {
+			t.Fatal("Director must still demand identity on the alias route even against a stubbornly compressing upstream")
 		}
 	})
 }
