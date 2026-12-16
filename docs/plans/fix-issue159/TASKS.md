@@ -5,7 +5,7 @@
 > 上游问题：[myworktree#159](https://github.com/linletian/myworktree/issues/159)  
 > 方案基线：`f9e8615`  
 > 目标上游版本：T06=`opencode v2.2.7`；T06b=`opencode v2.4.4`（本机当前版本；上游最新 release 已为 `v2.5.1`，仅登记、不纳入本任务）
-> 总体状态：**T01–T06 已完成（T06 用户裁定整体通过，真机未覆盖项保留 Not verified 边界）；T06b 已完成（沙盒自动验收+真机用户裁定通过）；T07 解锁，T08 待开始**
+> 总体状态：**T01–T07 已完成（T06/T06b 用户裁定整体通过；T07 双评审 APPROVE）；T08 待开始**
 > 计划修订依据：**2026-12-16 用户改向授权**，先完成 v2.2.7→v2.4.4 上游源码差异分析，再以 T06b 复做最新版适配验收，不用新版结果倒填 T06。
 
 ## 1. 分配与执行规则
@@ -21,7 +21,7 @@
 | T05 | 对齐目录监测与默认目录注入 | P2 | T01 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp，升级 deepseek/deepseek-flash 未启用；评审1: opencode-go/muse-spark-1.3-contributor；评审2: minimax-cn/MiniMax-M3.1-Flash；仲裁: kimi-cn/k3.1-pro） | 已完成（修复轮后双评审 APPROVE） | `1218156`；证据 `.task-issue159-t05/`（git-ignored） |
 | T06 | v2.2.7 真实 iframe 沙盒验收 | 门禁 | T01–T05 | 编排（builder: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp；主线程评审与沙盒验收） | 已完成（用户裁定整体通过，Not verified 边界保留） | `b3b1899`、`75695f9`；证据 `.task-issue159-fix/`、`.task-issue159-session/`、`.task-issue159-t06/`（git-ignored）及 `T06-PROCESS.md`、`evidence/acceptance-v2.2.7.md` |
 | T06b | v2.4.4 最新版适配/真实 iframe 沙盒验收 | P0/门禁 | T01–T06 | 待分配 | 已完成（用户裁定整体通过） | `44908d4`（沙盒实测绑定）；本轮源码差异证据 `.task-issue159-plan/`、沙盒证据 `.task-issue159-t06b/`（均 git-ignored）；`evidence/acceptance-v2.4.4.md` |
-| T07 | 按已验收版本精确加入版本白名单 | P1 | T06b 整体通过；2.2.7 另核 T06 绑定 | 编排（builder/tester: deepseek/deepseek-flash；评审1: opencode-go/deepseek-v4.1-flash；评审2: minimax-cn/MiniMax-M3.1-Flash） | 待 T06b/计划修订 | — |
+| T07 | 按已验收版本精确加入版本白名单 | P1 | T06b 整体通过；2.2.7 另核 T06 绑定 | 编排（builder/tester: studio2207-splash/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_S；评审1: opencode-go/deepseek-v4.1-flash；评审2: minimax-cn/MiniMax-M3.1-Flash → opencode-go-openai/minimax-m3.1-flash（技术切换）；仲裁未启用——双 APPROVE 无方向分歧） | 已完成（双评审 APPROVE） | `2ba6b1b`；证据 `.task-issue159-t07/`（git-ignored） |
 | T08 | 集成复核与最终交付 | 门禁 | T01–T06b、T07 | 待分配 | 待开始 | — |
 
 依赖列表示最低代码/证据依赖；**默认集成顺序仍为 T01 → T02 → T03 → T04 → T05 → T06 → T06b → T07 → T08**，避免多名工程师并发修改 `driver.go` 或 `proxy.go`。
@@ -683,6 +683,25 @@ OPENCODE_CONTRACT=1 go test ./internal/instance/opencode_web/ \
 - 本提交只改变版本判定和直接测试。
 
 ---
+
+### T07 交接记录（实际执行结果）
+
+```text
+任务 ID：T07
+基线 commit：6b3f91f（T06b 验收与计划修订后）
+结果 commit：2ba6b1b
+实际修改文件：version.go（supportedVersionRanges 三段：[1.18.0,1.19.0) 保留为既有 1.18 系列窗口；[2.2.7,2.2.8)↔T06 绑定 75695f9；[2.4.4,2.4.5)↔T06b 绑定 44908d4；注释写明点区间语义与各自独立绑定）、version_test.go（新增 2.4.3=false/2.4.4=true/2.4.5=false；2.2.7 注释双绑定口径）
+失败前证据：.task-issue159-t07/builder/fail-before.log（旧实现 2.2.7=false 而 TDD 用例期望 true）；计划改向（2026-12-16 用户裁定 v2.4.4 差异触发 T06b）见 T06b 节与本行
+验证命令与结果：五项最小验证 exit=0（targeted 定向 3 PASS；全包 ok≈102-103s；go vet clean；OPENCODE_CONTRACT=1 真实契约 v2.4.4 → `supported=true`、v2.2.7 → `supported=true`，两次契约 XDG 均指向沙盒 /tmp/mw-t06b/xdg/*，不写用户真实 opencode 全局库）；tester 独立复跑五项 + 自有判据 sweep（1.17–2.6 全域）+ 变异 M1-M5 全 FAIL 无假绿；评审1/评审2 各自独立复算（评审2 含 M6：在未断言缝隙插入 2.3.0 区间时冻结用例不拦截——当前实现正确，属覆盖缝隙观察）
+绑定预检：git diff 75695f9/44908d4..HEAD 非 docs 部分为空 → 白名单对应的 T06/T06b 验收代码与提交时产品代码一致
+未验证事项：真实浏览器对 2.4.4/2.2.7 横幅翻转未重测（沿用 T06/T06b 验收记录口径）；oc227.tar.gz 与上游 v2.2.7 发布件字节/校验和未比对（仅 --version 自证）；-race 未跑；登记后续项：OBS-1/R2-02 点间未验收版本（2.3.x/2.4.0-2.4.2/2.5.x）无单测断言（建议 T08 或后续补 2.3.0/2.5.1=false）、OBS-2/R2-04 contract_test.go:48 仅 t.Logf 不断言 supported、R2-03 证据卫生（扫描行自匹配致"0 matches"字面不准，均为 git-ignored 日志）、R2-05 绑定性质不对称已如实记录
+隐私与 token 检查：staged diff 逐类扫描 0 命中；证据目录 0 真实命中（sk- 为 .ta-sk-issue159- 路径误报、127.0.0.1 为扫描行自匹配）；v2.2.7 二进制经用户授权（2026-12-16）自官方 release 下载至 git-ignored 任务目录，交付后删除
+进程/端口清理：T06b 沙盒（daemon+双实例+headless Chrome，203.0.113.10:47111 脱敏）在 T07 提交后由主线程清理；auth.json 基线（mtime=2026-11-09 17:11:33 size=54 sha256 前缀 880c61733153428d）开工与收尾一致，未设置/清除/生成/轮换
+回退方式：git revert 2ba6b1b（恢复 2.2.7/2.4.4 的"版本太新"警告）
+评审意见：双 APPROVE；评审1 F1 与评审2 R2-01 为同一注释措辞 nit（已修：2.x 点区间语义限定 + 1.18 遗留窗口说明，注释级无行为变化，主线程独立核验 gofmt+定向测试 PASS）；评审2 chain：minimax-cn/MiniMax-M3.1-Flash 实例技术失败后按序切 opencode-go-openai/minimax-m3.1-flash，审同一冻结对象出唯一有效 verdict；无方向分歧，仲裁未启用
+```
+
+
 
 ## T08：集成复核与最终交付
 
