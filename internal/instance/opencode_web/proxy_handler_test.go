@@ -1165,10 +1165,18 @@ func TestProxyHandlerDisplayAliasSurvivesCompressingUpstream(t *testing.T) {
 		// The upstream honors what the proxy asks: gzip answer iff the
 		// request carries a gzip-accepting Accept-Encoding.
 		var mu sync.Mutex
-		var locAE, projAE []string
+		var locAE, projAE, sessAE []string
 		h, _, _ := newDisplayAliasUpstream(t, wt, canonical, pid, func(w http.ResponseWriter, r *http.Request) {
 			compress := strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
 			switch r.URL.Path {
+			case "/api/session":
+				// A JSON route OUTSIDE the alias pair: its negotiation
+				// must stay the untouched default (guardrail below).
+				mu.Lock()
+				sessAE = append(sessAE, r.Header.Get("Accept-Encoding"))
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"ses_1"}`))
 			case "/api/location":
 				dir := r.URL.Query().Get("location[directory]")
 				if dir == "" {
@@ -1258,6 +1266,17 @@ func TestProxyHandlerDisplayAliasSurvivesCompressingUpstream(t *testing.T) {
 			t.Fatalf("foreign project row must stay untouched: %+v", items[1])
 		}
 
+		// Guardrail for the untouched default branch: a JSON route OUTSIDE
+		// the alias pair must still be sent with Accept-Encoding: gzip —
+		// the identity force is scoped to the two alias routes only.
+		req = httptest.NewRequest(http.MethodGet, "http://x/__opencode/inst1/api/session", nil)
+		req.Header.Set("Accept", "application/json")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("session list status %d", rec.Code)
+		}
+
 		// Mechanism pin: the Director forwarded identity on BOTH alias
 		// routes (the probe request observed gzip from its own Transport
 		// and is the first entry, not the last).
@@ -1268,6 +1287,9 @@ func TestProxyHandlerDisplayAliasSurvivesCompressingUpstream(t *testing.T) {
 		}
 		if len(projAE) < 1 || projAE[len(projAE)-1] != "identity" {
 			t.Fatalf("Director did not force identity on GET /api/project: observed %v", projAE)
+		}
+		if len(sessAE) < 1 || sessAE[len(sessAE)-1] != "gzip" {
+			t.Fatalf("non-alias JSON route lost its gzip negotiation (default branch changed?): observed %v", sessAE)
 		}
 	})
 

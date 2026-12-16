@@ -205,6 +205,37 @@ func TestUnhealthyRecoversToRunningWhenKindHeals(t *testing.T) {
 	waitStoreStatus(t, mgr, inst.ID, StatusStopped.String())
 }
 
+// TestStopAfterUnhealthyKeepsLastError is the review guardrail: R1 made a
+// Running transition with no new reason CLEAR last_error, so pin the other
+// side of that rule — Stop (which carries no reason of its own) must NOT
+// clear the reason an Unhealthy transition wrote. A Stopped / Failed /
+// Exited row keeps the reason it came with; only Running clears it.
+func TestStopAfterUnhealthyKeepsLastError(t *testing.T) {
+	t.Parallel()
+	mgr, k := newUnhealthyManager(t, "fake-unhealthy-stop-keeps-err")
+	inst := unhealthyStartRunning(t, mgr, "fake-unhealthy-stop-keeps-err")
+
+	k.report(StatusUnhealthy, "health probe failed")
+	got := waitStoreStatus(t, mgr, inst.ID, StatusUnhealthy.String())
+	if !strings.Contains(got.LastError, "health probe failed") {
+		t.Fatalf("setup: unhealthy row lost its reason: last_error=%q", got.LastError)
+	}
+
+	// Stop writes status=stopped with an empty reason (manager.go:414):
+	// the existing write-only-when-non-empty rule must preserve the
+	// reason, not the Running-clear branch.
+	if err := mgr.Stop(inst.ID); err != nil {
+		t.Fatalf("Stop after unhealthy: %v", err)
+	}
+	stopped := waitStoreStatus(t, mgr, inst.ID, StatusStopped.String())
+	if stopped.LastError == "" {
+		t.Fatalf("stopped record cleared the unhealthy reason: last_error=%q, want it preserved", stopped.LastError)
+	}
+	if !strings.Contains(stopped.LastError, "health probe failed") {
+		t.Fatalf("stopped record last_error=%q, want the unhealthy reason preserved", stopped.LastError)
+	}
+}
+
 // TestRestartRejectedWhileUnhealthyIsStillLive is the R1 gap test: batch 1
 // made "unhealthy" persist while the process and its running handle stay
 // alive, so Restart — which only refused "running"/"starting" — started a
