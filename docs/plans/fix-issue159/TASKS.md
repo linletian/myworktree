@@ -5,7 +5,7 @@
 > 上游问题：[myworktree#159](https://github.com/linletian/myworktree/issues/159)  
 > 方案基线：`f9e8615`  
 > 目标上游版本：T06=`opencode v2.2.7`；T06b=`opencode v2.4.4`（本机当前版本；上游最新 release 已为 `v2.5.1`，仅登记、不纳入本任务）
-> 总体状态：**T01–T07 已完成（T06/T06b 用户裁定整体通过；T07 双评审 APPROVE）；T08 待开始**
+> 总体状态：**T01–T08 全部完成（T06/T06b 用户裁定整体通过；T07 双评审 APPROVE；T08 主线程复核+交付摘要，2026-12-16）**
 > 计划修订依据：**2026-12-16 用户改向授权**，先完成 v2.2.7→v2.4.4 上游源码差异分析，再以 T06b 复做最新版适配验收，不用新版结果倒填 T06。
 
 ## 1. 分配与执行规则
@@ -22,7 +22,7 @@
 | T06 | v2.2.7 真实 iframe 沙盒验收 | 门禁 | T01–T05 | 编排（builder: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp；主线程评审与沙盒验收） | 已完成（用户裁定整体通过，Not verified 边界保留） | `b3b1899`、`75695f9`；证据 `.task-issue159-fix/`、`.task-issue159-session/`、`.task-issue159-t06/`（git-ignored）及 `T06-PROCESS.md`、`evidence/acceptance-v2.2.7.md` |
 | T06b | v2.4.4 最新版适配/真实 iframe 沙盒验收 | P0/门禁 | T01–T06 | 待分配 | 已完成（用户裁定整体通过） | `44908d4`（沙盒实测绑定）；本轮源码差异证据 `.task-issue159-plan/`、沙盒证据 `.task-issue159-t06b/`（均 git-ignored）；`evidence/acceptance-v2.4.4.md` |
 | T07 | 按已验收版本精确加入版本白名单 | P1 | T06b 整体通过；2.2.7 另核 T06 绑定 | 编排（builder/tester: studio2207-splash/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_S；评审1: opencode-go/deepseek-v4.1-flash；评审2: minimax-cn/MiniMax-M3.1-Flash → opencode-go-openai/minimax-m3.1-flash（技术切换）；仲裁未启用——双 APPROVE 无方向分歧） | 已完成（双评审 APPROVE） | `2ba6b1b`；证据 `.task-issue159-t07/`（git-ignored） |
-| T08 | 集成复核与最终交付 | 门禁 | T01–T06b、T07 | 待分配 | 待开始 | — |
+| T08 | 集成复核与最终交付 | 门禁 | T01–T06b、T07 | 主线程（用户裁定执行方式；不跑全仓测试） | 已完成（14 项复核清单全过，交付摘要见 T08 节） | 交付摘要=TASKS.md T08 节；复核证据=逐提交 `--stat` 核对 + 最终包测试 102.3s + 隐私全量复扫（2026-12-16） |
 
 依赖列表示最低代码/证据依赖；**默认集成顺序仍为 T01 → T02 → T03 → T04 → T05 → T06 → T06b → T07 → T08**，避免多名工程师并发修改 `driver.go` 或 `proxy.go`。
 
@@ -714,28 +714,69 @@ OPENCODE_CONTRACT=1 go test ./internal/instance/opencode_web/ \
 
 #### 范围与提交
 
-- [ ] 从方案基线到最终 HEAD 逐提交检查 diff、文件清单和提交信息。
-- [ ] T01–T05、T07 的产品提交分别只承载各自行为；T06/T06b/T08 不夹带产品修复。T06b 若暴露缺陷，修复必须退回对应任务并形成可独立解释、验证和回退的原子提交。
-- [ ] 没有 UI、iPadOS、认证、依赖或其他 issue 的无关改动。
-- [ ] 每个产品提交都能单独 `git revert`，T07 可优先回退以恢复“未验证”警告。
+- [x] 从方案基线到最终 HEAD 逐提交检查 diff、文件清单和提交信息。
+- [x] T01–T05、T07 的产品提交分别只承载各自行为；T06/T06b/T08 不夹带产品修复。T06b 若暴露缺陷，修复必须退回对应任务并形成可独立解释、验证和回退的原子提交。
+- [x] 没有 UI、iPadOS、认证、依赖或其他 issue 的无关改动。
+- [x] 每个产品提交都能单独 `git revert`，T07 可优先回退以恢复“未验证”警告。
 
 #### 验证证据
 
-- [ ] T01 的真实 v2 就绪证据、T02 的 HTML 假阳性回归、T03 的零锚点负向用例均存在。
-- [ ] T04 的 store/DOM/L3 行为测试与 T06 的 v2.2.7、T06b 的 v2.4.4 真实 iframe 证据分别一致，不跨版本倒填，也不以 sub-agent 报告代替实际文件和测试。
-- [ ] T05 有上游实际收到的 header/query 证据，T06b 另核新版 location/create/list 目录契约。
-- [ ] T07 白名单只覆盖实际验收版本，并逐一核对 T06/T06b commit 绑定与点区间边界。
-- [ ] 最终集成代码运行一次 `go test ./internal/instance/opencode_web/ -count=1`。
-- [ ] 只有交付门禁明确要求时才运行 `go test ./...`；未运行就写明未运行，不将包测试描述为全仓测试。
+- [x] T01 的真实 v2 就绪证据、T02 的 HTML 假阳性回归、T03 的零锚点负向用例均存在。
+- [x] T04 的 store/DOM/L3 行为测试与 T06 的 v2.2.7、T06b 的 v2.4.4 真实 iframe 证据分别一致，不跨版本倒填，也不以 sub-agent 报告代替实际文件和测试。
+- [x] T05 有上游实际收到的 header/query 证据，T06b 另核新版 location/create/list 目录契约。
+- [x] T07 白名单只覆盖实际验收版本，并逐一核对 T06/T06b commit 绑定与点区间边界。
+- [x] 最终集成代码运行一次 `go test ./internal/instance/opencode_web/ -count=1`。
+- [x] 只有交付门禁明确要求时才运行 `go test ./...`；未运行就写明未运行，不将包测试描述为全仓测试。
 
 #### 隐私与资源
 
-- [ ] 对本次所有提交和新增证据执行敏感信息检查：token/片段、API key、Bearer、密码/私钥、私网地址、主机名、本机账户名、绝对路径和原始浏览器证据。
-- [ ] 公开 GitHub handle、仓库和 issue 链接可保留；本机账户名与公开 handle 不混淆。
-- [ ] 不为清理历史隐私而改写既有提交；历史问题只记录并等待指令。
-- [ ] 确认 auth 文件未被改动，所有本任务进程、浏览器、端口和沙盒均已清理。
+- [x] 对本次所有提交和新增证据执行敏感信息检查：token/片段、API key、Bearer、密码/私钥、私网地址、主机名、本机账户名、绝对路径和原始浏览器证据。
+- [x] 公开 GitHub handle、仓库和 issue 链接可保留；本机账户名与公开 handle 不混淆。
+- [x] 不为清理历史隐私而改写既有提交；历史问题只记录并等待指令。
+- [x] 确认 auth 文件未被改动，所有本任务进程、浏览器、端口和沙盒均已清理。
 
 ### 最终交付模板
+
+T08 执行记录（2026-12-16，主线程复核；用户裁定：不跑全仓测试）：14 项复核清单全过。
+
+```markdown
+# issue159 交付摘要
+
+## 实际修改
+- T01 `b2f8e60`：v2 `server listening on` 就绪行解析兼容（正则前缀可选），v1 不回归。
+- T02 `cc150e7`：v2 健康探针改 `/api/info`、v1 保留 `/global/health`；200 HTML SPA 兜底不再判健康。
+- T03 `7d86d46`：无可验证项目锚点时 hidden-report 拒绝上报 `ok`（复用 structure-changed），消除假绿。
+- T04 `a16a31e`（+T06 归因修复轮 `1347e4f`、`304285d`）：v2 项目入口收敛为当前 worktree（store 归一+入口禁用+动态覆盖+L2/L3 fail-closed）；移除宿主级置灰死壳；import map 把 `/_assets/` 映射到代理前缀修复运行时资产加载。
+- T05 `1218156`：目录监测源顺序对齐上游（`location[directory]`→header→旧 directory），GET/HEAD API 默认注入 `x-opencode-directory`，不覆盖显式目录。
+- T06 `b3b1899`+`75695f9`：framework 持久化 Unhealthy 状态；v2 会话创建链路修复（Request method/body 保留、目录 proof、会话列表默认目录、实例隔离）。
+- T07 `2ba6b1b`：版本白名单双点 `[2.2.7,2.2.8)`↔T06、`[2.4.4,2.4.5)`↔T06b，其余版本保持"未验证"警告。
+- 文档/计划提交 13 个（`a9ecc02`…`b2ce5b8`），仅涉及 `docs/plans/fix-issue159/` 与一处证据目录 `.gitignore` 规则（`a9ecc02`，服务台账引用，可解释、可回退）。
+
+## 提交与回退
+- 产品提交 10 个均为独立行为，可逆推顺序回退：`2ba6b1b`(T07) → `75695f9`(T06b) → `b3b1899`(T06) → `304285d`/`1347e4f`(T04 修复轮) → `1218156`(T05) → `a16a31e`(T04) → `7d86d46`(T03) → `cc150e7`(T02) → `b2f8e60`(T01)。T07 最先回退即恢复"版本太新"警告。
+- T06/T06b/T08 未夹带产品修复（逐提交 `--stat` 核对：10 个产品提交各自文件范围均在对应任务书允许清单内）。
+
+## 已验证
+- 自动测试：`go test ./internal/instance/opencode_web/ -count=1` 在最终 HEAD（`b2ce5b8`）通过（102.3s，2026-12-16）；各提交时点定向+包测试见 TASKS 各交接记录。
+- 真实 v2.2.7 iframe：T06 用户裁定整体通过（[acceptance-v2.2.7.md](evidence/acceptance-v2.2.7.md)）。
+- 真实 v2.4.4 iframe：T06b 沙盒 A–D 自动验收 18 Pass + 用户真机 WebKit 裁定通过（[acceptance-v2.4.4.md](evidence/acceptance-v2.4.4.md)）。
+- T07 双评审 APPROVE（评审2 一次技术切换）；真实契约 v2.2.7/v2.4.4 均 supported=true。
+- v1 实际验证范围：仅自动兼容测试（listening/health/DOM mock 路径），无 v1 真机/真实二进制复测。
+
+## 未验证/已知边界
+- v1.18.x 真实浏览器回归（无 v1.18.16 二进制）；
+- T06/T06b 保留的 Not verified 项不追认：真实 iframe 缺锚点负向、双实例 BroadcastChannel 浏览器级重测、会话切换遍历、900px 布局下的 scope 入口（上游该布局未挂载）等；
+- 既有登记缺陷未修（后续项）：driver 未隔离 opencode 子进程 XDG、SIGSTOP 阈值路径（T06 P1，本轮代码态未复现）、CSS url() 字体 404、favicon 404、CLI `mw start` flag 后置被忽略、`mw start --help` 无 help；
+- T07 登记后续项：点间未验收版本（2.3.x/2.4.0–2.4.2/2.5.x）无单测断言、contract_test 仅 Logf 不断言 supported=true；
+- PWA/service worker、主题跨实例串扰、v2.5.1 适配：明确非目标；
+- 全仓 `go test ./...` 未运行（用户裁定按计划默认口径）；`-race` 未运行。
+
+## 隐私与资源
+- 范围：`git diff f9e8615..HEAD` 全部 21 个变更文件 + 逐提交 staged diff；类别：token/片段、API key、Bearer、密码/私钥、私网与 VPN IP、主机名、本机账户名、绝对路径、浏览器原始证据。
+- 结果：0 真实命中；命中均为政策措辞文字与公开 GitHub handle（`github.com/linletian` 按政策保留）；已提交文档中真实 Tailscale 地址统一为 RFC 5737 `203.0.113.10`、主机名为 `<user-host>` 占位。
+- token 未改动：`~/.config/myworktree/auth.json` 全程基线一致（mtime=2026-11-09 17:11:33、size=54、sha256 前缀 `880c61733153428d`）。
+- 资源：本任务启动的沙盒 daemon/实例/Chrome 已全部停止并清理（端口 47111/47211/9223 释放，/tmp/mw-t06b 删除，worktree 注销，v2.2.7 二进制按授权删除）；生产进程未触碰。
+```
 
 ```markdown
 # issue159 交付摘要
