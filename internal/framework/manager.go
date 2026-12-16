@@ -741,6 +741,18 @@ func (m *Manager) setStatus(id, status, lastErr string) error {
 		inst.Status = status
 		if lastErr != "" {
 			inst.LastError = lastErr
+		} else if status == StatusRunning.String() {
+			// A Running transition carrying no new reason means no known
+			// fault: the last_error written by an earlier Unhealthy /
+			// Failed transition is stale and the API/UI would keep
+			// displaying it after the probe healed (issue #159 review
+			// R1). Every shipped kind returns an empty reason alongside
+			// StatusRunning (pty/dsh_web/opencode_web), so this never
+			// drops a reason that accompanied Running. Stopped / Failed /
+			// Exited keep the existing write-only-when-non-empty
+			// semantics: a blank reason there still preserves the reason
+			// the transition came with.
+			inst.LastError = ""
 		}
 		if status == StatusStopped.String() || status == StatusFailed.String() || status == StatusExited.String() {
 			inst.StoppedAt = time.Now().UTC().Format(time.RFC3339)

@@ -192,6 +192,12 @@ func TestUnhealthyRecoversToRunningWhenKindHeals(t *testing.T) {
 	if healed.Status != StatusRunning.String() {
 		t.Fatalf("status=%q want running", healed.Status)
 	}
+	// Recovery with no new error means there is no known fault: a Running
+	// row must not keep serving the reason that made it Unhealthy (the
+	// API/UI read last_error from the stored record).
+	if healed.LastError != "" {
+		t.Fatalf("recovered record still carries last_error=%q: healing to running must clear the stale reason", healed.LastError)
+	}
 
 	if err := mgr.Stop(inst.ID); err != nil {
 		t.Fatalf("Stop after recovery: %v", err)
