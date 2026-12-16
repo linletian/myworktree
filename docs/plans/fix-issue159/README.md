@@ -1,6 +1,6 @@
 # issue159：opencode v2.2.7 兼容性复现与修复方案
 
-> 状态：T01–T05 已完成；T06 修复与核心场景验收完成，正在收尾剩余门禁。
+> 状态：T01–T05 已完成；T06 验收记录已归档（[evidence/acceptance-v2.2.7.md](./evidence/acceptance-v2.2.7.md)），真机未覆盖项如实列 Not verified，整体通过待用户裁定。
 >
 > 上游问题：[myworktree#159](https://github.com/linletian/myworktree/issues/159)  
 > 工程分配与执行清单：[TASKS.md](./TASKS.md)  
@@ -363,6 +363,8 @@ OPENCODE_CONTRACT=1 go test ./internal/instance/opencode_web/ \
 
 ## 7. 当前状态与剩余验证
 
-最新行为记录以 [T06-PROCESS.md](./T06-PROCESS.md) 为准。T01–T05 已完成，T06 的 v2.2.7 核心功能已经用户确认，包括进入当前 worktree、创建并回复会话，以及按实例目录隔离会话列表。
+最新行为记录以 [T06-PROCESS.md](./T06-PROCESS.md) 为准，正式验收判定以 [evidence/acceptance-v2.2.7.md](./evidence/acceptance-v2.2.7.md) 为准。T01–T05 已完成，T06 的 v2.2.7 核心功能已经用户确认，包括进入当前 worktree、创建并回复会话，以及按实例目录隔离会话列表。
 
-仍待完成：移动端 dropdown/负例等剩余真机门禁、v1.18.x 真实回归、T07 精确版本白名单和 T08 集成复核。PWA/service worker、主题串扰和其他旁支问题继续保持非目标；没有证据的项目不得写成通过。
+验收记录已按用户裁定口径归档（2026-12-16）：token 不轮换；沙盒污染的真实 opencode 全局库条目不清理；Pass / Fail→已修复 / Not verified 分开记录，不追认。当前本机 opencode 已升至 v2.4.4，验收结果不可在当前环境按 v2.2.7 复算；v2.4.4 的静态契约对照（2026-12-16）显示既有注入面七项机制兼容，但新增 `home-project-scope` 等入口与 `/api/location` 响应包裹待真机/沙盒确认，v2.4.4 适配不在本 issue 范围。
+
+仍待用户裁定：真机未覆盖项（WebKit 复测、移动端 dropdown 真实点击、缺锚点真机负例、双实例真机隔离、历史 session 完整切换）的处置，以及据此是否判定 T06 整体通过并解锁 T07（精确 2.2.7 白名单）与 T08。PWA/service worker、主题串扰和其他旁支问题继续保持非目标；没有证据的项目不得写成通过。

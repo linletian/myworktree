@@ -5,7 +5,7 @@
 > 上游问题：[myworktree#159](https://github.com/linletian/myworktree/issues/159)  
 > 方案基线：`f9e8615`  
 > 目标上游版本：`opencode v2.2.7`  
-> 总体状态：**T01–T05 已完成；T06 核心功能用户确认通过，门禁收尾中**
+> 总体状态：**T01–T05 已完成；T06 验收记录已归档（`evidence/acceptance-v2.2.7.md`），真机未覆盖项如实列 Not verified，整体通过待用户裁定**
 
 ## 1. 分配与执行规则
 
@@ -18,7 +18,7 @@
 | T03 | 消除 hidden-report 假绿 | P0 | 无 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp，升级 deepseek/deepseek-flash 未启用；评审1: opencode-go/muse-spark-1.3-contributor；评审2: minimax-cn/MiniMax-M3.1-Flash） | 已完成（双评审 APPROVE） | `7d86d46`；证据 `.task-issue159-t03/`（git-ignored） |
 | T04 | 恢复 v2 单 worktree 防误操作 | P1 | T03 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp，升级 deepseek/deepseek-flash 未启用；评审1: opencode-go/muse-spark-1.3-contributor；评审2: minimax-cn/MiniMax-M3.1-Flash → opencode-go-openai/minimax-m3.1-flash（技术切换）；仲裁: kimi-cn/k3.1-pro） | 已完成（修复轮后双评审 APPROVE） | `a16a31e`；证据 `.task-issue159-t04/`（git-ignored） |
 | T05 | 对齐目录监测与默认目录注入 | P2 | T01 | 编排（builder/tester: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp，升级 deepseek/deepseek-flash 未启用；评审1: opencode-go/muse-spark-1.3-contributor；评审2: minimax-cn/MiniMax-M3.1-Flash；仲裁: kimi-cn/k3.1-pro） | 已完成（修复轮后双评审 APPROVE） | `1218156`；证据 `.task-issue159-t05/`（git-ignored） |
-| T06 | v2.2.7 真实 iframe 沙盒验收 | 门禁 | T01–T05 | 编排（builder: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp；主线程评审与沙盒验收） | 核心功能用户确认通过，剩余门禁收尾中 | `b3b1899`、`75695f9`；证据 `.task-issue159-fix/`、`.task-issue159-session/`（git-ignored）及 `T06-PROCESS.md` |
+| T06 | v2.2.7 真实 iframe 沙盒验收 | 门禁 | T01–T05 | 编排（builder: studio2207/Qwen3.8-Flash-Next-oQ4e-mtp；主线程评审与沙盒验收） | 验收记录已归档（`evidence/acceptance-v2.2.7.md`），真机未覆盖项 Not verified，整体通过待用户裁定 | `b3b1899`、`75695f9`；证据 `.task-issue159-fix/`、`.task-issue159-session/`、`.task-issue159-t06/`（git-ignored）及 `T06-PROCESS.md`、`evidence/acceptance-v2.2.7.md` |
 | T07 | 精确加入 2.2.7 版本白名单 | P1 | T06 全部通过 | 待分配 | 待开始 | — |
 | T08 | 集成复核与最终交付 | 门禁 | T01–T07 | 待分配 | 待开始 | — |
 
