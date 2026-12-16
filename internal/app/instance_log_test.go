@@ -88,10 +88,24 @@ func (k *emptyLogsKind) TerminalPreamble(h framework.Handle) string { return "" 
 // syncStreamWriter is a goroutine-safe http.ResponseWriter +
 // http.Flusher for streaming handler tests (httptest.ResponseRecorder
 // is not safe for concurrent read/write).
+//
+// These deadline fields exist for issue #143 T21: the log SSE handler now
+// arms a per-write deadline through http.ResponseController, and a writer
+// that did not answer SetWriteDeadline would make the handler end the
+// connection before its first frame — which is the correct production answer
+// for a dead connection, but would here just be a fixture that cannot stream.
+// Answering nil keeps the fixture able to stream (its Write never blocks, so
+// the armed deadline is simply never reached); deadlineErr turns the same
+// answer into the failure that must end the connection, and the recorded
+// pairs let a test read back what was armed.
 type syncStreamWriter struct {
-	mu     sync.Mutex
-	header http.Header
-	buf    bytes.Buffer
+	mu          sync.Mutex
+	header      http.Header
+	buf         bytes.Buffer
+	deadlineErr error
+	armedAt     []time.Time
+	deadlines   []time.Time
+	flushes     int
 }
 
 func newSyncStreamWriter() *syncStreamWriter {
@@ -108,12 +122,41 @@ func (s *syncStreamWriter) Write(p []byte) (int, error) {
 
 func (s *syncStreamWriter) WriteHeader(code int) {}
 
-func (s *syncStreamWriter) Flush() {}
+// Flush counts its own calls (issue #143 T21 arbitration F2): the fixture
+// buffers bytes at Write time, so a handler that wrote a frame but forgot to
+// flush would still look complete to a body-content assertion. The count is
+// the only observable that separates "framed and flushed" from "buffered and
+// never pushed", which is exactly what the revoked frame must not be.
+func (s *syncStreamWriter) Flush() {
+	s.mu.Lock()
+	s.flushes++
+	s.mu.Unlock()
+}
+
+func (s *syncStreamWriter) flushCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.flushes
+}
 
 func (s *syncStreamWriter) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.buf.String()
+}
+
+func (s *syncStreamWriter) SetWriteDeadline(t time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// armedAt records every ATTEMPT, deadlines only the arming that actually
+	// succeeded, so a test can tell "tried once and was refused" apart from
+	// "never tried at all".
+	s.armedAt = append(s.armedAt, time.Now())
+	if s.deadlineErr != nil {
+		return s.deadlineErr
+	}
+	s.deadlines = append(s.deadlines, t)
+	return nil
 }
 
 func newLogTestServer(t *testing.T, kinds ...framework.Kind) (*Server, *framework.Manager) {

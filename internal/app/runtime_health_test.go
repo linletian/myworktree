@@ -977,7 +977,6 @@ func TestRuntimeHealthStopJoinsAndIsSticky(t *testing.T) {
 
 	// The join proof on a loop that DID run.
 	h2, _, _ := newTestRuntimeHealth(t, 10*time.Millisecond, 1<<31-1)
-	baseline := runtime.NumGoroutine()
 	h2.Start()
 	time.Sleep(30 * time.Millisecond)
 	h2.Stop()
@@ -986,15 +985,42 @@ func TestRuntimeHealthStopJoinsAndIsSticky(t *testing.T) {
 	default:
 		t.Fatal("Stop returned without the loop closing done")
 	}
-	// NumGoroutine is a whole-process count and this package runs parallel
-	// tests, so the slack absorbs a neighbour's teardown; the exact proof is
-	// the done channel above, this is the corroborating one.
-	deadline := time.Now().Add(2 * time.Second)
-	for runtime.NumGoroutine() > baseline+2 {
-		if time.Now().After(deadline) {
-			t.Fatalf("goroutine count stayed at %d against a baseline of %d after Stop joined", runtime.NumGoroutine(), baseline)
-		}
-		time.Sleep(10 * time.Millisecond)
+	// `done` is closed by the loop goroutine itself (runtime_health.go:
+	// `defer close(h.done)`), so Stop returning IS the join: no tick can
+	// survive it. The whole-process runtime.NumGoroutine() corroboration that
+	// used to sit here was retired (FLAKE-01) — this package runs parallel
+	// tests, so a neighbour's teardown could hold the count over the line
+	// while this sampler had provably joined, and a 2s slack could not make a
+	// process-wide number deterministic. Every assertion in this test is now
+	// per-loop and deterministic: no wall clock, no process-wide count.
+	h2.mu.Lock()
+	joinedStarted, joinedStopped, joinedDone := h2.started, h2.stopped, h2.done
+	h2.mu.Unlock()
+	if !joinedStarted || !joinedStopped {
+		t.Fatalf("after the join started=%v stopped=%v, want true/true", joinedStarted, joinedStopped)
+	}
+
+	// Sticky: Start past the join must not revive the sampler. Start returns
+	// early on `started || stopped`, so the honest check is the one effect a
+	// revived loop would have that the early return cannot fake — done stays
+	// the loop's own close and is never replaced by a fresh channel. Both are
+	// deterministic: no wall clock, no process-wide count.
+	h2.Start()
+	h2.mu.Lock()
+	revivedStarted, revivedStopped, revivedDone := h2.started, h2.stopped, h2.done
+	h2.mu.Unlock()
+	if revivedStarted != joinedStarted || revivedStopped != joinedStopped {
+		t.Fatalf("Start() past the join moved started/stopped to %v/%v, want %v/%v — the sampler was revived",
+			revivedStarted, revivedStopped, joinedStarted, joinedStopped)
+	}
+	if revivedDone != joinedDone {
+		t.Fatal("Start() past the join installed a fresh done channel — a loop was started after the shutdown that joined one")
+	}
+	select {
+	case <-revivedDone:
+		// still closed: no second loop owns it
+	default:
+		t.Fatal("the joined loop's done channel is open again — a loop was resurrected after the shutdown")
 	}
 }
 

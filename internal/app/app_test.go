@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1019,29 +1020,50 @@ func TestWithAuth_CookieToken(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
+	// T16 §5.F 第 2 条: the cookie credential is the signed main lease — the
+	// legacy mw_token cookie is never migrated and must force a re-login.
+	// Mint a real lease through POST /login so the gate faces production bytes.
+	loginRec := httptest.NewRecorder()
+	lreq := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(url.Values{"token": {"test-token"}}.Encode()))
+	lreq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	lreq.RemoteAddr = "192.168.1.5:12345"
+	srv.handleLogin(loginRec, lreq)
+	var lease string
+	var names []string
+	for _, c := range loginRec.Result().Cookies() {
+		names = append(names, c.Name)
+		if strings.HasPrefix(c.Name, "mw_main_") && strings.HasSuffix(c.Name, "_lease") {
+			lease = c.Value
+		}
+	}
+	if lease == "" {
+		t.Fatalf("POST /login must mint a main lease cookie, got cookie names only: %v", names)
+	}
+	leaseName := "mw_main_" + srv.DaemonInstanceID() + "_lease"
+
 	tests := []struct {
 		name       string
 		cookie     string
 		wantStatus int
 	}{
 		{
-			name:       "valid cookie token",
-			cookie:     "mw_token=test-token",
+			name:       "valid lease cookie",
+			cookie:     leaseName + "=" + lease,
 			wantStatus: http.StatusOK,
 		},
 		{
-			name:       "cookie with other values",
-			cookie:     "foo=bar; mw_token=test-token; baz=qux",
+			name:       "lease among other cookies",
+			cookie:     "foo=bar; " + leaseName + "=" + lease + "; baz=qux",
 			wantStatus: http.StatusOK,
 		},
 		{
-			name:       "wrong cookie token",
-			cookie:     "mw_token=wrong-token",
+			name:       "tampered lease",
+			cookie:     leaseName + "=" + lease + "AA",
 			wantStatus: http.StatusFound,
 		},
 		{
-			name:       "empty cookie token",
-			cookie:     "mw_token=",
+			name:       "legacy mw_token cookie is not migrated",
+			cookie:     "mw_token=test-token",
 			wantStatus: http.StatusFound,
 		},
 	}
@@ -1123,11 +1145,11 @@ func TestExtractAuthToken(t *testing.T) {
 			want: "url-token",
 		},
 		{
-			name: "cookie mw_token",
+			name: "cookie mw_token is no longer a credential",
 			setup: func(r *http.Request) {
 				r.Header.Set("Cookie", "mw_token=cookie-token")
 			},
-			want: "cookie-token",
+			want: "",
 		},
 		{
 			name: "priority Authorization over cookie",
@@ -1183,11 +1205,12 @@ func TestIsValidRedirectPath(t *testing.T) {
 	}
 }
 
-// TestWithAuth_SyncsURLTokenToCookie pins the remote-access bridge: a
-// browser request authenticated by the address-bar token must receive
-// the mw_token cookie in the response, so same-origin iframes (opencode
-// /__opencode/) authenticate on their plain relative
-// navigations without ever carrying the token in their own URL.
+// TestWithAuth_SyncsURLTokenToCookie pins the remote-access bridge after
+// T16 (§5.F 第 2 条): a PAGE NAVIGATION authenticated by the address-bar
+// token must receive the per-daemon main LEASE cookie — never the master
+// token in a cookie again — so same-origin iframes (opencode /__opencode/)
+// authenticate on their plain relative navigations without ever carrying the
+// token in their own URL. The response also clears the legacy mw_token.
 func TestWithAuth_SyncsURLTokenToCookie(t *testing.T) {
 	tmpDir := t.TempDir()
 	testConfigPath := filepath.Join(tmpDir, "myworktree", "auth.json")
@@ -1213,6 +1236,8 @@ func TestWithAuth_SyncsURLTokenToCookie(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/?token=test-token", nil)
 	req.RemoteAddr = "192.168.1.5:12345"
 	req.Host = "192.168.1.5:8080"
+	req.Header.Set("Accept", "text/html")
+	req.Header.Set("Sec-Fetch-Mode", "navigate")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
@@ -1220,19 +1245,24 @@ func TestWithAuth_SyncsURLTokenToCookie(t *testing.T) {
 		t.Fatalf("expected 200 with address-bar token, got %d", rec.Code)
 	}
 	var got *http.Cookie
+	var names []string
 	for _, c := range rec.Result().Cookies() {
-		if c.Name == "mw_token" {
+		names = append(names, c.Name)
+		if c.Name == "mw_main_"+srv.DaemonInstanceID()+"_lease" {
 			got = c
 		}
 	}
 	if got == nil {
-		t.Fatalf("response must sync the address-bar token into an mw_token cookie; got %v", rec.Result().Cookies())
+		t.Fatalf("response must mint the per-daemon main lease cookie; got cookie names only: %v", names)
 	}
-	if got.Value != "test-token" {
-		t.Fatalf("mw_token cookie = %q, want %q", got.Value, "test-token")
+	if got.Value == "test-token" || strings.Contains(got.Value, "test-token") {
+		t.Fatal("the lease cookie must never carry the master token")
+	}
+	if !strings.HasPrefix(got.Value, "v1.main."+srv.DaemonInstanceID()+".") {
+		t.Fatalf("lease cookie must be a v1 main lease for this audience (prefix checked, value not printed)")
 	}
 	if !got.HttpOnly {
-		t.Fatalf("mw_token cookie must be HttpOnly (embedded documents must not read it via JS)")
+		t.Fatalf("lease cookie must be HttpOnly (embedded documents must not read it via JS)")
 	}
 }
 

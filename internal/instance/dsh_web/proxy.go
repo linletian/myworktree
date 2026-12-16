@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"myworktree/internal/authn"
 	"myworktree/internal/authq"
 )
 
@@ -31,7 +32,12 @@ import (
 //   - Remote mode (main listener non-loopback, or TLS): binds the main
 //     listener's host and REQUIRES the myworktree token from every
 //     non-loopback client (?token= or the mw_token cookie, WebSocket
-//     upgrades included). Loopback clients bypass the gate — a local
+//     upgrades included). That token is the shared auth centre's CURRENT
+//     in-memory snapshot, resolved per request through cfg.ClientToken —
+//     never this process's startup token or an explicit -auth override, so
+//     a token rotated by `mw config` in another process takes effect within
+//     one poll of the centre's single poller (T40,
+//     PLAN §5.C.3 第 1 条). Loopback clients bypass the gate — a local
 //     browser must keep working even when the proxy binds 0.0.0.0
 //     (the default main listener), exactly like the main UI's loopback
 //     auth bypass. The proxy is also the credential holder for the
@@ -70,12 +76,143 @@ type ProxyConfig struct {
 	BindHost string
 	// RequireToken: mandatory token gate (remote mode / TLS).
 	RequireToken bool
-	// AuthToken: the myworktree token the gate validates against.
+	// AuthToken: the myworktree token captured at startup.
+	//
+	// T40 REMOVED the token gate's dependency on this value: checkToken no
+	// longer reads it, so neither the startup snapshot nor an explicit -auth
+	// can mask the shared auth.json state (PLAN §5.C.3 第 1 条, §2.2 第 1 条,
+	// §2.1 显式 -auth 新语义). It survives for its one remaining consumer —
+	// the remote iframe_src generation in internal/app — which T41 migrates
+	// to the same dynamic source; until then that line is the only reader.
 	AuthToken string
+	// ClientToken is the gate's ONLY client-token source (T40, PLAN §5.C.3
+	// 第 1 条, §2.2 第 1/2/4 条): the narrow bridge to the daemon-wide authn
+	// centre installed by internal/app at the dsh injection point. It reports
+	// the centre's CURRENT in-memory snapshot, so the hot request path performs
+	// no file I/O at all — the single 1-second poller behind the centre is
+	// what makes a rotation by another process visible, and the detection
+	// ceiling is that polling interval plus scheduling slack (§2.2 第 2/4 条).
+	//
+	// The two answers map onto the same error classification as the main site
+	// (§2.1 状态矩阵), with exactly one deliberate divergence:
+	//   - loadOK=false — the centre last saw a read/parse failure, so the
+	//     current token is UNKNOWN: a new non-loopback session answers 503 and
+	//     the last successfully loaded token is deliberately NOT reused to let
+	//     it through; connections already established are untouched, because
+	//     the gate runs at session entry only;
+	//   - loadOK=true + empty token — the remote gate stays CLOSED: 401 for a
+	//     non-loopback client, where the main site passes an empty token
+	//     through. This is the intentional asymmetry of T40 (an embedded
+	//     cross-origin surface must never go unauthenticated just because the
+	//     master file happens to be empty), pinned on its own by
+	//     TestProxyTokenGateEmptyTokenKeepsRemoteClosed;
+	//   - loadOK=true + non-empty token — exact raw comparison against the
+	//     presented ?token= / mw_token cookie, so a rotation makes the new
+	//     token work and the old one 401 without any restart.
+	//
+	// R2-F1 adds the GENERATION to that one answer: the bridge is a single
+	// Snapshot read, so the token the gate compares and the authGen the
+	// connection must bind to come from the SAME read of the centre — the
+	// generation is then handed to RemoteBind verbatim. That closes the window
+	// the pre-R2 seam left open: reading the token here and the generation
+	// again inside the bind was two reads, and a rotation landing between them
+	// bound a superseded credential at the NEW generation, which the next bump
+	// alone would then end. One read, one generation, one bind: no window.
+	//
+	// nil means "no authority wired" — a hand-assembled fixture, never
+	// production, where app.New always installs the bridge. Unknown is then
+	// reported as unknown (503) instead of silently falling back to the
+	// AuthToken snapshot this task removes. loopbackClient bypasses the gate
+	// in every one of these states.
+	ClientToken func() (token string, gen uint64, loadOK bool)
+	// RemoteBind is the T42 bridge into the daemon-wide auth centre's
+	// connection ledger (PLAN §5.C.3 第 1/3 条, §2.2 第 7 条; VALIDATION.md
+	// T31/T32 承接): installed by internal/app at the SAME dsh injection point
+	// as ClientToken. It registers AT THE GENERATION IT IS GIVEN — the one the
+	// gate just compared against (R2-F1) — and hands back the revocation
+	// channel plus the symmetric unregister. The proxy CONSUMES the channel: it
+	// owns no authority, publishes nothing and polls nothing (§2.2 第 4 条).
+	//
+	// Contract on the implementation (all three clauses are load-bearing):
+	//   - Register(gen, …) verbatim: no second Snapshot, no clamp of gen up or
+	//     down, no retry on refusal. Re-reading the centre here would put the
+	//     two reads back and reopen the R2-F1 window; clamping would silently
+	//     turn a refusal into an acceptance; retrying would fight §2.2 第 7 条,
+	//     which is authn's decision to make inside its own critical section.
+	//   - refusal (ErrStaleGeneration / ErrRegistryStopped) MUST answer with an
+	//     ALREADY CLOSED channel, never a live one and never nil: the proxy
+	//     below checks that channel non-blockingly before it arms anything and
+	//     answers 401 (R2-F2), so a closed channel IS the fail-closed signal.
+	//   - the channel is closed at most once, by the revocation or by that
+	//     refusal, and never by unregister.
+	//
+	// Why a bind here at all, when T32/opencode only READS a channel: the
+	// opencode proxy lives behind the main mux, so withAuth has already bound
+	// its request and app.AuthRevokeNotify(r)/AuthRequestContext(r) answer on
+	// the spot. This proxy owns its OWN per-instance listener and its own token
+	// gate (checkToken below), and its requests never traverse that middleware —
+	// there is NO binding on the request to read, and the generation a remote
+	// request authenticated at would never enter the ledger at all: a token
+	// rotation could revoke nothing, because nothing knows the connection exists.
+	// So the bind happens where the gate happens, with the gate's generation.
+	//
+	// The install seam is this ProxyConfig field, NOT opencode's package-level
+	// SetAuthBridge: same reason as T40 chose the ClientToken field — the bridge
+	// rides ProxyConfig → ProxyStarterFn snapshot → handler.cfg, so there is no
+	// package global, no install-order constraint between two Servers'
+	// construction, and no last-installer-wins ambiguity when a process hosts
+	// more than one Server.
+	//
+	// nil means "no authority wired" (a hand-assembled fixture; production
+	// app.New always installs): every request then takes the untouched pre-T42
+	// path — no ledger entry, no forwarder goroutine, no wrapper.
+	// Loopback clients NEVER call this (loopback 不登记, T42 卡): they bypass
+	// the gate above, so the bridge is only consulted inside that gate.
+	//
+	// revoke == nil ⇒ unbound/transparent. unregister is nil-safe and MUST run
+	// when the request returns — otherwise every authenticated remote request
+	// leaks one live ledger entry (and, once T45 gives it an expiry, a timer).
+	//
+	// T45 adds the SECOND parameter, the session's absolute expiry, and keeps
+	// the T19 shape of the main site's authBindRemoteRequestContext verbatim:
+	//   - zero expiry — a master-token query request: plain Register, retired
+	//     by authGen alone, no timer (§2.5 第 4 条);
+	//   - non-zero expiry — a dsh lease session (query bootstrap or cookie):
+	//     RegisterExpiring, so the registry arms ONE server-side timer at the
+	//     lease's absolute deadline and the connection ends there even with no
+	//     traffic and an unchanged master token (§5.F 第 4/5 条). The expiry is
+	//     the verified lease's own, copied from the claims that authenticated —
+	//     never recomputed, never extended: the dsh session inherits the MAIN
+	//     lease's deadline and cannot renew it (禁止项 "不把主站固定会话续成
+	//     新 24h"). The closed channel this produces is the same datum a
+	//     revocation closes, so expiry and revoke share the single idempotent
+	//     both-ends teardown of T42/T43 (proxy WS/SSE cancel, bridge close).
+	RemoteBind func(gen uint64, expiry time.Time) (revoke <-chan struct{}, unregister func())
+	// LeaseClock is the injected clock of the gate's lease verification
+	// (authn.Clock, T15 seam): nil means the real clock, which is what
+	// app.New installs by leaving it zero. Tests inject a fake to pin the
+	// remaining MaxAge of the minted cookie and the exact expiry boundary
+	// (§5.F 第 1/5 条). It is consulted ONLY inside the lease verification
+	// below, never for anything else.
+	LeaseClock authn.Clock
 	// TLSCert / TLSKey: mirror the main listener's TLS (avoids mixed
 	// content for https pages). Empty = plain HTTP.
 	TLSCert string
 	TLSKey  string
+	// DaemonInstanceID is the opaque instance_id of the myworktree process
+	// that owns this proxy (T28, PLAN §2.5 第 1/3 条, §4.3.1 第 1/6 条): the
+	// lease audience every dsh-purpose cookie minted for this proxy belongs
+	// to, i.e. the `<audience>` of `mw_dsh_<audience>_lease`. It comes from
+	// app.New's single per-process mint — never from the upstream dsh
+	// process, never from the persistent server.json ID, and never from
+	// proxyHandler.instanceID, which names the dsh-web *instance* (a
+	// framework instance inside this daemon), not the daemon.
+	//
+	// This task only carries the value to the handler (`ph.cfg`), where the
+	// dsh lease path (T27) reads it; nothing here validates it, so the
+	// existing fixture-driven proxies keep working, and authn rejects an
+	// empty audience long before a lease could be signed with it.
+	DaemonInstanceID string
 }
 
 // maxScopeBodyBytes caps the RPC body read for scope observation. dsh
@@ -90,6 +227,13 @@ const maxScopeBodyBytes = 16 << 20 // 16 MiB
 // cookie and the upstream 401 + SPA retry recovers.
 const upstreamRelayCookieTimeout = 3 * time.Second
 
+// legacyTokenCookie is the pre-T45 browser cookie that used to carry the raw
+// master token on this origin (§5.F 第 2/5 条). The gate never authenticates
+// on it any more; every verified dsh lease navigation clears it on the
+// matching Path as a best-effort cleanup, exactly as the main site's T16 mint
+// does, and a cleanup failure can never block the new session.
+const legacyTokenCookie = "mw_token"
+
 // ProxyStarterFn returns the ProxyStarter implementation for this
 // driver: it starts the per-instance listener (bound per Driver.Proxy)
 // once the upstream listening address is known (called by
@@ -101,6 +245,17 @@ func (d *Driver) ProxyStarterFn() func(h *Handle, upstreamHost, upstreamPort str
 		return startProxyListener(h, cfg, upstreamHost, upstreamPort, d.Tracker, logger)
 	}
 }
+
+// observeProxyHandler is the narrow, nil-by-default observation seam of T28
+// F3: startProxyListener hands the handler it has just built to the observer
+// before binding it, so a test can assert that the REAL startup path copied
+// ProxyConfig — DaemonInstanceID included — into the handler instead of
+// trusting a fixture that assembles one by hand. Production never assigns it,
+// so the only cost on the startup path is one nil check; no config value is
+// read, logged or judged. This is NOT an identity gate: an empty or unset
+// audience still starts (the authority on the audience is the minting daemon
+// plus authn's own validation when a lease is signed).
+var observeProxyHandler func(*proxyHandler)
 
 func startProxyListener(h *Handle, cfg ProxyConfig, upstreamHost, upstreamPort string, tracker *ScopeTracker, logger *log.Logger) (string, string, func(), error) {
 	ln, err := net.Listen("tcp", net.JoinHostPort(cfg.BindHost, "0"))
@@ -123,6 +278,10 @@ func startProxyListener(h *Handle, cfg ProxyConfig, upstreamHost, upstreamPort s
 		// would hit the per-request hot path twice.
 		auth:   h.upstreamAuthRelay(),
 		logger: logger,
+	}
+	// Narrow observation seam (T28 F3) — see observeProxyHandler above.
+	if observeProxyHandler != nil {
+		observeProxyHandler(ph)
 	}
 	h.mu.Lock()
 	remoteCapable := h.blob.RemoteCapable
@@ -178,10 +337,15 @@ type proxyHandler struct {
 	upstreamHost string
 	upstreamPort string
 	worktree     string
-	instanceID   string
-	cfg          ProxyConfig
-	tracker      *ScopeTracker
-	h            *Handle
+	// instanceID is the dsh-web FRAMEWORK instance this proxy fronts (the
+	// per-worktree instance of the framework registry). It is NOT the daemon
+	// lease audience — that is cfg.DaemonInstanceID (T28): one daemon fronts
+	// many dsh instances, and a lease audience must identify the process, not
+	// the instance.
+	instanceID string
+	cfg        ProxyConfig
+	tracker    *ScopeTracker
+	h          *Handle
 	// auth is the shared upstream auth relay owned by the Handle
 	// (driver.go). nil on legacy upstreams built outside Spawn (tests);
 	// every use is nil-guarded and Enabled()-gated.
@@ -199,26 +363,94 @@ func (p *proxyHandler) logf(format string, args ...any) {
 }
 
 func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// revoked/unregister carry the T42 generation registration of THIS request
+	// (see ProxyConfig.RemoteBind). Both stay nil on every unbound path —
+	// loopback (the gate below is skipped), gate-off and an unwired bridge — and
+	// nil is inert everywhere downstream.
+	var revoked <-chan struct{}
+	var unregister func()
+	// expiry is the T45 absolute deadline of the session the gate just
+	// authenticated: the verified dsh lease's own expiry, or the zero time for a
+	// master-token query request. It is only ever forwarded verbatim to
+	// RemoteBind below (T19 shape) — never recomputed, never extended.
+	var expiry time.Time
 	// Token gate (remote mode): validate before any byte is forwarded.
 	// Loopback clients skip the gate — the same trust model as the main
 	// UI's loopback bypass (a local browser must reach the embed even
 	// when the proxy binds the main listener's non-loopback host).
-	if p.cfg.RequireToken && !loopbackClient(r) && !p.checkToken(w, r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-		return
+	// checkToken decides against the shared dynamic token source, never
+	// against the startup snapshot (T40), and answers 503 when that source
+	// last failed to load — a transient config error is not a bad credential.
+	if p.cfg.RequireToken && !loopbackClient(r) {
+		status, gen, exp := p.checkToken(w, r)
+		expiry = exp
+		switch status {
+		case http.StatusOK:
+			// Authenticated: fall through to the token-free redirect below.
+		case http.StatusServiceUnavailable:
+			writeJSON(w, status, map[string]string{"error": "auth config unavailable"})
+			return
+		default: // 401 — mismatch, empty presented token, or empty dynamic token
+			writeJSON(w, status, map[string]string{"error": "unauthorized"})
+			return
+		}
+		// The gate passed at the centre's CURRENT generation — that is exactly
+		// the moment the connection must enter the ledger (T42 卡 "登记远程请求
+		// 代际"; §2.2 第 7 条): before this line nothing knew the connection
+		// existed, so a rotation could not end it; after it, revoke reaches both
+		// ends through the channel below. Loopback never reaches here, so
+		// loopback is never registered (T42 卡). unregister runs when THIS
+		// request returns — a plain detach, never a listener close, never a
+		// Shutdown, never markProxyDead (T42/PLAN §5.C.3 第 5 条禁止项): the
+		// instance and its per-instance listener outlive every revoked
+		// connection (D2/§2.3 实例存活 DoD).
+		if p.cfg.RemoteBind != nil {
+			// THE gate's generation goes in verbatim (R2-F1): same read that
+			// authenticated, same ledger entry. Nothing on this line re-reads,
+			// clamps or retries — see the ProxyConfig.RemoteBind contract.
+			// `expiry` rides along as the T19 second argument: zero for a
+			// master-token query request, the verified lease's absolute deadline
+			// for a lease session (§5.F 第 3/4/5 条).
+			revoked, unregister = p.cfg.RemoteBind(gen, expiry)
+			defer func() {
+				if unregister != nil {
+					unregister()
+				}
+			}()
+			// R2-F2 fail-closed: a bind that was REFUSED comes back on an
+			// already-closed channel. The check happens here, BEFORE anything is
+			// armed — no forwarder, no revocable wrapper, and above all no
+			// upstream request — so a refused generation never forwards a single
+			// byte. The answer is the gate's own 401 shape, because a generation
+			// revoked between the snapshot and this bind is exactly "旧代际不得
+			// 继续访问" (§2.2 第 7 条), and the deferred unregister above still
+			// runs (it is a nil-handle no-op on a refused bind).
+			select {
+			case <-revoked:
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+				return
+			default:
+			}
+		}
 	}
-	// A query token is only ever valid for the FIRST navigation (the
-	// frontend appends it to the iframe src); checkToken synced the
-	// proxy-origin HttpOnly cookie. Redirect to the token-free URL so
-	// the embedded document never retains the token in its own
-	// location.search. Non-GET requests never carry the token (the SPA
-	// does not know it), so the redirect is limited to navigations.
-	if p.cfg.RequireToken && r.URL.Query().Get("token") != "" &&
-		(r.Method == http.MethodGet || r.Method == http.MethodHead) {
-		q := r.URL.Query()
-		q.Del("token")
+
+	// A query credential is only ever valid for the FIRST navigation.
+	// T45 (PLAN §5.F 第 5 条): the first navigation's credential is now the
+	// one-shot dsh lease `?mw_lease=` the main site mints from its own main
+	// lease; the legacy `?token=` stays a direct-API credential that never
+	// mints a cookie. On a verified query lease checkToken has already planted
+	// the proxy-origin HttpOnly mw_dsh_<audience>_lease cookie, so the proxy
+	// redirects to the credential-free URL: the embedded document never retains
+	// a lease or the master token in its own location.search, and the follow-up
+	// navigation rides the cookie (ARCHITECTURE §9 checklist). A token-bearing
+	// GET/HEAD MUST still 302 to the token-free address — that Location carries
+	// neither token nor lease and sets no cookie, and the redirected request may
+	// then 401 for want of a lease, which is the documented outcome. Non-GET
+	// requests never carry the credential (the SPA does not know it).
+	if p.cfg.RequireToken && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		(r.URL.Query().Has("token") || r.URL.Query().Has(authq.LeaseQueryParam)) {
 		u := *r.URL
-		u.RawQuery = q.Encode()
+		u.RawQuery = authq.StripToken(r.URL.RawQuery)
 		http.Redirect(w, r, u.RequestURI(), http.StatusFound)
 		return
 	}
@@ -234,7 +466,15 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.bridge != nil && r.URL.Path == "/api/remote.mux" && r.URL.Query().Get("mwbridge") == "1" {
-		p.bridge.ServeHTTP(w, r)
+		// T43: the bridge rides THIS request's registration. The dispatch sits
+		// inside the gate above, so the generation a `mwbridge=1` connection
+		// authenticated at is already in the ledger and the channel it came back
+		// on is handed over verbatim — no second bind, no second read, and the
+		// deferred unregister above still runs when the hijacked downlink ends
+		// (serveDownlink blocks in pump for the life of the conn, which is what
+		// makes register/unregister symmetric here). nil on every unbound path
+		// (loopback, gate off, unwired bridge) keeps today's exact lifetime.
+		p.bridge.serveHTTP(w, r, revoked)
 		return
 	}
 
@@ -261,17 +501,21 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if p.bridge != nil && req.Method == http.MethodGet && (req.URL.Path == "/" || req.URL.Path == "/index.html") {
 			req.Header.Set("Accept-Encoding", "identity")
 		}
-		// Never forward myworktree's auth query (?token=...) upstream:
-		// it is a credential leak to the dsh subprocess. authq is the
-		// single shared stripping path for every proxy.
+		// Never forward myworktree's auth query (?token= / ?mw_lease=)
+		// upstream: it is a credential leak to the dsh subprocess. authq is
+		// the single shared stripping path for every proxy and covers the
+		// lease parameter alongside the master token (§5.F 第 9 条).
 		req.URL.RawQuery = authq.StripToken(req.URL.RawQuery)
-		// Same for cookies: mw_token is synced onto the PROXY origin by
-		// checkToken so same-origin SPA requests authenticate, but the
-		// dsh subprocess must never see it — strip it, keep any others
-		// the SPA itself set (other cookies ride the same header and
-		// must survive). Additionally strip any browser-sent dsh-auth-*:
+		// Same for cookies, now through the SAME shared filter (§5.F 第 9 条,
+		// T18 authq.StripMyworktreeCookies): every myworktree cookie — the
+		// legacy mw_token and every mw_<purpose>_<audience>_lease including this
+		// proxy's own mw_dsh_<audience>_lease — is removed, every other cookie
+		// survives in its original order, and an emptied header is deleted as a
+		// whole header. The dsh subprocess therefore never sees a myworktree
+		// credential of any kind. Additionally strip any browser-sent dsh-auth-*:
 		// upstream credentials come ONLY from the relay below — a
 		// browser-carried one is stale at best, forged at worst.
+		authq.StripMyworktreeCookies(req.Header)
 		filtered := ""
 		if cookieHdrs := req.Header.Values("Cookie"); len(cookieHdrs) > 0 {
 			kept := make([]string, 0, len(cookieHdrs))
@@ -279,7 +523,7 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				parts := make([]string, 0, 4)
 				for _, part := range strings.Split(hdr, ";") {
 					name, _, _ := strings.Cut(strings.TrimSpace(part), "=")
-					if strings.EqualFold(name, "mw_token") || strings.HasPrefix(name, "dsh-auth-") {
+					if strings.HasPrefix(name, "dsh-auth-") {
 						continue
 					}
 					parts = append(parts, part)
@@ -343,7 +587,13 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// headers are on the wire, so a 502 is impossible. Abort the
 		// connection instead so the browser fails loud rather than
 		// hanging on a truncated response.
-		if tr, ok := w.(*headerTrackRW); ok && tr.wroteHeader {
+		//
+		// T42: the writer handed back here is the writer ServeHTTP passed in,
+		// which on a bound REMOTE request is the T31 revocable wrapper with the
+		// tracker inside it — so the tracker is found through the Unwrap chain
+		// instead of by a bare type assertion, and the mid-body abort keeps
+		// working on both the wrapped and the untouched path.
+		if tr := findHeaderTracker(w); tr != nil && tr.wroteHeader {
 			panic(http.ErrAbortHandler)
 		}
 		writeJSON(w, http.StatusBadGateway, map[string]string{
@@ -351,7 +601,61 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	proxy.ServeHTTP(&headerTrackRW{ResponseWriter: w}, r)
+	// T42 (T30 承接清单, PLAN §5.C.3 第 1/3 条): both ends of every proxied
+	// connection of a REMOTE authenticated request. The shape is T32's verbatim
+	// (opencode_web/proxy.go): an unbound request (revoked == nil — loopback,
+	// gate-off, unwired bridge) takes the untouched pre-T42 path with no
+	// wrapper and no goroutine.
+	//
+	// Plain SSE / streaming: revoke → cancel → the ReverseProxy stops copying and
+	// the stdlib closes BOTH ends (T30 q1: same millisecond; q3/q8: upstream
+	// side ends through the transport close). The forwarder waits on two
+	// channels with no ticker, and the deferred cancel below is its stop signal,
+	// so it cannot outlive the request it was armed for.
+	//
+	// Upgrade: the 101 path is the half the stdlib cannot cover — after the
+	// hijack the pumps write on the raw conn, and a downstream that stopped
+	// reading parks the handler in a Write no cancel can interrupt (T30 q4, the
+	// recorded gap ⑤). The T31 helper captures the conn Hijack actually handed
+	// out through this writer's Unwrap chain and Closes it idempotently once on
+	// revocation (T30 q4b), while Flush/Hijack/ReadFrom/Unwrap stay intact.
+	//
+	// ⑦ (plain SSE stalled under SetWriteDeadline) stays deliberately unrung
+	// here: dsh's proxy sets no write deadline and must not acquire the main
+	// site's 15s SSE semantics (T26). A stalled PLAIN stream therefore ends on
+	// cancel as long as the copy loop is still running; if the copy itself is
+	// parked on a full socket toward a downstream that never reads, that is the
+	// T30 Q4 gap, which the capture above only closes for HIJACKED conns —
+	// registered as a gap, not as coverage.
+	// The tracker is built ONCE and is the inner writer on BOTH paths, so the
+	// chain is Revocable → headerTrackRW → w when bound and headerTrackRW → w
+	// when unbound. The order is a decision, not an accident:
+	//   - the tracker must stay INSIDE whatever the ReverseProxy is handed, or
+	//     ErrorHandler's findHeaderTracker cannot reach it and the mid-body
+	//     abort silently degrades into a 502 written after headers are already
+	//     on the wire (the regression this shape had: wrapping the raw w
+	//     dropped the tracker out of the chain entirely);
+	//   - the T31 wrapper stays OUTERMOST so every capability the ReverseProxy
+	//     asks of its writer — Flush, Hijack, ReadFrom — passes through the one
+	//     object that captures the hijacked conn, which is exactly the audited
+	//     T32 shape where RevocableResponseWriter is what proxy.ServeHTTP gets.
+	track := &headerTrackRW{ResponseWriter: w}
+	rw, serveReq := http.ResponseWriter(track), r
+	if revoked != nil {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		go func() {
+			select {
+			case <-revoked:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		rw = authn.NewRevocableResponseWriter(track, ctx, revoked)
+		serveReq = r.WithContext(ctx)
+	}
+
+	proxy.ServeHTTP(rw, serveReq)
 }
 
 // modifyResponse is the reverse proxy's single ordered response chain.
@@ -462,6 +766,36 @@ func (w *headerTrackRW) Write(b []byte) (int, error) {
 
 func (w *headerTrackRW) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// findHeaderTracker walks the Unwrap chain for the headerTrackRW of this
+// response (T42). It exists because ServeHTTP passes the tracker INSIDE the T31
+// revocable wrapper on a bound remote request, while an unbound request still
+// hands the tracker over directly: a bare type assertion would silently lose the
+// mid-body abort decision on exactly the wrapped path, and a revoked stream that
+// died after its headers were on the wire would hang the browser on a truncated
+// body instead of failing loud. The walk is the same chain http.ResponseController
+// walks; it is the only way to reach a field of a wrapper the stdlib itself only
+// reaches by unwrapping.
+func findHeaderTracker(w http.ResponseWriter) *headerTrackRW {
+	// R1-F2: a writer whose Unwrap returns itself (or a two-node cycle) would
+	// spin here forever inside an error path, so the walk is bounded by the
+	// writers it has already seen. A chain this long is a caller bug, and
+	// giving up on it means the tracker was not installed — the honest answer
+	// is then "no tracker", the same as a chain that simply never had one.
+	seen := make(map[http.ResponseWriter]bool, 4)
+	for w != nil && !seen[w] {
+		seen[w] = true
+		if tr, ok := w.(*headerTrackRW); ok {
+			return tr
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return nil
+		}
+		w = u.Unwrap()
+	}
+	return nil
+}
+
 // sessionCreateBody tees the session/create response stream and parses
 // the RPC envelope once the stream ends, marking the created session id
 // as owned by this instance (sessionwatch.go). The body is tiny (an
@@ -500,34 +834,186 @@ func (b *sessionCreateBody) finish() {
 	})
 }
 
-// checkToken validates the myworktree token: ?token= query or the
-// mw_token cookie. On a query-token success it syncs the cookie so
-// subsequent same-origin requests (and WebSocket upgrades, which carry
-// cookies) authenticate without the token in the URL — ServeHTTP then
-// redirects the first navigation to a token-free URL. The query token
-// itself is stripped by the Director before forwarding.
-func (p *proxyHandler) checkToken(w http.ResponseWriter, r *http.Request) bool {
-	token := r.URL.Query().Get("token")
-	if token == "" {
-		if c, err := r.Cookie("mw_token"); err == nil {
-			token = c.Value
+// checkToken is the proxy's own credential gate (T45 rewrite, PLAN §5.F 第 5
+// 条). It accepts, in order:
+//
+//	(1) a dsh lease — the one-shot ?mw_lease= of the first navigation, or the
+//	    mw_dsh_<audience>_lease cookie it planted; both must verify under the
+//	    CURRENT master token, for THIS process's audience and the dsh purpose, on
+//	    the injected lease clock. A verified query lease on a GET/HEAD plants the
+//	    cookie (and ServeHTTP immediately 302s to the credential-free URL); a
+//	    verified cookie lease answers without any Set-Cookie, so the session can
+//	    never renew its own deadline;
+//	(2) the legacy query master token, for direct API clients: it authenticates
+//	    the request constant-time until revoked, and plants nothing at all.
+//
+// Anything else — no credential, the legacy mw_token COOKIE, a main/portal lease,
+// another daemon's lease, a forged, tampered or expired lease, a wrong purpose or
+// audience — is 401. No Bearer header is consulted anywhere.
+//
+// The master token it verifies against is the shared authn centre's CURRENT
+// snapshot through cfg.ClientToken (T40, PLAN §5.C.3 第 1 条) — never
+// cfg.AuthToken, the startup snapshot / explicit -auth value the gate used to
+// hold. The bridge answers from memory, so this hot path adds no file I/O
+// (§2.2 第 4 条); it also publishes nothing and registers nothing, the
+// authority's own refresh loop and generation bump stay in internal/app. The
+// token and the lease never leave this function: they are not logged, not put
+// in an error, not forwarded (§2.2 第 8 条).
+//
+// Return values are the HTTP status the caller must answer with (http.StatusOK
+// means "passed"), the centre generation to bind at, and the session's absolute
+// expiry — the verified lease's own, or the zero time for a master-token request,
+// which is exactly what selects Register versus RegisterExpiring at RemoteBind
+// (T19 shape, §5.F 第 3/4 条). The classification otherwise matches the main site
+// (§2.1 状态矩阵) except for the empty-token row (see ProxyConfig.ClientToken):
+//
+//   - no bridge, or loadOK=false → 503: the current token is UNKNOWN, and
+//     "unknown" is never answered as "invalid" (401) nor bypassed with the
+//     last successfully loaded token;
+//   - dynamic token empty while RequireToken=true → 401, even for an empty
+//     presented credential: the remote embed never runs unauthenticated;
+//   - anything else → the lease/token verdict above.
+func (p *proxyHandler) checkToken(w http.ResponseWriter, r *http.Request) (int, uint64, time.Time) {
+	if p.cfg.ClientToken == nil {
+		return http.StatusServiceUnavailable, 0, time.Time{} // unknown, not unauthorized
+	}
+	// ONE read: the key the lease verifies under, the generation the caller must
+	// bind to and the trust state are the three fields of the SAME read of the
+	// centre (R2-F1). The generation is not interpreted here.
+	master, gen, loadOK := p.cfg.ClientToken()
+	if !loadOK {
+		return http.StatusServiceUnavailable, gen, time.Time{}
+	}
+	// Emptiness is judged like the main site's (authn.IsTokenEmpty's TrimSpace
+	// rule), and an empty centre verifies nothing: the remote gate stays
+	// CLOSED (§2.1 状态矩阵, T40 divergence).
+	if strings.TrimSpace(master) == "" {
+		return http.StatusUnauthorized, gen, time.Time{}
+	}
+
+	// (1) The dsh lease is the ONLY browser credential (T45, PLAN §5.F 第 5
+	// 条): the one-shot ?mw_lease= of the first navigation, and afterwards the
+	// mw_dsh_<audience>_lease cookie that navigation planted. Both verify under
+	// the current master token for THIS process's audience and the dsh purpose
+	// only — a main or portal lease, another daemon's lease, a forged or an
+	// expired lease all answer 401 (§2.5 第 4 条).
+	audience := p.cfg.DaemonInstanceID
+	if lease := r.URL.Query().Get(authq.LeaseQueryParam); lease != "" {
+		claims, err := authn.VerifyLease(master, lease, authn.PurposeDsh, audience, p.cfg.LeaseClock)
+		if err != nil {
+			return http.StatusUnauthorized, gen, time.Time{}
+		}
+		// The cookie is planted ONLY on a navigation (GET/HEAD): a non-navigation
+		// API request must not establish a browser session from a query
+		// credential (§5.F 第 2 条 shape).
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			p.plantDshLeaseCookie(w, r, lease, claims.Expiry)
+		}
+		return http.StatusOK, gen, claims.Expiry
+	}
+	if name, err := authn.CookieName(authn.PurposeDsh, audience); err == nil {
+		if c, cerr := r.Cookie(name); cerr == nil && c.Value != "" {
+			claims, verr := authn.VerifyLease(master, c.Value, authn.PurposeDsh, audience, p.cfg.LeaseClock)
+			if verr != nil {
+				return http.StatusUnauthorized, gen, time.Time{}
+			}
+			// Deliberately NO Set-Cookie: a cookie session never renews. The
+			// expiry handed back is the signed one, so the dsh session ends with
+			// the MAIN lease's deadline and cannot extend it (§5.F 第 5 条
+			// 禁止项 "不把主站固定会话续成新 24h").
+			return http.StatusOK, gen, claims.Expiry
 		}
 	}
-	if token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(p.cfg.AuthToken)) != 1 {
-		return false
+
+	// (2) The legacy query master token — direct API clients only, usable until
+	// revoked (T40). It authenticates THIS request and plants NOTHING: no
+	// cookie, no session, so it can never bootstrap the iframe; ServeHTTP still
+	// 302s a token-bearing GET/HEAD to the credential-free address, where the
+	// absent lease then 401s, and the document URL never keeps the token
+	// (§5.F 第 5 条). The mw_token COOKIE is not consulted at all: the pre-T45
+	// browser credential is not migrated and requires a fresh login (§5.F 第 2
+	// 条 shape, 第 5 条). No Bearer support is added anywhere (§5.F 第 5 条).
+	if tok := r.URL.Query().Get("token"); tok != "" {
+		if subtle.ConstantTimeCompare([]byte(tok), []byte(master)) != 1 {
+			return http.StatusUnauthorized, gen, time.Time{}
+		}
+		return http.StatusOK, gen, time.Time{} // zero expiry: retired by authGen alone
 	}
-	if r.URL.Query().Get("token") != "" {
-		http.SetCookie(w, &http.Cookie{
-			Name:     "mw_token",
-			Value:    token,
-			Path:     "/",
-			MaxAge:   86400,
-			SameSite: http.SameSiteLaxMode,
-			HttpOnly: true,
-			Secure:   p.cfg.TLSCert != "",
-		})
+	return http.StatusUnauthorized, gen, time.Time{}
+}
+
+// plantDshLeaseCookie writes the two Set-Cookie headers of a verified first
+// navigation (PLAN §5.F 第 5 条), with the attributes of T16's
+// authIssueMainLease: HttpOnly, SameSite=Lax, Secure on TLS, Path=/, and
+// Max-Age = the remaining whole seconds of the lease's OWN signed expiry —
+// never a fresh 24h, never recomputed from anything but the injected clock the
+// verification already used. The second header is the Max-Age=0 best-effort
+// clear of the legacy mw_token on the matching Path; it is a plain header write
+// with no server state behind it, so it can never block the new session
+// (§5.F 第 5 条). The lease value crossing into the header is the same one the
+// browser just presented: the proxy mints nothing here, only replants.
+func (p *proxyHandler) plantDshLeaseCookie(w http.ResponseWriter, r *http.Request, lease string, expiry time.Time) {
+	name, err := authn.CookieName(authn.PurposeDsh, p.cfg.DaemonInstanceID)
+	if err != nil {
+		// Unreachable: VerifyLease at the call site accepted this audience.
+		return
 	}
-	return true
+	secure := p.cfg.TLSCert != "" || r.TLS != nil
+	maxAge := int(expiry.Unix() - p.leaseNow().Unix())
+	if maxAge <= 0 {
+		// OBS-1: a remainder that collapsed to zero (the clock crossed a second
+		// between the lease verification and this arithmetic, or a sub-second
+		// lease) normalises to -1, which Go renders as an explicit
+		// `Max-Age=0` — an instruction to delete. A literal 0 would emit NO
+		// Max-Age at all and hand the browser a SESSION cookie, which outlives
+		// the very lease it was minted from and is the one outcome §5.F 第 5 条
+		// forbids. Fail closed toward deletion, never toward persistence.
+		maxAge = -1
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    lease,
+		Path:     "/",
+		MaxAge:   maxAge,
+		SameSite: http.SameSiteLaxMode,
+		HttpOnly: true,
+		Secure:   secure,
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name:     legacyTokenCookie,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		SameSite: http.SameSiteLaxMode,
+		HttpOnly: true,
+		Secure:   secure,
+	})
+}
+
+// leaseNow is the gate's clock for the MaxAge arithmetic: the SAME injected
+// clock the lease verification used (authn.Clock, T15), so a fake clock pins the
+// verdict and the cookie's remaining lifetime together (§5.F 第 1 条).
+func (p *proxyHandler) leaseNow() time.Time {
+	if p.cfg.LeaseClock != nil {
+		return p.cfg.LeaseClock()
+	}
+	return time.Now()
+}
+
+// CheckTokenGate is the narrow test seam of T41-B1 (arbitration R2-F5),
+// REWRITTEN by T45 as the handoff demanded (TASK.md T41 承接 ①): the seam
+// still delegates VERBATIM to the REAL gate — checkToken — so the internal/app
+// iframe_src test drives the actual gate code path (lease classification,
+// cookie planting, constant-time token compare) instead of replicating its
+// logic, but its contract is now the lease gate: the status it answers is the
+// lease gate's, and it hands back the session's absolute expiry alongside it
+// (zero for a master-token query request), because that expiry is the datum
+// ServeHTTP forwards to RemoteBind and a test of the src→gate→bind chain has
+// to be able to see it. Production never calls this; the only production entry
+// to checkToken stays ServeHTTP.
+func (cfg ProxyConfig) CheckTokenGate(w http.ResponseWriter, r *http.Request) (int, time.Time) {
+	status, _, expiry := (&proxyHandler{cfg: cfg}).checkToken(w, r)
+	return status, expiry
 }
 
 // loopbackClient reports whether the request's remote address is a

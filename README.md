@@ -31,7 +31,7 @@ macOS and Linux · `~/.local/bin` · no `sudo` · see [Install (full reference)]
 - **Headless-friendly by design** — drop it on a server, a VM, or a CI box; everything is reachable over Tailscale.
 - **Portal Dashboard** — a single shared entry port auto-discovers running instances across every repo on the host.
 - **Global auth & CSRF out of the box** — HttpOnly Cookie + double-submit CSRF, plus an auto-generated 32-char hex token on first run.
-- **Hot config reload** — `mw config regen` rotates the auth token and reapplies settings without restarting the daemon.
+- **Hot config reload** — `mw config regen` rotates the auth token and reapplies settings without restarting the daemon; active remote pages disconnect and require re-login, while instance processes keep running.
 - **File preview & diff in the Changes panel** — click any changed or untracked file for a line-numbered, diff-aware preview.
 - **dsh web instances** — embed the DeepSeek Harness browser UI as a managed instance (per-worktree workspace registry, shared session pool, out-of-scope warning; see `docs/plans/dsh-native-ui/`). Requires **dsh 0.2.x** (`[0.2.0, 0.3.0)`; 0.1.x is no longer supported — 0.2 replaced the dotted RPC method names with `<namespace>/<method>` endpoints and nested every verb's arguments at `payload.args.request`). Remote access (LAN/Tailnet) works via a WS↔SSE bridge on the per-instance proxy (`/api/remote.mux`) plus an injected connection shim; loopback access works across the supported 0.2.x range.
 - **Branch divergence badge** — see at a glance when a branch is ahead of or behind its upstream, with scheduled refresh.
@@ -67,7 +67,7 @@ myworktree is a thin management layer that:
 - **In-memory PTY log ring buffer** — per-instance PTY logs live in a bounded in-memory ring buffer (default 32 MB per instance, hard ceiling 256 MB, total budget capped at 25% of system RAM) instead of on-disk log files, eliminating disk write amplification on long-running PTY-heavy sessions. `LogBufferBytes` overrides the per-instance cap; a start that would exceed the global budget returns `503` with a structured `log_buffer_budget_exceeded` body.
 - **File preview in the Changes panel** — click any changed or untracked file to preview it with line numbers, a formatted view, and a diff view (synthetic diff for untracked files, `quotePath` handled).
 - **Branch divergence badge** — the sidebar shows a diverge badge when a branch is ahead of / behind its upstream, backed by scheduled refresh.
-- **`mw config regen` & hot auth reload** — regenerate the config from the CLI; auth token / config changes take effect without restarting the daemon.
+- **`mw config regen` & hot auth reload** — regenerate the config from the CLI; auth token / config changes take effect without restarting the daemon. Rotation or Cookie expiry disconnects active remote pages for re-login; it does not stop the instances.
 - **Tags config directory** — open the tags config directory straight from the UI, with sensible default tags out of the box.
 - **Daemon resource monitoring** — the resource stats API now includes the mw daemon process itself in global totals, shown as a dedicated row in the UI.
 
@@ -329,7 +329,15 @@ mw config
 # Token stored in ~/.config/myworktree/auth.json (0600 permissions)
 ```
 
-When `--auth` is not provided and no token exists in `auth.json`, the CLI **automatically generates a random 32-character hex token** and persists it. This ensures instances always have authentication enabled by default. Instance-level `--auth` override takes precedence over the global token.
+When `--auth` is not provided and no token exists in `auth.json`, the CLI **automatically generates a random 32-character hex token** and persists it. Explicit `--auth` no longer overrides the main, dsh or Portal client gates: those gates read `auth.json`, while the flag only supplies the opencode upstream process credential. If you use `mw config set-auth`, choose a high-entropy custom token; a captured signed lease can be used for offline HMAC guesses of a weak master token.
+
+### Hot reload and browser sessions
+
+- The daemon notices token changes without a daemon restart; the main site's hot reload only reads `auth.json` and never rewrites it. Rotation revokes old remote connections, and a main/dsh Cookie reaching its fixed 24-hour expiry likewise disconnects active remote pages. Log in again and reload the page/iframe to reconnect to the **original instance**; its process, per-instance listener and server-side history are retained, with no second instance spawned.
+- A confirmed empty token opens only the main site's remote gate. Remote dsh (`401`) and Portal (`401` on protected routes, `400` from `/api/auth`) remain fail-closed. Browser re-login and master-token API authentication are independent of Cookie expiry: explicit Bearer/query API credentials remain valid until token revocation, subject to each endpoint's supported credential forms.
+- Browsers store only per-daemon lease Cookies: `mw_main_<instance_id>_lease`, `mw_dsh_<instance_id>_lease` and `mw_portal_<instance_id>_lease`. Main/dsh leases are fixed for 24 hours; the current Portal holder's lease slides for 24 hours after successful Cookie-authenticated requests. Legacy `mw_token` is cleared and not migrated, so an upgraded browser or a restarted daemon (new audience) requires re-login.
+- After the first successful main-site token bootstrap, the address-bar token is removed and same-origin API/WS/SSE traffic uses the lease Cookie. An explicit saved `?token=` bookmark can still request a new lease while that master token is valid. Multiple tabs on one daemon share and replace its same-purpose Cookie; existing connections keep their original expiry, while separate daemons use distinct Cookie names and do not overwrite one another.
+- Portal login is independent. Its Open links are ordinary target-daemon URLs without token/lease/handoff or automatic SSO, so the target asks for its own login as needed. Portal holder migration requires a fresh Portal login, and Portal logout/expiry does not revoke other daemons' main/dsh sessions.
 
 ### Portal Dashboard
 
@@ -337,9 +345,9 @@ When `--auth` is not provided and no token exists in `auth.json`, the CLI **auto
 
 - Lists all running instances across repos with auto-discovery
 - Click an instance to jump to its Web UI (directly via instance port — Portal reverse proxy `/s/<repo-hash>/` is planned but not yet implemented)
-- Uses **HttpOnly Cookie** (`mw_token`) for authentication — embedded iframe documents never receive the token in their own URL; the portal's address-bar `?token=` (portal jump) is accepted by the server and synced into the cookie on the response, so panels authenticate via the cookie alone
+- Uses only the current holder's **HttpOnly lease Cookie** (`mw_portal_<instance_id>_lease`) for dashboard authentication; legacy `mw_token` is cleared and not accepted. `/api/*?token=` remains a stateless master-token API call and does not create a browser session; use the explicit dashboard login.
 - **CSRF protection** via double-submit cookie pattern on login/logout endpoints
-- Cookie has 24-hour **sliding expiration** (refreshed on each auth-successful request)
+- The Portal lease has 24-hour **sliding expiration**, refreshed after successful Cookie-authenticated requests; Bearer/query master-token API calls do not refresh it.
 
 Set `--portal-port 0` to disable the Portal.
 

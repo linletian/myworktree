@@ -2912,8 +2912,31 @@
     <script src="/static/kinds/opencode_web.js"></script>
     <script src="/static/kinds/dsh_web.js"></script>
     <script>
-        const token = new URLSearchParams(location.search).get("token") || "";
-        const headers = token ? { Authorization: `Bearer ${token}` } : {};
+        // Issue #143 T25 — cookie-only bootstrap (PLAN 5.F clause 7, 2.5 clauses 3/7,
+        // 4.3.1 clauses 1/4). This page used to lift `?token=` out of the address bar
+        // into a page-level `token` constant and then into an `Authorization: Bearer`
+        // header on EVERY same-origin fetch, WS handshake and SSE connection, for the
+        // life of the document. That contract is over: the first HTML navigation
+        // already got its lease cookie from the server — withAuth sees GET/HEAD +
+        // ?token= + isPageNavigation and calls authIssueMainLease BEFORE these bytes
+        // are served (internal/app/app.go), and it clears any legacy `mw_token` on
+        // the same response. From here on the ONLY browser credential is that HttpOnly
+        // lease cookie, which fetch/WebSocket/EventSource send by themselves; no
+        // master token is read, held in a JS binding, written to storage, or put on
+        // any later URL or header. Non-browser API clients are untouched — they never
+        // execute this file and keep their Authorization/query semantics server-side.
+        //
+        // The address-bar token is therefore spent the moment the document exists, so
+        // it is dropped from the URL immediately, before any request is built. The
+        // strip is UNCONDITIONAL once the page has loaded, and that is the deliberate
+        // trade-off: the document can only exist because the navigation authenticated —
+        // by the lease cookie, or by a query token whose lease the server just minted.
+        // A token the server rejects never reaches this line (reject() answers the
+        // navigation before the document is served), so the URL can never be cleaned
+        // out from under a session that still needs the token. And once the lease
+        // expires there is no automatic re-mint on this page: the #137 mask plus its
+        // token-free /login?next=… link is the only way back in (T22/T23).
+        stripAddressBarToken();
         const SERVER_REV_HEADER = "x-myworktree-server-rev";
         const SERVER_UPGRADED_FLAG = "myworktree-server-upgraded";
         const MAIN_WT_ID = "__main__";
@@ -2933,6 +2956,64 @@
             .replace(/>/g, "&gt;")
             .replace(/"/g, "&quot;")
             .replace(/'/g, "&#39;");
+
+        // addressBarUrlWithoutToken / stripAddressBarToken — issue #143 T25.
+        // The pure half takes (pathname, search) and returns the same URL minus the
+        // `token` parameter; the effect half hands it to history.replaceState so the
+        // cleanup is same-document: no reload, no new navigation entry, no request,
+        // and no second cookie round-trip.
+        //
+        // Every OTHER parameter is kept VERBATIM in its original order: the raw
+        // `key=value` segments are filtered and re-joined, NOT round-tripped
+        // through URLSearchParams, whose toString() would re-encode them (`+` for
+        // space, `%2F` for slash, …) and change bytes the user or a bookmark chose.
+        // Only the key is percent-decoded, and only for the comparison, inside a
+        // try/catch so a malformed escape elsewhere in the query cannot throw the
+        // page's first statement. An empty surviving segment list yields no `?`.
+        // The guard asks for the DECODED key, so `?tokens=…` / `?mytoken=…` are
+        // kept, `?%74oken=…` is removed, and a repeated `token` is removed as
+        // thoroughly as a single one.
+        function addressBarUrlWithoutToken(pathname, search) {
+            const raw = String(search || "").replace(/^\?/, "");
+            const kept = raw.split("&").filter((kv) => {
+                if (!kv) return false;
+                const key = kv.split("=")[0];
+                let decoded = key;
+                try { decoded = decodeURIComponent(key); } catch (e) { /* keep raw key */ }
+                return decoded !== "token";
+            });
+            return String(pathname || "/") + (kept.length ? "?" + kept.join("&") : "");
+        }
+
+        function stripAddressBarToken() {
+            const search = location.search || "";
+            // The guard asks the SAME question the pure half answers — is there a
+            // segment whose DECODED key is `token` — so `?%74oken=x` (an
+            // percent-encoded `t`, e.g. a hand-edited or mangled share link) is
+            // cleaned as thoroughly as `?token=x`: the pure half would happily
+            // remove that segment, and a guard that only pattern-matched the literal
+            // bytes `token` would leave it in the address bar forever while
+            // claiming the page was stripped. No URLSearchParams round-trip here
+            // either, so the segments the pure half re-joins stay byte-identical.
+            const hasToken = search.replace(/^\?/, "").split("&").some((kv) => {
+                if (!kv) return false;
+                const key = kv.split("=")[0];
+                try { return decodeURIComponent(key) === "token"; } catch (e) { return key === "token"; }
+            });
+            if (!hasToken) return;
+            history.replaceState(history.state, "", addressBarUrlWithoutToken(location.pathname, search));
+            // FOLLOW-UPS, registered not fixed (arbitration 2026-12-10):
+            //   * F1 LOW — `addressBarUrlWithoutToken` composes pathname + search,
+            //     so a `#fragment` on the first navigation is dropped by this one
+            //     replaceState. Only the token-bearing entry navigation is affected
+            //     and no state or request changes; fixing it means threading
+            //     location.hash through the pure half, which is outside this card.
+            //   * F3 INFO — kinds/dsh_web.js `_tokenizeIframeSrc` still keeps an
+            //     address-bar `?token=` fallback plus the copy telling users to open
+            //     a `?token=` URL; after this cleanup that fallback can never find a
+            //     token, and the server-tokenized src stays the live path. The dead
+            //     fallback and its stale words go to T24, not here.
+        }
 
         // Global State
 
@@ -2999,9 +3080,13 @@
         }
 
         async function fetchAPI(path, opts = {}) {
+            // Cookie-only (issue #143 T25): no Authorization header is assembled
+            // here any more — the same-origin lease cookie rides every request,
+            // and `credentials` stays at its default ("same-origin"), which is
+            // what sends it. Callers may still pass their own headers.
             const res = await fetch(path, {
                 ...opts,
-                headers: { "content-type": "application/json", "accept": "application/json", ...headers, ...(opts.headers || {}) },
+                headers: { "content-type": "application/json", "accept": "application/json", ...(opts.headers || {}) },
             });
             rememberServerRevision(res);
             return res;
@@ -3356,11 +3441,13 @@
         // burning the server's limiter window) must not be rewritten as
         // "unreachable" — the server is up, the credential is not.
 
-        // The address-bar token must NOT survive into /login's `next`: this
-        // page turns it into an Authorization: Bearer header (`headers`
-        // above), and the server prefers that header over the cookie
-        // (extractAuthToken in internal/app/app.go) — so a stale ?token=
-        // keeps 401'ing even after a successful re-login. Landing on a
+        // The address-bar token must NOT survive into /login's `next`. T25
+        // already stripped it from the URL at load (stripAddressBarToken), so
+        // today `location.search` reaches this with no token at all — but the
+        // delete stays as the structural guarantee: the server prefers an
+        // Authorization/query master token over the cookie (extractAuthToken in
+        // internal/app/app.go), so a token smuggled back in through `next`
+        // would keep 401'ing even after a successful re-login. Landing on a
         // token-free path is what makes the freshly minted cookie the only
         // credential in play.
         function loginNextPath(pathname, search) {
@@ -3397,10 +3484,28 @@
         //         the login link there would be a dead end. It keeps the
         //         reachability copy.
         function showAuthExpired(throttled) {
-            // Single writer of the stop latch; only a fresh page load (which
-            // rebuilds window.state) resets it. No other overlay state may
-            // clear it — see showConnectionLost/hideConnectionOverlay.
+            // One of the stop latch's two writers: this overlay classifier,
+            // and teardownAllTransportsOnAuthRevoke further below. Both only
+            // ever set it to true and never to false, so the latch is one-way
+            // whichever of them gets there first, and the only reset is a
+            // fresh page load rebuilding window.state. No other overlay state
+            // may clear it — see showConnectionLost/hideConnectionOverlay.
             state.authExpired = true;
+            // Issue #143 T83 OBS-T83-3: an open modal <dialog> is painted in
+            // the browser's TOP LAYER, which no z-index can outrank — the
+            // #137 overlay is z-index 9999 inside the normal layer, so a
+            // Resource Monitor dialog left open across the revoke stays
+            // VISIBLE ABOVE the mask (its 2s poll was stopped, so its rows
+            // freeze at the last "running"). Close every open dialog so the
+            // mask actually covers the page; a closed dialog's poll is
+            // already stopped, and recovery is the page reload after
+            // re-login. Only top-layer dialogs are affected; plain overlays
+            // and the status bar keep their existing stacking.
+            if (typeof document !== "undefined" && document && typeof document.querySelectorAll === "function") {
+                for (const dlg of document.querySelectorAll("dialog[open]")) {
+                    if (dlg && typeof dlg.close === "function") dlg.close();
+                }
+            }
             const overlay = document.getElementById("connection-overlay");
             if (overlay) {
                 const title = overlay.querySelector(".conn-title");
@@ -3448,11 +3553,33 @@
         // (status refresh failed)" describes a throttled poll and would tell
         // the user the session is fine while the credential is dead, which is
         // the exact misdirection this issue is about.
+        //
+        // Issue #143 T23 splits the two credential statuses apart again
+        // (PLAN 2.4), because they prove different things:
+        //   * 401 — withAuth rejected this credential, so it is dead. That is
+        //     the same proof 4401 and the SSE `auth_expired` frame carry, so
+        //     it goes to the SAME idempotent revoke entry: latch, stop the
+        //     pollers, tear every transport down once, paint the overlay. The
+        //     entry's step 4 calls showAuthExpired(false), i.e. the exact
+        //     #137 copy and token-free action this branch painted before, so
+        //     nothing about the words or the login link changes.
+        //   * 429 — allowAuthAttempt's limiter. It counts FAILED attempts from
+        //     this address, which proves throttling and not revocation, so it
+        //     keeps the #137 semantics only: latch + stop the pollers + its
+        //     own copy. It must not call the teardown entry, because closing a
+        //     transport that still carries evidence of an accepted credential
+        //     would manufacture a server-side revocation the server never
+        //     declared (PLAN 2.4, T23 card).
+        //   * 403 / 5xx / network — unchanged reachability handling below.
         function showConnectionFailure(e) {
             console.error(e);
             const status = e && e.status;
-            if (status === 401 || status === 429) {
-                showAuthExpired(status === 429);
+            if (status === 401) {
+                teardownAllTransportsOnAuthRevoke();
+                return;
+            }
+            if (status === 429) {
+                showAuthExpired(true);
                 return;
             }
             const inst = getActiveInstance();
@@ -3461,6 +3588,140 @@
                 return;
             }
             showConnectionLost();
+        }
+
+        // ---- auth-revoke transport teardown (issue #143 T22) ------------
+        // The client-side primitive: ONE idempotent entry that shuts every
+        // local transport down once the credential is proven dead. T23 wires
+        // the triggers to it (TTY close 4401, SSE auth_expired, API 401);
+        // this card owns only the entry, its order and its guards.
+        //
+        // Fixed order, because every later step is only safe after the
+        // earlier one:
+        //   1. LATCH. state.authExpired is the same sticky #137 flag every
+        //      dial path already reads — refresh, the visibilitychange
+        //      restart, connectTTY, startSSE, startMonitorAlertsPolling and,
+        //      through window.state, both renderers' scope polls — so after
+        //      this line no new poll and no new socket can be created.
+        //   2. STOP THE POLLERS with the existing stopAuthPolling, so the 2s
+        //      tick stops reconnecting, refitting and re-fetching.
+        //   3. TEAR DOWN EVERY TERMINAL SESSION — the active tab and every
+        //      hidden one — through the existing disconnectTTY, never a
+        //      second copy of it. disconnectTTY detaches onclose BEFORE it
+        //      closes the socket, so this cannot recurse back into onclose
+        //      and therefore cannot arm a backoff reconnect from here; it
+        //      closes the EventSource, which a raw EventSource otherwise
+        //      does not do (it would reconnect by itself), and clears the
+        //      session-reachable reconnect / liveness / state-check / send /
+        //      trailing-resize timers.
+        //   4. SHOW THE EXISTING OVERLAY via showAuthExpired — same #137
+        //      markup, copy and token-free login action, no new visuals.
+        //
+        // Idempotency rides a second latch, state.authTransportsTornDown.
+        // It cannot ride authExpired alone: the #137 poll path may already
+        // have latched the credential while the transports were still open,
+        // and in that case the teardown still has to run once. A repeat call
+        // returns false without touching a socket, a timer or the overlay a
+        // second time, and the teardown itself is not recursive because
+        // disconnectTTY removes the callbacks a teardown would re-enter.
+        //
+        // Closure-local timers this entry deliberately does NOT clear, per
+        // PLAN 5.D.2 — clearing them would mean restructuring connectTTY:
+        //   * connectTimeout — connectTTY's 10s open guard;
+        //   * handshakeTimeout — connectTTY's 5s ready guard, and the
+        //     deferred 500ms startSSE scheduled from inside its arm;
+        //   * the 100ms ttyStateCheckInterval's deferred 50ms connectTTY;
+        //   * startSSE's anonymous es.onerror retry at 2000ms.
+        // Each is neutralised by the latch plus the dial entry guards
+        // instead: a deferred callback can only RE-dial through connectTTY or
+        // startSSE, and both bail out at their first line once the latch is
+        // set; the two connectTTY timeout arms themselves only call
+        // updateStatus and ws.close, and their session.ttySocket === ws
+        // identity check fails anyway because step 3 nulls ttySocket. The
+        // inventory and the functional proof live in
+        // testdata/auth_revoke_teardown.test.mjs.
+        function terminalSessionsForAuthTeardown() {
+            // Same session authority as reconnectRunningTerminalSessions and
+            // reconcileTerminalSessions: the renderer owns the live sessions
+            // when it is present, the legacy in-page map is the fallback.
+            const r = window.__ptyRenderer;
+            if (r && typeof r.allSessions === "function") return r.allSessions();
+            return Object.values(terminalSessions);
+        }
+
+        function clearAuthTeardownSessionTimers(session) {
+            if (!session) return;
+            // disconnectTTY owns the reconnect, liveness, state-check, send
+            // and trailing-resize timers. The fields below are the ones it
+            // does not reach, and every one of them would otherwise still
+            // touch the network against a dead credential:
+            //   * _inputFlushTimer / _inputBuffer — kinds/pty.js buffers
+            //     keystrokes here, not in termInputBuffer, and its POST fires
+            //     40ms after the last keystroke;
+            //   * the iOS IME reconcile and failsafe timers, which flush
+            //     composed input the same way;
+            //   * loadLogController — an in-flight log replay, i.e. a fetch
+            //     carrying the dead credential. loadLog's own finally only
+            //     nulls the controller it created, so nulling here is safe.
+            if (session._inputFlushTimer) {
+                clearTimeout(session._inputFlushTimer);
+                session._inputFlushTimer = null;
+            }
+            session._inputBuffer = "";
+            if (session.iosImeReconcileTimer) {
+                clearTimeout(session.iosImeReconcileTimer);
+                session.iosImeReconcileTimer = null;
+            }
+            if (session.iosImeFailsafeTimer) {
+                clearTimeout(session.iosImeFailsafeTimer);
+                session.iosImeFailsafeTimer = null;
+            }
+            if (session.loadLogController) {
+                session.loadLogController.abort();
+                session.loadLogController = null;
+            }
+        }
+
+        function teardownAllTransportsOnAuthRevoke() {
+            // Step 1, before anything else: the latch. Everything after this
+            // point is cleanup, and every dial path in the page already reads
+            // this flag at its first line.
+            state.authExpired = true;
+            // Step 1b: the once-only latch for the cleanup itself. It is a
+            // per-PAGE snapshot, not a per-session one: it fires once against
+            // the session set that exists at revoke time. A session activated
+            // AFTER the revoke — a tab opened later, a renderer creating a new
+            // session — is never seen by this loop, and is protected only by
+            // the two dial guards: connectTTY and startSSE both bail at their
+            // first line on the latch above. Such a session is born with
+            // ttySocket null and ttyState IDLE, so it holds no transport to
+            // tear down; how its own loadLog/input paths are to be handled
+            // once the credential is dead is settled by T23: loadLog and the
+            // legacy input POST now read the same latch at their entries.
+            if (state.authTransportsTornDown === true) return false;
+            state.authTransportsTornDown = true;
+            // Step 2.
+            stopAuthPolling();
+            // Step 3, every session, hidden tabs included.
+            for (const session of terminalSessionsForAuthTeardown()) {
+                disconnectTTY(session);
+                clearAuthTeardownSessionTimers(session);
+            }
+            // Step 4: the existing #137 overlay. Not throttled — this is a
+            // revoked or expired credential, not a rate-limited one. It
+            // re-sets the latch and re-runs stopAuthPolling, both no-ops
+            // here by construction.
+            showAuthExpired(false);
+            // Issue #143 T83 OBS-T83-1: the status bar still reads "websocket
+            // live" after this teardown — disconnectTTY detaches ws.onclose
+            // BEFORE closing, so the "ws closed, retrying..." repaint that
+            // lives on the onclose path never runs, and step 4 touched only
+            // the overlay, not the transport badge. There is no socket left;
+            // flip the badge to dead explicitly, after the overlay (the #137
+            // classification copy is already painted, and this repaint is
+            // the last status word the session gets).
+            if (state.activeInst) updateStatus("disconnected");
+            return true;
         }
 
         async function refresh() {
@@ -7934,6 +8195,17 @@
                             const input = session.termInputBuffer;
                             session.termInputBuffer = "";
                             session.termSendTimer = null;
+                            // Issue #143 T23 (T22 carry-over ②): the revoke
+                            // already dropped what was buffered and cleared the
+                            // armed timer, but a keystroke that lands AFTER the
+                            // revoke re-buffers and this POST would carry the
+                            // dead credential again. Same latch as the two dial
+                            // guards, checked here at the network boundary so no
+                            // input survives into a 401. Reaching this line
+                            // needs a focused terminal under the full-viewport
+                            // #137 mask, so the guard closes the gap the mask
+                            // only happens to cover.
+                            if (state.authExpired === true) return;
                             try {
                                 await api("/api/instances/input", { method: "POST", body: JSON.stringify({ id: session.id, input }) });
                             } catch (e) {
@@ -8955,6 +9227,24 @@
         // to prevent out-of-order writes or race conditions.
         async function loadLog(session) {
             if (!session) return;
+            // Issue #143 T23 (T22 carry-over ②): this is the third network
+            // entry of the page and the only one that never carried a latch.
+            // The revoke loop is a per-PAGE snapshot taken at revoke time, so
+            // a session activated AFTER the revoke is invisible to it, and
+            // connectTTY/startSSE cannot cover a replay they do not own: the
+            // Refresh & Scroll-to-Bottom button, the tab-activate path and
+            // reconcileTerminalSessions all reach this fetch directly, and it
+            // goes out with the page's only remaining credential — the lease
+            // cookie the browser attaches by itself (T25 removed the master
+            // `headers` this call used to carry) — so a dead session would
+            // still knock on the door here. In
+            // practice the full-viewport #137 mask (position:fixed,
+            // z-index:9999) already covers the button and the terminal, so
+            // these paths need a click the user cannot land; the guard makes
+            // the guarantee structural instead of a hit-test accident. One
+            // line, at the entry, so every caller is covered without touching
+            // any of them.
+            if (state.authExpired === true) return;
             // Cancel previous load if any
             if (session.loadLogController) {
                 session.loadLogController.abort();
@@ -8965,8 +9255,7 @@
 
             try {
                 const res = await fetch(`/api/instances/log?id=${session.id}&preamble=1`, {
-                    headers, 
-                    signal: controller.signal 
+                    signal: controller.signal
                 });
                 rememberServerRevision(res);
                 if (!res.ok) throw new Error(await res.text());
@@ -9253,7 +9542,7 @@
         function connectTTY(session) {
             if (!session) return;
             // Issue #137: a known-dead credential cannot open a socket — the
-            // handshake carries ?token= / the cookie and 401s — and each
+            // handshake carries the lease cookie and 401s — and each
             // attempt is charged against the auth limiter. Recovery is a page
             // reload after re-login.
             if (state.authExpired === true) return;
@@ -9329,7 +9618,9 @@
                 if (state.activeInst === id) updateStatus("connecting ws...");
                 const proto = location.protocol === "https:" ? "wss" : "ws";
                 let url = `${proto}://${location.host}/api/instances/tty/ws?id=${encodeURIComponent(id)}`;
-                if (token) url += `&token=${encodeURIComponent(token)}`;
+                // Issue #143 T25: no `&token=`. The handshake authenticates with
+                // the same lease cookie every other same-origin request uses —
+                // the browser puts it on the Upgrade request by itself.
                 // Same three-state rule as startSSE's `since` (issue #86). A
                 // real cursor is echoed so the server replays only newer
                 // bytes (issue #87); CURSOR_UNKNOWN (nothing painted — the
@@ -9484,7 +9775,30 @@
                             if (state.activeInst === id) updateStatus("handshake timeout");
                             session.ttyState = 'DISCONNECTING';
                             ws.close();
-                            setTimeout(() => startSSE(session), 500);
+                            // T83 defensive guard (OBS-T83-2 itself is NOT
+                            // fixed in this batch; mechanism open): the
+                            // fallback is a ONE-SHOT dial, not a per-timeout
+                            // retry. ws.close()
+                            // above fires ws.onclose (code 1006 — the server
+                            // never sent the ready frame), which nulls the
+                            // socket, forces IDLE and arms a backoff reconnect;
+                            // that reconnect's own socket then gets ITS OWN 5s
+                            // handshake window, so if this branch fired on
+                            // every timeout the page would schedule one
+                            // startSSE per dead connection (and each startSSE
+                            // failure re-dials on its own 2s es.onerror). The
+                            // single deferred attempt is kept, but it stands
+                            // down when the session has been taken over in the
+                            // meantime: a READY socket, a live connection, or a
+                            // logStream already open for the session all mean
+                            // the fallback is stale — dialling again would
+                            // stack a second transport over the live one.
+                            setTimeout(() => {
+                                if (session.ttyState === 'READY') return;
+                                if (hasLiveTTYConnection(session.id)) return;
+                                if (session.logStream) return;
+                                startSSE(session);
+                            }, 500);
                         }
                     }, 5000);
                 };
@@ -9846,6 +10160,32 @@
                 };
 
                 ws.onclose = (ev) => {
+                    // Issue #143 T23: the FIRST judgement this handler makes is
+                    // on the close code. 4401 is not a dropped connection but
+                    // the server's proof that this page's credential is dead
+                    // (revoked or expired, T20/API.md), so the only correct
+                    // action is the single revoke entry — never the backoff
+                    // below, which would knock on the door with a dead token and
+                    // burn the per-IP auth limiter (PLAN 5.D.3, 2.4). The entry
+                    // is idempotent and its disconnectTTY step detaches this
+                    // very handler before closing, so nothing here can recurse.
+                    // Returning skips the rest of the body on purpose: the
+                    // cleanup it performs (decoder reset, generation bump and
+                    // inflate pipe teardown, watchdog, reconnect/resize timers,
+                    // socket reference) is already inside disconnectTTY, which leaves
+                    // ttyState 'DISCONNECTING' with a null socket — the state
+                    // the T22 suite pins. The only statements skipped beyond
+                    // those are the two closure-local timeout clears, and the
+                    // T22 inventory proves those arms die on the nulled
+                    // session.ttySocket identity plus the dial guards. #87's
+                    // abnormal-close visibility is kept for 4401 explicitly.
+                    // Every other code — 1000, 1006, 1013, the lot — falls
+                    // through to unchanged handling.
+                    if (ev && ev.code === 4401) {
+                        console.warn("tty ws closed:", ev.code, ev.reason || "");
+                        teardownAllTransportsOnAuthRevoke();
+                        return;
+                    }
                     // Surface abnormal closes (issue #87 review nit): the
                     // server's 1013 reasons ("instance not running", replay
                     // read failures) were previously invisible.
@@ -9998,7 +10338,9 @@
             const sseCursor = Math.max(session.logCursor ?? -1, session.ttyOffset ?? -1);
             if (sseCursor > 0) url += `&since=${sseCursor}`;
             else if (session.logCursor === CURSOR_FOLLOW_LIVE_END || session.ttyOffset === CURSOR_FOLLOW_LIVE_END) url += `&since=${CURSOR_FOLLOW_LIVE_END}`;
-            if (token) url += `&token=${encodeURIComponent(token)}`;
+            // Issue #143 T25: no `&token=` here either. An EventSource always
+            // sends same-origin cookies, so the lease rides along without the
+            // master token ever appearing in the stream URL.
             const es = new EventSource(url);
             const onLog = (ev) => {
                 try {
@@ -10025,6 +10367,23 @@
             };
             es.addEventListener("log", onLog);
             es.onmessage = onLog;
+
+            // Issue #143 T23 (PLAN 5.D.4): the server ends this stream with a
+            // named `auth_expired` frame once the credential is revoked or the
+            // lease expired (T21). A raw EventSource reconnects BY ITSELF when
+            // the stream ends, so close() lands first and the revoke entry
+            // second: the first line removes the auto-reconnect, the second
+            // latches the credential, stops the pollers, tears every transport
+            // down and paints the existing #137 overlay — the same entry 4401
+            // and the API 401 path use, never a second copy of the teardown.
+            // disconnectTTY closes this stream a second time and that is a spec
+            // no-op on a CLOSED EventSource. The ordinary `error` path below
+            // keeps its existing reconnect semantics untouched: a dropped
+            // stream is not a credential statement.
+            es.addEventListener("auth_expired", () => {
+                es.close();
+                teardownAllTransportsOnAuthRevoke();
+            });
 
             es.onerror = () => { es.close(); setTimeout(() => startSSE(session), 2000); };
             session.logStream = es;
@@ -10294,6 +10653,15 @@
         }
 
         async function fetchMonitorAlerts() {
+            // Issue #143 T83 (arbitration F1): the badge poll is the one
+            // monitor request that keeps running with the dialog CLOSED, so
+            // closeMonitorModal's own post-close repaint (handleMonitorDialogClose
+            // -> fetchMonitorAlerts) is exactly the "close the dialog onto a
+            // dead credential" path T83 adds: without this guard that repaint
+            // would put the revoked credential back on the wire and charge
+            // the per-IP auth limiter. Same sticky #137 latch as every other
+            // poller; recovery is the page reload after re-login.
+            if (state.authExpired === true) return;
             // While the Resource Monitor dialog is OPEN, its own 2s full
             // poll (renderMonitorStats) owns the status-bar badge and paints
             // the fresh FULL alert set on it; this ~10s light poll carries
@@ -10366,6 +10734,10 @@
         }
 
         function openModalMonitor() {
+            // Issue #143 T83 OBS-T83-3: a dead credential owns a full-page
+            // mask; the monitor has nothing to show and its poll would only
+            // 401 into the limiter. Refuse to open under the latch.
+            if (state.authExpired === true) return;
             const dlg = document.getElementById("modal-monitor");
             dlg.showModal();
             fetchMonitorStats();
@@ -10417,6 +10789,12 @@
         }
 
         async function fetchMonitorStats() {
+            // Issue #137/T83: a dead credential cannot refresh the monitor —
+            // release the poll loop and leave the last painted "running" rows
+            // alone (the page reloads after re-login). The dialog was already
+            // closed by showAuthExpired; this guard keeps a stray or
+            // re-opened dialog from hammering the auth limiter.
+            if (state.authExpired === true) return;
             // Defense in depth (F-N1): a stray or leaked tick must be a
             // no-op. This pre-await check is the BACKSTOP for a tick that
             // had NOT YET STARTED — one queued behind the dialog's own

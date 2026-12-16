@@ -2,6 +2,7 @@ package opencode_web
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -15,10 +16,83 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
+	"myworktree/internal/authn"
 	"myworktree/internal/authq"
 	"myworktree/internal/framework"
 )
+
+// ProxyAuth is the authentication view internal/app hands this proxy for ONE
+// inbound /__opencode/ request (T32, PLAN §5.C.2 第 1/2 条).
+//
+// It is a bridge type, not a second auth model: the authority stays in
+// internal/app + internal/authn and every field is a value that request
+// already carries there —
+//
+//   - RevokeNotify is app.AuthRevokeNotify(r): the T14 channel the
+//     authentication centre closes when the generation THIS request bound at is
+//     revoked, and — since T19/T17 — when the lease expiry it bound with
+//     elapses. One channel therefore carries both terminal reasons, and it is
+//     deliberately NOT r.Context(), so an authority teardown stays
+//     distinguishable from the peer going away. nil means unbound (loopback
+//     bypass, gate-off) and stays inert everywhere below.
+//   - Purpose/Audience/Expiry mirror app.AuthRequestContext(r). T32 consumes
+//     none of them for a decision: the bind behind them was already made by
+//     the remote gate through Register (zero expiry) or RegisterExpiring
+//     (non-zero expiry), so the proxy must NOT re-register the connection
+//     (T31 承接 ①). T27 pinned this seam as the ENTIRE expiry wiring: the
+//     registry's armed timer fires expiryFired → publishExpiry → the same
+//     notifyRevoked that closes this same channel, so a lease deadline ends
+//     proxied streams with zero expiry-specific code in the proxy (the
+//     evidence is TestProxyCookieExpiryEndsSSEAndUpgradeBothEnds; a zero
+//     expiry — master token — arms no timer and keeps T32's revoked-only
+//     semantics, pinned by TestProxyMasterTokenClassZeroExpiryNeverExpires).
+//
+// No field ever carries a token, a lease value or a signature.
+type ProxyAuth struct {
+	RevokeNotify <-chan struct{}
+	Purpose      string
+	Audience     string
+	Expiry       time.Time
+}
+
+// authBridge is the installed resolver, held in an atomic.Pointer so the
+// one-time install is race-free against serving (same shape as the kind
+// drivers' SetPublishers seam).
+var authBridge atomic.Pointer[func(*http.Request) ProxyAuth]
+
+// SetAuthBridge installs the resolver ProxyHandler consults per request.
+// internal/app calls it once at mount time with a function built from
+// app.AuthRevokeNotify + app.AuthRequestContext; passing nil removes the
+// bridge again (tests, shutdown). An uninstalled bridge is transparent: the
+// proxy behaves exactly as it did before T32, which is also the correct
+// answer for a build where no authority is wired.
+//
+// It is a single install, not a poller and not a second ledger registration:
+// revocation reaches the proxy through the channel the authority already owns
+// (PLAN §2.2 第 4 条, T31 承接 ①).
+func SetAuthBridge(fn func(*http.Request) ProxyAuth) {
+	if fn == nil {
+		authBridge.Store(nil)
+		return
+	}
+	authBridge.Store(&fn)
+}
+
+// proxyAuthOf resolves the revocation view of r. ok=false means "nothing to
+// watch on this request" and takes the transparent path: no bridge installed,
+// or a bridge that handed back a nil channel — the unbound class (loopback,
+// gate-off), for which a revoked authority can never fire in a select anyway.
+func proxyAuthOf(r *http.Request) (ProxyAuth, bool) {
+	fn := authBridge.Load()
+	if fn == nil {
+		return ProxyAuth{}, false
+	}
+	a := (*fn)(r)
+	return a, a.RevokeNotify != nil
+}
 
 // ProxyHandler returns a single reverse-proxy handler for ALL
 // opencode-web instances. Registered once at /__opencode/ in the
@@ -112,6 +186,17 @@ func ProxyHandler(m *framework.Manager, authToken string, tracker *ScopeTracker)
 			// the single shared stripping path for every proxy (see
 			// internal/authq).
 			req.URL.RawQuery = authq.StripToken(r.URL.RawQuery)
+			// Same seam, second vector (T27, PLAN §5.F.9 第 9 条): the query was
+			// never the only carrier — the browser also ships myworktree's own
+			// cookies on every proxied request. Strip every mw_ item (all
+			// main/dsh/portal leases and the legacy mw_token) from the OUTBOUND
+			// Cookie header before the request reaches the opencode subprocess;
+			// third-party cookies keep their order and values (separator
+			// whitespace is normalised), and an emptied header is removed
+			// whole. authq is again the single shared
+			// filter — the proxy mints no decision of its own here, it only
+			// consumes T18's.
+			authq.StripMyworktreeCookies(req.Header)
 			req.Header.Set("Authorization", "Basic "+basicAuth("opencode", authToken))
 			if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 				isAPIPath(rest) && !req.URL.Query().Has("directory") && worktree != "" {
@@ -160,7 +245,43 @@ func ProxyHandler(m *framework.Manager, authToken string, tracker *ScopeTracker)
 			})
 		}
 
-		proxy.ServeHTTP(w, r)
+		// T32 (PLAN §5.C.2 第 1/2 条): the generation this request authenticated
+		// at must reach BOTH ends of every proxied connection. The remote gate
+		// already bound the request (T14; lease expiry included since T19 through
+		// RegisterExpiring), so the proxy only CONSUMES the notification — it
+		// registers nothing and polls nothing (T31 承接 ①). An unbound request
+		// (loopback, gate-off) takes the untouched path: nil channel, no wrapper,
+		// no goroutine.
+		rw, serveReq := w, r
+		if auth, bound := proxyAuthOf(r); bound {
+			// Revoke → cancel → the ReverseProxy stops copying: T30 q1 proved a
+			// plain SSE stream unwinds in the same millisecond and closes both
+			// ends, T30 q3/q8 that the upstream side goes through the stdlib
+			// close of the back conn to EOF. The forwarder is parked on two
+			// channels with no ticker, and the deferred cancel below is its stop
+			// signal, so it cannot outlive the request it was armed for.
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			go func() {
+				select {
+				case <-auth.RevokeNotify:
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
+			// A 101 is the half stdlib cannot cover: after the hijack the pumps
+			// write on the raw conn and a peer that stops reading parks the
+			// handler in a Write no cancel can interrupt (T30 q4 — recorded gap,
+			// the reason T31 exists). The helper captures the conn Hijack
+			// actually handed out and Closes it once when the authority revokes
+			// (T30 q4b: freed in the same millisecond), while keeping Flush,
+			// Hijack, ReadFrom and Unwrap intact so streaming and deadline
+			// setting still reach the real connection through it.
+			rw = authn.NewRevocableResponseWriter(w, ctx, auth.RevokeNotify)
+			serveReq = r.WithContext(ctx)
+		}
+
+		proxy.ServeHTTP(rw, serveReq)
 	})
 }
 

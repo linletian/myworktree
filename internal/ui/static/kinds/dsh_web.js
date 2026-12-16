@@ -38,18 +38,20 @@
 //     info endpoint reports missing_dsh, a dialog offers three options:
 //     npx launch / install now / cancel (PLAN.md "missing dependency"
 //     section).
-//   - Remote mode: the mw_token cookie is HttpOnly (page JS can never
-//     read it) and portal/login flows carry no ?token= in the address
-//     bar, so the SERVER appends ?token= to iframe_src itself when the
-//     proxy's token gate is on (handleInstanceDshInfo) — the embed is a
-//     dedicated origin and its first navigation must carry the token.
+//   - Remote mode: the browser session credential is an HttpOnly lease
+//     cookie (page JS can never read it) and login flows carry no
+//     ?token= in the address bar (T25 strips it at load), so the SERVER
+//     appends ?token= to iframe_src itself when the proxy's token gate is
+//     on (handleInstanceDshInfo) — the embed is a dedicated origin and its
+//     first navigation must carry the token.
 //     The proxy validates it, syncs the HttpOnly cookie on its own
 //     origin, and 302-redirects to a token-free URL, so the embedded
 //     document never keeps the token in its location.search. The
-//     renderer only detects a server-tokenized src (no double-append),
-//     falls back to an address-bar token, and warns when a remote page
-//     ends up with a token-less src. Locally the iframe is never
-//     token-bearing (loopback clients bypass the gate).
+//     renderer only detects a server-tokenized src (no double-append) and
+//     warns when a remote page ends up with a token-less src — it never
+//     reads a token out of the address bar (T24 disposed that dead
+//     fallback). Locally the iframe is never token-bearing (loopback
+//     clients bypass the gate).
 
 class DshWebRenderer {
     constructor() {
@@ -350,6 +352,15 @@ class DshWebRenderer {
 
         const tick = async () => {
             if (abort.aborted) return;
+            // Issue #143 T24: the credential is proven dead. This loop uses a
+            // bare fetch AND its success branch navigates the iframe (the
+            // renderer's "auto-recovery dial" — a fresh cross-origin first
+            // navigation), so once the latch is set it must do neither: no
+            // request charged against the per-IP auth limiter, no new iframe
+            // navigation. Same stop signal #137 put on the scope poll below.
+            // The only recovery is the full page load after a re-login, whose
+            // fresh activate() builds a fresh iframe and a fresh poll.
+            if (window.state && window.state.authExpired === true) return;
             if (Date.now() - startedAt > TIMEOUT_MS) {
                 const inst = window.state && window.state.instances
                     ? window.state.instances.find(i => i.id === id)
@@ -365,6 +376,12 @@ class DshWebRenderer {
             try {
                 const resp = await fetch('/api/instances/dsh?id=' + encodeURIComponent(id));
                 if (abort.aborted) return;
+                // T24 rework F1: the revoke can land WHILE this request is in
+                // flight. What comes back is a dial instruction (frame.src =
+                // the tokenized iframe src, a NEW cross-origin first
+                // navigation), so the latch is re-asked after the await and
+                // before any navigation: the late answer is dropped.
+                if (window.state && window.state.authExpired === true) return;
                 if (resp.ok) {
                     const data = await resp.json();
                     if (data.iframe_src) {
@@ -428,20 +445,25 @@ class DshWebRenderer {
     }
 
     // _tokenizeIframeSrc: iframe URL token handling for remote mode.
-    // The mw_token cookie is HttpOnly — JavaScript can never read it,
-    // and portal/login flows have no ?token= in the address bar, so the
-    // SERVER appends ?token= to iframe_src itself when the proxy's
-    // token gate is on (handleInstanceDshInfo). Here we only:
+    // The browser session credential is an HttpOnly lease cookie the page
+    // can never read, and login flows carry no ?token= in the address bar
+    // (T25 strips it at load), so the SERVER appends ?token= to iframe_src
+    // itself when the proxy's token gate is on (handleInstanceDshInfo) —
+    // the embed is a dedicated origin and its FIRST navigation must carry
+    // the credential. Here we only:
     //   - accept a server-tokenized src (no warning, no double-append);
-    //   - fall back to the address-bar token for a src that somehow
-    //     lacks one (belt and braces);
     //   - warn when a remote page ends up with a token-less src (the
-    //     embed will 401).
+    //     proxy's mandatory gate will 401 that first navigation).
+    // The address-bar token fallback this function used to carry is GONE
+    // (T24, disposing T25 arbitration F3): after T25 no master token
+    // survives in location.search, so the branch could never fire again,
+    // and leaving it in would mean page JS still hunts a master token in
+    // order to build a credential URL.
     // Locally the iframe stays token-free (loopback clients bypass the
-    // gate). The proxy validates the first navigation, syncs the
-    // HttpOnly cookie on its own origin, and 302-redirects to a
-    // token-free URL, so the embedded document never KEEPS the
-    // credential in its location.search.
+    // gate). The proxy validates the first navigation, syncs the HttpOnly
+    // cookie on its own origin, and 302-redirects to a token-free URL, so
+    // the embedded document never KEEPS the credential in its
+    // location.search.
     _tokenizeIframeSrc(src) {
         // Remote detection: window.isRemoteAccess() (framework.js,
         // single source of truth; loopback IPv4/IPv6 literals included).
@@ -450,18 +472,13 @@ class DshWebRenderer {
                 this._remoteAuthMissing = false;
                 return src;
             }
-            const p = new URLSearchParams(window.location.search);
-            const token = p.get('token') || '';
-            if (token) {
-                this._remoteAuthMissing = false;
-                const sep = src.indexOf('?') === -1 ? '?' : '&';
-                return src + sep + 'token=' + encodeURIComponent(token);
-            }
-            // Remote page with a token-less src and no address-bar
-            // token: the proxy's mandatory token gate will 401 the
-            // first iframe navigation. Keep the frame hidden behind
+            // Remote page with a token-less src: the server issued no
+            // credential for it, so the proxy's mandatory token gate will
+            // 401 the first iframe navigation. Keep the frame hidden behind
             // the loading placeholder and surface a hint
-            // (REVIEW-2026-08-15.md #13).
+            // (REVIEW-2026-08-15.md #13). The only browser-side recovery
+            // is a fresh login and the FULL page reload it performs — that
+            // reload re-runs this poll against a re-issued iframe_src.
             this._remoteAuthMissing = true;
             return src;
         }
@@ -620,7 +637,7 @@ class DshWebRenderer {
         if (this._remoteAuthMissing) {
             dshWarning.hidden = false;
             dshWarning.classList.add('dsh-warning-danger');
-            dshWarning.textContent = '⚠ Remote access requires authentication: this page has no usable token, so the dsh panel cannot load. Open it via a ?token= URL (or log in on the main page first), then refresh this page';
+            dshWarning.textContent = '⚠ Remote access requires authentication: the server issued this embed no credential, so the dsh panel cannot load. Log in on the main page and reload this page';
             return;
         }
         // 2. Restriction effectiveness (version / overlay).
