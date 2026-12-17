@@ -59,6 +59,7 @@ Important behavior notes:
   - `--opencode-auth` is upstream-only and has an independent in-memory random default; `OPENCODE_SERVER_PASSWORD` is not the client master token. Main/dsh/Portal gates share only the current process authn center.
   - Use `mw config get-auth --instance <daemonID> [--reveal]`, `set-auth --instance <daemonID>`, `regen --instance <daemonID>` and `clear-auth --instance <daemonID>`; missing/repeated/invalid IDs are errors. Clear retains valid empty-token JSON. Explicit credential flags expose argv; prefer hidden-input set-auth and never print tokens in banners/logs.
   - Empty main API requests return 401, browser navigation redirects to `/login`, and main `/login` returns 400 for empty, 401 for mismatch and 503 for read failure. dsh/Portal retain their documented 401/400/503 gates. Browser Cookies are per-daemon leases (`mw_main_`, `mw_dsh_`, `mw_portal_` with daemonID audience); legacy `mw_token` is cleanup-only.
+  - Portal external rows expose only `scope`, `repo_name`, `open_port`; never serialize other-daemon details. Open is a plain current-page protocol/hostname + `open_port` fixed-`/` link without token/lease/handoff/SSO. Same-host Cookies must not authenticate across daemons, and logout must not clear another daemon's main/dsh/Portal Cookies.
   - Optional TLS is supported via `--tls-cert/--tls-key`.
 - **Redaction**:
   - Stored output is redacted for common secret patterns (e.g. `sk-...`).

@@ -26,6 +26,10 @@
 			--link-color: #0366d6;
 			--alive-color: #28a745;
 			--dead-color: #ef4444;
+			/* issue #139 (T21): accent for the EXTERNAL scope badge and its
+			   "Separate login" status. Colour only — the data boundary itself is
+			   enforced server-side (T20); this page only renders what it is given. */
+			--external-color: #0e7490;
 			--card-bg: #ffffff;
 			--card-shadow: 0 4px 24px rgba(0,0,0,0.08);
 			--card-border: #e1e4e8;
@@ -95,6 +99,7 @@
 				--link-color: #66ccff;
 				--alive-color: #22c55e;
 				--dead-color: #ef4444;
+				--external-color: #22b8cf;
 				--card-bg: #222222;
 				--card-shadow: 0 4px 24px rgba(0,0,0,0.3);
 				--card-border: #333;
@@ -424,6 +429,63 @@
 			   `:hover` alone would animate the hover-in and snap on hover-out. */
 			transition: background 0.15s ease, border-color 0.15s ease;
 		}
+		/* ---------- issue #139 (T21): self / external scope ----------
+		   scope-badge marks which row is the holder's own daemon (exactly one,
+		   decided by the server's `scope` field, never guessed in the page).
+		   The external row renders the server's absence of details as a FIXED
+		   placeholder + independent-auth note — not a CSS mask over live data. */
+		.scope-badge {
+			display: inline-block;
+			font-size: var(--fs-badge);
+			font-weight: 600;
+			letter-spacing: 0.5px;
+			padding: 2px 10px;
+			border-radius: 12px;
+			margin-bottom: 4px;
+		}
+		.scope-badge.scope-self {
+			background: rgba(3, 102, 214, 0.12);
+			color: var(--link-color);
+		}
+		.scope-badge.scope-external {
+			background: rgba(14, 116, 144, 0.12);
+			color: var(--external-color);
+		}
+		.repo-name {
+			display: block;
+		}
+		.self-meta {
+			font-size: var(--fs-label);
+			color: var(--text-secondary);
+			margin-top: 2px;
+		}
+		.details-placeholder {
+			display: inline-flex;
+			align-items: center;
+			gap: 8px;
+			font-size: var(--fs-meta);
+			color: var(--text-secondary);
+			background: var(--panel-bg);
+			border-radius: 8px;
+			padding: 6px 10px;
+		}
+		.details-dots {
+			letter-spacing: 1px;
+		}
+		.external-note {
+			font-size: var(--fs-meta);
+			margin-top: 6px;
+		}
+		.external-subnote {
+			font-size: var(--fs-label);
+			color: var(--text-secondary);
+			margin-top: 2px;
+		}
+		.external-status {
+			font-size: var(--fs-badge);
+			color: var(--external-color);
+			white-space: nowrap;
+		}
 		#loading {
 			font-size: var(--fs-meta);
 			color: var(--text-secondary);
@@ -545,6 +607,19 @@
 				grid-column: 1 / -1;
 				grid-row: 3;
 			}
+			/* issue #139 (approved narrow design): Open spans the card bottom so
+			   the touch target keeps HIG height; the em-dash placeholder keeps
+			   the slot readable when open_port is 0. The details/placeholder cell
+			   reuses the col-path full-width slot unchanged, so external cards
+			   stay readable at 390px. */
+			.instances-table td.col-link {
+				grid-column: 1 / -1;
+				grid-row: 4;
+				justify-self: stretch;
+			}
+			.instances-table td.col-link .action-link {
+				width: 100%;
+			}
 			/* Field names come from data-label, because thead is hidden. Same
 			   --fs-label as the desktop <th>: one role, one size. */
 			.instances-table td::before {
@@ -590,7 +665,7 @@
 				<tr>
 					<th scope="col">Repository</th>
 					<th scope="col">Port</th>
-					<th scope="col">Path</th>
+					<th scope="col">Path / details</th>
 					<th scope="col">Status</th>
 					<th scope="col">Link</th>
 				</tr>
@@ -728,32 +803,49 @@
 
 			procs.forEach(function(p) {
 				var tr = document.createElement('tr');
+				// issue #139 (T21): the server's `scope` field is the ONLY self
+				// discriminator (T20 DTO contract, PLAN §2.4). A missing or
+				// unknown scope renders as external — the safe reading hides
+				// details, never guesses them from field presence.
+				var self = p.scope === 'self';
 
-				tr.appendChild(cell('col-repo', 'Repository', p.repo_name));
-				// port 0 == nothing to point at; render an em dash instead of "0".
-				tr.appendChild(cell('col-port', 'Port', p.port > 0 ? String(p.port) : '\u2014'));
+				var repoTd = cell('col-repo', 'Repository', null);
+				var scopeBadge = document.createElement('span');
+				scopeBadge.className = 'scope-badge ' + (self ? 'scope-self' : 'scope-external');
+				scopeBadge.textContent = self ? 'SELF' : 'EXTERNAL';
+				repoTd.appendChild(scopeBadge);
+				var repoName = document.createElement('span');
+				repoName.className = 'repo-name';
+				repoName.textContent = p.repo_name;
+				repoTd.appendChild(repoName);
+				tr.appendChild(repoTd);
 
-				var pathTd = cell('col-path', 'Path', p.path);
-				tr.appendChild(pathTd);
+				// open_port (not the old `port`): entry metadata only. Liveness and
+				// entry reachability are separate judgements (§2.4): alive can be
+				// true with open_port 0, and only open_port > 0 renders an anchor.
+				// port 0 == nothing to point at; em dash instead of "0".
+				tr.appendChild(cell('col-port', 'Port', p.open_port > 0 ? String(p.open_port) : '\u2014'));
 
-				var statusTd = cell('col-status', 'Status', null);
-				var badge = document.createElement('span');
-				badge.className = 'status-badge ' + (p.alive ? 'alive' : 'dead');
-				var dot = document.createElement('span');
-				dot.className = 'status-dot';
-				badge.appendChild(dot);
-				badge.appendChild(document.createTextNode(p.alive ? 'Alive' : 'Dead'));
-				statusTd.appendChild(badge);
-				tr.appendChild(statusTd);
+				if (self) {
+					renderSelfCells(tr, p);
+				} else {
+					renderExternalCells(tr, p);
+				}
 
+				// Open (§2.5 第 3/4 条): built ONLY from the current page's
+				// protocol + hostname and the numeric open_port — never a host or
+				// URL from the registry. Fixed root path, no query, no fragment,
+				// no token, no lease, no handoff: the target daemon stays the
+				// final authorizer and shows its own login when needed.
 				var linkTd = cell('col-link', 'Link', null);
-				if (p.alive && p.port > 0) {
+				if (p.open_port > 0) {
 					var a = document.createElement('a');
 					a.className = 'action-link';
-					a.href = window.location.protocol + '//' + window.location.hostname + ':' + p.port + '/';
+					a.href = window.location.protocol + '//' + window.location.hostname + ':' + p.open_port + '/';
 					a.textContent = 'Open';
 					a.target = '_blank';
-					a.rel = 'noopener';
+					a.rel = 'noopener noreferrer';
+					a.referrerPolicy = 'no-referrer';
 					linkTd.appendChild(a);
 				} else {
 					linkTd.textContent = '\u2014';
@@ -762,6 +854,65 @@
 
 				tbody.appendChild(tr);
 			});
+		}
+
+		// self branch — the holder's own daemon keeps the pre-#139 detail row:
+		// path, instance identity, start time, and the Alive/Dead badge
+		// (`alive` is independent of `open_port`: a stale row can read
+		// Alive with no Open, PLAN §2.4).
+		function renderSelfCells(tr, p) {
+			var pathTd = cell('col-path', 'Path', p.path);
+			var meta = document.createElement('div');
+			meta.className = 'self-meta';
+			meta.textContent = 'instance ' + p.instance_id + ' \u00b7 pid ' + p.pid
+				+ ' \u00b7 hash ' + p.repo_hash + ' \u00b7 started ' + p.started_at;
+			pathTd.appendChild(meta);
+			tr.appendChild(pathTd);
+
+			var statusTd = cell('col-status', 'Status', null);
+			var badge = document.createElement('span');
+			badge.className = 'status-badge ' + (p.alive ? 'alive' : 'dead');
+			var dot = document.createElement('span');
+			dot.className = 'status-dot';
+			badge.appendChild(dot);
+			badge.appendChild(document.createTextNode(p.alive ? 'Alive' : 'Dead'));
+			statusTd.appendChild(badge);
+			tr.appendChild(statusTd);
+		}
+
+		// external branch — the server only ever sends scope, repo_name and
+		// open_port for these (T20 whitelist); details are ABSENT, not masked.
+		// The copy below is fixed page text (textContent only): a fixed
+		// "Details not shared" placeholder plus the independent-authentication
+		// note. The Portal has not checked the target, so no credential verdict
+		// of any kind appears (§2.5 第 2 条).
+		function renderExternalCells(tr, p) {
+			var detailsTd = cell('col-path', 'Details', null);
+			var placeholder = document.createElement('div');
+			placeholder.className = 'details-placeholder';
+			var dots = document.createElement('span');
+			dots.className = 'details-dots';
+			dots.setAttribute('aria-hidden', 'true');
+			dots.textContent = '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022';
+			placeholder.appendChild(dots);
+			placeholder.appendChild(document.createTextNode('Details not shared'));
+			detailsTd.appendChild(placeholder);
+			var note = document.createElement('div');
+			note.className = 'external-note';
+			note.textContent = 'Independent authentication required at the target.';
+			detailsTd.appendChild(note);
+			var sub = document.createElement('div');
+			sub.className = 'external-subnote';
+			sub.textContent = 'No path, PID, instance ID, hash, start time, or alive state.';
+			detailsTd.appendChild(sub);
+			tr.appendChild(detailsTd);
+
+			var statusTd = cell('col-status', 'Status', null);
+			var status = document.createElement('span');
+			status.className = 'external-status';
+			status.textContent = 'Separate login';
+			statusTd.appendChild(status);
+			tr.appendChild(statusTd);
 		}
 
 		document.getElementById('login-btn').addEventListener('click', login);

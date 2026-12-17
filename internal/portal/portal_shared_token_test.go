@@ -3,9 +3,11 @@ package portal
 // T50 (PLAN §5.C.4 第 1 条, §2.2 第 1/2/8 条, T50 卡): the Portal login,
 // route check and cookie refresh authenticate against the SHARED dynamic
 // token — the daemon-wide authn centre's current in-memory snapshot behind
-// cfg.ClientToken — and never against cfg.AuthToken, the startup snapshot /
-// explicit -auth value. These tests pin the full status matrix on the one
-// protected surface (/api/list, withAuth) and POST /api/auth:
+// cfg.ClientToken, which after T20b is the ONLY client-token source
+// portal.Config has (the retired startup-snapshot / -auth field is gone, so
+// there is no second value that could mask the shared state). These tests
+// pin the full status matrix on the one protected surface (/api/list,
+// withAuth) and POST /api/auth:
 //
 //	unknown (nil bridge / failed refresh) → 503, never 401, no last-good pass
 //	empty centre                            → protected route 401, /api/auth 400
@@ -25,6 +27,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -140,7 +143,10 @@ func portalList(p *Portal, cookieToken, queryToken, bearer string) *httptest.Res
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 	rec := httptest.NewRecorder()
-	p.withAuth(p.handleList)(rec, req)
+	// T20: every /api/list answer rides listHandler, the route entry that
+	// plants Cache-Control: no-store before withAuth — so these helpers test
+	// what newServer actually serves, header included.
+	p.listHandler()(rec, req)
 	return rec
 }
 
@@ -190,7 +196,7 @@ func portalListWithLease(p *Portal, lease string) *httptest.ResponseRecorder {
 		}
 	}
 	rec := httptest.NewRecorder()
-	p.withAuth(p.handleList)(rec, req)
+	p.listHandler()(rec, req)
 	return rec
 }
 
@@ -330,16 +336,17 @@ func TestSharedTokenRotationOldAndNew(t *testing.T) {
 	}
 }
 
-// TestFlagSnapshotNoLongerMasksSharedFile pins T50 第 1 条 on the one seam
-// the flag used to own: cfg.AuthToken carries a DIFFERENT value than the
-// shared auth.json behind the bridge, and the flag masks nothing — the
-// flag value is 401 everywhere, the file value passes everywhere.
+// TestFlagSnapshotNoLongerMasksSharedFile pins T50 第 1 条 after T20b: the
+// seam the -auth flag used to own no longer exists on portal.Config at all
+// (TestConfigCarriesNoTokenSnapshotField pins that structurally), so a
+// flag-shaped foreign credential masks nothing — it is 401 everywhere, the
+// bridge value passes everywhere, and the session lease verifies only under
+// the bridge value.
 func TestFlagSnapshotNoLongerMasksSharedFile(t *testing.T) {
 	centre := &dynCentre{token: "FILE-TOKEN-cccccccc", loadOK: true}
 	p := newTestPortal(Config{
 		PortalPort:  12392,
 		Host:        "localhost",
-		AuthToken:   "FLAG-TOKEN-dddddddd", // the retired -auth/snapshot value
 		RegistryDir: t.TempDir(),
 		ClientToken: centre.source(),
 	})
@@ -526,14 +533,42 @@ func TestLoadFailureIs503Never401NorPass(t *testing.T) {
 	}
 }
 
+// TestConfigCarriesNoTokenSnapshotField is T20b's structural pin: no member
+// of portal.Config may hold a client token. The bridge is a func, and every
+// other member is a plain non-credential value (port, host, paths, identity),
+// so a startup snapshot or an explicit -auth copy has nowhere to live and no
+// gate can fall back to one. A future field named *Token with a value type
+// fails here instead of quietly reintroducing the T50 hazard.
+func TestConfigCarriesNoTokenSnapshotField(t *testing.T) {
+	rt := reflect.TypeOf(Config{})
+	bridges := 0
+	for i := 0; i < rt.NumField(); i++ {
+		f := rt.Field(i)
+		if !strings.Contains(f.Name, "Token") {
+			continue
+		}
+		if f.Type.Kind() != reflect.Func {
+			t.Fatalf("portal.Config exposes a value-typed token field %s (%s): a snapshot source is back", f.Name, f.Type)
+		}
+		bridges++
+	}
+	if bridges != 1 {
+		t.Fatalf("portal.Config token sources = %d, want exactly the one ClientToken bridge", bridges)
+	}
+	if _, ok := rt.FieldByName("AuthToken"); ok {
+		t.Fatal("portal.AuthToken must be retired (T20b)")
+	}
+}
+
 // TestNilBridgeFailsClosed documents the un-wired state: a hand-assembled
-// Portal without the bridge reports UNKNOWN everywhere — 503, never the
-// cfg.AuthToken fallback T50 removes.
+// Portal without the bridge reports UNKNOWN everywhere — 503, and after
+// T20b there is no snapshot field on Config to fall back to at all, so the
+// only credential the presented value can ever be checked against is the
+// bridge that is missing.
 func TestNilBridgeFailsClosed(t *testing.T) {
 	p, err := New(Config{
 		PortalPort:  12395,
 		Host:        "localhost",
-		AuthToken:   "SNAPSHOT-VALUE-7777",
 		RegistryDir: t.TempDir(),
 		InstanceID:  fixturePortalID(),
 	})
@@ -664,13 +699,14 @@ func byteToString(b byte) string { return string([]byte{b}) }
 // TestPortalStartupBannerCarriesNoToken pins PLAN §4.2.1 owner 裁定 and
 // §2.2 DoD 8 on the holder banner: the remote access token value — full
 // value and prefix/suffix fragments — never appears in the banner output,
-// and NO printf in portal.go may reference the token config again.
+// and NO printf in portal.go may reference a token source again. The value
+// now reaches the Portal only through the ClientToken bridge (T20b removed
+// the snapshot field that used to be printed verbatim pre-T50).
 func TestPortalStartupBannerCarriesNoToken(t *testing.T) {
 	const secret = "BANNER-SECRET-a1b2c3d4"
 	p := newTestPortal(Config{
 		PortalPort:  12398,
 		Host:        "localhost",
-		AuthToken:   secret, // pre-T50 this exact value hit the banner verbatim
 		RegistryDir: t.TempDir(),
 		ClientToken: (&dynCentre{token: secret, loadOK: true}).source(),
 	})
@@ -703,16 +739,20 @@ func TestPortalStartupBannerCarriesNoToken(t *testing.T) {
 	}
 
 	// Structural guarantee: no printf/Println anywhere in the production
-	// source still references the token config. Scanning the WHOLE file, not
-	// just the banner, so a future re-print fails here (§2.2 DoD 8).
+	// source still references a token source (bridge field or any future
+	// snapshot field). Scanning the WHOLE file, not just the banner, so a
+	// future re-print fails here (§2.2 DoD 8). The pattern is deliberately
+	// "Token"-shaped rather than one fixed field name, so it survives T20b's
+	// removal of the snapshot field and still fails if any token value is
+	// ever printed again.
 	src, err := os.ReadFile(filepath.Join(".", "portal.go"))
 	if err != nil {
 		t.Fatalf("read portal.go: %v", err)
 	}
-	printTokenRef := regexp.MustCompile(`(?i)(Printf|Println|Print)\([^\n]*AuthToken`)
+	printTokenRef := regexp.MustCompile(`(Printf|Println|Print)\([^\n]*[A-Za-z_]Token`)
 	if loc := printTokenRef.FindIndex(src); loc != nil {
 		line := 1 + bytes.Count(src[:loc[0]], []byte("\n"))
-		t.Fatalf("portal.go:%d prints the token config again: %s", line, bytes.TrimRight(src[loc[0]:loc[1]], "\n"))
+		t.Fatalf("portal.go:%d prints a token source again: %s", line, bytes.TrimRight(src[loc[0]:loc[1]], "\n"))
 	}
 }
 

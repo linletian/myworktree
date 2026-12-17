@@ -320,7 +320,7 @@ func TestPortalOpenLinkCarriesNoCredential(t *testing.T) {
 		t.Fatal("Open link href not found in served source")
 	}
 	hrefLine := s[i : strings.Index(s[i:], "\n")+i]
-	if !strings.Contains(hrefLine, "window.location.hostname") || !strings.Contains(hrefLine, "p.port") {
+	if !strings.Contains(hrefLine, "window.location.hostname") || !strings.Contains(hrefLine, "p.open_port") {
 		t.Fatalf("Open link must point at the target daemon origin: %q", hrefLine)
 	}
 	for _, forbidden := range []string{"token", "mw_", "lease", "handoff", "csrf"} {

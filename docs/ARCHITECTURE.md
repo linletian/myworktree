@@ -50,7 +50,7 @@ It does **not** analyze project code or prevent concurrent write conflicts insid
 - `~/.config/myworktree/auth.json` — **legacy global configuration, not a client-token source**. New daemons never import, clear or delete its token automatically; existing non-auth settings such as `log_buffer_bytes` continue to load from it.
 - `~/.config/myworktree/<repo-hash>/server.json` — per-project listener config (`listen_port`, legacy persistent `instance_id`); this stable ID is deliberately not the token filename or lease audience.
 - `~/.config/myworktree/portal/` — shared Portal registry directory:
-  - `<daemonID>.json` — per-daemon registration. The current `/api/list` contract still exposes its full details (`instance_id`, `pid`, `port`, `host`, `repo_name`, `repo_hash`, `started_at`, `path`, liveness fields; **no auth_token**).
+  - `<daemonID>.json` — local per-daemon registration input. The server parses it but never serializes the registry wholesale: self uses the detail DTO, while every other process is reduced to `scope`, `repo_name`, `open_port` (no token, lease or external details).
   - `portal.json` — current Portal holder (`instance_id`, `port`, `updated_at`).
 
 ### 3.2 State model
@@ -517,6 +517,17 @@ All five config forms require exactly one valid 64-lowercase-hex `--instance`; a
 - **Upgrade and OS-user boundary.** Stop old daemons and old Portal holders before starting the new version; mixed old/new authentication domains are not compatibility guarantees. Upgrades do not import, migrate, clear or delete legacy global tokens. Per-process files prevent credential cross-use in browsers/network gates but are not a sandbox against a malicious process running as the same OS user.
 - **Sandbox authentication.** Runtime probes use an independent worktree, binary, configuration root, fixed non-production ports and log directory. They never read, generate, rotate, clear or delete real user token files and never run instance-targeted config commands against production. Fake tokens stay in the temporary configuration root and never enter argv, logs, screenshots, test failure output or evidence. The default remains one sandbox daemon; an issue-specific two-daemon matrix is allowed only when its owner, both configuration roots/binaries/ports, logs and cleanup commands are explicitly registered. Clean up only task-owned resources and confirm ports/processes are released.
 
+### 6.4 Portal process-scope data flow and threat model
+
+- **Registry → typed response.** `listHandler` sets `Cache-Control: no-store` before `withAuth` or any early return, covering 200, 401, token-unavailable 503 and duplicate-holder 503. Static error bodies contain no registration name/detail. The handler then parses local registry input and serializes `listSelfRow` / `listExternalRow`, never a registry map. Self has exactly `scope`, `repo_name`, `open_port`, `instance_id`, `pid`, `repo_hash`, `started_at`, `path`, `alive`; external has exactly `scope`, `repo_name`, `open_port`. Withheld fields are absent, not null/empty/masked, and raw `port`, `host`, token, lease and authentication state are never external fields.
+- **Server-side minimization is the boundary.** Only name, scope and entry port are shared external metadata; `open_port` appears in the resulting URL and is not claimed secret. CSS hiding is not data protection. Portal does not read other daemons' token files, perform token-verification RPCs or issue their leases. The target daemon remains the final authorizer.
+- **Strict parse, dedup, filename order.** Bad JSON, invalid/missing content ID, blank repo name, present non-integer port, or non-integer PID skips a row. Missing/out-of-range integer port keeps a row with no entry; missing/null PID is dead. Content IDs are deduplicated across all parsed filenames before filename checks: duplicate external rows are all dropped, duplicate holder IDs return one static no-store 503, and a unique ID whose filename is not `<instance_id>.json` is dropped. No multi-self or alternate self is allowed.
+- **Liveness ≠ entry reachability.** `open_port` requires a registered port in 1..65535, live PID and one successful TCP dial. Self `alive` is PID-only and stale self rows retain all details; failed TCP can therefore coexist with `alive=true, open_port=0`. External omits `alive`, and dead external rows remain name-only with `open_port=0`. Dead PIDs and invalid/missing ports do not dial; every other row costs at most one dial.
+- **Bounded probing.** The existing one-second `tcpProbeTimeout` and serial list loop are retained. N parsed, unique, filename-valid rows have an N×1-second worst-case probe bound. There is no extra probe for alive, no second timeout system and no change to registry cleanup.
+- **Two dashboard row types.** Self retains path, identity, start time and alive display. External renders fixed details-not-shared placeholders and independent-authentication guidance from `textContent`; it never claims token mismatch and never reads self-only fields. An unknown scope takes the external safe branch.
+- **Open is not a credential channel.** The page uses only `window.location.protocol`, `window.location.hostname` and numeric `open_port` to form a fixed `/` URL, with no query, fragment, token, lease, handoff, postMessage or SSO. `_blank` links carry `noopener noreferrer` and `no-referrer`. Registry host/URL input cannot choose an arbitrary destination. The target shows its own login unless its own valid main lease exists.
+- **Holder migration and Cookie/logout boundary.** A→B migration makes A's Portal lease fail B's audience check; B requires B's token and fresh login, and self is recomputed solely from B's content ID. Per-daemon names plus purpose/audience allow same-host Cookie coexistence without cross-daemon authentication, but do not remove the host-wide replay risk in §6.2. Logout clears only the current holder's Portal lease and legacy `mw_token`, never another daemon's main/dsh/Portal Cookie or token generation. `-portal-port 0` writes no registration and is therefore invisible to other Portal lists; `/s/` reverse proxying remains unimplemented.
+
 ## 7. MCP extensibility
 - Core managers (worktree/instance) are transport-agnostic.
 - `internal/mcp` exposes tool names; server dispatch maps tool calls to existing core managers without rewriting core.
@@ -530,7 +541,8 @@ Browser (iframe src = /__opencode/<id>/ — full-page SPA root)
   │ GET /__opencode/<id>/
   ▼
 myworktree mux (withAuth + Token/Cookie)
-  │ Strip /__opencode → ReverseProxy → inject Basic auth + ?directory=<worktree>
+  │ Strip /__opencode → ReverseProxy → inject Basic auth
+  │   + default x-opencode-directory=<worktree> header for directory-less GET/HEAD API
   │   + classify request directory vs instance worktree → in/out-of-scope
   │   + rewrite HTML (assets re-route, <base> + injected script, CSP hash)
   ▼

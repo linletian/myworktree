@@ -94,6 +94,10 @@
 - 默认同时只起 1 个沙盒 daemon。确需双 daemon 的专项认证矩阵必须在执行前登记例外：所有者、两个 worktree/二进制、两个独立配置根、两个固定非生产端口、日志路径和清理命令；浏览器并发仍为 1。
 - 清理时先确认自己启动的进程树已停止、端口已释放，再删除自己的临时配置根和假 token；只清理本任务创建的资源。graceful Shutdown 超时/错误留下的文件不得借清理名义删除其他实例或真实用户文件。
 
+### Portal 最小元数据与 Open 边界
+
+Portal external 行只能共享 `scope/repo_name/open_port`，其他进程详情不得由服务端下发；Open 只是当前页 protocol/hostname + `open_port` 的普通固定 `/` 链接，不得携带 token、lease、handoff 或 SSO，目标 daemon 最终授权。同 host Cookie 以名称、purpose 和 audience 隔离，不得跨 daemon 认证；logout 不得清其他 daemon 的 main/dsh/Portal Cookie。
+
 ## 9. 提交前必须做隐私检查，历史提交不回溯
 
 提交前对**本次要提交的内容**（staged diff + 新增文件 + commit message）逐项隐私核对；这比 §6 的“检查敏感信息”给出具体口径：

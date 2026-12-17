@@ -1398,7 +1398,7 @@ Response (200):
 
 `/__opencode/<id>/*`
 
-Reverse proxy to the opencode HTTP server backing the given instance. Protected by the current daemon's process-token/lease authentication (same as all instance routes). Go-side proxy injects `Authorization: Basic base64("opencode:"+password)` using the separate opencode upstream credential and adds `?directory=<worktree>` to GET/HEAD API requests when missing from the original query. HTML navigation responses are rewritten (assets re-routed through the proxy, `<base>` + injected script for URL rewriting, localStorage server-list normalization, and cross-worktree switch-entry hiding) with a matching CSP hash.
+Reverse proxy to the opencode HTTP server backing the given instance. Protected by the current daemon's process-token/lease authentication (same as all instance routes). Go-side proxy injects `Authorization: Basic base64("opencode:"+password)` using the separate opencode upstream credential and, for directory-less GET/HEAD API calls without an explicit directory source, sets the `x-opencode-directory=<worktree>` request header. Explicit directory sources are preserved. HTML navigation responses are rewritten (assets re-routed through the proxy, `<base>` + injected script for URL rewriting, localStorage server-list normalization, and cross-worktree switch-entry hiding) with a matching CSP hash.
 
 - Returns `404` if the instance does not exist or `kind` is not `"opencode-web"`
 - Returns `503` if the opencode server is not yet listening
@@ -1607,35 +1607,52 @@ Errors:
 ### List instances
 `GET /api/list`
 
-**Authentication required**: the current holder's `mw_portal_<daemonID>_lease`, or an explicit Bearer/query master token for a stateless API call. Empty token state returns `401`, stale/invalid credentials return `401`, and unavailable token configuration returns `503`.
+**Authentication required**: the current holder's `mw_portal_<daemonID>_lease`, or an explicit Bearer/query master token for a stateless API call. Empty token state returns `401`, stale/invalid credentials return `401`, and unavailable token configuration returns `503`. Unauthenticated responses contain no registered names or details.
 
-Returns JSON with all running instances and Portal status. Each successful **lease-Cookie** request refreshes that Portal lease to a new 24-hour expiry; a Bearer/query request emits no session `Set-Cookie`.
+`Cache-Control: no-store` is set by `listHandler` **before** `withAuth`, any authentication decision or early return. It therefore covers a successful `200`, authentication `401`, the token-unavailable `503` from `withAuth`, and the duplicate-holder `503`. Error bodies are static and contain no registration name, instance detail, token or lease.
 
-Response:
+Each successful **lease-Cookie** request refreshes that Portal lease to a new 24-hour expiry; a Bearer/query request emits no session `Set-Cookie`. The response uses server-side typed DTOs, not serialized registry maps:
+
 ```json
 {
   "is_portal": true,
   "portal_port": 12345,
   "processes": [
     {
+      "scope": "self",
+      "repo_name": "holder-project",
+      "open_port": 50053,
       "instance_id": "<daemonID>",
       "pid": 12345,
-      "port": 50053,
-      "host": "0.0.0.0",
-      "repo_name": "myproject",
-      "repo_hash": "a1b2c3d4e5f6",
+      "repo_hash": "<repo-hash>",
       "started_at": "2024-03-10T12:00:00Z",
       "path": "/abs/path/to/repo",
       "alive": true
+    },
+    {
+      "scope": "external",
+      "repo_name": "other-project",
+      "open_port": 0
     }
   ]
 }
 ```
 
-- `is_portal`: whether the current process holds the Portal port
-- `portal_port`: Portal port number
-- `alive`: the existing registry-list liveness result (PID liveness with the current TCP-probe semantics)
-- The current response retains the registered process details shown above, including `instance_id`, `pid`, `port`, `host`, `repo_hash`, `started_at`, `path` and `alive`. No token or lease is included.
+- `is_portal` and `portal_port` retain their envelope meanings. `processes` is always an array, including when empty.
+- A **self** row has exactly nine keys: `scope`, `repo_name`, `open_port`, `instance_id`, `pid`, `repo_hash`, `started_at`, `path`, `alive`. It is the unique row whose **content** `instance_id` equals the current holder's daemonID, and it keeps these details even when stale.
+- An **external** row has exactly three keys: `scope`, `repo_name`, `open_port`. `instance_id`, `pid`, `repo_hash`, `started_at`, `path`, `alive`, raw `port`, `host`, token, lease and authentication state are omitted as whole fields, never replaced by null, empty strings or masks. Other processes from the same repo remain external. A dead external row is retained with `open_port: 0`.
+- `open_port` equals the registered port only when it is in `1..65535`, its PID is alive **and** a TCP connection succeeds; otherwise it is `0`. Each accepted row costs at most one probe. Self `alive` is the independent PID-liveness result: PID alive with failed TCP gives `alive: true, open_port: 0`; a stale self row keeps `alive: false, open_port: 0` and all nine fields. External has no `alive` field. Missing/out-of-range ports and dead PIDs cost no probe.
+- Probing is serial with the existing **1 second** timeout per dialed row. For N parsed, unique, filename-valid rows, the worst-case list latency is **N × 1 second**; no second probe or timeout system is added, and this display judgment does not change registry-cleanup semantics.
+
+Malformed and duplicate registrations are handled before projection:
+
+- Bad JSON, missing/invalid `instance_id`, blank `repo_name`, a present non-integer `port` (including null, string, float, bool, object or array), or a non-integer `pid` skips the row. Missing `port`, integer `0`, negative or `>65535` keeps the row but forces `open_port: 0`. Missing/null `pid` is PID 0 and therefore dead.
+- Content IDs are deduplicated across all parsed rows **before** filename validation, including rows whose filename disagrees with their content. Every duplicate external ID is skipped in full; any duplicate current-holder ID returns one static `503` with no list or names. Malformed rows do not create duplicates.
+- After deduplication, a unique content ID whose filename is not exactly `<instance_id>.json` is skipped. No alternate self is selected.
+
+Portal login and list scope belong to the **current holder**. After holder A→B migration, A's old Portal lease fails B's audience check, B requires B's own process token and a fresh login, and the unique self row is recomputed from B's daemonID. Portal never validates other daemons' tokens or signs leases for them. `--portal-port 0` disables registration and listening, so that daemon does not appear in another Portal's list.
+
+Dashboard Open is an ordinary target-daemon URL built from the current page's `window.location.protocol` and `window.location.hostname` plus numeric `open_port`, with fixed path `/`: no query, fragment, token, lease, handoff or automatic SSO. Links use `target="_blank"`, `rel="noopener noreferrer"` and `referrerPolicy="no-referrer"`; names are rendered with `textContent`. The target daemon is the final authorizer and presents its own login unless its own valid main lease already exists. External rows use fixed “Details not shared” and independent-authentication text; the page does not claim a token mismatch. The `/s/<repo-hash>/` reverse proxy remains unimplemented.
 
 ### Portal status
 `GET /api/portal-status`
@@ -1650,7 +1667,7 @@ Response:
 ### Logout
 `POST /api/logout`
 
-**CSRF required**. Clears legacy `mw_token` and the current holder's `mw_portal_<daemonID>_lease` only. It does not clear main/dsh/other-daemon Cookies or trigger token-generation revocation. Portal has no long-connection registry and logout does not actively disconnect main/dsh transports; an already-issued stateless Portal lease can still authenticate until it expires or the token rotates.
+**CSRF required**. Clears legacy `mw_token` and the current holder's `mw_portal_<daemonID>_lease` only. It does not clear main/dsh Cookies or any other daemon's main/dsh/Portal Cookies, and does not trigger token-generation revocation. Portal has no long-connection registry and logout does not actively disconnect main/dsh transports; an already-issued stateless Portal lease can still authenticate until it expires or the token rotates.
 
 Body:
 ```json

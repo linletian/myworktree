@@ -349,7 +349,7 @@ Each command requires exactly one valid `--instance`; missing, repeated or malfo
 - Browsers store only per-daemon lease Cookies: `mw_main_<daemonID>_lease`, `mw_dsh_<daemonID>_lease` and `mw_portal_<daemonID>_lease`. Main/dsh leases are fixed for 24 hours; the current Portal holder's lease slides for 24 hours after successful Cookie-authenticated requests. Legacy `mw_token` is only cleared, never migrated or accepted, so an upgraded browser or a restarted daemon (new audience) requires re-login.
 - After the first successful main-site token bootstrap, the address-bar token is removed and same-origin API/WS/SSE traffic uses the lease Cookie. An explicit saved `?token=` bookmark can still request a new lease while that master token is valid. Multiple tabs on one daemon share and replace its same-purpose Cookie; existing connections keep their original expiry, while separate daemons use distinct Cookie names and do not overwrite one another.
 - Cookies are sent by **host, not port**. A malicious same-host service on another port can receive an `mw_*` lease and replay it to the original daemon; per-daemon names and purpose/audience prevent overwrites and cross-daemon authentication, not cross-port disclosure. Use separate hostnames or an equivalent deployment boundary when that residual risk matters.
-- Portal login accepts the current holder daemon's token and is independent of main/dsh sessions. Portal logout clears only its own Portal lease and legacy `mw_token`, not other daemons' main/dsh Cookies.
+- Portal login accepts the current holder daemon's token and is independent of main/dsh sessions. Portal logout clears only its own Portal lease and legacy `mw_token`, not other daemons' main/dsh/Portal Cookies.
 
 ### Upgrade, shutdown, and residual files
 
@@ -361,13 +361,14 @@ Graceful shutdown stops new requests, joins token-loader consumers, waits at mos
 
 `mw start --listen 0.0.0.0:0` starts a **Portal Dashboard** on port `12345` (configurable via `--portal-port`). The dashboard:
 
-- Lists all running instances across repos with auto-discovery
-- Click an instance to jump to its Web UI (directly via instance port — Portal reverse proxy `/s/<repo-hash>/` is planned but not yet implemented)
+- Auto-discovers registered daemons across repos. The current holder's **self** row keeps its existing details; every other process is **external** and shows only its name, a fixed details-not-shared note, independent-login guidance and, when reachable, Open. External PID/path/hash/instance ID/start time/alive and other details are omitted by the server, not merely hidden by CSS.
+- Open uses the current page's protocol/hostname plus `open_port`, opens a fixed `/` URL in a new window with `noopener noreferrer` and no-referrer, and carries no query, fragment, token, lease, handoff or automatic SSO. The target daemon asks for its own login when needed. The `/s/<repo-hash>/` reverse proxy is still not implemented.
 - Uses only the current holder's **HttpOnly lease Cookie** (`mw_portal_<daemonID>_lease`) for dashboard authentication; legacy `mw_token` is cleared and not accepted. `/api/*?token=` remains a stateless master-token API call and does not create a browser session; use the explicit dashboard login.
-- **CSRF protection** via double-submit cookie pattern on login/logout endpoints
-- The Portal lease has 24-hour **sliding expiration**, refreshed after successful Cookie-authenticated requests; Bearer/query master-token API calls do not refresh it.
+- After holder migration, the old holder's Portal lease is invalid at the new holder; log in with the new holder daemon's token so its unique self row can be computed.
+- **CSRF protection** via double-submit cookie pattern on login/logout endpoints. The Portal lease has 24-hour **sliding expiration**, refreshed after successful Cookie-authenticated requests; Bearer/query master-token API calls do not refresh it.
+- Logout clears only the current Portal lease and legacy `mw_token`, never another daemon's main/dsh/Portal Cookie.
 
-Set `--portal-port 0` to disable Portal registration/listening only; this daemon's token lifecycle is unchanged.
+Set `--portal-port 0` to disable Portal registration/listening only; the daemon does not appear in other Portal lists, and its own token lifecycle is unchanged.
 
 ### Tailscale HTTPS
 

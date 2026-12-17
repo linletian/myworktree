@@ -55,6 +55,19 @@ func fixturePortalID() string {
 	return hex.EncodeToString(b)
 }
 
+// staticTokenBridge is the fixture form of the production ClientToken bridge
+// (T40/T50 shape: token, generation, loadOK): one fixed token, always loaded
+// successfully. Since T20b removed the retired portal.Config.AuthToken
+// snapshot field, this helper IS the way a fixture states "this daemon has a
+// stable client token" — the same credential meaning the old
+// `AuthToken: "tok"` fixtures had, now on the one source any gate reads.
+// An empty argument keeps the other old meaning: a CONFIRMED empty centre,
+// which fails every protected route closed (401) while POST /api/auth keeps
+// its "not configured" 400.
+func staticTokenBridge(tok string) func() (string, uint64, bool) {
+	return func() (string, uint64, bool) { return tok, 1, true }
+}
+
 // newTestPortal builds a fixture Portal, injecting a fresh fixture audience
 // when the fixture did not name one. It calls the production New, so the
 // fail-closed rule below is exercised by every one of these fixtures too.
@@ -62,15 +75,14 @@ func newTestPortal(cfg Config) *Portal {
 	if cfg.InstanceID == "" {
 		cfg.InstanceID = fixturePortalID()
 	}
-	// T50: the fixture's static AuthToken becomes the dynamic centre behind a
-	// DEFAULT bridge, so every pre-T50 fixture keeps its stable-token meaning
-	// while production wires the real authn centre. Tests that pin rotation,
-	// load failure (503), the empty centre or the flag/file divergence assign
-	// cfg.ClientToken themselves — the helper never overrides an installed
-	// bridge, and cfg.AuthToken then masks nothing (it is read by no gate).
+	// A fixture that names no bridge gets a CONFIRMED EMPTY centre, which is
+	// fail-closed (protected routes 401, /api/auth 400) rather than an
+	// unauthenticated surface. Fixtures that want a stable token pass
+	// ClientToken: staticTokenBridge("tok"); tests that pin rotation, load
+	// failure (503) or the empty centre assign cfg.ClientToken themselves —
+	// the helper never overrides an installed bridge.
 	if cfg.ClientToken == nil {
-		fixtureToken := cfg.AuthToken
-		cfg.ClientToken = func() (string, uint64, bool) { return fixtureToken, 1, true }
+		cfg.ClientToken = staticTokenBridge("")
 	}
 	p, err := New(cfg)
 	if err != nil {
@@ -117,7 +129,7 @@ func TestRegistrationInstanceIDIsTheDaemonAudience(t *testing.T) {
 		PortalPort:   12345,
 		InstancePort: 54321,
 		Host:         "localhost",
-		AuthToken:    "test-token",
+		ClientToken:  staticTokenBridge("test-token"),
 		RegistryDir:  tmpDir,
 		RepoName:     "test-repo",
 		RepoHash:     "abc123",
@@ -161,7 +173,7 @@ func TestRegistrationFileWriteRead(t *testing.T) {
 		PortalPort:   12345,
 		InstancePort: 54321,
 		Host:         "localhost",
-		AuthToken:    "test-token",
+		ClientToken:  staticTokenBridge("test-token"),
 		RegistryDir:  tmpDir,
 		RepoName:     "test-repo",
 		RepoHash:     "abc123",
@@ -345,7 +357,7 @@ func TestPortalStructFields(t *testing.T) {
 	cfg := Config{
 		PortalPort:  12345,
 		Host:        "localhost",
-		AuthToken:   "test-token",
+		ClientToken: staticTokenBridge("test-token"),
 		RegistryDir: "/tmp/portal",
 		RepoName:    "test-repo",
 		RepoHash:    "abc123",
@@ -411,7 +423,7 @@ func TestRegistration_NoAuthTokenInFile(t *testing.T) {
 
 	cfg := Config{
 		PortalPort:  12345,
-		AuthToken:   "secret-token-should-not-be-in-file",
+		ClientToken: staticTokenBridge("secret-token-should-not-be-in-file"),
 		RegistryDir: tmpDir,
 		RepoName:    "test-repo",
 		RepoHash:    "abc123",
@@ -435,6 +447,12 @@ func TestRegistration_NoAuthTokenInFile(t *testing.T) {
 
 	if _, exists := reg["auth_token"]; exists {
 		t.Fatal("registration file should not contain auth_token")
+	}
+	// The value, not just the retired key: the registration file is read by
+	// every Portal on this machine, so the live client token must never ride
+	// into it (PLAN §2.2 第 8 条, §2.4 “Portal 不成为凭据代理”).
+	if strings.Contains(string(data), "secret-token-should-not-be-in-file") {
+		t.Fatal("registration file carries the fixture client token value")
 	}
 }
 
@@ -1348,7 +1366,7 @@ func TestPortalPortContention(t *testing.T) {
 			cfg := Config{
 				PortalPort:  portalPort,
 				Host:        "127.0.0.1",
-				AuthToken:   "test-token",
+				ClientToken: staticTokenBridge("test-token"),
 				RegistryDir: filepath.Join(tmpDir, fmt.Sprintf("client%d", idx)),
 				RepoName:    "test-repo",
 				RepoHash:    fmt.Sprintf("hash%d", idx),
@@ -1384,7 +1402,7 @@ func TestConcurrentRegistryReadWrite(t *testing.T) {
 	cfg := Config{
 		PortalPort:  12345,
 		Host:        "localhost",
-		AuthToken:   "test-token",
+		ClientToken: staticTokenBridge("test-token"),
 		RegistryDir: tmpDir,
 		RepoName:    "test-repo",
 		RepoHash:    "abc123",
@@ -1411,7 +1429,7 @@ func TestConcurrentRegistryReadWrite(t *testing.T) {
 			cfg := Config{
 				PortalPort:  12345,
 				Host:        "localhost",
-				AuthToken:   "test-token",
+				ClientToken: staticTokenBridge("test-token"),
 				RegistryDir: tmpDir,
 				RepoName:    "test-repo",
 				RepoHash:    fmt.Sprintf("concurrent%d", id),
@@ -1429,7 +1447,7 @@ func TestCleanupDuringGoroutines(t *testing.T) {
 	cfg := Config{
 		PortalPort:  12345,
 		Host:        "localhost",
-		AuthToken:   "test-token",
+		ClientToken: staticTokenBridge("test-token"),
 		RegistryDir: tmpDir,
 		RepoName:    "test-repo",
 		RepoHash:    "xyz789",
@@ -1442,7 +1460,7 @@ func TestCleanupDuringGoroutines(t *testing.T) {
 		cfg := Config{
 			PortalPort:  12345,
 			Host:        "localhost",
-			AuthToken:   "test-token",
+			ClientToken: staticTokenBridge("test-token"),
 			RegistryDir: tmpDir,
 			RepoName:    "test-repo",
 			RepoHash:    fmt.Sprintf("dead%d", i),
@@ -1486,7 +1504,7 @@ func TestStopAndClaimerLoopConcurrent(t *testing.T) {
 	cfg := Config{
 		PortalPort:  12346,
 		Host:        "127.0.0.1",
-		AuthToken:   "test-token",
+		ClientToken: staticTokenBridge("test-token"),
 		RegistryDir: tmpDir,
 		RepoName:    "test-repo",
 		RepoHash:    "stop123",
@@ -1510,7 +1528,7 @@ func TestRegistryDirDeletionRecovery(t *testing.T) {
 	cfg := Config{
 		PortalPort:  12347,
 		Host:        "localhost",
-		AuthToken:   "test-token",
+		ClientToken: staticTokenBridge("test-token"),
 		RegistryDir: tmpDir,
 		RepoName:    "test-repo",
 		RepoHash:    "recovery123",
@@ -1545,7 +1563,7 @@ func TestRegistryDirDeletionRecovery(t *testing.T) {
 func TestHandleAuth_EmptyTokenReturns400(t *testing.T) {
 	cfg := Config{
 		PortalPort:  12348,
-		AuthToken:   "",
+		ClientToken: staticTokenBridge(""),
 		RegistryDir: t.TempDir(),
 	}
 	p := newTestPortal(cfg)
@@ -1569,7 +1587,7 @@ func TestHandleAuth_EmptyTokenReturns400(t *testing.T) {
 func TestHandleLogout_CSRFValidation(t *testing.T) {
 	cfg := Config{
 		PortalPort:  12349,
-		AuthToken:   "test-token",
+		ClientToken: staticTokenBridge("test-token"),
 		RegistryDir: t.TempDir(),
 	}
 	p := newTestPortal(cfg)
@@ -1644,7 +1662,7 @@ func TestEndToEndAuthFlow(t *testing.T) {
 	cfg := Config{
 		PortalPort:  12350,
 		Host:        "localhost",
-		AuthToken:   "e2e-test-token",
+		ClientToken: staticTokenBridge("e2e-test-token"),
 		RegistryDir: tmpDir,
 		RepoName:    "test-repo",
 		RepoHash:    "e2e123",
@@ -1734,7 +1752,7 @@ func TestEndToEndAuthFlow(t *testing.T) {
 	listReq := httptest.NewRequest("GET", "/api/list", nil)
 	listReq.AddCookie(&http.Cookie{Name: "mw_portal_" + p.instanceID + "_lease", Value: tokenCookieValue})
 	listRec := httptest.NewRecorder()
-	p.withAuth(p.handleList)(listRec, listReq)
+	p.listHandler()(listRec, listReq)
 	if listRec.Code != http.StatusOK {
 		t.Fatalf("list request failed: %d", listRec.Code)
 	}
@@ -1811,7 +1829,7 @@ func TestEndToEndAuthFlow(t *testing.T) {
 
 	afterLogoutReq := httptest.NewRequest("GET", "/api/list", nil)
 	afterLogoutRec := httptest.NewRecorder()
-	p.withAuth(p.handleList)(afterLogoutRec, afterLogoutReq)
+	p.listHandler()(afterLogoutRec, afterLogoutReq)
 	if afterLogoutRec.Code != http.StatusUnauthorized {
 		t.Fatalf("after logout without cookie: expected 401, got %d", afterLogoutRec.Code)
 	}
@@ -1827,7 +1845,7 @@ func TestLogPrefixVerification(t *testing.T) {
 	cfg := Config{
 		PortalPort:  12351,
 		Host:        "localhost",
-		AuthToken:   "test-token",
+		ClientToken: staticTokenBridge("test-token"),
 		RegistryDir: tmpDir,
 		RepoName:    "test-repo",
 		RepoHash:    "log123",
@@ -1852,15 +1870,15 @@ func TestLogPrefixVerification(t *testing.T) {
 // sliding mw_portal_<instance_id>_lease and nothing else.
 func TestPortalWithAuthQueryTokenStaysStateless(t *testing.T) {
 	p := newTestPortal(Config{
-		PortalPort: 12345,
-		Host:       "localhost",
-		AuthToken:  "test-token",
+		PortalPort:  12345,
+		Host:        "localhost",
+		ClientToken: staticTokenBridge("test-token"),
 	})
 
 	// Unauthenticated → 401.
 	req := httptest.NewRequest(http.MethodGet, "/api/list", nil)
 	rec := httptest.NewRecorder()
-	p.withAuth(p.handleList)(rec, req)
+	p.listHandler()(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated /api/list: status=%d, want 401", rec.Code)
 	}
@@ -1868,7 +1886,7 @@ func TestPortalWithAuthQueryTokenStaysStateless(t *testing.T) {
 	// Address-bar token authenticates, plants NO cookie of any kind.
 	req2 := httptest.NewRequest(http.MethodGet, "/api/list?token=test-token", nil)
 	rec2 := httptest.NewRecorder()
-	p.withAuth(p.handleList)(rec2, req2)
+	p.listHandler()(rec2, req2)
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("authed /api/list: status=%d, want 200", rec2.Code)
 	}
@@ -1879,7 +1897,7 @@ func TestPortalWithAuthQueryTokenStaysStateless(t *testing.T) {
 	req3 := httptest.NewRequest(http.MethodGet, "/api/list", nil)
 	req3.Header.Set("Authorization", "Bearer test-token")
 	rec3 := httptest.NewRecorder()
-	p.withAuth(p.handleList)(rec3, req3)
+	p.listHandler()(rec3, req3)
 	if rec3.Code != http.StatusOK {
 		t.Fatalf("bearer /api/list: status=%d, want 200", rec3.Code)
 	}
@@ -1891,7 +1909,7 @@ func TestPortalWithAuthQueryTokenStaysStateless(t *testing.T) {
 	req4 := httptest.NewRequest(http.MethodGet, "/api/list", nil)
 	req4.AddCookie(&http.Cookie{Name: "mw_token", Value: "test-token"})
 	rec4 := httptest.NewRecorder()
-	p.withAuth(p.handleList)(rec4, req4)
+	p.listHandler()(rec4, req4)
 	if rec4.Code != http.StatusUnauthorized {
 		t.Fatalf("legacy mw_token cookie: status=%d, want 401 (cookie auth is lease-only)", rec4.Code)
 	}
@@ -1909,7 +1927,7 @@ func TestPortalWithAuthQueryTokenStaysStateless(t *testing.T) {
 	req5 := httptest.NewRequest(http.MethodGet, "/api/list", nil)
 	req5.AddCookie(lc)
 	rec5 := httptest.NewRecorder()
-	p.withAuth(p.handleList)(rec5, req5)
+	p.listHandler()(rec5, req5)
 	if rec5.Code != http.StatusOK {
 		t.Fatalf("lease cookie: status=%d, want 200", rec5.Code)
 	}
@@ -2150,7 +2168,7 @@ func TestCleanupStaleRegistrations_MatrixAndRemovalLogs(t *testing.T) {
 	p := newTestPortal(Config{
 		PortalPort:  12352,
 		Host:        "localhost",
-		AuthToken:   "test-token",
+		ClientToken: staticTokenBridge("test-token"),
 		RegistryDir: tmpDir,
 		RepoName:    "test-repo",
 		RepoHash:    "matrix131",
@@ -2325,7 +2343,7 @@ func TestHeartbeatSelfHealsRegistrationFile(t *testing.T) {
 		PortalPort:   12353,
 		InstancePort: 54321,
 		Host:         "localhost",
-		AuthToken:    "test-token",
+		ClientToken:  staticTokenBridge("test-token"),
 		RegistryDir:  tmpDir,
 		RepoName:     "selfheal-repo",
 		RepoHash:     "heal131",
@@ -2441,7 +2459,7 @@ func TestHeartbeatLoopPeriodicallyRewritesRegistrationFile(t *testing.T) {
 		PortalPort:   portalPort,
 		InstancePort: 54321,
 		Host:         "localhost",
-		AuthToken:    "test-token",
+		ClientToken:  staticTokenBridge("test-token"),
 		RegistryDir:  tmpDir,
 		RepoName:     "period131",
 		RepoHash:     "period131",
@@ -2535,7 +2553,7 @@ func TestStopRemovesRegistrationAfterHeartbeatExit(t *testing.T) {
 			PortalPort:   12360,
 			InstancePort: 54321,
 			Host:         "localhost",
-			AuthToken:    "test-token",
+			ClientToken:  staticTokenBridge("test-token"),
 			RegistryDir:  tmpDir,
 			RepoName:     "stoporder131",
 			RepoHash:     "stoporder131",
@@ -2793,7 +2811,7 @@ func TestHeartbeatLoopLogsRegistrationWriteFailures(t *testing.T) {
 		PortalPort:   openPort(t),
 		InstancePort: closedPort(t),
 		Host:         "localhost",
-		AuthToken:    "test-token",
+		ClientToken:  staticTokenBridge("test-token"),
 		RegistryDir:  blocker,
 		RepoName:     "wfail131",
 		RepoHash:     "wfail131",
@@ -2864,7 +2882,7 @@ func TestHeartbeatLoopStaysSilentWhileWritesSucceed(t *testing.T) {
 		PortalPort:   openPort(t),
 		InstancePort: closedPort(t),
 		Host:         "localhost",
-		AuthToken:    "test-token",
+		ClientToken:  staticTokenBridge("test-token"),
 		RegistryDir:  t.TempDir(),
 		RepoName:     "wsilent131",
 		RepoHash:     "wsilent131",
@@ -2909,7 +2927,7 @@ func TestStartLogsInitialRegistrationWriteFailure(t *testing.T) {
 		PortalPort:   openPort(t),
 		InstancePort: closedPort(t),
 		Host:         "localhost",
-		AuthToken:    "test-token",
+		ClientToken:  staticTokenBridge("test-token"),
 		RegistryDir:  blocker,
 		RepoName:     "startfail131",
 		RepoHash:     "startfail131",
@@ -2961,7 +2979,7 @@ func TestCell5DeletionThenHeartbeatRestores(t *testing.T) {
 		PortalPort:   portalPort,
 		InstancePort: instancePort,
 		Host:         "localhost",
-		AuthToken:    "test-token",
+		ClientToken:  staticTokenBridge("test-token"),
 		RegistryDir:  tmpDir,
 		RepoName:     "cell5-repo",
 		RepoHash:     "cell5",

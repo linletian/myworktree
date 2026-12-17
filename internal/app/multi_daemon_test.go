@@ -51,6 +51,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -992,28 +993,81 @@ func TestT52PortalRecognisesOnlyItsHoldersAudience(t *testing.T) {
 	}
 	// The stateless master-token API still lists BOTH daemons and mints
 	// nothing — the dashboard sees two separate processes (§2.5 第 9 条).
+	// T20's typed DTO is what this decodes now: exactly one scope=self row
+	// (the holder) keeps its details, and every other process arrives as
+	// scope=external with ONLY scope, repo_name and open_port present. The
+	// holder-migration matrix over this schema is T22's, so this stays the
+	// minimal decode.
 	list := e.portalCall(e.a, http.MethodGet, "/api/list?token="+url.QueryEscape(t52Master), "", nil, "", true)
 	if list.code != http.StatusOK || len(list.setCookies) != 0 {
 		t.Fatalf("stateless token list: status=%d cookies=%s", list.code, list.digest())
 	}
-	var rows struct {
+	var listDTO struct {
 		Processes []struct {
+			Scope      string `json:"scope"`
+			RepoName   string `json:"repo_name"`
+			OpenPort   int    `json:"open_port"`
 			InstanceID string `json:"instance_id"`
+			PID        int    `json:"pid"`
 			Alive      bool   `json:"alive"`
 		} `json:"processes"`
 	}
-	if err := json.Unmarshal(list.body, &rows); err != nil {
+	if err := json.Unmarshal(list.body, &listDTO); err != nil {
 		t.Fatalf("decode the portal list: %v", err)
 	}
-	ids := map[string]bool{}
-	for _, r := range rows.Processes {
-		if !r.Alive {
-			t.Fatalf("a live daemon is listed as dead: rows=%d", len(rows.Processes))
-		}
-		ids[r.InstanceID] = true
+	// The same body decoded as KEY SETS: the whitelist claim is about which
+	// fields exist, which a struct decode cannot see (a missing field and a
+	// zero field look identical there).
+	var rawList struct {
+		Processes []map[string]json.RawMessage `json:"processes"`
 	}
-	if !ids[e.a.id] || !ids[e.b.id] {
-		t.Fatalf("the dashboard must list both daemons as separate processes: rows=%d", len(rows.Processes))
+	if err := json.Unmarshal(list.body, &rawList); err != nil {
+		t.Fatalf("decode the portal list keys: %v", err)
+	}
+	if len(listDTO.Processes) < 2 || len(rawList.Processes) != len(listDTO.Processes) {
+		t.Fatalf("the dashboard must list both daemons as separate processes: rows=%d", len(listDTO.Processes))
+	}
+	selfRows, externalRows := 0, 0
+	for i, shaped := range listDTO.Processes {
+		row := rawList.Processes[i]
+		if shaped.Scope == "self" {
+			selfRows++
+			// Exactly one self, and it is the HOLDER: the same process the
+			// portal lease was addressed to, listed as live with its own
+			// details still present.
+			if shaped.InstanceID != e.a.id {
+				t.Fatalf("a self row names a process other than the holder: rows=%d", len(listDTO.Processes))
+			}
+			if !shaped.Alive {
+				t.Fatalf("the live holder is listed as dead")
+			}
+			if shaped.PID <= 0 {
+				t.Fatalf("the self row lost its own pid detail: rows=%d", len(listDTO.Processes))
+			}
+			continue
+		}
+		if shaped.Scope != "external" {
+			t.Fatalf("a row carries scope %q, want self or external", shaped.Scope)
+		}
+		externalRows++
+		// The name is the ONE detail external rows are allowed to share, so
+		// it must be there; the withheld fields must be absent, not empty —
+		// no instance_id and no alive (§2.4 table), so nothing downstream
+		// can be tricked into judging another process.
+		if shaped.RepoName == "" {
+			t.Fatalf("an external row carries no repo_name")
+		}
+		for _, withheld := range []string{"instance_id", "alive"} {
+			if _, present := row[withheld]; present {
+				t.Fatalf("an external row carries the withheld field %q", withheld)
+			}
+		}
+	}
+	if selfRows != 1 {
+		t.Fatalf("self rows = %d, want exactly one", selfRows)
+	}
+	if externalRows == 0 {
+		t.Fatalf("the other daemon never appeared as an external row: rows=%d", len(listDTO.Processes))
 	}
 
 	// Migration: a session that moves to the other daemon has to log in —
@@ -1260,6 +1314,216 @@ func TestT52SuiteGuardPinsSingleProcessAndNoCredentialPrint(t *testing.T) {
 	}
 	if hits := t52CredentialLeaks(fset, cf); len(hits) != 1 || !strings.Contains(hits[0], "t52Master") {
 		t.Fatalf("the credential guard is blind to the canary leak: hits=%d", len(hits))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ⑥ T22 — per-holder self switch + the B-side logout matrix (§2.5 第 6/7/9
+//    条): each Portal's typed view names EXACTLY its own holder as the one
+//    self row, and a logout on B clears exactly B's own Portal cookie and the
+//    legacy mw_token — the jar keeps every other daemon cookie untouched.
+// ---------------------------------------------------------------------------
+
+// t22PortalSelfView asserts one Portal's live list through the shared jar:
+// exactly one scope=self row naming THAT daemon (alive, with its own pid),
+// and every other process as scope=external with exactly the three shared
+// keys — the ABSENCE of instance_id/pid/repo_hash/started_at/path/alive is
+// the key-set claim a struct decode cannot see.
+func t22PortalSelfView(t *testing.T, e *t52Env, d *t52Daemon) {
+	t.Helper()
+	list := e.portalCall(d, http.MethodGet, "/api/list", "", nil, "", false)
+	if list.code != http.StatusOK {
+		t.Fatalf("%s portal list: status=%d want 200", d.name, list.code)
+	}
+	var raw struct {
+		Processes []map[string]json.RawMessage `json:"processes"`
+	}
+	if err := json.Unmarshal(list.body, &raw); err != nil {
+		t.Fatalf("decode %s portal list: %v", d.name, err)
+	}
+	self, external := 0, 0
+	for _, row := range raw.Processes {
+		switch strings.Trim(string(row["scope"]), `"`) {
+		case "self":
+			self++
+			var s struct {
+				InstanceID string `json:"instance_id"`
+				PID        int    `json:"pid"`
+				Alive      bool   `json:"alive"`
+			}
+			rowBytes, err := json.Marshal(row)
+			if err != nil {
+				t.Fatalf("%s self row re-encode: %v", d.name, err)
+			}
+			if err := json.Unmarshal(rowBytes, &s); err != nil {
+				t.Fatalf("%s self row: %v", d.name, err)
+			}
+			if s.InstanceID != d.id {
+				t.Fatalf("%s portal names self=%q, want that holder", d.name, s.InstanceID)
+			}
+			if !s.Alive || s.PID <= 0 {
+				t.Fatalf("%s portal lists its live holder as dead", d.name)
+			}
+		case "external":
+			external++
+			if got := t22RowKeys(row); got != "open_port,repo_name,scope" {
+				t.Fatalf("%s portal external row keys = %s, want exactly open_port,repo_name,scope", d.name, got)
+			}
+			if strings.Trim(string(row["repo_name"]), `"`) == "" {
+				t.Fatalf("%s portal external row lost repo_name", d.name)
+			}
+		default:
+			t.Fatalf("%s portal row carries an unexpected scope", d.name)
+		}
+	}
+	if self != 1 || external == 0 {
+		t.Fatalf("%s portal: self=%d external=%d, want one self row and at least one external", d.name, self, external)
+	}
+}
+
+// t22RowKeys sorts a decoded row's JSON keys into one printable string
+// (field names only — never a value).
+func t22RowKeys(row map[string]json.RawMessage) string {
+	names := make([]string, 0, len(row))
+	for k := range row {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return strings.Join(names, ",")
+}
+
+// TestT22PortalSelfSwitchAndBLogoutMatrix is the app-level companion of the
+// portal holder-migration test (portal_migration_test.go). It does NOT
+// re-pin what ①/④ already pin (six-cookie coexistence, the A-side logout
+// name whitelist, the A→B lease refusal): NEW here are (a) BOTH holders'
+// self views against the typed key-set contract, (b) the B→A lease refusal,
+// (c) a foreign session credential refused at B's /api/auth while B's own
+// credential logs in, and (d) the logout matrix from the B side checked at
+// the JAR VALUE level — a snapshot before/after proves logout removes ONLY
+// B's portal cookie while A's main/dsh/portal and B's main/dsh values stay
+// byte-identical (e.portalCall rides the jar, which applies the logout's
+// Set-Cookie pair itself, so the jar — not just the header whitelist — is
+// the fact that must hold). The post-logout replay of a lease a client kept
+// staying valid is the stateless design pinned in the portal package (T51)
+// and is deliberately neither re-pinned nor changed here: what logout owes
+// this host is the cookie removals, nothing else.
+func TestT22PortalSelfSwitchAndBLogoutMatrix(t *testing.T) {
+	e := t52EnvFor(t)
+	e.loginAllFull()
+	portalLeaseA := e.jarMap()[e.a.portalName]
+	portalLeaseB := e.jarMap()[e.b.portalName]
+	if portalLeaseA == "" || portalLeaseB == "" {
+		t.Fatalf("both portals must hold a session: %v", e.jarNames())
+	}
+
+	// (a) The self row switches with the holder: each Portal's live view
+	// names exactly its own daemon, the other process only as external.
+	t22PortalSelfView(t, e, e.a)
+	t22PortalSelfView(t, e, e.b)
+
+	// (b) The two holders refuse each other's portal session. The A→B row
+	// lives in TestT52PortalRecognisesOnlyItsHoldersAudience; B→A is pinned
+	// here, and both again with the values captured NOW.
+	if got := e.portalCall(e.b, http.MethodGet, "/api/list", e.a.portalName+"="+portalLeaseA, nil, "", true).code; got != http.StatusUnauthorized {
+		t.Fatalf("A's portal lease at B's Portal: status=%d want 401", got)
+	}
+	if got := e.portalCall(e.a, http.MethodGet, "/api/list", e.b.portalName+"="+portalLeaseB, nil, "", true).code; got != http.StatusUnauthorized {
+		t.Fatalf("B's portal lease at A's Portal: status=%d want 401", got)
+	}
+
+	// (c) A session migrating to B must re-login: the CSRF gate first (a
+	// foreign token with no CSRF pair stays 403), then the credential
+	// verdict — the OTHER daemon's session lease is 401 at B's /api/auth,
+	// while B's own credential logs in. (The fixture's two daemons share ONE
+	// synthetic master token, so the app-level "other daemon's credential"
+	// this row presents is that daemon's session lease — the portal-level
+	// foreign-master-token row is pinned in portal_migration_test.go.)
+	noCSRF := `{"token":"` + t52Master + `","csrf_token":"no-such-csrf"}`
+	if got := e.portalCall(e.b, http.MethodPost, "/api/auth", "mw_csrf=no-such-csrf", strings.NewReader(noCSRF), "application/json", true).code; got != http.StatusForbidden {
+		t.Fatalf("migration login at B without a CSRF pair: status=%d want 403", got)
+	}
+	csrfForeign := t52PortalCsrf(t, noJar(), e.portalURL(e.b, "/api/csrf-token"))
+	foreign := `{"token":"` + portalLeaseA + `","csrf_token":"` + csrfForeign + `"}`
+	if got := e.portalCall(e.b, http.MethodPost, "/api/auth", "mw_csrf="+csrfForeign, strings.NewReader(foreign), "application/json", true).code; got != http.StatusUnauthorized {
+		t.Fatalf("A's session credential at B's /api/auth: status=%d want 401", got)
+	}
+	csrfOwn := t52PortalCsrf(t, noJar(), e.portalURL(e.b, "/api/csrf-token"))
+	own := `{"token":"` + t52Master + `","csrf_token":"` + csrfOwn + `"}`
+	if got := e.portalCall(e.b, http.MethodPost, "/api/auth", "mw_csrf="+csrfOwn, strings.NewReader(own), "application/json", true).code; got != http.StatusOK {
+		t.Fatalf("B's own credential at B's /api/auth: status=%d want 200", got)
+	}
+
+	// B logs in through the jar (the migrated browser's own login), and BOTH
+	// views stay consistent: B still names B, and A's Portal is untouched
+	// by B's login — still 200, still self=A.
+	if pl := e.portalLogin(e.b); pl.code != http.StatusOK {
+		t.Fatalf("B portal re-login: status=%d", pl.code)
+	}
+	t22PortalSelfView(t, e, e.b)
+	t22PortalSelfView(t, e, e.a)
+	// A's stale session stays stale at B across all of that.
+	if got := e.portalCall(e.b, http.MethodGet, "/api/list", e.a.portalName+"="+portalLeaseA, nil, "", true).code; got != http.StatusUnauthorized {
+		t.Fatalf("A's captured portal lease at B after B's re-login: status=%d want 401", got)
+	}
+
+	// (d) The B-side logout matrix. Snapshot the jar's values FIRST: the
+	// jar applies the logout's Set-Cookie pair itself, so "only B's own
+	// Portal cookie dies" is checked at the jar, not only in the headers.
+	before := e.jarMap()
+	csrfOut := t52PortalCsrf(t, e.client, e.portalURL(e.b, "/api/csrf-token"))
+	lo := e.portalCall(e.b, http.MethodPost, "/api/logout", "", strings.NewReader(`{"csrf_token":"`+csrfOut+`"}`), "application/json", false)
+	if lo.code != http.StatusOK {
+		t.Fatalf("B portal logout: status=%d want 200", lo.code)
+	}
+	for _, name := range t52RawNames(lo.setCookies) {
+		switch name {
+		case "mw_token", e.b.portalName, "mw_csrf":
+		default:
+			t.Fatalf("B portal logout cleared %q — another subsystem's or another daemon's cookie", name)
+		}
+	}
+	after := e.jarMap()
+	if after[e.b.portalName] != "" {
+		t.Fatalf("B's portal cookie survived B's own logout")
+	}
+	for _, n := range []string{e.a.mainName, e.a.dshName, e.a.portalName, e.b.mainName, e.b.dshName} {
+		if after[n] == "" || after[n] != before[n] {
+			t.Fatalf("cookie %s changed (or vanished) across B's portal logout", n)
+		}
+	}
+
+	// The dashboard wall is back for B ONLY: the jar presents no B portal
+	// cookie, so B's list answers the 401 login wall, while A's dashboard,
+	// both mains and both dsh navigations are untouched.
+	if got := e.portalCall(e.b, http.MethodGet, "/api/list", "", nil, "", false).code; got != http.StatusUnauthorized {
+		t.Fatalf("B dashboard via the jar after B's logout: status=%d want 401 (cookie cleared → login wall)", got)
+	}
+	if got := e.portalCall(e.a, http.MethodGet, "/api/list", "", nil, "", false).code; got != http.StatusOK {
+		t.Fatalf("A dashboard after B's logout: status=%d want 200", got)
+	}
+	for _, d := range []*t52Daemon{e.a, e.b} {
+		if got := e.mainAPI(d, "").code; got != http.StatusOK {
+			t.Fatalf("%s main API after B's logout: status=%d want 200", d.name, got)
+		}
+		if got := e.proxyNav(d, "", false).code; got != http.StatusOK {
+			t.Fatalf("%s dsh navigation after B's logout: status=%d want 200", d.name, got)
+		}
+	}
+
+	// B's dashboard is only reachable again by a fresh explicit login, and
+	// the re-minted cookie verifies under B's own audience.
+	if pl := e.portalLogin(e.b); pl.code != http.StatusOK {
+		t.Fatalf("B re-login after logout: status=%d", pl.code)
+	}
+	replanted := e.jarMap()[e.b.portalName]
+	if replanted == "" {
+		t.Fatalf("B's re-login planted no portal cookie: %v", e.jarNames())
+	}
+	if _, err := authn.VerifyLease(t52Master, replanted, authn.PurposePortal, e.b.id, nil); err != nil {
+		t.Fatalf("B's re-planted cookie must verify under B's audience: %v", err)
+	}
+	if got := e.portalCall(e.b, http.MethodGet, "/api/list", "", nil, "", false).code; got != http.StatusOK {
+		t.Fatalf("B dashboard after the re-login: status=%d want 200", got)
 	}
 }
 
