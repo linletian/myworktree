@@ -62,9 +62,22 @@ function sliceStatement(src, header) {
 
 const factory = new Function("deps", `
   "use strict";
-  const { document, navigator, updateStatus, getActiveTerminalSession } = deps;
+  const { document, navigator, updateStatus, getActiveTerminalSession, WebSocket, EventSource } = deps;
   ${sliceStatement(inlineScript(indexSource), "const QUICK_KEYS_PASTE_MAX_CHARS")}
   ${sliceStatement(inlineScript(indexSource), "let quickKeysPasteSession = null;")}
+  ${[
+    // issue #150 T03: sendQuickKeyBytes consults the SHARED availability
+    // predicate before the composition queue (PLAN §2.3), so the predicate and
+    // its own dependencies are sliced in from the shipped page rather than
+    // stubbed — the queue gate is driven against the production rule.
+    "const TTY_LIVENESS_STALE_MS",
+  ].map(h => sliceStatement(inlineScript(indexSource), h)).join("\n")}
+  ${[
+    "function isTTYHeartbeatStale",
+    "function isTTYWsInputReady",
+    "function isTTYSSEInputReady",
+    "function isTTYInputReady",
+  ].map(h => sliceBlock(inlineScript(indexSource), h)).join("\n\n")}
   ${[
     "function quickKeyBytes",
     "function deriveQuickKeysVisibility",
@@ -135,6 +148,17 @@ function makeSession(id) {
     inputCalls,
     composing: false,
     quickKeysOpen: false,
+    // issue #150 (decision source: TASK.md:80 — the pre-#150 quick-keys cases
+    // never consulted transport state, so they carry no transport shape at
+    // all). sendQuickKeyBytes now reads the shared PLAN §2.1 predicate, so
+    // every pre-existing queue/flush/paste case needs a session the predicate
+    // really reads as AVAILABLE: READY + OPEN + a fresh heartbeat stamp, no
+    // SSE. The availability CONTRACT cases set these fields explicitly to the
+    // blocked shape, which is what keeps those cases honest.
+    ttyState: "READY",
+    ttySocket: { readyState: 1, send() {} },
+    lastDataAt: Date.now(),
+    logStream: null,
     term: {
       rows: 24,
       input(bytes) { inputCalls.push(bytes); },
@@ -183,6 +207,8 @@ function quickKeysHarness({ navigatorStub = {} } = {}) {
     navigator: navigatorStub,
     updateStatus: (msg) => statusCalls.push(msg),
     getActiveTerminalSession: () => active,
+    WebSocket: { OPEN: 1 },
+    EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
   });
   return {
     api, panel, pasteTextarea, statusCalls, execCalls, created,
@@ -319,6 +345,14 @@ test("quick keys R19: switching instances hides A's panel but keeps A's flag —
 test("quick keys R20: bytes queued during composition flush to the session that composed — never re-fetching the active one", () => {
   const h = quickKeysHarness();
   const a = makeSession("a");
+  // issue #150 forward pin: the queue path stays legal only while the shared
+  // PLAN §2.1 availability predicate reads the session as input-ready. Give
+  // the session the READY + OPEN + fresh shape it consults (the current
+  // sendQuickKeyBytes ignores these fields, so this is inert for the shipped
+  // code and pre-arms the case against the T03 gate).
+  a.ttyState = "READY";
+  a.ttySocket = { readyState: 1, send() {} };
+  a.lastDataAt = Date.now();
   h.setActive(a);
   h.api.ensureQuickKeysImeBinding(a);
 
@@ -339,6 +373,35 @@ test("quick keys R20: bytes queued during composition flush to the session that 
   assert.deepEqual(b.inputCalls, [], "the active session receives nothing");
   assert.equal(a.quickKeysQueue.length, 0, "the queue drains");
   assert.equal(a.composing, false, "the composition flag clears before the flush");
+});
+
+test("quick keys #150: an unavailable transport blocks the composition queue — bytes never enter quickKeysQueue and compositionend cannot replay them", () => {
+  // PLAN §2.3: "快捷按键在加入 quickKeysQueue 之前也检查可用性" — the
+  // availability check runs BEFORE the composition queue, not only at the
+  // final term.input/onData exit (PLAN §5.1 item 3: the old path relied on
+  // the final exit alone, so during a blocked window composition bytes kept
+  // accumulating in a second queue). PLAN §0.2: no offline queue and no
+  // replay after recovery.
+  const h = quickKeysHarness();
+  const a = makeSession("a");
+  h.setActive(a);
+  h.api.ensureQuickKeysImeBinding(a);
+  // The session shape the shared PLAN §2.1 predicate reads: no live WS
+  // (CLOSED, no socket) and no OPEN EventSource — the blocked row of the
+  // truth table. Today's sendQuickKeyBytes consults none of these fields,
+  // which is exactly why this case is RED on the shipped code: the bytes
+  // queue anyway and compositionend replays them through term.input.
+  a.ttyState = "CLOSED";
+  a.ttySocket = null;
+  a.logStream = null;
+  a.composing = true;
+  h.api.sendQuickKeyBytes(a, "\x1b");
+  assert.ok(!a.quickKeysQueue || a.quickKeysQueue.length === 0,
+    "an unavailable session must not accumulate queued bytes (PLAN §2.3)");
+  // compositionend (the recovery-side flush point): with nothing queued,
+  // nothing may be replayed — the blocked keystroke is gone for good.
+  a.fireIme("compositionend");
+  assert.deepEqual(a.inputCalls, [], "no replay of input the gate refused (PLAN §0.2)");
 });
 
 test("quick keys R20: IME binding is per-session lazy and guards a missing textarea", () => {

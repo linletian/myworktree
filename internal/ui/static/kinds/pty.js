@@ -373,43 +373,37 @@ class PtyRenderer {
             if (inst && isTerminal) return;
             if (window.isTerminalQueryResponse && window.isTerminalQueryResponse(data)) return;
 
-            // Forward raw keystrokes to the daemon. Prefer WS when live;
-            // fall back to HTTP POST buffering. "Live" is readyState PLUS
-            // the heartbeat stamp (issue #83): a send on a half-open socket
-            // does not throw, it writes where nobody reads, so without the
-            // stamp the HTTP fallback below - which reaches a live daemon
-            // either way - is never taken. Not instant: the reap nulls the
-            // socket on the same tick that first sees staleness, so this
-            // covers only the gap from the stamp crossing the threshold to
-            // whichever healer reaps first, NOT one fixed tick: the 2s poll
-            // is the PRIMARY one for the active session (refresh ->
-            // reconcileTerminalSessions -> syncActiveTerminalStatus ->
-            // ensureTerminalLiveTransport's own stale arm ->
-            // reconnectStaleTTY, the call that nulls the socket), so ~2s
-            // there; index.html's TTY_LIVENESS_CHECK_MS (5s watchdog) is
-            // the bound only for a session the poll does not promote, and
-            // longer still in a timer-throttled background tab.
-            // One branch per keystroke, so never a duplicate;
-            // a false stale just takes HTTP into the same PTY, and
-            // staleness is READY+OPEN-only, so HANDSHAKING is untouched.
-            // Probed optionally like the other index.html exports here: a
-            // missing export degrades to today's readyState-only gate
-            // rather than throwing on every keystroke.
-            // The buffering HERE survives the teardown, and that is a real
-            // difference from index.html's legacy gate, not a wording one:
-            // this path buffers under _inputBuffer / _inputFlushTimer, and
-            // disconnectTTY clears only the legacy factory's termSendTimer /
-            // termInputBuffer - it touches neither field here - so a
-            // keystroke taken in the sliver just before a reap still gets
-            // its POST, where the legacy factory discards the identical
-            // keystroke. Same gate, two buffer field names, two outcomes;
-            // recorded, deliberately not unified in this PR.
+            // issue #150 (PLAN §2.1/§2.3): the renderer keeps NO input rule of
+            // its own. It consumes the production predicate index.html
+            // publishes on window, and a MISSING export fails CLOSED - the
+            // keystroke is dropped rather than waved through on a local guess
+            // (PLAN §3.1; this replaces the pre-#150 "degrade to
+            // readyState-only" fallback, and the terminal_status suite pins the
+            // new reading). Past the gate the send path is the same total
+            // function as index.html's factory: the WS half of the shared
+            // predicate -> WS only, otherwise the existing HTTP batching
+            // because an OPEN SSE is the browser-observed input path; neither
+            // -> dropped at the gate, with no buffer, no timer and no POST
+            // (PLAN §0.2: no offline queue, no replay).
+            // Issue #83 still owns the socket arm: the heartbeat-stamp probe
+            // stays on it verbatim, so a half-open socket is never handed a
+            // keystroke even if isTTYWsInputReady's own use of the stamp moved.
+            // isTTYWsInputReady adds READY, which is what CONNECTING and
+            // HANDSHAKING now fail. One branch per keystroke, so a WS send is
+            // never duplicated into a POST.
+            // The debouncers here stay _inputBuffer / _inputFlushTimer, still
+            // distinct from the legacy factory's termInputBuffer /
+            // termSendTimer - the two factories are not merged - but
+            // index.html's dropPendingTTYInput now cancels BOTH pairs the
+            // moment a session loses every input path, so this path no longer
+            // outlives such a teardown with a POST nobody asked for.
             // Same shape as index.html's gate, line breaks included - the
             // two session factories have drifted before and this one is the
             // copy a reader diffs against.
+            if (!(window.isTTYInputReady ? window.isTTYInputReady(session) : false)) return;
             const socketLive = session.ttySocket && session.ttySocket.readyState === WebSocket.OPEN
                 && !(window.isTTYHeartbeatStale ? window.isTTYHeartbeatStale(session) : false);
-            if (socketLive) {
+            if (socketLive && (window.isTTYWsInputReady ? window.isTTYWsInputReady(session) : false)) {
                 session.ttySocket.send(data);
             } else if (window.api) {
                 if (!session._inputBuffer) session._inputBuffer = '';

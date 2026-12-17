@@ -2257,6 +2257,38 @@
                 display: none;
             }
 
+            /* issue #150 (PLAN §2.2): the PTY-only local input blocker over the
+               ACTIVE terminal. absolute inset:0 resolves against #workspace
+               (position:relative), covering the terminal and the quick-keys
+               column with this layer's own translucent grey — no filter /
+               transform is added to #app, #workspace or any Transport ancestor,
+               so #status-bar's fixed containing block (the viewport) is
+               untouched. z-index 20 is the SAME value #terminal-controls and
+               #status-bar already carry: paint order comes from the DOM
+               sibling order (controls -> blocker -> status-bar), so this layer
+               covers the quick keys and the last-drawn Transport covers this
+               one — "below Transport" is DOM order, never a smaller number.
+               pointer-events:auto is the interceptor: terminal and quick-key
+               hits land here while input is blocked. The keyboard-avoidance
+               contract stays out of this rule: only #terminal-controls joins
+               the occlusion hosts, and this layer's geometry is never written
+               by JS (only its hidden state and text). */
+            #tty-input-blocker {
+                position: absolute;
+                inset: 0;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                padding: 0 24px;
+                background: rgba(128, 128, 128, 0.55);
+                color: #f2f2f2;
+                font-size: 13px;
+                text-align: center;
+                z-index: 20;
+                pointer-events: auto;
+            }
+            #tty-input-blocker[hidden] { display: none !important; }
+
             .term-ctrl-btn {
                 width: var(--term-ctrl-btn-size);
                 height: var(--term-ctrl-btn-size);
@@ -2580,6 +2612,15 @@
                         <svg viewBox="0 0 24 24"><path d="M12 5v14"></path><path d="M19 12l-7 7-7-7"></path></svg>
                     </button>
                 </div>
+                <!-- issue #150 (PLAN §2.2): the PTY-only local input blocker. DOM
+                     position is load-bearing: AFTER #terminal-controls and BEFORE
+                     #status-bar, all three at z-index 20, so this layer covers the
+                     terminal + quick keys and Transport (last sibling) still paints
+                     on top of it. Facts-only copy — the connecting/retrying detail
+                     remains the Transport's job; syncTTYInputBlocker() is the only
+                     writer (hidden state + text), projecting the shared
+                     isTTYInputReady predicate of the ACTIVE instance. -->
+                <div id="tty-input-blocker" hidden>终端连接不可用，恢复前无法输入</div>
                 <div id="status-bar"><span id="status-bar-alerts" hidden></span><span id="status-bar-transport">Transport: idle</span></div>
             </div>
         </div>
@@ -3307,6 +3348,161 @@
                 && Date.now() - (session.lastDataAt || 0) > TTY_LIVENESS_STALE_MS;
         }
 
+        // issue #150 (PLAN §2.1): THE single read-only input-availability
+        // predicate. It never writes the DOM, never focuses, never dials and
+        // never sends — it reads only this session's transport state, and a
+        // missing session reads NOT ready (fail closed). Two conditions that
+        // never veto each other: wsInputReady reuses the exact READY+OPEN+
+        // fresh shape isTTYHeartbeatStale defines (issue #83: a nominally-OPEN
+        // half-open socket is not an input path), and sseInputReady requires
+        // the browser-OBSERVED EventSource.OPEN — a stream that was merely
+        // dialed is CONNECTING, and the es.close() the existing onerror runs
+        // lands it on CLOSED, which is exactly how "onerror 后转入不可用"
+        // reads here without a second transport state machine (PLAN §2.4:
+        // the 2s re-dial stays startSSE's own, unchanged, and a POST failure
+        // keeps reporting through reportSessionError). WS-first only picks the
+        // send path; a genuinely OPEN SSE alone still admits new input.
+        // The two halves are separate exported functions on purpose: the
+        // gate asks only isTTYInputReady (is either path usable?), while the
+        // two onData factories must additionally pick the SEND PATH, which is
+        // wsInputReady ? WS : sseInputReady ? HTTP : NONE (PLAN §2.1). Two
+        // factories each re-deriving that shape is exactly the drift the two
+        // buffer field names already prove, so they consume THESE and nothing
+        // else. A missing session reads not-ready on both halves.
+        function isTTYWsInputReady(session) {
+            if (!session) return false;
+            return session.ttyState === 'READY'
+                && !!session.ttySocket
+                && session.ttySocket.readyState === WebSocket.OPEN
+                && !isTTYHeartbeatStale(session);
+        }
+
+        function isTTYSSEInputReady(session) {
+            if (!session) return false;
+            return !!session.logStream
+                && session.logStream.readyState === EventSource.OPEN;
+        }
+
+        function isTTYInputReady(session) {
+            return isTTYWsInputReady(session) || isTTYSSEInputReady(session);
+        }
+
+        // issue #150 (PLAN §2.2/§3.1): the DOM projection of that predicate
+        // for the CURRENTLY ACTIVE instance onto #tty-input-blocker — one
+        // element's hidden flag and text, nothing else. No dial, no focus, no
+        // request, no timer, and no stored state of its own: every call
+        // re-reads the instance and the predicate, so it can never drift from
+        // the transport truth it mirrors, and instance/global-state rules
+        // outrank transport state:
+        //   * no active instance, or an opencode-web / dsh-web kind -> hidden
+        //     (this predicate does not apply to the web UIs);
+        //   * state.authExpired -> hidden: the #137/#143 credential layer
+        //     owns the screen (PLAN §2.1 lets this blocker yield to it);
+        //   * stopped/failed/exited -> hidden: the existing stopped banner
+        //     stays the picture, this is not a "recovering" promise for a
+        //     process that is gone;
+        //   * pending (starting/stopping) with no transport -> visible with
+        //     the 连接不可用 copy, never a Process-Stopped facade;
+        //   * live but no ready transport -> visible with the blocker copy.
+        function syncTTYInputBlocker() {
+            const blocker = document.getElementById('tty-input-blocker');
+            if (!blocker) return;
+            const inst = getActiveInstance();
+            const applies = !!inst
+                && (inst.kind || 'pty') === 'pty'
+                && state.authExpired !== true
+                && !isInstanceTerminalStatus(inst.status);
+            if (applies && !isTTYInputReady(getTerminalSession(inst.id))) {
+                const text = isInstancePendingStatus(inst.status)
+                    ? '连接不可用，暂不可输入'
+                    : '终端连接不可用，恢复前无法输入';
+                if (blocker.textContent !== text) blocker.textContent = text;
+                blocker.hidden = false;
+                return;
+            }
+            blocker.hidden = true;
+        }
+
+        // issue #150 (PLAN §3.1/§2.3, TASK T03): the third narrow duty —
+        // when a session has NO input path, the app-level input debouncers
+        // that never started a network request are cancelled and emptied:
+        // the legacy factory's termSendTimer / termInputBuffer, the renderer
+        // factory's _inputFlushTimer / _inputBuffer, and the quick-keys
+        // composition queue. Nothing here sends, dials, focuses or writes the
+        // DOM, and bytes already handed to a socket or an in-flight POST are
+        // out of reach by definition (PLAN §2.4). While the session IS
+        // input-ready this is a deliberate no-op, so a call sitting on a
+        // steady-state sync point can never eat a legal debounce window; that
+        // also makes the call idempotent — repeating it on an unavailable
+        // session changes nothing after the first pass. Bytes cleared here are
+        // gone for good: no offline queue, no replay on recovery (PLAN §0.2),
+        // which the cleared buffer guarantees because the flush callbacks read
+        // these fields at fire time and their timers are cancelled.
+        // The bridge-side half of the SAME duty (issue #150 T03b, PLAN §2.3
+        // items 3/4, §2.5 item 1, §3.3): for the CURRENTLY ACTIVE PTY only,
+        // entering unavailable runs in the fixed order hard gate (the early
+        // return above IS the gate having taken effect) → existing
+        // term.blur() → helper textarea disabled=true → the cleanup below.
+        // xterm's own blur handler then clears the textarea, so an xterm
+        // composition callback already queued sees only the cleared value;
+        // the disabled helper keeps every existing focus call (and window
+        // focus) out of the input session until recovery re-enables it.
+        // Applicability mirrors syncTTYInputBlocker: background instances
+        // never get DOM focus work, and stopped/failed/exited or the
+        // auth-expired screen keep their own surfaces. The whole pass is
+        // idempotent — after the first pass the helper is already
+        // blurred+disabled, so term.blur() fires no event, the disabled
+        // assignment changes nothing, and every clear below is already
+        // empty; a steady-state 2s render cannot flap the soft keyboard or
+        // repeat any request.
+        function dropPendingTTYInput(session) {
+            if (!session) return;
+            if (isTTYInputReady(session)) return;
+            const inst = state.instances.find(i => i.id === session.id);
+            if (inst && session.id === state.activeInst
+                && (inst.kind || 'pty') === 'pty'
+                && state.authExpired !== true
+                && !isInstanceTerminalStatus(inst.status)
+                && session.term) {
+                if (typeof session.term.blur === "function") session.term.blur();
+                if (session.term.textarea) session.term.textarea.disabled = true;
+            }
+            if (session.termSendTimer) {
+                clearTimeout(session.termSendTimer);
+                session.termSendTimer = null;
+            }
+            session.termInputBuffer = "";
+            if (session._inputFlushTimer) {
+                clearTimeout(session._inputFlushTimer);
+                session._inputFlushTimer = null;
+            }
+            session._inputBuffer = "";
+            if (session.quickKeysQueue) session.quickKeysQueue = [];
+            // IME pending/composition/timer state goes with the transport
+            // (PLAN §2.3 item 4): timers cancelled, window/emissions/
+            // composition anchors and flags cleared, model UNKNOWN. The
+            // keyup-defer 0 ms callback carries NO saved handle, so it can
+            // still fire after the reset — its own first guard (no
+            // iosImePending) makes it exit silently, and a READY arriving
+            // later can never resurrect blocked bytes (no replay).
+            if (session.iosImeReconcileTimer) {
+                clearTimeout(session.iosImeReconcileTimer);
+                session.iosImeReconcileTimer = null;
+            }
+            if (session.iosImeFailsafeTimer) {
+                clearTimeout(session.iosImeFailsafeTimer);
+                session.iosImeFailsafeTimer = null;
+            }
+            session.iosImePending = null;
+            session.iosImeEmissions = [];
+            session.iosImeFailsafeArmed = false;
+            session.iosImeCompositionPrefix = null;
+            session.iosImeCompositionBase = null;
+            session.iosImeComposing = false;
+            session.iosImeLineKeySeen = false;
+            session.iosImeTermText = null;
+        }
+
         function hasLiveTTYConnection(id = state.activeInst) {
             const session = getTerminalSession(id);
             if (!session || !session.ttySocket) return false;
@@ -3522,6 +3718,16 @@
                 overlay.style.display = "flex";
             }
             stopAuthPolling();
+            // issue #150: both auth-expiry entries (this classifier and
+            // teardownAllTransportsOnAuthRevoke step 4, which calls it) land
+            // here, and after the latch refresh()'s auth guard stops the 2s
+            // render loop — so the render-driven blocker sync may never run
+            // again. Hide the local blocker NOW; the credential layer owns
+            // the screen (PLAN §2.1). The typeof probe exists for the node
+            // suites that slice THIS function out standalone: an unguarded
+            // call would ReferenceError their slices, while the shipped page
+            // always has the hoisted declaration and takes the call.
+            if (typeof syncTTYInputBlocker === "function") syncTTYInputBlocker();
         }
 
         function showConnectionLost() {
@@ -5143,6 +5349,13 @@
         // status refusal, query-response filtering, WS/HTTP transport) is
         // reused wholesale with zero new transport code.
         function sendQuickKeyBytes(session, bytes) {
+            // issue #150 (PLAN §2.3): availability is checked BEFORE the
+            // composition queue, not only at the final term.input/onData exit.
+            // A queued byte is a second, gate-bypassing offline queue (PLAN
+            // §5.1 item 3), so an unavailable session never accumulates one and
+            // the later compositionend has nothing to replay. Existing queue /
+            // flush behaviour for an AVAILABLE session is untouched.
+            if (!isTTYInputReady(session)) return;
             if (session.composing) {
                 (session.quickKeysQueue || (session.quickKeysQueue = [])).push(bytes);
                 return;
@@ -5644,6 +5857,15 @@
         function iosImeSendPayload(session, payload) {
             if (!payload) return true;
             if (!session.term) return false;
+            // issue #150 (PLAN §2.3 item 1, TASK T03): every bridge delivery
+            // asks the SAME read-only availability predicate the two onData
+            // factories gate on — BEFORE term.input. A rejected send returns
+            // false, and all three callers (229 flush, composition
+            // reconcile, delete reconcile) already turn false into
+            // iosImeTermText = null, so blocked bytes are never recorded as
+            // delivered. This is the send-path half of dropPendingTTYInput's
+            // duty (§3.1); the algorithm/750ms/0ms timing is untouched.
+            if (!isTTYInputReady(session)) return false;
             session.iosImeSending = true;
             try {
                 const cps = Array.from(payload);
@@ -6091,6 +6313,17 @@
                 try { session.iosImeDataDisposable.dispose(); } catch (e) { }
             }
             session.iosImeDataDisposable = session.term.onData(function iosImeWatermark(data) {
+                // issue #150 (PLAN §2.3 item 2): the watermark is an
+                // INDEPENDENT term.onData listener, so the shared gate in
+                // the app's forwarder does NOT cover it — it must read the
+                // same predicate itself. Data the gate rejects never
+                // reaches the PTY, so it must never advance
+                // iosImeTermText or the window's emissions; while the
+                // session is unavailable the model stays UNKNOWN (the
+                // entering-unavailable reset nulls it, and the next 229
+                // window or compositionstart re-syncs by the existing
+                // rules).
+                if (!isTTYInputReady(session)) return;
                 if (!session.iosImeSending) iosImeMaybeResolveCompositionPrefix(session);
                 // A composition send is the one onData that belongs to the
                 // reconcile, not to a 229 window. It can arrive AFTER the user
@@ -8141,52 +8374,38 @@
                     return;
                 }
 
-                // Issue #83: a heartbeat-stale socket is NOT live for input
-                // either. A send on a half-open socket does not throw - it
-                // writes into a socket nobody reads - so gating on readyState
-                // alone here swallowed the keystroke and never reached the
-                // HTTP fallback below, which reaches a live daemon whatever
-                // the socket looks like. What this does NOT buy is immediate
-                // delivery: the reap nulls the socket on the SAME tick that
-                // first observes staleness (reconnectStaleTTY ->
-                // disconnectTTY), so the only window this covers runs from
-                // the stamp crossing TTY_LIVENESS_STALE_MS to the next reap,
-                // whichever of the two healers gets there first: the 2s poll
-                // is the PRIMARY one for this active session - refresh ->
-                // reconcileTerminalSessions -> syncActiveTerminalStatus ->
-                // ensureTerminalLiveTransport's own stale arm ->
-                // reconnectStaleTTY, which is the call that nulls the socket
-                // - so ~2s here, and TTY_LIVENESS_CHECK_MS (5s) bounds only
-                // a session the poll does not promote, where the watchdog is
-                // the fallback; longer still in a timer-throttled background
-                // tab. Exactly one branch runs
-                // per keystroke, so nothing is sent twice, and a FALSE stale
-                // (a healthy socket whose stamp lapsed) merely routes the
-                // keystroke through HTTP into the same PTY. Staleness
-                // requires READY + OPEN, so the HANDSHAKING window and every
-                // non-OPEN socket behave exactly as before.
-                // And it does not fully deliver even INSIDE its own window
-                // here: the HTTP fallback below buffers on
-                // session.termInputBuffer behind a 40ms debounce, and the
-                // reap that follows is disconnectTTY, which clears
-                // session.termSendTimer and resets session.termInputBuffer -
-                // so a keystroke landing in the last ~40ms before that tick
-                // is buffered and then discarded by a teardown that was
-                // already coming. Recorded, deliberately NOT changed in this
-                // PR. The renderer path does NOT share this fate:
-                // kinds/pty.js buffers under session._inputBuffer /
-                // session._inputFlushTimer, field names disconnectTTY
-                // touches neither, so there the same keystroke survives the
-                // teardown and its POST still fires. Two factories, two
-                // buffer field names, two outcomes - do not assume they
-                // behave alike.
+                // issue #150 (PLAN §2.1/§2.3): the shared availability gate
+                // runs FIRST - before any socket write, before termInputBuffer
+                // grows and before a 40ms termSendTimer is armed. A running
+                // session with neither a wsInputReady socket nor an OPEN SSE
+                // drops the keystroke at the door: no send, no buffer, no
+                // timer, no POST, and nothing kept for later (PLAN §0.2 - no
+                // offline queue, no replay on recovery). Once input IS
+                // admitted, the send path is the PLAN §2.1 total function:
+                // wsInputReady -> WS only; otherwise the pre-existing HTTP
+                // batching, because an OPEN SSE is the browser-observed input
+                // path. Exactly one branch runs per keystroke, so a WS send is
+                // never duplicated into a POST.
+                // Issue #83 still owns the socket arm below: a heartbeat-stale
+                // socket is not wsInputReady even while it looks OPEN, so a
+                // half-open socket never receives a keystroke. The staleness
+                // rule and its healing windows live in isTTYHeartbeatStale /
+                // isTTYWsInputReady, not here, and isTTYWsInputReady already
+                // implies this probe - it stays as the #83 witness on the
+                // socket arm, and the READY check is what HANDSHAKING and
+                // CONNECTING now fail.
+                // The two factories keep their own buffer field names -
+                // termInputBuffer / termSendTimer here, _inputBuffer /
+                // _inputFlushTimer in kinds/pty.js - and dropPendingTTYInput
+                // cancels BOTH pairs; they are not merged in this issue.
                 // The first two conditions stay on one line verbatim:
                 // TestIndexHTMLCoversPerSessionConnectionManagement anchors
                 // that exact hook text, and re-wrapping it would break a
                 // passing test for no behavioural reason.
                 const socketLive = session.ttySocket && session.ttySocket.readyState === WebSocket.OPEN
                     && !isTTYHeartbeatStale(session);
-                if (socketLive) {
+                if (!isTTYInputReady(session)) return;
+                if (socketLive && isTTYWsInputReady(session)) {
                     session.ttySocket.send(data);
                 } else {
                     session.termInputBuffer += data;
@@ -8513,7 +8732,22 @@
                 if (!session.container) continue;
                 session.container.style.display = session.id === activeID ? "block" : "none";
             }
+            // issue #150 (PLAN §3.2): the unified render is the blocker's
+            // steady-state sync point — new sessions, activate/deactivate,
+            // tab/worktree switches, non-PTY selection, the empty state and
+            // every 2s poll land here, so those transitions need no extra
+            // call sites; the per-transport ones below only add immediacy.
             const activeSession = getActiveTerminalSession();
+            // The steady-state half of the same duty: whatever slipped into a
+            // debounce between two transport events is dropped while the
+            // active session has no input path. Idempotent, and a no-op for
+            // an available session, so the 2s cadence cannot eat live input.
+            // issue #150 T03b (PLAN §3.3): the drop runs BEFORE the
+            // projection, so an unavailable active terminal completes the
+            // entering order (gate → blur → disabled → reset) before the
+            // mask appears.
+            if (typeof dropPendingTTYInput === "function") dropPendingTTYInput(activeSession);
+            syncTTYInputBlocker();
             if (!activeSession || !activeSession.term) return;
             setTimeout(() => {
                 if (state.activeInst !== activeSession.id || !activeSession.term) return;
@@ -9440,6 +9674,24 @@
             }
             if (session.ttySocket) { session.ttySocket.close(); session.ttySocket = null; }
             session.termInputBuffer = "";
+            // issue #150 (PLAN §2.3): the same teardown is where the renderer
+            // factory's _inputFlushTimer / _inputBuffer die with the legacy
+            // ones — disconnectTTY above only clears termSendTimer /
+            // termInputBuffer, so without this the renderer's already-queued
+            // keystroke would still POST after its transport is gone. Reads
+            // the shared predicate, so an already-gone session always drops.
+            if (typeof dropPendingTTYInput === "function") dropPendingTTYInput(session);
+            // issue #150 T03b (PLAN §3.3): cleanup first — the entering order
+            // (gate → blur → disabled → reset) is complete before the mask projects.
+            // issue #150: disconnectTTY is the teardown every transport-death
+            // path runs — the entering-terminal-bucket sync, the stale healer
+            // (reconnectStaleTTY → disconnectTTY), the auth-revoke loop and
+            // session destroy — so it is the one place the blocker can read
+            // "this session just lost its transport" without sprinkling calls
+            // over the healers. Projection only: the call writes one element
+            // for the ACTIVE instance and starts nothing. Same typeof probe
+            // as showAuthExpired — node suites slice this function alone.
+            if (typeof syncTTYInputBlocker === "function") syncTTYInputBlocker();
         }
 
         // Tear a dead-but-OPEN socket down and reconnect (issue #83).
@@ -9593,6 +9845,18 @@
             }
 
             session.ttyState = 'CONNECTING';
+            // A dial with no OPEN SSE leaves the session input-unavailable, so
+            // anything still sitting in either debounce is dropped here (it is
+            // a no-op while an OPEN SSE keeps the HTTP path legal).
+            if (typeof dropPendingTTYInput === "function") dropPendingTTYInput(session);
+            // issue #150 T03b (PLAN §3.3): cleanup first — the entering order
+            // (gate → blur → disabled → reset) is complete before the mask projects.
+            // issue #150 (PLAN §3.2): CONNECTING is a transport transition
+            // like any other — until this dial's ready/open the session may
+            // hold nothing an onData could legally use, so the blocker
+            // re-projects here instead of waiting for the next 2s render.
+            // typeof probe: node suites slice connectTTY standalone.
+            if (typeof syncTTYInputBlocker === "function") syncTTYInputBlocker();
             const id = session.id;
             const inst = state.instances.find(i => i.id === id);
             if (!id) {
@@ -9769,6 +10033,18 @@
                     if (connectTimeout) { clearTimeout(connectTimeout); connectTimeout = null; }
                     connStats.openedAt = Date.now();
                     session.ttyState = 'HANDSHAKING';
+                    // Same reason one tick later: the socket merely opening is
+                    // not an input path, so nothing may wait in a debounce
+                    // across the handshake and surface after the ready.
+                    if (typeof dropPendingTTYInput === "function") dropPendingTTYInput(session);
+                    // issue #150 T03b (PLAN §3.3): cleanup first — the entering order
+                    // (gate → blur → disabled → reset) is complete before the mask projects.
+                    // issue #150: HANDSHAKING is NOT wsInputReady (PLAN §2.1
+                    // row 5 — mid-handshake bytes were the silent-loss window
+                    // of the issue), so the blocker must reflect it the moment
+                    // the socket opens, not at the next poll. typeof probe:
+                    // node suites slice connectTTY standalone.
+                    if (typeof syncTTYInputBlocker === "function") syncTTYInputBlocker();
                     handshakeTimeout = setTimeout(() => {
                         if (session.ttyState !== 'READY' && ws === session.ttySocket) {
                             console.error('WebSocket handshake timeout: no "ready" message received');
@@ -9886,6 +10162,25 @@
                         if (controlMsg.compress === true && !startTTYCompressedPipe(session, ws)) {
                             return;
                         }
+                        // issue #150 (PLAN §3.3/§2.5 item 3): un-blocking is
+                        // part of THIS socket's ready — state first (READY
+                        // assigned above), then re-enable THIS session's
+                        // helper textarea, then the blocker projection, and
+                        // the existing 0ms focusTerminalIfPossible() below
+                        // can therefore never focus a session whose helper
+                        // is still disabled or whose blocker has not been
+                        // re-read. Past the compress gate on purpose: an
+                        // abandoned socket must not project readiness it
+                        // lost to the replacement connection. A late ready
+                        // from a REPLACED socket is impossible here (the
+                        // onmessage identity guard above), so it can never
+                        // re-enable, un-block or restore input; a background
+                        // instance's ready only re-enables its OWN surface
+                        // (syncTTYInputBlocker projects the ACTIVE
+                        // instance, and the focus callback is guarded by
+                        // state.activeInst) — no focus is stolen.
+                        if (session.term && session.term.textarea) session.term.textarea.disabled = false;
+                        if (typeof syncTTYInputBlocker === "function") syncTTYInputBlocker();
                         // issue #117 follow-up: restore the application's
                         // terminal modes BEFORE any replay bytes are written.
                         // The ready frame is the first text frame; the binary
@@ -10270,6 +10565,19 @@
                         } else if (state.activeInst === session.id) {
                             updateStatus(latest && isInstancePendingStatus(latest.status) ? latest.status + "..." : "stopped");
                         }
+                        // And the pending input goes with it — a close is an
+                        // entering-unavailable transition unless an OPEN SSE
+                        // still owns the input path.
+                        if (typeof dropPendingTTYInput === "function") dropPendingTTYInput(session);
+                        // issue #150 T03b (PLAN §3.3): cleanup first — the entering order
+                        // (gate → blur → disabled → reset) is complete before the mask projects.
+                        // issue #150 (PLAN §3.2): the blocker flips on the
+                        // drop itself, after the socket/state cleanup above —
+                        // the user sees 置灰 with the "ws closed, retrying..."
+                        // badge, not up to 2s later at the next render.
+                        // A replaced socket never reaches here (its onclose
+                        // was detached by disconnectTTY before close()).
+                        if (typeof syncTTYInputBlocker === "function") syncTTYInputBlocker();
                     }
                 };
                 session.ttySocket = ws;
@@ -10385,7 +10693,39 @@
                 teardownAllTransportsOnAuthRevoke();
             });
 
+            // issue #150 (PLAN §2.1/§2.4): the EventSource is only an input
+            // path once the BROWSER reports it open, and only until it
+            // reports an error. onopen is a pure sync point (first moment
+            // sseInputReady can be true). The ordinary error retry below keeps
+            // its EXACT #143 T22/T23 one-line shape — #143 pins it as a source
+            // anchor — and #150's reaction to the same event rides a SEPARATE
+            // "error" listener registered after that handler: the object's
+            // listener list runs in registration order, so the browser really
+            // closes the stream (readyState -> CLOSED, the state the shared
+            // predicate reads as not-OPEN) before the projection and the
+            // pending-input drop run. No new state, no second timer: the 2s
+            // redial above stays the only retry.
+            // (auth_expired frames leave through their own listener into
+            // teardownAllTransportsOnAuthRevoke, whose showAuthExpired call
+            // yields the blocker to the #137 overlay.)
+            es.onopen = () => {
+                // issue #150 (PLAN §2.5 item 3, §3.3): an SSE that really
+                // opens is a recovery too — re-enable the helper textarea
+                // BEFORE the blocker projection, and deliberately with NO
+                // new focus policy (only WS READY keeps the existing focus
+                // callback; no SSE-specific focus is added here).
+                if (session.term && session.term.textarea) session.term.textarea.disabled = false;
+                if (typeof syncTTYInputBlocker === "function") syncTTYInputBlocker();
+            };
             es.onerror = () => { es.close(); setTimeout(() => startSSE(session), 2000); };
+            // typeof probes: node suites slice startSSE standalone, where these
+            // two helpers are not in scope.
+            es.addEventListener("error", () => {
+                if (typeof dropPendingTTYInput === "function") dropPendingTTYInput(session);
+                // issue #150 T03b (PLAN §3.3): cleanup first — the entering order
+                // (gate → blur → disabled → reset) is complete before the mask projects.
+                if (typeof syncTTYInputBlocker === "function") syncTTYInputBlocker();
+            });
             session.logStream = es;
         }
 
@@ -11220,6 +11560,17 @@
         // this line is load-bearing for the input path there - deleting it
         // silently reverts that gate to readyState-only.
         window.isTTYHeartbeatStale = isTTYHeartbeatStale;
+        // issue #150 (PLAN §3.1): publish THE shared input-availability
+        // predicate for kinds/pty.js, whose renderer cannot see module scope
+        // and — like the line above — must consume the production rule
+        // through window rather than keep a second copy. T03 wires the onData
+        // gate's consumption, where a missing export must fail CLOSED; the
+        // export line itself is pinned by the terminal_status suite.
+        window.isTTYInputReady = isTTYInputReady;
+        // The send-path half of the same predicate pair (PLAN §2.1 total
+        // function): the renderer must pick WS vs HTTP without re-deriving any
+        // rule of its own, so this export is load-bearing for kinds/pty.js too.
+        window.isTTYWsInputReady = isTTYWsInputReady;
         window.hasTerminalTransportInFlight = hasTerminalTransportInFlight;
         window.ensureTerminalSession = ensureTerminalSession;
         window.maybeDestroyInactiveStoppedSession = maybeDestroyInactiveStoppedSession;

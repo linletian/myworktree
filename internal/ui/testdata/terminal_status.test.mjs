@@ -180,7 +180,7 @@ test("issue #163: input filtering requires a complete ESC response", () => {
 
 const indexFactory = new Function("deps", `
   const {
-    state, terminalSessions, window, WebSocket, setTimeout,
+    state, terminalSessions, window, WebSocket, EventSource, setTimeout, clearTimeout,
     disconnectTTY, loadLog, connectTTY, hasLiveTTYConnection, destroyTerminalSession,
   } = deps;
   ${[
@@ -209,6 +209,16 @@ const indexFactory = new Function("deps", `
     // would hide the DISCONNECTING wait-loop the helper exists to
     // prevent.
     "function isTTYHeartbeatStale",
+    // issue #150: the shared input-availability predicates, sliced with their
+    // consumers (pinned here once, consumed through window by kinds/pty.js),
+    // so the renderer harness publishes the production rule rather than a copy.
+    "function isTTYWsInputReady",
+    "function isTTYSSEInputReady",
+    "function isTTYInputReady",
+    // issue #150 T03: the pending-input cleanup, sliced with the predicates it
+    // reads (the renderer's _inputBuffer / _inputFlushTimer are dropped by THIS
+    // shipped function, so the drop cases drive the real one).
+    "function dropPendingTTYInput",
     "function reconcileTerminalSessions",
     "function syncActiveTerminalStatus",
     "function hasTerminalTransportInFlight",
@@ -227,6 +237,10 @@ const indexFactory = new Function("deps", `
     isInstanceTerminalStatus,
     instanceStatusLabel,
     isTTYHeartbeatStale,
+    isTTYWsInputReady,
+    isTTYInputReady,
+    isTTYSSEInputReady,
+    dropPendingTTYInput,
     // Exported so a harness can rewind lastDataAt by the SHIPPED threshold
     // instead of hardcoding 30000 and drifting from the constant.
     TTY_LIVENESS_STALE_MS,
@@ -796,7 +810,14 @@ function ptyHarness({ doc } = {}) {
     terminalSessions: {},
     window,
     WebSocket: { OPEN: 1 },
+    // The browser's EventSource constants, so the sliced SSE half of the
+    // shared predicate reads readyState the way the page does.
+    EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
     setTimeout: () => 0, // reconnectStaleTTY arms a retry; these tests never fire it
+    // issue #150: dropPendingTTYInput cancels the REAL timer the renderer's
+    // onData armed (pty.js runs against the real global timer in this
+    // harness), so the cancellation must be the real one too.
+    clearTimeout: (id) => clearTimeout(id),
     disconnectTTY: () => {},
     loadLog: () => Promise.resolve(),
     connectTTY: () => {},
@@ -1057,6 +1078,31 @@ test("pty activate(): a tab switch during bring-up does not start a second one",
 // a page where that export never happened, which must fall back to
 // readyState-only instead of throwing. No transport at all - every
 // pre-existing case here - keeps the plain HTTP path untouched.
+// Shared transport shaper for BOTH factory harnesses (issue #150 T03). One
+// place so the two factories are driven against byte-identical transport
+// shapes: ttyState/stale/readyState build the WS side (readyState defaults to
+// OPEN, and socket:false leaves no socket at all), and `sse: <readyState>`
+// attaches a fake EventSource whose readyState is what the shared predicate
+// reads — close() moves it to CLOSED exactly like the browser does, which is
+// how the SSE-onerror transition is driven.
+function applyTransport(session, transport, staleMs) {
+  if (transport.socket !== false) {
+    session.ttySocket = {
+      readyState: transport.readyState ?? 1,
+      sent: [],
+      send(d) { this.sent.push(d); },
+    };
+  }
+  session.ttyState = transport.ttyState || "READY";
+  session.lastDataAt = transport.stale ? Date.now() - staleMs - 1000 : Date.now();
+  if (transport.sse !== undefined && transport.sse !== null) {
+    session.logStream = {
+      readyState: transport.sse,
+      close() { this.readyState = 2; },
+    };
+  }
+}
+
 function ptySessionHarness(status, transport = null, { publishExport = true } = {}) {
   const posts = [];
   let onDataHandler = null;
@@ -1081,37 +1127,58 @@ function ptySessionHarness(status, transport = null, { publishExport = true } = 
   // The window export the renderer's gate reads (issue #83). Assigned after
   // load() on the same object pty.js closed over, so it arrives exactly as
   // the page's export statement would deliver it.
-  if (publishExport) h.window.isTTYHeartbeatStale = h.api.isTTYHeartbeatStale;
-  if (transport) {
-    session.ttySocket = { readyState: 1, sent: [], send(d) { this.sent.push(d); } };
-    session.ttyState = transport.ttyState || "READY";
-    session.lastDataAt = transport.stale
-      ? Date.now() - h.api.TTY_LIVENESS_STALE_MS - 1000
-      : Date.now();
+  if (publishExport) {
+    h.window.isTTYHeartbeatStale = h.api.isTTYHeartbeatStale;
+    // issue #150 (PLAN §3.1): the renderer's gate consumes THESE two window
+    // exports, and a missing one must fail CLOSED — publishExport:false takes
+    // both away, which is what the missing-export case drives.
+    h.window.isTTYInputReady = h.api.isTTYInputReady;
+    h.window.isTTYWsInputReady = h.api.isTTYWsInputReady;
   }
+  if (transport) applyTransport(session, transport, h.api.TTY_LIVENESS_STALE_MS);
   // The factory batches keystrokes and flushes them on a short timer.
   const type = async (data) => {
     onDataHandler(data);
     await new Promise(resolve => setTimeout(resolve, 60));
   };
+  // issue #150: synchronous entry point — the new input gate must reject a
+  // keystroke WITHOUT creating _inputBuffer or arming _inputFlushTimer, and
+  // those are only observable before the old 40ms flush has reset them. Pure
+  // addition: every pre-existing case keeps driving `type` exactly as before.
+  const typeNow = (data) => { onDataHandler(data); };
   // window/api ride out with the harness: the #83 gate cases assert against
   // the very export the renderer reads, not a parallel copy of it.
-  return { posts, session, type, window: h.window, api: h.api };
+  return { posts, session, type, typeNow, window: h.window, api: h.api };
 }
 
-test("pty input: a starting instance still forwards keystrokes", async () => {
-  const h = ptySessionHarness("starting");
-  await h.type("ls\r");
-  assert.equal(h.posts.length, 1, "keystrokes must reach the process while it is starting");
-  assert.equal(h.posts[0].url, "/api/instances/input");
-  assert.match(h.posts[0].opts.body, /"input":"ls\\r"/);
+test("pty input: a starting instance with no available transport accepts no keystrokes (issue #150)", async () => {
+  // #150 CONTRACT UPDATE (decision source: PLAN §0.2 owner 取舍 + §2.1 truth
+  // table row 5 and the pending-status constraint): the pre-#150 case pinned
+  // "keystrokes POST to /api/instances/input while starting". The断线 HTTP
+  // 兜底 is replaced — a session is input-ready only over a live WS or an
+  // OPEN SSE, so a starting instance with neither must take NOTHING (the
+  // workspace shows the local blocker instead, PLAN §2.2/§2.5). The pre-fix
+  // failure of this case is T01 red evidence (POST arrives on the old gate).
+  const h = ptySessionHarness("starting"); // no socket, no logStream: no input path exists
+  assert.ok(!h.session.ttySocket && !h.session.logStream, "neither input condition exists");
+  h.typeNow("ls\r");
+  assert.equal(h.session._inputBuffer ?? "", "", "the new contract buffers nothing for an unavailable transport");
+  assert.equal(h.session._inputFlushTimer ?? null, null, "and arms no 40ms flush timer");
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(h.posts.length, 0, "zero POST /api/instances/input (replaces the #80-era HTTP forwarding)");
 });
 
-test("pty input: a live or unhealthy instance forwards keystrokes", async () => {
+test("pty input: a live or unhealthy instance with no available transport is blocked too (issue #150)", async () => {
+  // Same #150 decision as the case above: the pre-#150 wording forwarded these
+  // keystrokes over HTTP; PLAN §2.1 row 5 makes running/unhealthy with no live
+  // WS and no OPEN SSE an unavailable input state — reject, do not queue.
   for (const status of ["running", "unhealthy"]) {
     const h = ptySessionHarness(status);
-    await h.type("x");
-    assert.equal(h.posts.length, 1, `status ${status} must accept input`);
+    h.typeNow("x");
+    assert.equal(h.session._inputBuffer ?? "", "", `status ${status}: no app-level input buffer`);
+    assert.equal(h.session._inputFlushTimer ?? null, null, `status ${status}: no flush timer`);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(h.posts.length, 0, `status ${status} without any transport must accept no input`);
   }
 });
 
@@ -2222,7 +2289,7 @@ test("issue #87 x #83: a replaced socket never refreshes the live session's live
 // isInstanceTerminalStatus is defined in terms of them.
 const legacySessionFactory = new Function("deps", `
   const {
-    state, terminalSessions, window, document, WebSocket, Terminal,
+    state, terminalSessions, window, document, WebSocket, EventSource, Terminal,
     api, reportSessionError, sendResize, syncTerminalToAppliedSize,
     setTimeout, setInterval, clearInterval, console, ResizeObserver,
   } = deps;
@@ -2240,6 +2307,13 @@ const legacySessionFactory = new Function("deps", `
     "function isInstancePendingStatus",
     "function isInstanceTerminalStatus",
     "function isTTYHeartbeatStale",
+    // issue #150 T03: the legacy factory's onData consults the shared
+    // predicates, and dropPendingTTYInput is the cleanup duty they pair with —
+    // both sliced, never restated here.
+    "function isTTYWsInputReady",
+    "function isTTYSSEInputReady",
+    "function isTTYInputReady",
+    "function dropPendingTTYInput",
     "function isTerminalQueryResponse",
     "function createTerminalHost",
     "function createTerminalSession",
@@ -2247,6 +2321,10 @@ const legacySessionFactory = new Function("deps", `
   return {
     createTerminalSession,
     isTTYHeartbeatStale,
+    isTTYWsInputReady,
+    isTTYSSEInputReady,
+    isTTYInputReady,
+    dropPendingTTYInput,
     TTY_LIVENESS_STALE_MS,
   };
 `);
@@ -2278,6 +2356,7 @@ function legacyInputHarness(status = "running", transport = null) {
       getElementById: () => termContainer,
     },
     WebSocket: { OPEN: 1 },
+    EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
     Terminal: FakeTerminal,
     api: (url, opts) => { posts.push({ url, opts }); return Promise.resolve(); },
     reportSessionError: (s, what, e) => { throw new Error(`input fallback failed: ${what}: ${e}`); },
@@ -2293,18 +2372,16 @@ function legacyInputHarness(status = "running", transport = null) {
   });
   const session = api.createTerminalSession("inst1");
   assert.ok(session, "the legacy factory must build a session (window.Terminal stubbed)");
-  if (transport) {
-    session.ttySocket = { readyState: 1, sent: [], send(d) { this.sent.push(d); } };
-    session.ttyState = transport.ttyState || "READY";
-    session.lastDataAt = transport.stale
-      ? Date.now() - api.TTY_LIVENESS_STALE_MS - 1000
-      : Date.now();
-  }
+  if (transport) applyTransport(session, transport, api.TTY_LIVENESS_STALE_MS);
   const type = async (data) => {
     onDataHandler(data);
     await new Promise(resolve => setTimeout(resolve, 60));
   };
-  return { api, posts, session, type };
+  // issue #150: synchronous entry point so a case can assert that the new
+  // gate arms no termSendTimer and buffers nothing into termInputBuffer
+  // (the 40ms flush would have reset both fields past `type`). Additive.
+  const typeNow = (data) => { onDataHandler(data); };
+  return { api, posts, session, type, typeNow };
 }
 
 test("issue #163: both onData factories forward plain paste chunks to a live socket", async () => {
@@ -2322,20 +2399,32 @@ test("issue #163: both onData factories forward plain paste chunks to a live soc
   }
 });
 
-test("issue #83 FIX-A (index.html factory): a keystroke on a heartbeat-stale socket takes the HTTP fallback, never send()", async () => {
+test("issue #83 FIX-A (index.html factory): a heartbeat-stale socket with no SSE is input-blocked entirely (issue #150)", async () => {
   const h = legacyInputHarness("running", { ttyState: "READY", stale: true });
   // Preconditions, stated so the case cannot pass vacuously: the socket is
   // OPEN (so the pre-fix condition would have taken send()), the session is
-  // READY, and the stamp is past the threshold - the exact half-open shape.
+  // READY, and the stamp is past the threshold - the exact half-open shape —
+  // plus NO SSE stream in this harness (the session has no logStream, i.e.
+  // "SSE 非 OPEN（含不存在）", PLAN §2.1 row 5).
   assert.equal(h.session.ttySocket.readyState, 1, "the half-open socket still looks OPEN");
   assert.equal(h.api.isTTYHeartbeatStale(h.session), true, "and IS heartbeat-stale");
+  assert.ok(!h.session.logStream, "and there is no EventSource, OPEN or otherwise");
 
-  await h.type("ls\r");
+  // #150 CONTRACT UPDATE (decision source: PLAN §0.2 取舍 "断线期间不再进入
+  // HTTP 输入兜底" + §2.1 truth table): the pre-#150 case asserted the
+  // buffered HTTP fallback here (posts.length === 1). Under the new contract
+  // a half-open WS without an OPEN SSE takes NOTHING — no write to the old
+  // socket, no POST, no new buffer/timer. The stale healer may later tear
+  // the SSE down; until then this is the pinned boundary. The pre-fix
+  // failure of these assertions is T01 red evidence (TASK.md:80).
+  h.typeNow("ls\r");
   assert.deepEqual(h.session.ttySocket.sent, [],
     "a stale socket must never be handed the keystroke");
-  assert.equal(h.posts.length, 1, "the keystroke goes to the buffered HTTP input path");
-  assert.equal(h.posts[0].url, "/api/instances/input");
-  assert.match(h.posts[0].opts.body, /"input":"ls\\r"/, "the keystroke is the buffered payload");
+  assert.equal(h.session.termInputBuffer, "",
+    "and the keystroke must not be re-buffered onto the retired HTTP fallback");
+  assert.equal(h.session.termSendTimer, null, "and no 40ms flush timer may be armed");
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(h.posts.length, 0, "zero POST /api/instances/input");
 });
 
 test("issue #83 FIX-A (index.html factory): the same keystroke on a fresh socket still goes to send()", async () => {
@@ -2349,18 +2438,24 @@ test("issue #83 FIX-A (index.html factory): the same keystroke on a fresh socket
   assert.equal(h.posts.length, 0, "and nothing is duplicated into the HTTP fallback");
 });
 
-test("issue #83 FIX-A (index.html factory): a HANDSHAKING socket is untouched by the gate", async () => {
+test("issue #83 FIX-A (index.html factory): a HANDSHAKING socket with no SSE takes no input either (issue #150)", async () => {
   // isTTYHeartbeatStale requires READY, so a socket that has not reached
-  // READY has no heartbeat baseline and must keep the pre-#83 behaviour even
-  // with a stale-looking stamp. A gate that fired here would push every
-  // mid-handshake keystroke onto HTTP - a behaviour change the fix does not
-  // claim and the handshake timeout window owns instead.
+  // READY has no heartbeat baseline — that #83 fact is unchanged. What
+  // changed is the CONSEQUENCE (decision source: PLAN §2.1 row 5 — every
+  // non-READY WS state with SSE 非 OPEN is 输入不可用): the pre-#150 case
+  // asserted the raw pre-#83 behaviour (the keystroke still rode the socket).
+  // wsInputReady requires READY, so HANDSHAKING without an OPEN SSE must be
+  // blocked outright: no send, no POST, no buffer/timer.
   const h = legacyInputHarness("running", { ttyState: "HANDSHAKING", stale: true });
   assert.equal(h.api.isTTYHeartbeatStale(h.session), false, "pre-READY is never stale");
+  assert.ok(!h.session.logStream, "no SSE either — the blocked half of the truth table");
 
-  await h.type("ls\r");
-  assert.deepEqual(h.session.ttySocket.sent, ["ls\r"], "pre-handshake input still rides the socket, as before");
-  assert.equal(h.posts.length, 0, "no HTTP detour before READY");
+  h.typeNow("ls\r");
+  assert.deepEqual(h.session.ttySocket.sent, [], "HANDSHAKING is not wsInputReady (PLAN §2.1)");
+  assert.equal(h.session.termInputBuffer, "", "no buffer for an unavailable transport");
+  assert.equal(h.session.termSendTimer, null, "no timer for an unavailable transport");
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(h.posts.length, 0, "and the retired HTTP fallback stays silent");
 });
 
 // kinds/pty.js side of the same gate, through the existing ptySessionHarness
@@ -2370,18 +2465,25 @@ test("issue #83 FIX-A (index.html factory): a HANDSHAKING socket is untouched by
 // in that file - which is why a missing export gets its own case below: it
 // must degrade to readyState-only, not throw on every keystroke.
 
-test("issue #83 FIX-A (pty.js renderer): a keystroke on a heartbeat-stale socket is buffered for the HTTP POST, never send()", async () => {
+test("issue #83 FIX-A (pty.js renderer): a heartbeat-stale socket with no SSE is input-blocked entirely (issue #150)", async () => {
   const h = ptySessionHarness("running", { ttyState: "READY", stale: true });
   assert.equal(h.session.ttySocket.readyState, 1, "the half-open socket still looks OPEN");
   assert.equal(h.window.isTTYHeartbeatStale(h.session), true,
     "and IS stale, per the predicate index.html exports");
+  assert.ok(!h.session.logStream, "and no EventSource exists — SSE 非 OPEN (PLAN §2.1 row 5)");
 
-  await h.type("ls\r");
+  // #150 CONTRACT UPDATE (PLAN §0.2/§2.1, same 取舍 as the legacy case
+  // above): the pre-#150 case buffered this keystroke for an HTTP POST
+  // (posts.length === 1). A half-open WS with no OPEN SSE now accepts
+  // nothing at all; the pre-fix failure is T01 red evidence.
+  h.typeNow("ls\r");
   assert.deepEqual(h.session.ttySocket.sent, [],
     "the renderer must not hand a keystroke to a stale socket");
-  assert.equal(h.posts.length, 1, "the keystroke lands in the renderer's own HTTP buffer");
-  assert.equal(h.posts[0].url, "/api/instances/input");
-  assert.match(h.posts[0].opts.body, /"input":"ls\\r"/);
+  assert.equal(h.session._inputBuffer ?? "", "",
+    "and must not buffer it for the retired HTTP fallback");
+  assert.equal(h.session._inputFlushTimer ?? null, null, "and must arm no 40ms flush timer");
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(h.posts.length, 0, "zero POST /api/instances/input");
 });
 
 test("issue #83 FIX-A (pty.js renderer): the same keystroke on a fresh socket still goes to send()", async () => {
@@ -2393,31 +2495,656 @@ test("issue #83 FIX-A (pty.js renderer): the same keystroke on a fresh socket st
   assert.equal(h.posts.length, 0, "and nothing is duplicated into the HTTP fallback");
 });
 
-test("issue #83 FIX-A (pty.js renderer): a HANDSHAKING socket is untouched by the gate", async () => {
+test("issue #83 FIX-A (pty.js renderer): a HANDSHAKING socket with no SSE takes no input either (issue #150)", async () => {
+  // Same #150 decision as the legacy HANDSHAKING case: PLAN §2.1 — a WS that
+  // has not reached READY is not wsInputReady, and with no OPEN SSE the
+  // session's input is blocked. The pre-#150 case asserted the keystroke
+  // still rode the socket; that pre-fix behaviour is exactly what #150
+  // retires (mid-handshake bytes were the silent-loss window in issue #150).
   const h = ptySessionHarness("running", { ttyState: "HANDSHAKING", stale: true });
   assert.equal(h.window.isTTYHeartbeatStale(h.session), false, "pre-READY is never stale");
+  assert.ok(!h.session.logStream, "no SSE — blocked half of the truth table");
 
-  await h.type("ls\r");
-  assert.deepEqual(h.session.ttySocket.sent, ["ls\r"], "pre-handshake input still rides the socket");
-  assert.equal(h.posts.length, 0, "no HTTP detour before READY");
+  h.typeNow("ls\r");
+  assert.deepEqual(h.session.ttySocket.sent, [], "HANDSHAKING must not be handed the keystroke");
+  assert.equal(h.session._inputBuffer ?? "", "", "no buffer for an unavailable transport");
+  assert.equal(h.session._inputFlushTimer ?? null, null, "no flush timer either");
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(h.posts.length, 0, "and zero POST");
 });
 
-test("issue #83 FIX-A (pty.js renderer): a missing window export degrades to readyState-only, never a throw", async () => {
-  // The renderer probes the export (window.X ? ... : fallback) like every
-  // other helper it borrows from index.html. Without that probe a load-order
-  // change - or simply deleting the export line - would turn every keystroke
-  // into a TypeError instead of the pre-#83 behaviour. This case is what
-  // makes the fallback branch load-bearing rather than decorative.
+test("issue #83 FIX-A (pty.js renderer): a missing window export fails CLOSED, never a throw (issue #150)", async () => {
+  // CONTRACT UPDATE, decision source TASK.md:80 + PLAN §3.1 ("生产导出缺失时按
+  // 不可用 fail closed，不得以缺省 true 绕过门禁"). The pre-#150 case pinned the
+  // opposite: a missing export degraded the renderer to the readyState-only
+  // #83 gate, i.e. the keystroke still rode the socket. Under the #150
+  // contract the renderer holds NO local fallback — no predicate, no input.
+  // The pre-#150 semantics are recorded here rather than deleted: this case
+  // still proves the probe is load-bearing (deleting the export line cannot
+  // wave input through) and still proves it never throws on a keystroke.
   const h = ptySessionHarness("running", { ttyState: "READY", stale: true }, { publishExport: false });
   assert.equal(h.window.isTTYHeartbeatStale, undefined,
-    "the export is genuinely absent - the fallback branch is the one running");
+    "the #83 export is genuinely absent");
+  assert.equal(h.window.isTTYInputReady, undefined,
+    "and so is the #150 gate — the fail-closed branch is the one running");
   assert.equal(h.api.isTTYHeartbeatStale(h.session), true,
-    "the socket WOULD be stale if the predicate were reachable");
+    "the socket WOULD be stale, and its shape alone is not an input path");
 
-  await h.type("ls\r");
-  assert.deepEqual(h.session.ttySocket.sent, ["ls\r"],
-    "no export: today's readyState-only behaviour, keystroke rides the socket");
-  assert.equal(h.posts.length, 0, "and no HTTP detour, exactly as before #83");
+  h.typeNow("ls\r");
+  assert.deepEqual(h.session.ttySocket.sent, [],
+    "no export: the keystroke is NOT handed to the socket (fail closed)");
+  assert.equal(h.session._inputBuffer ?? "", "", "no buffer");
+  assert.equal(h.session._inputFlushTimer ?? null, null, "no flush timer");
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(h.posts.length, 0, "and zero POST — the gate never threw, either");
+});
+
+// --- issue #150: hard input gate when NO input transport is available --------
+//
+// The #150 contract (PLAN §2.3): before any WS send, any HTTP buffering, or
+// any 40ms timer, BOTH onData factories must consult the same read-only
+// availability predicate (PLAN §2.1: wsInputReady = READY + OPEN + fresh,
+// sseInputReady = a real EventSource in OPEN; either one suffices). With
+// neither available the keystroke is dropped at the door — no socket write,
+// no POST, no termInputBuffer/_inputBuffer growth, no termSendTimer /
+// _inputFlushTimer. These two cases drive the REAL sliced onData of each
+// factory against a session with no transport at all, so on the shipped code
+// they fail at the zero-POST/zero-buffer/zero-timer assertions: the old
+// gate's only "unavailable" notion was "no live socket", which fell through
+// to the HTTP fallback — the 断线兜底 the owner retired (PLAN §0.2).
+
+test("issue #150 gate (index.html factory): running with neither a live WS nor an OPEN SSE sends nothing, buffers nothing, arms no timer", async () => {
+  const h = legacyInputHarness("running"); // transport = null: no socket, no SSE
+  assert.ok(!h.session.ttySocket && !h.session.logStream,
+    "precondition: the session has neither input condition (PLAN §2.1 row 5)");
+  h.typeNow("ls\r");
+  assert.equal(h.session.termInputBuffer, "",
+    "the gate must return before touching termInputBuffer");
+  assert.equal(h.session.termSendTimer, null,
+    "and before arming the 40ms flush timer");
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(h.posts.length, 0, "zero POST /api/instances/input — the old HTTP fallback must not run");
+});
+
+test("issue #150 gate (pty.js renderer): running with neither a live WS nor an OPEN SSE sends nothing, buffers nothing, arms no timer", async () => {
+  const h = ptySessionHarness("running"); // transport = null: no socket, no SSE
+  assert.ok(!h.session.ttySocket && !h.session.logStream,
+    "precondition: the session has neither input condition (PLAN §2.1 row 5)");
+  h.typeNow("ls\r");
+  assert.equal(h.session._inputBuffer ?? "", "",
+    "the gate must return before touching _inputBuffer");
+  assert.equal(h.session._inputFlushTimer ?? null, null,
+    "and before arming the 40ms flush timer");
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(h.posts.length, 0, "zero POST /api/instances/input — the renderer fallback must not run");
+});
+
+// --- issue #150 T03a: the send-path total function on BOTH factories -------
+//
+// PLAN §2.1's table, driven through the two REAL sliced onData handlers. Both
+// factories are driven against the same transport shapes (applyTransport), so
+// neither can pass on a shape the other never sees. WS-unavailable covers
+// IDLE / CONNECTING / HANDSHAKING / CLOSED / heartbeat-stale; SSE-not-OPEN
+// covers absent, CONNECTING and CLOSED (the post-onerror state).
+const BLOCKED_WS_STATES = [
+  ["IDLE, no socket", { socket: false, ttyState: "IDLE" }],
+  ["CONNECTING", { readyState: 0, ttyState: "CONNECTING" }],
+  ["HANDSHAKING", { readyState: 1, ttyState: "HANDSHAKING" }],
+  ["CLOSED socket", { readyState: 3, ttyState: "CLOSED" }],
+  ["READY + OPEN + heartbeat-stale", { readyState: 1, ttyState: "READY", stale: true }],
+];
+const NOT_OPEN_SSE = [
+  ["no EventSource", undefined],
+  ["EventSource CONNECTING", 0],
+  ["EventSource CLOSED (post-onerror)", 2],
+];
+
+test("issue #150 gate matrix (both factories): every WS-unavailable state with SSE not OPEN sends nothing, buffers nothing, arms no timer and never POSTs", async () => {
+  for (const [wsLabel, transport] of BLOCKED_WS_STATES) {
+    for (const [sseLabel, sseState] of NOT_OPEN_SSE) {
+      const shape = { ...transport, sse: sseState };
+      const legacy = legacyInputHarness("running", shape);
+      const renderer = ptySessionHarness("running", shape);
+      const label = `${wsLabel} / ${sseLabel}`;
+      if (legacy.session.logStream) {
+        assert.notEqual(legacy.session.logStream.readyState, 1, `${label}: the SSE really is not OPEN`);
+      }
+      assert.equal(legacy.api.isTTYInputReady(legacy.session), false, `${label}: the shared predicate reads blocked`);
+      assert.equal(renderer.api.isTTYInputReady(renderer.session), false, `${label}: same predicate, renderer session`);
+      legacy.typeNow("ls\r");
+      renderer.typeNow("ls\r");
+      for (const [name, h, bufferField, timerField] of [
+        ["legacy", legacy, "termInputBuffer", "termSendTimer"],
+        ["renderer", renderer, "_inputBuffer", "_inputFlushTimer"],
+      ]) {
+        assert.deepEqual(h.session.ttySocket ? h.session.ttySocket.sent : [], [], `${label} (${name}): zero WS send`);
+        assert.equal(h.session[bufferField] ?? "", "", `${label} (${name}): zero new app-level buffer`);
+        assert.equal(h.session[timerField] ?? null, null, `${label} (${name}): no 40ms timer armed`);
+      }
+      await new Promise(resolve => setTimeout(resolve, 60));
+      assert.equal(legacy.posts.length, 0, `${label} (legacy): zero POST`);
+      assert.equal(renderer.posts.length, 0, `${label} (renderer): zero POST`);
+    }
+  }
+});
+
+test("issue #150 send path (both factories): every WS-unavailable state with an OPEN SSE takes HTTP only — zero socket writes, one batched POST, no second queue", async () => {
+  for (const [wsLabel, transport] of BLOCKED_WS_STATES) {
+    const legacy = legacyInputHarness("running", { ...transport, sse: 1 });
+    const renderer = ptySessionHarness("running", { ...transport, sse: 1 });
+    const label = `${wsLabel} / SSE OPEN`;
+    assert.equal(legacy.api.isTTYInputReady(legacy.session), true, `${label}: an OPEN SSE admits input (PLAN §2.1 rows 2-4)`);
+    await legacy.type("ls\r");
+    await renderer.type("ls\r");
+    for (const [name, h] of [["legacy", legacy], ["renderer", renderer]]) {
+      assert.deepEqual(h.session.ttySocket ? h.session.ttySocket.sent : [], [], `${label} (${name}): the dead/handshaking/stale socket is never written`);
+      assert.equal(h.posts.length, 1, `${label} (${name}): exactly one HTTP input POST`);
+      assert.match(h.posts[0].url, /\/api\/instances\/input$/, `${label} (${name}): the existing input endpoint, unchanged`);
+      assert.equal(JSON.parse(h.posts[0].opts.body).input, "ls\r", `${label} (${name}): the batched payload`);
+    }
+  }
+});
+
+test("issue #150 send path (both factories): READY + OPEN + fresh goes over WS only for ANY SSE state, with no duplicate POST", async () => {
+  for (const [sseLabel, sseState] of [[ "no SSE", undefined], ["SSE CONNECTING", 0], ["SSE OPEN", 1], ["SSE CLOSED", 2]]) {
+    for (const [factoryName, h, bufferField, timerField] of [
+      ["legacy", legacyInputHarness("running", { readyState: 1, ttyState: "READY", sse: sseState }), "termInputBuffer", "termSendTimer"],
+      ["renderer", ptySessionHarness("running", { readyState: 1, ttyState: "READY", sse: sseState }), "_inputBuffer", "_inputFlushTimer"],
+    ]) {
+      assert.equal(h.api.isTTYWsInputReady(h.session), true, `${factoryName} / ${sseLabel}: wsInputReady regardless of the SSE state`);
+      await h.type("ls\r");
+      assert.deepEqual(h.session.ttySocket.sent, ["ls\r"], `${factoryName} / ${sseLabel}: WS-first, the keystroke rides the socket`);
+      assert.equal(h.posts.length, 0, `${factoryName} / ${sseLabel}: and never a second path`);
+      assert.equal(h.session[bufferField] ?? "", "", `${factoryName} / ${sseLabel}: nothing buffered`);
+      assert.equal(h.session[timerField] ?? null, null, `${factoryName} / ${sseLabel}: no timer`);
+    }
+  }
+});
+
+test("issue #150 recovery (both factories): a keystroke refused while unavailable never resurfaces, and input resumes over WS once the socket reads READY + OPEN + fresh", async () => {
+  for (const h of [legacyInputHarness("running", { readyState: 1, ttyState: "HANDSHAKING" }), ptySessionHarness("running", { readyState: 1, ttyState: "HANDSHAKING" })]) {
+    h.typeNow("blocked\r");
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(h.posts.length, 0, "the refused keystroke left no POST behind");
+    // The current socket reaches READY + OPEN with a fresh stamp.
+    h.session.ttyState = "READY";
+    h.session.lastDataAt = Date.now();
+    h.typeNow("recovered\r");
+    assert.deepEqual(h.session.ttySocket.sent, ["recovered\r"], "only the post-recovery keystroke is sent — the blocked one is gone (PLAN §0.2)");
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(h.posts.length, 0, "and still zero POST on the WS path");
+  }
+});
+
+test("issue #150 pending drop: dropPendingTTYInput cancels BOTH factories' armed debouncers, is a no-op while an OPEN SSE owns the path, is idempotent, starts no request and the recovery does not replay", async () => {
+  for (const [name, h, bufferField, timerField] of [
+    ["legacy", legacyInputHarness("running", { socket: false, ttyState: "IDLE", sse: 1 }), "termInputBuffer", "termSendTimer"],
+    ["renderer", ptySessionHarness("running", { socket: false, ttyState: "IDLE", sse: 1 }), "_inputBuffer", "_inputFlushTimer"],
+  ]) {
+    // Arm the REAL debounce through the real onData: WS unavailable, SSE OPEN
+    // is the legal HTTP window, so the batcher must buffer and arm.
+    h.typeNow("queued\r");
+    assert.equal(h.session[bufferField], "queued\r", `${name}: the legal HTTP window really buffers`);
+    assert.notEqual(h.session[timerField] ?? null, null, `${name}: and really arms the 40ms flush`);
+    h.session.quickKeysQueue = ["\x1b", "\x03"];
+    // While an OPEN SSE owns the input path, a steady-state call must NOT eat
+    // the live debounce window.
+    h.api.dropPendingTTYInput(h.session);
+    assert.equal(h.session[bufferField], "queued\r", `${name}: available session keeps its pending input`);
+    // The SSE dies (the shipped startSSE onerror closes it the same way) — the
+    // session now has no input path at all, so the pending bytes are cancelled.
+    h.session.logStream.readyState = 2;
+    h.api.dropPendingTTYInput(h.session);
+    h.api.dropPendingTTYInput(h.session); // idempotent: a second pass changes nothing
+    assert.equal(h.session[bufferField], "", `${name}: buffer emptied`);
+    assert.equal(h.session[timerField], null, `${name}: the armed flush timer is cancelled`);
+    assert.deepEqual(h.session.quickKeysQueue, [], `${name}: the quick-keys composition queue is dropped too (PLAN §2.3)`);
+    // The whole point: the cancelled flush never fires, so nothing is replayed
+    // after the transport comes back.
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(h.posts.length, 0, `${name}: zero POST — the recovery cannot replay dropped input`);
+    h.api.dropPendingTTYInput(null); // a null session must not throw
+  }
+});
+
+test("issue #150 pending drop through the shipped transitions: the CONNECTING dial, the socket onclose and the SSE onerror each cancel both debouncers and the quick-keys queue", () => {
+  class FakeEventSource {
+    constructor(url) { this.url = url; this.readyState = FakeEventSource.CONNECTING; this.listeners = {}; opened.push(this); }
+    addEventListener(name, cb) { this.listeners[name] = cb; }
+    close() { this.readyState = FakeEventSource.CLOSED; }
+    onopen() {}
+    onerror() {}
+  }
+  FakeEventSource.CONNECTING = 0; FakeEventSource.OPEN = 1; FakeEventSource.CLOSED = 2;
+  class FakeWebSocket {
+    constructor(url) { this.url = url; this.readyState = 0; this.binaryType = ""; this.sent = []; sockets.push(this); }
+    send(d) { this.sent.push(d); }
+    close() { if (this.readyState === 3) return; this.readyState = 3; if (this.onclose) this.onclose(); }
+  }
+  FakeWebSocket.OPEN = 1;
+  const opened = [];
+  const sockets = [];
+  const session = makeSession("inst1", { ttyState: "IDLE" });
+  const api = followLiveEndFactory({
+    state: { instances: [{ id: "inst1", kind: "pty", status: "running" }], activeInst: "inst1" },
+    fetch: () => Promise.resolve({ ok: true, text: () => Promise.resolve(""), headers: { get: () => null } }),
+    headers: {},
+    rememberServerRevision: () => {},
+    AbortController,
+    reportSessionError: () => {},
+    writeSanitizedTerminalOutput: () => 0,
+    updateStatus: () => {},
+    token: "",
+    window: { WebSocket: FakeWebSocket },
+    location: { protocol: "http:", host: "ws.test" },
+    WebSocket: FakeWebSocket,
+    EventSource: FakeEventSource,
+    terminalSessions: { inst1: session },
+    disconnectTTY: (s) => { s.ttyState = s.ttySocket ? "DISCONNECTING" : "IDLE"; s.ttySocket = null; s.ttyReconnectTimer = null; },
+    resetTTYOutputDecoder: () => {},
+    applyTTYSize: () => {},
+    sendResize: () => {},
+    syncTerminalToAppliedSize: () => {},
+    focusTerminalIfPossible: () => {},
+    decodeTTYOutputChunk: (s, bytes) => new TextDecoder().decode(bytes),
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    console: { warn: () => {}, error: () => {}, log: () => {} },
+    document: { getElementById: (id) => (id === "tty-input-blocker" ? { hidden: true, textContent: "" } : null) },
+  });
+  const arm = () => {
+    session.termInputBuffer = "queued-legacy";
+    session.termSendTimer = 777;
+    session._inputBuffer = "queued-renderer";
+    session._inputFlushTimer = 888;
+    session.quickKeysQueue = ["\x1b"];
+  };
+  const cleared = (stage) => {
+    assert.equal(session.termSendTimer, null, `${stage}: legacy flush timer cancelled`);
+    assert.equal(session.termInputBuffer, "", `${stage}: legacy buffer emptied`);
+    assert.equal(session._inputFlushTimer, null, `${stage}: renderer flush timer cancelled`);
+    assert.equal(session._inputBuffer, "", `${stage}: renderer buffer emptied`);
+    assert.deepEqual(session.quickKeysQueue, [], `${stage}: quick-keys queue dropped`);
+  };
+  // 1) the dial: CONNECTING with no SSE at all is an entering-unavailable edge.
+  arm();
+  api.connectTTY(session);
+  assert.equal(session.ttyState, "CONNECTING", "the shipped dial ran");
+  cleared("CONNECTING");
+  // 2) the socket close: onclose completes the cleanup, then drops.
+  const ws = sockets[0];
+  ws.readyState = 1;
+  arm();
+  ws.close();
+  assert.equal(session.ttyState, "IDLE", "the shipped onclose ran its own cleanup first");
+  cleared("ws.onclose");
+  // 3) the SSE half: the reported open keeps the HTTP window legal (a pending
+  // batch SURVIVES), and onerror — which closes the stream — drops it.
+  api.startSSE(session);
+  opened[0].readyState = FakeEventSource.OPEN;
+  opened[0].onopen();
+  arm();
+  api.dropPendingTTYInput(session);
+  assert.equal(session.termInputBuffer, "queued-legacy", "an OPEN SSE owns the path: nothing may be eaten");
+  assert.notEqual(session.termSendTimer, null, "and the batcher stays armed");
+  opened[0].onerror();
+  assert.equal(opened[0].readyState, FakeEventSource.CLOSED, "the shipped onerror closes first");
+  // The same error event then reaches the "error" listener startSSE registers
+  // after onerror — that is where #150's cleanup rides.
+  opened[0].listeners.error();
+  cleared("es.onerror + error listener");
+});
+
+// Behaviour anchor for the local blocker (PLAN §2.2/§2.5: a blocked active
+// PTY shows a grey blocker over the terminal workspace that disappears on
+// the CURRENT socket's ready; Transport stays visible). The shipped page has
+// NO product function to observe that behaviour yet, so this case pins the
+// PLAN §3.1 vocabulary as an explicit MISSING-CAPABILITY failure instead of
+// faking one in the test file. Deliberately NOT a top-level sliceBlock: a
+// missing header would assert.fail the whole file at load time and bury
+// every other case here — indexOf-inside-the-test keeps the red attributable
+// (TASK T01 step: "明确记录为缺失能力"). T02 implements the functions, this
+// anchor flips green, and T02/T03 add the DOM behaviour cases behind it.
+test("issue #150 anchor: the shipped index.html carries isTTYInputReady / syncTTYInputBlocker (capability present since T02; this anchor guards against silent removal)", () => {
+  const src = inlineScript(indexSource);
+  const missing = [];
+  if (!src.includes("function isTTYInputReady")) missing.push("function isTTYInputReady");
+  if (!src.includes("function syncTTYInputBlocker")) missing.push("function syncTTYInputBlocker");
+  assert.deepEqual(missing, [],
+    "issue #150 anchor (T01 red; capability landed in T02 — the former MISSING CAPABILITY wording was left stale by T03a and is corrected in T03b without changing the assertion): index.html lacks " + missing.join(" / ") +
+    " — the blocker contract (blocked active PTY shows the local grey blocker, the current socket's ready hides it) must stay bound to product code; PLAN §3.1 names them");
+});
+
+// --- issue #150 T02: the shared predicate and the local blocker -------------
+//
+// isTTYInputReady (PLAN §2.1) and syncTTYInputBlocker (§2.2/§3.1) are sliced
+// from the shipped page, never retyped here: the truth table below drives the
+// production code against fake session objects, and the blocker cases drive it
+// against a fake page whose DOM is exactly ONE element — the hidden flag and
+// text of that element are the only outputs syncTTYInputBlocker is allowed to
+// produce (a stray getElementById for anything else returns null here, and a
+// stray focus/dial/request would hit an absent collaborator and throw).
+// EventSource is given the browser's static readyState constants: the shipped
+// predicate counts ONLY the OPEN state, so a just-dialed stream (CONNECTING)
+// and a closed one (the post-onerror state) must both read unavailable.
+
+const ttyInputBlockerFactory = new Function("deps", `
+  const {
+    state, terminalSessions, window, document, WebSocket, EventSource,
+  } = deps;
+  ${[
+    "const INSTANCE_LIVE_STATUSES",
+    "const INSTANCE_PENDING_STATUSES",
+    "const TTY_LIVENESS_STALE_MS",
+  ].map(h => sliceStatement(inlineScript(indexSource), h)).join("\n")}
+  ${[
+    "function isInstanceLiveStatus",
+    "function isInstancePendingStatus",
+    "function isInstanceTerminalStatus",
+    "function getActiveInstance",
+    "function getTerminalSession",
+    "function isTTYHeartbeatStale",
+    // isTTYInputReady is the OR of these two (PLAN §2.1), so the halves are
+    // sliced with it — never restated here.
+    "function isTTYWsInputReady",
+    "function isTTYSSEInputReady",
+    "function isTTYInputReady",
+    "function syncTTYInputBlocker",
+  ].map(h => sliceBlockQuoted(inlineScript(indexSource), h)).join("\n\n")}
+  return { isTTYInputReady, isTTYWsInputReady, isTTYSSEInputReady, syncTTYInputBlocker, isTTYHeartbeatStale, TTY_LIVENESS_STALE_MS };
+`);
+
+function ttyBlockerHarness({ instances = [], activeInst = null, authExpired = false } = {}) {
+  const blocker = { hidden: true, textContent: "" };
+  const terminalSessions = {};
+  // The SAME state object the sliced getActiveInstance closes over: a test
+  // switches the active tab by writing activeInst here.
+  const state = { instances, activeInst, authExpired };
+  const api = ttyInputBlockerFactory({
+    state,
+    terminalSessions,
+    // No __ptyRenderer: the legacy terminalSessions map is the session
+    // source, exactly like pre-renderer embeds.
+    window: {},
+    document: { getElementById: (id) => (id === "tty-input-blocker" ? blocker : null) },
+    WebSocket: { OPEN: 1 },
+    EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
+  });
+  return { api, blocker, state, terminalSessions };
+}
+
+test("issue #150 predicate (PLAN §2.1): isTTYInputReady is the WS×SSE truth table — fresh WS admits input over ANY SSE state, an OPEN SSE covers every WS failure, and only WS-unavailable AND SSE-not-OPEN is blocked", () => {
+  const h = ttyBlockerHarness();
+  const staleStamp = Date.now() - h.api.TTY_LIVENESS_STALE_MS - 1000;
+  const fresh = Date.now();
+  const es = (readyState) => ({ logStream: readyState === null ? null : { readyState } });
+  const ready = (extra) => h.api.isTTYInputReady({
+    ttySocket: null, ttyState: "IDLE", lastDataAt: fresh, logStream: null, ...extra,
+  });
+
+  // Row 1: READY + OPEN + fresh — true whatever the SSE does (WS-first picks
+  // the SEND path, it never vetoes input when the SSE half looks bad).
+  for (const rs of [null, 0, 1, 2]) {
+    assert.equal(ready({ ttyState: "READY", ttySocket: { readyState: 1 }, ...es(rs) }), true,
+      `row 1: READY+OPEN+fresh admits input with SSE ${rs === null ? "absent" : "readyState " + rs}`);
+  }
+  // Rows 2-4: an OPEN SSE covers every non-ready WS shape — CONNECTING,
+  // HANDSHAKING, READY+OPEN+stale (issue #83 half-open), CLOSED socket, no
+  // socket at all (backoff/IDLE).
+  assert.equal(ready({ ttyState: "CONNECTING", ttySocket: { readyState: 0 }, ...es(1) }), true,
+    "row 2: dialing WS + OPEN SSE admits input");
+  assert.equal(ready({ ttyState: "HANDSHAKING", ttySocket: { readyState: 1 }, ...es(1) }), true,
+    "row 2: HANDSHAKING + OPEN SSE admits input");
+  assert.equal(ready({ ttyState: "READY", ttySocket: { readyState: 1 }, lastDataAt: staleStamp, ...es(1) }), true,
+    "row 3: heartbeat-stale half-open + OPEN SSE admits input");
+  assert.equal(ready({ ttyState: "READY", ttySocket: { readyState: 3 }, ...es(1) }), true,
+    "row 4: CLOSED socket + OPEN SSE admits input");
+  assert.equal(ready({ ...es(1) }), true,
+    "row 4: no socket at all (IDLE/backoff) + OPEN SSE admits input");
+  // Row 5: the only blocked shape — WS unavailable AND SSE not OPEN.
+  for (const [why, extra] of [
+    ["stale + no SSE", { ttyState: "READY", ttySocket: { readyState: 1 }, lastDataAt: staleStamp }],
+    ["stale + SSE CONNECTING", { ttyState: "READY", ttySocket: { readyState: 1 }, lastDataAt: staleStamp, ...es(0) }],
+    ["stale + SSE CLOSED", { ttyState: "READY", ttySocket: { readyState: 1 }, lastDataAt: staleStamp, ...es(2) }],
+    ["HANDSHAKING + no SSE", { ttyState: "HANDSHAKING", ttySocket: { readyState: 1 } }],
+    ["HANDSHAKING + SSE CONNECTING", { ttyState: "HANDSHAKING", ttySocket: { readyState: 1 }, ...es(0) }],
+    ["CONNECTING + no SSE", { ttyState: "CONNECTING", ttySocket: { readyState: 0 } }],
+    ["IDLE, no socket, no SSE", {}],
+    ["a just-dialed EventSource is CONNECTING, not OPEN (PLAN §2.1)", es(0)],
+    ["a closed EventSource is not OPEN", es(2)],
+  ]) {
+    assert.equal(ready(extra), false, `row 5: ${why} must block input`);
+  }
+  // PLAN §3.1: the predicate fails CLOSED on a missing session.
+  assert.equal(h.api.isTTYInputReady(null), false, "no session at all fails closed");
+});
+
+test("issue #150 blocker: the grey layer is the ACTIVE instance's predicate projected onto one element — READY hides it, an instance switch follows each session's own transport, never the last-painted state", () => {
+  const staleStamp = Date.now() - 30000 - 1000;
+  const h = ttyBlockerHarness({
+    instances: [{ id: "A", kind: "pty", status: "running" }, { id: "B", kind: "pty", status: "running" }],
+    activeInst: "A",
+  });
+  h.terminalSessions.A = { ttySocket: null, ttyState: "IDLE", lastDataAt: 0, logStream: null };
+  h.terminalSessions.B = {
+    ttySocket: { readyState: 1 }, ttyState: "READY", lastDataAt: Date.now(), logStream: null,
+  };
+  const blockState = h.blocker;
+
+  h.api.syncTTYInputBlocker();
+  assert.equal(blockState.hidden, false, "active A with no transport shows the blocker");
+  assert.equal(blockState.textContent, "终端连接不可用，恢复前无法输入", "facts-only copy");
+
+  // Switching tabs is a write to the SAME state object the sliced
+  // getActiveInstance closes over — that is how the shipped page switches.
+  h.state.activeInst = "B";
+  h.api.syncTTYInputBlocker();
+  assert.equal(blockState.hidden, true,
+    "activating healthy B hides the blocker — A's broken transport never paints over B (TASK T02 switch case)");
+
+  h.state.activeInst = "A";
+  h.api.syncTTYInputBlocker();
+  assert.equal(blockState.hidden, false, "switching back to A restores A's own blocked state");
+
+  // The READY release: A's CURRENT socket reaching READY+OPEN+fresh hides it
+  // through the same predicate (T04 refines the focus ordering around it).
+  h.terminalSessions.A.ttySocket = { readyState: 1 };
+  h.terminalSessions.A.ttyState = "READY";
+  h.terminalSessions.A.lastDataAt = Date.now();
+  h.api.syncTTYInputBlocker();
+  assert.equal(blockState.hidden, true, "READY+OPEN+fresh removes the blocker");
+  // Half-open again: the same heartbeat-stale reading as isTTYHeartbeatStale.
+  h.terminalSessions.A.lastDataAt = staleStamp;
+  h.api.syncTTYInputBlocker();
+  assert.equal(blockState.hidden, false, "a half-open READY socket is NOT an input path (issue #83 shape)");
+});
+
+test("issue #150 blocker boundaries: stopped/failed/exited keep the stopped banner, authExpired yields to the credential layer, web kinds and the empty workspace show no blocker", () => {
+  // stopped/failed/exited: the existing stopped UI owns the screen, this
+  // "recovering" blocker never lies about a process that is gone (PLAN §2.1).
+  for (const status of ["stopped", "failed", "exited"]) {
+    const h = ttyBlockerHarness({ instances: [{ id: "A", kind: "pty", status }], activeInst: "A" });
+    h.terminalSessions.A = { ttySocket: null, ttyState: "IDLE", lastDataAt: 0, logStream: null };
+    h.api.syncTTYInputBlocker();
+    assert.equal(h.blocker.hidden, true, `${status}: no reconnect blocker, the stopped banner stays`);
+  }
+  // authExpired: input is refused, and THIS blocker steps aside for the
+  // #137/#143 credential overlay — even though the transport says blocked.
+  {
+    const h = ttyBlockerHarness({ instances: [{ id: "A", kind: "pty", status: "running" }], activeInst: "A", authExpired: true });
+    h.terminalSessions.A = { ttySocket: null, ttyState: "IDLE", lastDataAt: 0, logStream: null };
+    h.api.syncTTYInputBlocker();
+    assert.equal(h.blocker.hidden, true, "authExpired: the local blocker yields to the auth overlay");
+  }
+  // Non-PTY kinds (opencode-web / dsh-web) and the empty workspace: the
+  // predicate does not apply; the web UIs and tabs stay usable.
+  for (const kind of ["opencode-web", "dsh-web"]) {
+    const h = ttyBlockerHarness({ instances: [{ id: "A", kind, status: "running" }], activeInst: "A" });
+    h.api.syncTTYInputBlocker();
+    assert.equal(h.blocker.hidden, true, `${kind}: this blocker never covers the web UI panel`);
+  }
+  {
+    const h = ttyBlockerHarness({ instances: [], activeInst: null });
+    h.terminalSessions.A = { ttySocket: null, ttyState: "IDLE", lastDataAt: 0, logStream: null };
+    h.api.syncTTYInputBlocker();
+    assert.equal(h.blocker.hidden, true, "no active instance: no blocker");
+  }
+});
+
+test("issue #150 blocker: a pending instance with no transport says 连接不可用，暂不可输入 — a blocked truth, never a Process-Stopped facade", () => {
+  for (const status of ["starting", "stopping"]) {
+    const h = ttyBlockerHarness({ instances: [{ id: "A", kind: "pty", status }], activeInst: "A" });
+    h.terminalSessions.A = { ttySocket: null, ttyState: "IDLE", lastDataAt: 0, logStream: null };
+    h.api.syncTTYInputBlocker();
+    assert.equal(h.blocker.hidden, false, `${status} with no available transport is blocked (PLAN §2.1 pending row)`);
+    assert.equal(h.blocker.textContent, "连接不可用，暂不可输入", `${status}: the pending copy states the connection fact only`);
+    assert.ok(!h.blocker.textContent.includes("Stopped") && !h.blocker.textContent.includes("stopped"),
+      `${status}: must not read as Process Stopped`);
+  }
+});
+
+// The shipped connectTTY now calls the projection at CONNECTING, onopen
+// (HANDSHAKING), the current socket's ready, and onclose. followLiveEndFactory
+// slices those functions WITH the blocker machinery in scope (the product's
+// typeof probes resolve here), so this drives the transitions end to end and
+// pins that the sync sites are live — deleting one flips this case.
+test("issue #150 blocker through the shipped connectTTY: CONNECTING and HANDSHAKING show it, the current ready hides it, onclose shows it again", () => {
+  const h = followLiveEndHarness();
+  assert.equal(h.blocker.hidden, true, "a fresh page starts with the blocker hidden");
+  h.connectTTY();
+  assert.equal(h.session.ttyState, "CONNECTING", "the dial reached CONNECTING");
+  assert.equal(h.blocker.hidden, false, "CONNECTING with no SSE blocks input (PLAN §2.1 row 5)");
+  const ws = h.socket();
+  ws.readyState = 1;
+  ws.onopen();
+  assert.equal(h.session.ttyState, "HANDSHAKING", "open entered HANDSHAKING");
+  assert.equal(h.blocker.hidden, false, "HANDSHAKING is not an input path — the blocker survives the socket merely opening");
+  ws.onmessage({ data: '{"type":"ready"}' });
+  assert.equal(h.session.ttyState, "READY", "the current socket is READY");
+  assert.equal(h.blocker.hidden, true, "the ready handler itself removes the blocker (not the next 2s render)");
+  ws.close();
+  assert.equal(h.session.ttyState, "IDLE", "onclose completed the socket/state cleanup");
+  assert.equal(h.blocker.hidden, false, "onclose flips the blocker back at once, alongside the existing retry badge");
+  // The harness stub setTimeout returns 0, so "armed" reads as a non-null
+  // timer id, not a truthy one.
+  assert.notEqual(h.session.ttyReconnectTimer, null,
+    "the pre-existing backoff reconnect still armed (untouched behaviour)");
+});
+
+// startSSE's SSE half: a created stream is CONNECTING (NOT an input path —
+// PLAN §2.1), the browser-reported onopen admits input, and onerror keeps its
+// exact existing close + 2s redial while the CLOSED readyState it leaves
+// behind reads blocked through the SAME predicate. FakeEventSource mirrors the
+// browser: close() lands readyState on CLOSED.
+test("issue #150 blocker through the shipped startSSE: dialing is not OPEN, the real onopen hides the blocker, onerror re-blocks and the 2s redial survives", () => {
+  class FakeEventSource {
+    constructor(url) { this.url = url; this.readyState = FakeEventSource.CONNECTING; this.listeners = {}; opened.push(this); }
+    addEventListener(name, cb) { this.listeners[name] = cb; }
+    close() { this.readyState = FakeEventSource.CLOSED; }
+  }
+  FakeEventSource.CONNECTING = 0; FakeEventSource.OPEN = 1; FakeEventSource.CLOSED = 2;
+  const opened = [];
+  const timers = [];
+  const blocker = { hidden: true, textContent: "" };
+  const session = makeSession("inst1", { ttyState: "IDLE" });
+  const api = followLiveEndFactory({
+    state: { instances: [{ id: "inst1", kind: "pty", status: "running" }], activeInst: "inst1" },
+    fetch: () => Promise.resolve({ ok: true, text: () => Promise.resolve(""), headers: { get: () => null } }),
+    headers: {},
+    rememberServerRevision: () => {},
+    AbortController,
+    reportSessionError: () => {},
+    writeSanitizedTerminalOutput: () => 0,
+    updateStatus: () => {},
+    token: "",
+    window: {},
+    location: { protocol: "http:", host: "ws.test" },
+    WebSocket: { OPEN: 1 },
+    EventSource: FakeEventSource,
+    terminalSessions: { inst1: session },
+    disconnectTTY: () => {},
+    resetTTYOutputDecoder: () => {},
+    applyTTYSize: () => {},
+    sendResize: () => {},
+    syncTerminalToAppliedSize: () => {},
+    focusTerminalIfPossible: () => {},
+    decodeTTYOutputChunk: (s, bytes) => new TextDecoder().decode(bytes),
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    console: { warn: () => {}, error: () => {}, log: () => {} },
+    document: { getElementById: (id) => (id === "tty-input-blocker" ? blocker : null) },
+  });
+  api.startSSE(session);
+  assert.equal(opened.length, 1, "startSSE dialed");
+  assert.equal(session.logStream, opened[0], "the fresh stream owns the session");
+  assert.equal(opened[0].readyState, FakeEventSource.CONNECTING, "a just-created EventSource is CONNECTING");
+  api.syncTTYInputBlocker();
+  assert.equal(blocker.hidden, false, "a created-but-never-opened stream does NOT unblock (PLAN §2.1)");
+  opened[0].readyState = FakeEventSource.OPEN;
+  opened[0].onopen();
+  assert.equal(blocker.hidden, true, "the shipped onopen sync hides the blocker at the browser-reported open");
+  assert.equal(api.isTTYInputReady(session), true, "and the shared predicate agrees — SSE OPEN alone covers a session with no WS");
+  opened[0].onerror();
+  assert.equal(opened[0].readyState, FakeEventSource.CLOSED, "onerror still closes FIRST (existing semantics kept)");
+  // Browser semantics: the error event then runs the OTHER "error" listener —
+  // the one startSSE registers AFTER assigning onerror, which carries the
+  // #150 projection and the pending-input drop. Dispatching it here is the
+  // same event, in registration order, never a second one.
+  opened[0].listeners.error();
+  assert.equal(blocker.hidden, false, "the projection flips the blocker back at once (PLAN §2.4: onerror 后立即转入阻塞)");
+  assert.equal(timers.length, 1, "the existing redial timer is armed exactly once");
+  assert.equal(timers[0].ms, 2000, "at the unchanged 2000ms cadence");
+  timers[0].fn();
+  assert.equal(opened.length, 2, "the redial re-dials — no second transport state machine was introduced");
+  assert.equal(opened[1].readyState, FakeEventSource.CONNECTING, "the redialed stream is not OPEN yet");
+  assert.equal(api.isTTYInputReady(session), false, "so the session reads blocked until it really opens");
+});
+
+test("issue #150 layering: DOM order controls -> blocker -> status-bar with all three at z-index 20, the blocker itself intercepts pointers, and no fixed-ancestor filter/transform was added", () => {
+  const controlsAt = indexSource.indexOf('<div id="terminal-controls">');
+  const blockerAt = indexSource.indexOf('<div id="tty-input-blocker"');
+  const barAt = indexSource.indexOf('<div id="status-bar">');
+  assert.ok(controlsAt > 0 && blockerAt > controlsAt && barAt > blockerAt,
+    "sibling order inside #workspace MUST be #terminal-controls -> #tty-input-blocker -> #status-bar (PLAN §2.2: same-tier paint comes from DOM order)");
+  const cssRule = (selector) => {
+    const start = indexSource.indexOf(selector + " {");
+    assert.notEqual(start, -1, `CSS rule for ${selector} must exist`);
+    return indexSource.slice(start, indexSource.indexOf("}", start));
+  };
+  for (const selector of ["#terminal-controls", "#status-bar", "#tty-input-blocker"]) {
+    assert.match(cssRule(selector), /z-index:\s*20/, `${selector} stays on the SAME z-index 20 — never below it and never raised (PLAN §2.2)`);
+  }
+  const blockerRule = cssRule("#tty-input-blocker");
+  assert.match(blockerRule, /position:\s*absolute/, "the blocker resolves against #workspace (position:relative), never the viewport");
+  assert.match(blockerRule, /inset:\s*0/, "it covers the terminal AND the quick-key column in one box");
+  assert.match(blockerRule, /pointer-events:\s*auto/, "it intercepts pointer/touch itself (controls' own none must not leak through)");
+  assert.match(blockerRule, /rgba\(/, "the grey is this layer's own translucent background, not a filter on an ancestor");
+  assert.ok(!/\bfilter\b|\btransform\b/.test(blockerRule), "no filter/transform on the blocker itself");
+  // The fixed containing block stays the viewport: none of the Transport's
+  // positioning ancestors gained a filter/transform through this change.
+  for (const selector of ["#app", "#workspace"]) {
+    const rule = cssRule(selector);
+    assert.ok(!/[^-\w]filter\s*:/.test(rule) && !/[^-\w]transform\s*:/.test(rule),
+      `${selector} still carries no filter/transform that could capture #status-bar's fixed box`);
+  }
+  assert.ok(/#tty-input-blocker\[hidden\]\s*\{\s*display:\s*none\s*!important/.test(indexSource),
+    "the hidden attribute really hides the flex box (display:flex alone would override the UA rule)");
+});
+
+test("issue #150 export: index.html publishes window.isTTYInputReady for the renderer, and kinds/pty.js carries no second copy of the rule", () => {
+  const src = inlineScript(indexSource);
+  assert.ok(src.includes("window.isTTYInputReady = isTTYInputReady;"),
+    "the production predicate rides the EXISTING window-export block (PLAN §3.1), so deleting it is a test-visible act, not a silent revert");
+  // The renderer must consume THIS export (T03 wires the onData gate against
+  // it); a re-typed predicate in pty.js is exactly the drift PLAN §3.1 forbids.
+  assert.ok(!ptySource.includes("function isTTYInputReady"),
+    "kinds/pty.js must not re-declare the predicate");
+  assert.ok(!ptySource.includes("wsInputReady") && !ptySource.includes("sseInputReady"),
+    "kinds/pty.js must not re-type the condition halves either");
 });
 
 const followLiveEndFactory = new Function("deps", `
@@ -2428,6 +3155,10 @@ const followLiveEndFactory = new Function("deps", `
     resetTTYOutputDecoder, applyTTYSize, sendResize, syncTerminalToAppliedSize,
     focusTerminalIfPossible, decodeTTYOutputChunk, terminalSessions,
     setTimeout, clearTimeout, setInterval, clearInterval, console,
+    // issue #150: the shipped connectTTY now projects the blocker at every
+    // transport transition, and syncTTYInputBlocker reads the "document"
+    // collaborator.
+    document,
   } = deps;
   ${[
     "const INSTANCE_LIVE_STATUSES",
@@ -2472,15 +3203,31 @@ const followLiveEndFactory = new Function("deps", `
     "async function loadLog",
     "function connectTTY",
     "function startSSE",
+    // issue #150 (T02): the blocker machinery is sliced in WITH connectTTY —
+    // the shipped transport transitions call it through a typeof probe, and
+    // the only way to prove those probe sites are live (not decorative) is to
+    // run connectTTY in a scope where the probe resolves. The probe was added
+    // because other suites slice connectTTY standalone without these; here
+    // they are present, so every transition really writes the element.
+    "function getActiveInstance",
+    // issue #150 T03: the same probe-liveness argument one level down — the
+    // shipped transitions also call the predicate halves and the pending-input
+    // cleanup, so all of them must be present in this scope for the drop
+    // cases below to run the shipped calls rather than skip them.
+    "function isTTYWsInputReady",
+    "function isTTYSSEInputReady",
+    "function isTTYInputReady",
+    "function dropPendingTTYInput",
+    "function syncTTYInputBlocker",
   ].map(h => sliceBlockQuoted(inlineScript(indexSource), h)).join("\n\n")}
-  return { loadLog, connectTTY, startSSE };
+  return { loadLog, connectTTY, startSSE, syncTTYInputBlocker, isTTYInputReady, dropPendingTTYInput };
 `);
 
 // offset: null is the proxy that strips X-Log-Offset; fail: true is a fetch
 // that never lands (the two unknown states, respectively). noTerm: true is a
 // session with no terminal to paint into, so even a successful fetch paints
 // nothing.
-function followLiveEndHarness({ offset = "4096", fail = false, tail = "TAIL", noTerm = false } = {}) {
+function followLiveEndHarness({ offset = "4096", fail = false, tail = "TAIL", noTerm = false, term = {}, deferred = null } = {}) {
   const writes = []; // everything painted on the fake screen, in order
   const wsUrls = [];
   const sseUrls = [];
@@ -2506,10 +3253,17 @@ function followLiveEndHarness({ offset = "4096", fail = false, tail = "TAIL", no
     emit(obj) { (this.listeners.log || this.onmessage)({ data: JSON.stringify(obj) }); }
   }
   const session = makeSession("inst1", {
-    ttyState: "IDLE", logCursor: -1, ttyOffset: -1, term: noTerm ? null : {},
+    ttyState: "IDLE", logCursor: -1, ttyOffset: -1, term: noTerm ? null : term,
   });
+  // issue #150: the one element the blocker sync is allowed to write.
+  const blocker = { hidden: true, textContent: "" };
+  // issue #150 T03b: the recorded state object (a case drives the
+  // background-instance rule by moving activeInst on it) and the focus-call
+  // recorder for the EXISTING 0 ms ready focus (pinned, not re-implemented).
+  const stateObj = { instances: [{ id: "inst1", kind: "pty", status: "running" }], activeInst: "inst1" };
+  const focusCalls = [];
   const api = followLiveEndFactory({
-    state: { instances: [{ id: "inst1", kind: "pty", status: "running" }], activeInst: "inst1" },
+    state: stateObj,
     fetch: () => {
       if (fail) return Promise.reject(new Error("network down"));
       return Promise.resolve({
@@ -2547,18 +3301,24 @@ function followLiveEndHarness({ offset = "4096", fail = false, tail = "TAIL", no
     applyTTYSize: () => {},
     sendResize: () => {},
     syncTerminalToAppliedSize: () => {},
-    focusTerminalIfPossible: () => {},
+    focusTerminalIfPossible: () => { focusCalls.push(1); },
     decodeTTYOutputChunk: (s, bytes) => new TextDecoder().decode(bytes),
     // Recorded, never fired: nothing in the handshake windows may drive an
-    // assertion on its own schedule.
-    setTimeout: () => 0,
+    // assertion on its own schedule. issue #150 T03b: when a case passes a
+    // `deferred` array, the 0 ms ready-focus callback becomes runnable —
+    // still never auto-fired, the case runs it explicitly.
+    setTimeout: deferred ? ((fn, ms) => { deferred.push({ fn, ms }); return deferred.length; }) : (() => 0),
     clearTimeout: () => {},
     setInterval: () => 0,
     clearInterval: () => {},
     console: { warn: () => {}, error: () => {}, log: () => {} },
+    // issue #150: syncTTYInputBlocker's only DOM read; every other id is
+    // absent, so a sync that reached past #tty-input-blocker would throw.
+    document: { getElementById: (id) => (id === "tty-input-blocker" ? blocker : null) },
   });
   return {
-    api, session, writes, wsUrls, sseUrls,
+    api, session, writes, wsUrls, sseUrls, blocker,
+    state: stateObj, focusCalls,
     enc: new TextEncoder(),
     socket: () => socket,
     eventSource: () => eventSource,
@@ -2945,4 +3705,721 @@ test("issue #86: an EMPTY painted tail does not claim the live end", () => {
     assert.equal(h.session.logCursor, 10, "and the cursor becomes a real offset, not the sentinel");
     assert.equal(h.session.ttyOffset, 10, "startSSE advances both cursors together, per the #87 contract");
   });
+});
+
+// --- issue #150 T03b: the entering-unavailable DOM sequence, the recovery
+// order, and the #80 positive half ------------------------------------------
+
+// A fake helper textarea whose `disabled` writes land in `ops` only when the
+// value CHANGES — mirroring the production side-effect discipline: writing
+// disabled=true over an already-disabled helper is DOM-legal but inert, and
+// the idempotency claim under test is about side effects, not raw stores.
+// label (issue #150 T04): an optional owner prefix so a multi-surface case can
+// tell whose helper a write belongs to. Default "" keeps every earlier case's
+// op strings byte-identical.
+function recordingTextarea(ops, label = "") {
+  const ta = { value: "" };
+  let stored = false;
+  Object.defineProperty(ta, "disabled", {
+    get: () => stored,
+    set: (v) => { if (v !== stored) { stored = v; ops.push(label + "disabled:" + v); } },
+  });
+  return ta;
+}
+
+// A fake term.blur() that fires (and records) only while the helper is
+// focused, like xterm: term.blur() on an already-blurred terminal dispatches
+// NO blur event — that is exactly what makes the repeated 2s passes inert.
+function focusTrackingBlur(term, ops) {
+  let focused = true;
+  term.blur = () => {
+    if (focused) { focused = false; ops.push("blur"); }
+  };
+}
+
+test("issue #150 entering unavailable (active PTY): hard gate -> term.blur() -> helper disabled -> pending/IME reset, mask last, and the whole pass idempotent", () => {
+  const ops = [];
+  const textarea = recordingTextarea(ops);
+  const h = followLiveEndHarness({ term: { textarea } });
+  const session = h.session;
+  focusTrackingBlur(session.term, ops);
+  let gateAtBlur = null;
+  const realBlur = session.term.blur;
+  session.term.blur = () => { gateAtBlur = h.api.isTTYInputReady(session); realBlur(); };
+  // Record the blocker writes too: syncTTYInputBlocker only touches this
+  // element's hidden flag, so re-defining it captures the mask transition
+  // (change-only, same side-effect discipline as the helper).
+  let hidden = true;
+  Object.defineProperty(h.blocker, "hidden", {
+    get: () => hidden,
+    set: (v) => { if (v !== hidden) { hidden = v; ops.push(v ? "mask-hidden" : "mask-visible"); } },
+  });
+  // Available precondition: every pending field armed, and dropPendingTTYInput
+  // must be a strict no-op (the gate, not the DOM, gates the duty).
+  session.ttyState = "READY";
+  session.ttySocket = { readyState: 1, sent: [], send(d) { this.sent.push(d); } };
+  session.lastDataAt = Date.now();
+  session.termInputBuffer = "queued";
+  session.termSendTimer = 101;
+  session._inputBuffer = "queued-r";
+  session._inputFlushTimer = 102;
+  session.quickKeysQueue = ["\x1b"];
+  session.iosImePending = { baseline: "a" };
+  session.iosImeFailsafeTimer = 103;
+  session.iosImeReconcileTimer = 104;
+  session.iosImeEmissions = ["z"];
+  session.iosImeFailsafeArmed = true;
+  session.iosImeCompositionPrefix = "p";
+  session.iosImeCompositionBase = "b";
+  session.iosImeComposing = true;
+  session.iosImeLineKeySeen = true;
+  session.iosImeTermText = "ab";
+  h.api.dropPendingTTYInput(session);
+  assert.equal(ops.length, 0, "available: no blur, no disabled, no mask write");
+  assert.equal(session.termInputBuffer, "queued", "available: the legal debounce window survives");
+  assert.equal(session.iosImeTermText, "ab", "available: the IME model survives");
+  // Enter unavailable: the predicate flips to false FIRST (hard gate live).
+  session.ttyState = "IDLE";
+  session.ttySocket = null;
+  assert.equal(h.api.isTTYInputReady(session), false, "the hard gate is already false when the sites run");
+  h.api.dropPendingTTYInput(session);
+  h.api.syncTTYInputBlocker(); // the shipped sites now run cleanup BEFORE the projection
+  assert.deepEqual(ops, ["blur", "disabled:true", "mask-visible"],
+    "fixed order gate -> blur -> disabled -> reset -> mask (PLAN §3.3)");
+  assert.equal(gateAtBlur, false, "existing blur cleanup runs with the send gate already refusing");
+  assert.equal(textarea.disabled, true, "the helper textarea is disabled for the blocked window");
+  assert.equal(session.termInputBuffer, "");
+  assert.equal(session.termSendTimer, null);
+  assert.equal(session._inputBuffer, "");
+  assert.equal(session._inputFlushTimer, null);
+  assert.deepEqual(session.quickKeysQueue, []);
+  // The IME pending/composition/timer state died with the transport.
+  assert.equal(session.iosImePending, null);
+  assert.equal(session.iosImeFailsafeTimer, null);
+  assert.equal(session.iosImeReconcileTimer, null);
+  assert.deepEqual(session.iosImeEmissions, []);
+  assert.equal(session.iosImeFailsafeArmed, false);
+  assert.equal(session.iosImeCompositionPrefix, null);
+  assert.equal(session.iosImeCompositionBase, null);
+  assert.equal(session.iosImeComposing, false);
+  assert.equal(session.iosImeLineKeySeen, false);
+  assert.equal(session.iosImeTermText, null, "the terminal-line model is UNKNOWN, not a stale lie");
+  // Idempotent: a repeat pass (every 2s poll lands on it) adds no ops and
+  // starts no request.
+  ops.length = 0;
+  h.api.dropPendingTTYInput(session);
+  h.api.syncTTYInputBlocker();
+  assert.deepEqual(ops, [], "repeated entering-unavailable sync points stay side-effect-free");
+});
+
+test("issue #150 entering unavailable (background PTY): no blur, no DOM focus work, no mask — the buffers and IME state still reset", () => {
+  const ops = [];
+  const textarea = recordingTextarea(ops);
+  const h = followLiveEndHarness({ term: { textarea } });
+  h.session.term.blur = () => { ops.push("blur"); };
+  h.state.activeInst = "other-instance"; // the dying session is NOT the active one
+  h.session.ttyState = "IDLE";
+  h.session.ttySocket = null;
+  h.session.termInputBuffer = "queued";
+  h.session.iosImePending = { baseline: "a" };
+  h.session.iosImeTermText = "ab";
+  h.api.dropPendingTTYInput(h.session);
+  h.api.syncTTYInputBlocker();
+  assert.deepEqual(ops, [], "a background instance gets zero DOM focus work (PLAN §2.5 item 1)");
+  assert.equal(h.blocker.hidden, true, "the blocker projects the ACTIVE instance only");
+  assert.equal(h.session.termInputBuffer, "", "but its pending input and IME model still reset (no replay later)");
+  assert.equal(h.session.iosImePending, null);
+  assert.equal(h.session.iosImeTermText, null);
+});
+
+test("issue #150 recovery order: the current socket's ready re-enables the helper textarea BEFORE the blocker hides and still lands on the EXISTING 0ms focus; a late ready from a replaced socket unlocks nothing", () => {
+  const ops = [];
+  const deferred = [];
+  const textarea = recordingTextarea(ops);
+  const h = followLiveEndHarness({ term: { textarea }, deferred });
+  focusTrackingBlur(h.session.term, ops);
+  let hidden = true;
+  Object.defineProperty(h.blocker, "hidden", {
+    get: () => hidden,
+    set: (v) => { if (v !== hidden) { hidden = v; ops.push(v ? "mask-hidden" : "mask-visible"); } },
+  });
+  h.connectTTY(); // shipped CONNECTING site: cleanup then projection -> disabled + mask
+  h.socket().readyState = 1; // the browser marks a socket OPEN before firing onopen
+  h.socket().onopen(); // shipped HANDSHAKING site: same shape, idempotently
+  assert.ok(textarea.disabled, "HANDSHAKING really leaves the helper disabled (entering-unavailable ran at the shipped sites)");
+  ops.length = 0;
+  h.socket().onmessage({ data: JSON.stringify({ type: "ready" }) });
+  const enableAt = ops.indexOf("disabled:false");
+  const maskAt = ops.indexOf("mask-hidden");
+  assert.ok(enableAt !== -1 && maskAt !== -1 && enableAt < maskAt,
+    "READY -> re-enable helper -> THEN hide the blocker (PLAN §3.3 WS-recovery order), got " + ops.join(","));
+  const zero = deferred.filter((t) => t.ms === 0 && t.fn);
+  assert.ok(zero.length >= 1, "the existing 0ms focus callback is still scheduled on ready");
+  zero[0].fn();
+  assert.equal(h.focusCalls.length, 1, "WS READY still rides the existing focusTerminalIfPossible() (T04 owns its guards)");
+  // Late ready from a REPLACED socket: the identity guard refuses the frame
+  // before READY — it must not re-enable, un-block or restore input.
+  h.session.ttySocket = { readyState: 1, sent: [], send() {} };
+  h.session.ttyState = "HANDSHAKING";
+  textarea.disabled = true;
+  ops.length = 0;
+  h.socket().onmessage({ data: JSON.stringify({ type: "ready" }) });
+  assert.equal(h.session.ttyState, "HANDSHAKING", "the stale frame never flips READY");
+  assert.equal(textarea.disabled, true, "and never re-enables the helper");
+  assert.ok(!ops.includes("disabled:false"), "no enable write at all from a replaced socket");
+});
+
+test("issue #150 positive control (both factories): a starting/pending instance WITH an available WS keeps forwarding input (#80 half pinned, T03a nit)", async () => {
+  for (const [name, h, bufferField, timerField] of [
+    ["legacy", legacyInputHarness("starting", { readyState: 1, ttyState: "READY", stale: false }), "termInputBuffer", "termSendTimer"],
+    ["renderer", ptySessionHarness("starting", { readyState: 1, ttyState: "READY", stale: false }), "_inputBuffer", "_inputFlushTimer"],
+  ]) {
+    assert.equal(h.api.isTTYInputReady(h.session), true, name + ": the transport half of the gate reads available");
+    await h.type("ls\r");
+    assert.deepEqual(h.session.ttySocket.sent, ["ls\r"], name + ": a pending STATUS never blocks an available transport (issue #80)");
+    assert.equal(h.posts.length, 0, name + ": WS-first, no HTTP duplicate");
+    assert.equal(h.session[bufferField] ?? "", "", name + ": nothing buffered");
+    assert.equal(h.session[timerField] ?? null, null, name + ": no debounce timer");
+  }
+});
+
+// --- issue #150 T04: the READY-unlock ORDER, the late / background / instance
+// boundaries, and the focus matrix ------------------------------------------
+//
+// T03b landed the production wiring (the WS ready and the SSE onopen re-enable
+// the helper textarea before the blocker projection; every entering path runs
+// cleanup before projecting). The cases below prove the boundary claims that
+// wiring exists to keep, against the shipped slices and with nothing copied:
+//   * the order inside one READY: state -> enable helper -> blocker sync ->
+//     the EXISTING watchdog / resize tail -> the EXISTING single 0 ms focus;
+//   * a late READY from a replaced socket unlocks nothing and schedules none;
+//   * a background instance's READY / SSE onopen touches only its own surface;
+//   * switching to an already-ready session finds its helper enabled;
+//   * the surfaces the blocker does not own (stopped / failed / exited, the
+//     auth-expired page, a web kind) get no blur, no disable and no mask;
+//   * and inside a blocked window the shipped focus poll - the window-focus
+//     path it rides included - cannot re-enable input: the helper stays
+//     disabled and the real onData gate keeps refusing the keystroke.
+
+// One page, two PTY instances, each with its OWN helper textarea. Every DOM
+// write the #150 surface owns is labelled with its owner, so an assertion about
+// "the active instance" can never accidentally read the other one.
+function t04SurfaceHarness() {
+  const ops = [];
+  const sockets = [];
+  const streams = [];
+  const deferred = [];
+  const focusCalls = [];
+  class FakeWebSocket {
+    constructor(url) { this.url = url; this.readyState = 0; this.binaryType = ""; this.sent = []; sockets.push(this); }
+    send(d) { this.sent.push(d); }
+    close() { if (this.readyState === 3) return; this.readyState = 3; if (this.onclose) this.onclose(); }
+  }
+  FakeWebSocket.OPEN = 1;
+  class FakeEventSource {
+    constructor(url) { this.url = url; this.readyState = FakeEventSource.CONNECTING; this.listeners = {}; streams.push(this); }
+    addEventListener(name, cb) { this.listeners[name] = cb; }
+    close() { this.readyState = FakeEventSource.CLOSED; }
+  }
+  FakeEventSource.CONNECTING = 0; FakeEventSource.OPEN = 1; FakeEventSource.CLOSED = 2;
+
+  // The one element syncTTYInputBlocker is allowed to write (change-only, the
+  // same side-effect discipline as the helper).
+  const blocker = { textContent: "" };
+  let hidden = true;
+  Object.defineProperty(blocker, "hidden", {
+    get: () => hidden,
+    set: (v) => { if (v !== hidden) { hidden = v; ops.push("mask:" + (v ? "hidden" : "visible")); } },
+  });
+  const mkTerm = (id) => {
+    let focused = true; // xterm: blur() on an already-blurred terminal fires nothing
+    return {
+      cols: 80, rows: 24,
+      textarea: recordingTextarea(ops, id + ":"),
+      focusCount: 0,
+      write() {},
+      blur() { if (focused) { focused = false; ops.push(id + ":blur"); } },
+      // xterm's own focus bookkeeping: a re-focused surface blurs again.
+      focus() { this.focusCount += 1; focused = true; },
+    };
+  };
+  const sessions = {
+    inst1: makeSession("inst1", { ttyState: "IDLE", logCursor: -1, ttyOffset: -1, term: mkTerm("inst1") }),
+    inst2: makeSession("inst2", { ttyState: "IDLE", logCursor: -1, ttyOffset: -1, term: mkTerm("inst2") }),
+  };
+  const state = {
+    instances: [
+      { id: "inst1", kind: "pty", status: "running" },
+      { id: "inst2", kind: "pty", status: "running" },
+    ],
+    activeInst: "inst1",
+  };
+  const api = followLiveEndFactory({
+    state,
+    fetch: () => Promise.resolve({ ok: true, text: () => Promise.resolve(""), headers: { get: () => null } }),
+    headers: {},
+    rememberServerRevision: () => {},
+    AbortController,
+    reportSessionError: () => {},
+    writeSanitizedTerminalOutput: () => 0,
+    updateStatus: () => {},
+    token: "",
+    window: { WebSocket: FakeWebSocket },
+    location: { protocol: "http:", host: "ws.test" },
+    WebSocket: FakeWebSocket,
+    EventSource: FakeEventSource,
+    terminalSessions: sessions,
+    disconnectTTY: (s) => { s.ttyState = s.ttySocket ? "DISCONNECTING" : "IDLE"; s.ttySocket = null; s.ttyReconnectTimer = null; },
+    resetTTYOutputDecoder: () => {},
+    applyTTYSize: () => {},
+    sendResize: (s) => ops.push("resize:" + s.id),
+    syncTerminalToAppliedSize: () => {},
+    focusTerminalIfPossible: () => focusCalls.push(1),
+    decodeTTYOutputChunk: (s, bytes) => new TextDecoder().decode(bytes),
+    // Recorded, never auto-fired: the ONLY 0 ms entries are the shipped ready
+    // focus callbacks, and a case runs them explicitly.
+    setTimeout: (fn, ms) => { deferred.push({ fn, ms }); return deferred.length; },
+    clearTimeout: () => {},
+    // The only setInterval in this path is the #83 liveness watchdog the
+    // shipped ready arms, so its slot in the ordering is observable.
+    setInterval: () => { ops.push("watchdog"); return 1; },
+    clearInterval: () => {},
+    console: { warn: () => {}, error: () => {}, log: () => {} },
+    document: { getElementById: (id) => (id === "tty-input-blocker" ? blocker : null) },
+  });
+  const lastWith = (list, id) => list.filter((x) => x.url.includes("id=" + id)).at(-1);
+  return {
+    api, ops, sessions, state, blocker, focusCalls, deferred,
+    terms: { inst1: sessions.inst1.term, inst2: sessions.inst2.term },
+    socket: (id) => lastWith(sockets, id),
+    stream: (id) => lastWith(streams, id),
+    connect: (id) => api.connectTTY(sessions[id]),
+    startSSE: (id) => api.startSSE(sessions[id]),
+    // The shipped steady-state pair of the renderTerminalSessions call site:
+    // dropPendingTTYInput(activeSession) FIRST, then syncTTYInputBlocker().
+    renderPair: () => { api.dropPendingTTYInput(sessions[state.activeInst]); api.syncTTYInputBlocker(); },
+    zeroTimers: () => deferred.filter((t) => t.ms === 0),
+  };
+}
+
+test("issue #150 T04 READY order (shipped handler): enable helper -> blocker sync -> the EXISTING watchdog/resize tail -> the EXISTING single 0 ms focus, and only those two sites ever enable (issue #150)", () => {
+  const h = t04SurfaceHarness();
+  h.connect("inst1");
+  h.socket("inst1").readyState = 1; // the browser marks a socket OPEN before onopen
+  h.socket("inst1").onopen();
+  assert.equal(h.terms.inst1.textarea.disabled, true, "precondition: HANDSHAKING really is the blocked window (blur + disabled helper)");
+  assert.equal(h.blocker.hidden, false, "and the active instance is masked");
+  h.ops.length = 0;
+  const zeroBefore = h.zeroTimers().length;
+  h.socket("inst1").onmessage({ data: JSON.stringify({ type: "ready" }) });
+  assert.deepEqual(h.ops, ["inst1:disabled:false", "mask:hidden", "watchdog", "resize:inst1"],
+    "READY enables the helper BEFORE the blocker hides, and both land before the existing liveness watchdog and the existing resize tail - the shipped order of PLAN §3.3, with nothing reordered");
+  const zero = h.zeroTimers();
+  assert.equal(zero.length, zeroBefore + 1, "the ready arms exactly ONE 0 ms callback: the existing focus, no new focus timer");
+  assert.equal(h.focusCalls.length, 0, "nothing focused synchronously during ready");
+  zero.at(-1).fn();
+  assert.equal(h.focusCalls.length, 1, "the existing 0 ms callback remains the WS recovery's only focus entry point");
+  assert.equal(h.terms.inst1.textarea.disabled, false, "and it fires on an ALREADY enabled helper (enable strictly before focus)");
+  assert.equal(h.blocker.hidden, true, "on an ALREADY hidden blocker (mask sync strictly before focus)");
+  assert.equal(h.api.isTTYInputReady(h.sessions.inst1), true, "input is available again for the send paths that read this predicate");
+  // Nobody else may flip the flag: the shipped source has exactly two enable
+  // writes (the WS ready and the SSE onopen) and exactly one disable write
+  // (dropPendingTTYInput) - no focus path, no poll, no window-focus handler.
+  const src = inlineScript(indexSource);
+  assert.equal((src.match(/textarea\.disabled = false/g) || []).length, 2, "helper enable writes: WS ready + SSE onopen, nothing else");
+  assert.equal((src.match(/textarea\.disabled = true/g) || []).length, 1, "the single disable write lives in dropPendingTTYInput");
+});
+
+test("issue #150 T04 late READY from a REPLACED socket unlocks nothing for the current surface - no enable, no un-mask, no watchdog/resize, no focus callback - while the current socket's ready does (issue #150)", () => {
+  const h = t04SurfaceHarness();
+  h.connect("inst1");
+  const stale = h.socket("inst1");
+  stale.readyState = 1;
+  stale.onopen();
+  h.connect("inst1"); // the shipped redial shape: disconnectTTY first, then a NEW socket
+  const current = h.socket("inst1");
+  assert.notEqual(current, stale, "precondition: the surface now belongs to a different socket");
+  current.readyState = 1;
+  current.onopen();
+  assert.equal(h.terms.inst1.textarea.disabled, true, "the new handshake is still the blocked window");
+  assert.equal(h.blocker.hidden, false, "still masked");
+  h.ops.length = 0;
+  const zeroBefore = h.zeroTimers().length;
+  // This harness deliberately keeps the old handler attached (production
+  // detaches it in disconnectTTY even earlier), so the case drives the
+  // onmessage identity guard itself rather than passing on the detach.
+  stale.onmessage({ data: JSON.stringify({ type: "ready" }) });
+  assert.deepEqual(h.ops, [], "a replaced socket's ready writes NOTHING on the current surface - no enable, no mask, no watchdog, no resize");
+  assert.equal(h.sessions.inst1.ttyState, "HANDSHAKING", "and it never flips the READY state the rest of the recovery rides");
+  assert.equal(h.terms.inst1.textarea.disabled, true, "the current helper stays disabled");
+  assert.equal(h.blocker.hidden, false, "the current instance stays masked");
+  assert.equal(h.zeroTimers().length, zeroBefore, "and it schedules no focus callback");
+  assert.equal(h.focusCalls.length, 0, "and takes no focus");
+  current.onmessage({ data: JSON.stringify({ type: "ready" }) });
+  assert.equal(h.terms.inst1.textarea.disabled, false, "positive control: the CURRENT socket's ready unlocks this same surface, so the refusal above is the identity guard and not a dead handler");
+  assert.equal(h.blocker.hidden, true, "and un-masks it");
+});
+
+test("issue #150 T04 background instance recovery: its READY and its SSE onopen re-enable ONLY their own surface - the active instance keeps its blocked helper, its mask and its focus (issue #150)", () => {
+  const h = t04SurfaceHarness();
+  h.connect("inst1"); // active instance dialed, never READY -> blocked
+  assert.equal(h.terms.inst1.textarea.disabled, true, "precondition: the active instance is blocked");
+  assert.equal(h.blocker.hidden, false, "and masked");
+  h.ops.length = 0;
+  h.connect("inst2"); // a BACKGROUND dial
+  assert.deepEqual(h.ops, [], "a background dial does no focus work at all, not even on its own surface (PLAN §2.5 item 1)");
+  assert.equal(h.terms.inst2.textarea.disabled, false, "and it does not disable the background helper either");
+  const bg = h.socket("inst2");
+  bg.readyState = 1;
+  bg.onopen();
+  h.ops.length = 0;
+  bg.onmessage({ data: JSON.stringify({ type: "ready" }) });
+  assert.ok(h.ops.includes("resize:inst2"), "the shipped ready really ran for the background session (its own resize tail): " + h.ops.join(","));
+  assert.ok(!h.ops.some((o) => o.startsWith("inst1:")), "it writes NOTHING on the active instance's surface: " + h.ops.join(","));
+  assert.ok(!h.ops.some((o) => o.startsWith("inst2:disabled")), "and its own helper write is change-inert, because a background session was never disabled - no DOM churn on the recovery either");
+  assert.equal(h.terms.inst2.textarea.disabled, false, "the background surface ends enabled (never blocked, and its ready leaves it enabled)");
+  assert.equal(h.api.isTTYInputReady(h.sessions.inst2), true, "and its input really became available");
+  assert.equal(h.terms.inst1.textarea.disabled, true, "the active instance's helper stays disabled");
+  assert.equal(h.blocker.hidden, false, "syncTTYInputBlocker projects the ACTIVE instance only, so its mask survives the background ready");
+  const zero = h.zeroTimers();
+  assert.ok(zero.length >= 1, "the background ready still armed the existing 0 ms callback (its own guard, not a new one)");
+  zero.forEach((t) => t.fn());
+  assert.equal(h.focusCalls.length, 0, "and that callback refuses for a non-active instance - no focus is stolen (state.activeInst guard, unchanged)");
+  // The SSE half: the background stream's onopen is the same shape, and it
+  // carries NO focus policy at all.
+  h.terms.inst2.textarea.disabled = true; // re-block the background surface by hand
+  h.ops.length = 0;
+  h.startSSE("inst2");
+  const es = h.stream("inst2");
+  es.readyState = 1; // FakeEventSource.OPEN: the browser-OBSERVED open
+  es.onopen();
+  assert.ok(h.ops.includes("inst2:disabled:false"), "the SSE onopen re-enables the background surface it belongs to");
+  assert.ok(!h.ops.some((o) => o.startsWith("inst1:")), "and again writes nothing on the active instance: " + h.ops.join(","));
+  assert.equal(h.terms.inst1.textarea.disabled, true, "the active instance's helper is still disabled");
+  assert.equal(h.blocker.hidden, false, "the active instance is still masked");
+  assert.equal(h.focusCalls.length, 0, "and the SSE path adds no focus policy whatsoever - only WS READY owns the existing focus callback");
+});
+
+test("issue #150 T05 F1 render call site (the SHIPPED renderTerminalSessions is sliced and run, not re-implemented): dropPendingTTYInput(activeSession) strictly before syncTTYInputBlocker(), and a switch touches only the newly active instance (issue #150)", () => {
+  const h = t04SurfaceHarness();
+  // The shipped call site, sliced whole out of index.html (issue #150 wires it
+  // at the tail of the container-visibility loop). Its two #150 calls arrive
+  // as ORDER-RECORDING spies that delegate to the shipped implementations the
+  // same page already exposes, so a deleted call site is a missing entry in
+  // `order` - not a test that quietly re-does the work itself.
+  const order = [];
+  const page = t05RenderCallFactory({
+    state: h.state,
+    terminalSessions: h.sessions,
+    window: {},                       // no __ptyRenderer: the shipped legacy-map fallback
+    dropPendingTTYInput: (s) => { order.push("drop"); return h.api.dropPendingTTYInput(s); },
+    syncTTYInputBlocker: () => { order.push("sync"); return h.api.syncTTYInputBlocker(); },
+    ensureIosImeDirectInputBridge: () => {},
+    setTimeout: () => 0,              // the fit/resize tail is recorded, never fired here
+    console: { warn: () => {}, error: () => {}, log: () => {} },
+  });
+  h.connect("inst1");                 // active, dialing -> blocked
+  h.connect("inst2");                 // background dial, no DOM work
+  const bg = h.socket("inst2");
+  bg.readyState = 1;
+  bg.onopen();
+  bg.onmessage({ data: JSON.stringify({ type: "ready" }) }); // its own ready enables it
+  assert.equal(h.terms.inst2.textarea.disabled, false, "precondition: inst2 reached READY while background, so its helper is enabled");
+  assert.equal(h.blocker.hidden, false, "and the still-active inst1 keeps the mask");
+  // Switch to the already-ready session THROUGH THE SHIPPED RENDER. A ready
+  // session must not be pushed back to disabled, and the mask must follow it.
+  h.state.activeInst = "inst2";
+  order.length = 0; h.ops.length = 0;
+  page.renderTerminalSessions();
+  assert.deepEqual(order, ["drop", "sync"], "the shipped call site really runs drop first, projection second (mutation M15/M28/M38 discriminator)");
+  assert.deepEqual(h.ops, ["mask:hidden"], "inert on the ready session's own surface - no blur, no disable - and only the mask follows the switch");
+  assert.equal(h.terms.inst2.textarea.disabled, false, "the already-ready session's helper is enabled, never permanently disabled");
+  assert.equal(h.blocker.hidden, true, "and its blocker is gone");
+  // Switch back to the dialed-but-not-ready instance. inst1 has been blocked
+  // since its own first dial (never un-blocked), so the shipped pair is
+  // INERT on its DOM surface - the same idempotency the 2 s poll depends on -
+  // while the mask still follows the newly active session.
+  h.state.activeInst = "inst1";
+  order.length = 0; h.ops.length = 0;
+  page.renderTerminalSessions();
+  assert.deepEqual(order, ["drop", "sync"], "drop first, projection second, again");
+  assert.deepEqual(h.ops, ["mask:visible"], "only the mask moves on an already blocked surface; no repeated blur/disable write");
+  assert.equal(h.terms.inst1.textarea.disabled, true, "the newly active session really is blocked");
+  assert.equal(h.blocker.hidden, false, "and masked");
+  assert.equal(h.terms.inst2.textarea.disabled, false, "the now-background instance keeps its enabled helper (no DOM work for it)");
+  // The steady-state reason the drop call site exists at all: the active
+  // session was up, lost its transport between two renders, and NO transport
+  // event ran, so the poll itself has to complete the entering order.
+  h.connect("inst1");                       // the shipped redial shape
+  const ws1 = h.socket("inst1");
+  ws1.readyState = 1;
+  ws1.onopen();
+  ws1.onmessage({ data: JSON.stringify({ type: "ready" }) });
+  h.terms.inst1.focus();                    // the ready path's existing focus put the surface back under the user
+  assert.equal(h.terms.inst1.textarea.disabled, false, "precondition: inst1 is up - helper enabled by its own ready");
+  assert.equal(h.blocker.hidden, true, "and no mask on the active ready instance");
+  h.sessions.inst1.ttySocket = null;        // the poll sees: no WS
+  h.sessions.inst1.ttyState = "IDLE";       // and no handshake in flight
+  h.sessions.inst1.termInputBuffer = "queued";
+  h.sessions.inst1.termSendTimer = 777;
+  order.length = 0; h.ops.length = 0;
+  page.renderTerminalSessions();
+  assert.deepEqual(order, ["drop", "sync"], "the shipped order holds on the entering edge too");
+  assert.deepEqual(h.ops, ["inst1:blur", "inst1:disabled:true", "mask:visible"],
+    "the shipped pair completes gate -> blur -> helper disabled -> mask on the ACTIVE instance, in that order, with the mask last");
+  assert.equal(h.sessions.inst1.termInputBuffer, "", "and the pending batch died with it");
+  assert.equal(h.sessions.inst1.termSendTimer, null, "with its debounce timer cancelled");
+  assert.equal(h.terms.inst2.textarea.disabled, false, "the background instance still gets no DOM work");
+  // The vocabulary pin: this is the blocker's own copy, not a stopped banner.
+  assert.match(h.blocker.textContent, /终端连接不可用，恢复前无法输入/, "the projection came from the shipped syncTTYInputBlocker");
+});
+
+test("issue #150 T04 surfaces this blocker does not own: stopped / failed / exited, an auth-expired page and a web-kind active instance get no blur, no disabled helper and no mask - the live-PTY control still gets all three (issue #150)", () => {
+  for (const [label, mutate] of [
+    ["stopped", (h) => { h.state.instances[0].status = "stopped"; }],
+    ["failed", (h) => { h.state.instances[0].status = "failed"; }],
+    ["exited", (h) => { h.state.instances[0].status = "exited"; }],
+    ["auth-expired page", (h) => { h.state.authExpired = true; }],
+    ["web kind (opencode-web)", (h) => { h.state.instances[0].kind = "opencode-web"; }],
+  ]) {
+    const h = t04SurfaceHarness();
+    mutate(h);
+    // No transport at all, so the predicate really says unavailable: the only
+    // thing that can stop the DOM work is the applicability guard.
+    h.renderPair();
+    assert.equal(h.api.isTTYInputReady(h.sessions.inst1), false, `${label}: precondition, the session IS input-unavailable`);
+    assert.deepEqual(h.ops, [], `${label}: no blur, no helper disable, no mask write`);
+    assert.equal(h.terms.inst1.textarea.disabled, false, `${label}: its own surface keeps its helper`);
+    assert.equal(h.blocker.hidden, true, `${label}: the #150 blocker never covers it (the stopped banner / credential layer owns it)`);
+  }
+  const h = t04SurfaceHarness(); // control: a live PTY, the exact same pair
+  h.renderPair();
+  assert.deepEqual(h.ops, ["inst1:blur", "inst1:disabled:true", "mask:visible"],
+    "control: the same pair on a live PTY does blur + disable + mask, so the matrix above is the applicability guard refusing, not an inert pair");
+});
+
+// The focus half, against the SHIPPED poll (the same slice
+// focus_terminal_guard.test.mjs pins for its own guard), composed with the
+// shipped drop and the shipped onData gate of the legacy session factory.
+const t04FocusPollFactory = new Function("deps", `
+  const { document, state, getActiveTerminalSession, ensureIosImeDirectInputBridge } = deps;
+  let windowHasFocus = true;
+  const openDialogs = new Set();
+  ${sliceStatement(inlineScript(indexSource), "const INSTANCE_LIVE_STATUSES")}
+  ${sliceBlock(inlineScript(indexSource), "function isInstanceLiveStatus")}
+  ${sliceBlock(inlineScript(indexSource), "function focusTerminalIfPossible")}
+  return { focusTerminalIfPossible };
+`);
+
+test("issue #150 T04 focus matrix: inside a blocked window the shipped focus poll (the window-focus path it rides included) never re-enables input - the helper stays disabled and the real onData gate keeps refusing (issue #150)", () => {
+  // The composition is deliberately non-vacuous: a heartbeat-STALE READY
+  // socket passes the poll's OWN guards (ttyState READY + a live instance) and
+  // really reaches term.focus(), while #150's predicate says unavailable -
+  // exactly the window where a stray focus must not unlock the input.
+  const h = legacyInputHarness("running", { ttyState: "READY", stale: true });
+  const ops = [];
+  const textarea = recordingTextarea(ops, "helper:");
+  h.session.term.textarea = textarea;
+  h.session.term.focusCount = 0;
+  h.session.term.focus = function () { this.focusCount += 1; };
+  h.session.term.blur = () => ops.push("blur");
+  h.api.dropPendingTTYInput(h.session); // the shipped cleanup, active PTY
+  assert.deepEqual(ops, ["blur", "helper:disabled:true"], "precondition: the blocked window really starts with blur + a disabled helper");
+  assert.equal(h.api.isTTYInputReady(h.session), false, "and the session really is input-unavailable");
+  const poll = t04FocusPollFactory({
+    document: { activeElement: null },
+    state: { instances: [{ id: "inst1", kind: "pty", status: "running" }], activeInst: "inst1", renamingInst: false, renamingWT: false },
+    getActiveTerminalSession: () => h.session,
+    ensureIosImeDirectInputBridge: () => {},
+  });
+  poll.focusTerminalIfPossible();   // the 2 s poll AND the window-focus handler both land here
+  assert.equal(h.session.term.focusCount, 1, "the poll really ran and reached session.term.focus() - the case is not passing on an early return");
+  assert.equal(textarea.disabled, true, "and focus() did NOT re-enable the helper: nothing but the current WS ready / OPEN SSE enables it");
+  assert.deepEqual(ops, ["blur", "helper:disabled:true"], "the focus path writes nothing on the blocked surface");
+  const blocked = h.session.ttySocket.sent.length;
+  h.typeNow("ls\r");                // the shipped onData gate, in the same blocked window
+  assert.deepEqual(h.session.ttySocket.sent, [], "no socket write while blocked (focus never restored the gate)");
+  assert.equal(h.session.termInputBuffer, "", "no buffer");
+  assert.equal(h.session.termSendTimer, null, "no timer");
+  assert.equal(blocked, 0, "and the socket was never touched at all");
+  // Non-vacuous control: the same keystroke on a fresh stamp does ride the
+  // socket, so the refusal above is #150's gate and not a dead handler.
+  const ok = legacyInputHarness("running", { ttyState: "READY", stale: false });
+  ok.typeNow("ls\r");
+  assert.deepEqual(ok.session.ttySocket.sent, ["ls\r"], "control: a READY + OPEN + fresh socket takes the keystroke");
+  // And the window-focus handler itself carries no input policy: it only flips
+  // the stamp and calls the same poll.
+  const src = inlineScript(indexSource);
+  const handler = src.match(/window\.addEventListener\('focus', \(\) => \{[\s\S]*?\}\);/);
+  assert.ok(handler, "the shipped window focus handler is still there");
+  assert.match(handler[0], /windowHasFocus = true;/, "it sets the focus stamp");
+  assert.match(handler[0], /focusTerminalIfPossible\(\);/, "and calls the existing poll");
+  assert.doesNotMatch(handler[0], /disabled/, "it never touches the helper's disabled flag");
+  assert.doesNotMatch(src.slice(src.indexOf("function focusTerminalIfPossible()"), src.indexOf("function isTerminalQueryResponse")), /disabled/,
+    "focusTerminalIfPossible itself never touches the disabled flag either");
+});
+
+// --- issue #150 T05 review fixes: the call sites the earlier cases drove
+// through harness-built pairs instead of the shipped code -------------------
+//
+// Two review rounds independently found the same class of evidence gap: the
+// cases asserted the CONTRACT of the #150 call sites while calling a
+// harness-built pair, so deleting the shipped call (mutations M15/M28/M38 in
+// renderTerminalSessions, M18b/M18c in disconnectTTY, M33 in showAuthExpired)
+// left the suite green. The factories below slice those shipped call sites
+// whole and run them, with the shared #150 predicate/mask bundle sliced in as
+// well so every `typeof` probe resolves to the shipped implementation.
+
+const t05SliceSrc = inlineScript(indexSource);
+
+// The #150 predicate + mask bundle, sliced once and reused below. A shipped
+// call that reaches for isTTYInputReady / dropPendingTTYInput /
+// syncTTYInputBlocker must find the SHIPPED ones in the slice scope - a stub
+// would make the probe-liveness claim vacuous.
+const t05PredicateSlices = [
+  "const INSTANCE_LIVE_STATUSES",
+  "const INSTANCE_PENDING_STATUSES",
+  "const TTY_LIVENESS_STALE_MS",
+].map(h => sliceStatement(t05SliceSrc, h)).join("\n") + "\n\n" + [
+  "function isInstanceLiveStatus",
+  "function isInstancePendingStatus",
+  "function isInstanceTerminalStatus",
+  "function getActiveInstance",
+  "function getTerminalSession",
+  "function isTTYHeartbeatStale",
+  "function isTTYWsInputReady",
+  "function isTTYSSEInputReady",
+  "function isTTYInputReady",
+  "function syncTTYInputBlocker",
+  "function dropPendingTTYInput",
+].map(h => sliceBlockQuoted(t05SliceSrc, h)).join("\n\n");
+
+// F1: the shipped render call site. getTerminalSession / getActiveTerminalSession
+// are sliced so `activeSession` is resolved by the shipped accessor, and the
+// two #150 calls are injected as order-recording spies that delegate onward.
+const t05RenderCallFactory = new Function("deps", `
+  const {
+    state, terminalSessions, window, dropPendingTTYInput, syncTTYInputBlocker,
+    ensureIosImeDirectInputBridge, setTimeout, console,
+  } = deps;
+  ${["function getTerminalSession", "function getActiveTerminalSession"]
+    .map(h => sliceBlockQuoted(t05SliceSrc, h)).join("\n\n")}
+  ${sliceBlockQuoted(t05SliceSrc, "function renderTerminalSessions")}
+  return { renderTerminalSessions, getActiveTerminalSession };
+`);
+
+// F2: the shipped teardown. disconnectTTY carries the #150 drop at its tail;
+// the predicate bundle is sliced IN this scope (the #83 factory above does
+// not slice it, which is exactly why an earlier probe there stayed untested).
+const t05TeardownFactory = new Function("deps", `
+  const {
+    state, terminalSessions, window, WebSocket, EventSource, document,
+    clearTimeout, clearInterval, console,
+  } = deps;
+  ${t05PredicateSlices}
+  ${["function resetTTYOutputDecoder", "function bumpTTYGeneration",
+     "function teardownTTYDecompressor", "function disconnectTTY"]
+    .map(h => sliceBlockQuoted(t05SliceSrc, h)).join("\n\n")}
+  return { disconnectTTY, dropPendingTTYInput, syncTTYInputBlocker, isTTYInputReady };
+`);
+
+// F3: the shipped credential entry. showAuthExpired is the only place the
+// blocker is hidden once the refresh() auth guard has stopped the 2 s render
+// loop, so its syncTTYInputBlocker() call is behaviour, not decoration.
+const t05AuthExpiredFactory = new Function("deps", `
+  const {
+    state, terminalSessions, window, WebSocket, EventSource, document,
+    location, loginNextPath, stopAuthPolling,
+  } = deps;
+  ${t05PredicateSlices}
+  ${sliceBlockQuoted(t05SliceSrc, "function showAuthExpired")}
+  return { showAuthExpired, syncTTYInputBlocker };
+`);
+
+test("issue #150 T05 F2 teardown (the SHIPPED disconnectTTY is sliced and run): a renderer batch already armed in _inputBuffer/_inputFlushTimer dies with the transport - the real 40 ms flush is cancelled and zero POSTs follow - and so does the legacy pair; the same armed batch POSTs when nothing tears it down (issue #150)", async () => {
+  const td = t05TeardownFactory({
+    state: { instances: [{ id: "inst1", kind: "pty", status: "running" }], activeInst: "inst1" },
+    terminalSessions: {},
+    window: {},
+    WebSocket: { OPEN: 1 },
+    EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
+    document: { getElementById: () => null },
+    // The renderer arms its flush timer on the real global timer (pty.js is
+    // loaded against it), so the cancellation has to be the real one too.
+    clearTimeout: (id) => clearTimeout(id),
+    clearInterval: (id) => clearInterval(id),
+    console: { warn: () => {}, error: () => {}, log: () => {} },
+  });
+  // An OPEN SSE is the state in which the shipped gate LEGALLY batches to
+  // HTTP, so the batch under test really exists.
+  const h = ptySessionHarness("running", { socket: false, ttyState: "IDLE", sse: 1 });
+  h.typeNow("ls\r");
+  assert.equal(h.session._inputBuffer, "ls\r", "precondition: the shipped renderer armed a pending batch");
+  assert.notEqual(h.session._inputFlushTimer, null, "and its 40 ms flush timer");
+  const armed = h.session._inputFlushTimer;
+  const legacy = legacyInputHarness("running", { socket: false, ttyState: "IDLE", sse: 1 });
+  legacy.typeNow("pwd\r");
+  assert.equal(legacy.session.termInputBuffer, "pwd\r", "the legacy pair armed too (its own field names, still not merged)");
+  assert.notEqual(legacy.session.termSendTimer, null, "with its own debounce timer");
+  // The shipped teardown, driven on both sessions. Its #150 tail is what kills
+  // the renderer pair; the legacy pair is also cleared by disconnectTTY's own
+  // pre-#150 lines, which is why the renderer half is the discriminating half.
+  td.disconnectTTY(h.session);
+  td.disconnectTTY(legacy.session);
+  assert.equal(h.session._inputBuffer, "", "the renderer batch was emptied by the shipped teardown's drop");
+  assert.equal(h.session._inputFlushTimer, null, "and its flush handle unlinked");
+  assert.equal(typeof armed, "object", "the armed handle is kept only so the elapsed window below can be read as a cancellation, not a field reset");
+  assert.equal(legacy.session.termInputBuffer, "", "legacy buffer emptied");
+  assert.equal(legacy.session.termSendTimer, null, "legacy timer unlinked");
+  assert.equal(td.isTTYInputReady(h.session), false, "the session is input-unavailable after the teardown (the SSE was closed too)");
+  // Past the renderer's 40 ms window: a timer that was only unlinked from the
+  // field would still have fired here. This wait IS the cancellation proof.
+  await new Promise(resolve => setTimeout(resolve, 90));
+  assert.equal(h.posts.length, 0, "zero POST /api/instances/input once the cancelled window elapses - the armed 40 ms flush really was cancelled");
+  assert.equal(legacy.posts.length, 0, "zero POST on the legacy side too");
+  // Non-vacuous control: the identical armed batch, left alone, DOES post.
+  const c = ptySessionHarness("running", { socket: false, ttyState: "IDLE", sse: 1 });
+  c.typeNow("ls\r");
+  await new Promise(resolve => setTimeout(resolve, 90));
+  assert.equal(c.posts.length, 1, "control: nothing cancelled it, so the flush fired");
+  assert.equal(JSON.parse(c.posts[0].opts.body).input, "ls\r", "and the batch is exactly the buffered keystroke");
+  const cl = legacyInputHarness("running", { socket: false, ttyState: "IDLE", sse: 1 });
+  cl.typeNow("pwd\r");
+  await new Promise(resolve => setTimeout(resolve, 90));
+  assert.equal(cl.posts.length, 1, "control: same for the legacy debounce");
+});
+
+test("issue #150 T05 F3 credential-layer wiring (the SHIPPED showAuthExpired is sliced and run): the auth-expiry entry hides the local blocker itself, so a stopped 2 s render loop cannot leave it up (issue #150)", () => {
+  const h = t04SurfaceHarness();
+  h.connect("inst1");                        // active PTY, dialing -> blocker up
+  assert.equal(h.blocker.hidden, false, "precondition: the local blocker is up");
+  const overlay = { style: {}, querySelector: () => null };
+  const auth = t05AuthExpiredFactory({
+    state: h.state,
+    terminalSessions: h.sessions,
+    window: {},
+    WebSocket: { OPEN: 1 },
+    EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
+    document: {
+      getElementById: (id) => (id === "connection-overlay" ? overlay : id === "tty-input-blocker" ? h.blocker : null),
+      querySelectorAll: () => [],           // no open <dialog> in this page
+    },
+    location: { pathname: "/t/inst1", search: "" },
+    loginNextPath: () => "/t/inst1",
+    stopAuthPolling: () => {},
+  });
+  auth.showAuthExpired(false);
+  assert.equal(h.state.authExpired, true, "the one-way credential latch latched");
+  assert.equal(overlay.style.display, "flex", "the #137 overlay took the screen");
+  assert.equal(h.blocker.hidden, true, "and the shipped showAuthExpired hid the local blocker by itself");
+  assert.deepEqual(h.ops.slice(-1), ["mask:hidden"], "the sync ran INSIDE the auth entry - the last DOM write of the revoke path is the mask, not the helper (M33 discriminator)");
+  assert.ok(!h.ops.slice(1).some(o => o.startsWith("inst1:disabled:false")), "hiding the blocker never re-enabled the helper: the credential layer owns the screen, input stays blocked");
+  // Source anchor for the same wiring: the probe and its call, in the shipped
+  // body (a deleted call makes the behavioural assertions above fail too; this
+  // one keeps the reason attributable).
+  const authBody = sliceBlockQuoted(t05SliceSrc, "function showAuthExpired");
+  assert.match(authBody, /if \(typeof syncTTYInputBlocker === "function"\) syncTTYInputBlocker\(\);/,
+    "showAuthExpired still carries the guarded blocker sync as its last act");
+  assert.ok(authBody.indexOf("stopAuthPolling()") < authBody.indexOf("syncTTYInputBlocker()"),
+    "and it runs after the polling stop, i.e. after the render loop is known dead");
 });
