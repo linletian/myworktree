@@ -1,11 +1,12 @@
 # Issue #150 开发计划：TTY 断线置灰并禁止输入
 
 > **日期**：2026-12-16  
-> **状态**：计划草案；产品方向已由 owner 在本轮对话明确，产品实现与运行时验证均未开始  
+> **实现日期**：2026-12-17  
+> **状态**：T01–T07 实现、自动验证与 owner 真机验收完成（实现提交 `505cf7d`、`f97c894`）；PR [#169](https://github.com/linletian/myworktree/pull/169) 已开往 `develop`；issue 待合并关闭  
 > **来源**：[issue #150](https://github.com/linletian/myworktree/issues/150)  
 > **分支 / 起草基线**：`fix/fix-issue150` / `cc3a11b`  
 > **配套任务**：[TASK.md](TASK.md)  
-> **本文效力**：只约束后续实施，不代表任何产品行为已经完成
+> **本文效力**：只约束实施与后续验收；T06 已由 owner 真机验收完成，逐项检查明细未补录
 
 ## 0. 目标与已确定的产品口径
 
@@ -13,7 +14,7 @@
 
 当一个正在使用的 PTY 终端失去可用输入传输时：
 
-1. 当前 TTY 实例工作区立即显示强烈的灰色阻塞层，明确提示连接不可用、恢复前不能输入；
+1. 当前 TTY 实例工作区立即显示强烈的高对比阻塞层（与认证失效遮罩一致的深色覆盖层），明确提示连接不可用、恢复前不能输入；
 2. 底部 Transport 状态栏不被遮罩，继续展示连接、断开和重连状态；
 3. 物理键盘、软键盘、IME、Paste 和快捷按键都不能再向 PTY 发送输入；
 4. 不建立离线输入队列，不在重连后重放断线期间的字符；
@@ -31,7 +32,7 @@
 
 ### 0.3 一句话方案
 
-以一个共享、只读的 **TTY 输入可用判定** 同时驱动局部灰色遮罩和两个终端工厂的输入硬门禁；连接状态迁移时取消尚未发送的应用层输入缓冲，READY 后解除遮罩并复用既有聚焦入口。
+以一个共享、只读的 **TTY 输入可用判定** 同时驱动局部阻塞遮罩和两个终端工厂的输入硬门禁；连接状态迁移时取消尚未发送的应用层输入缓冲，READY 后解除遮罩并复用既有聚焦入口。
 
 ## 1. 已核实的现状与证据边界
 
@@ -91,7 +92,7 @@ sendPath      = wsInputReady ? WS : (sseInputReady ? HTTP : NONE)
 | 实例 stopped / failed / exited | 输入拒绝；不显示本次重连遮罩，保留现有停止界面 |
 | `state.authExpired === true` | 输入拒绝；本次局部遮罩让位给 #137/#143 全局认证失效界面 |
 | 当前为 opencode-web / dsh-web / 空实例 | 本次判定不适用，局部遮罩隐藏，不影响 Web UI |
-| 实例 starting/stopping 等 pending | 没有可用传输时显示“连接不可用，暂不可输入”，不得伪装成 Process Stopped |
+| 实例 starting/stopping 等 pending | 没有可用传输时显示英文 pending 提示（见 §2.2），不得伪装成 Process Stopped |
 
 补充约束：
 
@@ -106,9 +107,9 @@ sendPath      = wsInputReady ? WS : (sseInputReady ? HTTP : NONE)
 2. 阻塞层覆盖终端内容和终端快捷控件，阻止指针/触摸继续操作这些区域；阻塞层自身 `pointer-events: auto`。
 3. 现有 `#terminal-controls` 与 `#status-bar` 都是 z-index 20，因此阻塞层也固定为 **z-index 20**，DOM 必须位于 `#terminal-controls` 之后、`#status-bar` 之前：同级后画的阻塞层盖住快捷控件，最后出现的 Transport 再盖住阻塞层。不得把“低于 Transport”误写成数值小于 20，也不修改这两个既有元素的 z-index。
 4. 标签页、侧栏和实例切换保持可用，让用户可以离开故障实例。
-5. 使用遮罩自身的半透明灰色背景和明确文案，不给 `#app`、`#workspace` 或其他 Transport 祖先增加 `filter` / `transform`，避免改变 fixed 包含块。
-6. 不修改键盘避让、宿主 bottom、quick-keys bottom、根滚动、safe-area、resize/refit 或 Transport 样式。
-7. 文案只表达事实，例如“终端连接不可用，恢复前无法输入”；详细 connecting/retrying 状态仍由 Transport 展示，不新增第二套重连状态机。
+5. 使用与 #137/#143 认证失效遮罩一致的视觉语言（`var(--overlay-bg)` 背景、`var(--overlay-text)` 文字、粗体大标题与说明行），不给 `#app`、`#workspace` 或其他 Transport 祖先增加 `filter` / `transform`，避免改变 fixed 包含块。
+6. 不修改键盘避让、宿主 bottom、quick-keys bottom、根滚动、safe-area 或 resize/refit；Transport 只新增异常状态的 warning/error 文本胶囊配色与字重（T06 反馈，见 §8），不改其位置、尺寸、层级与交互。
+7. 文案只表达事实，必须为英文（issue #73 的 `TestUICopyIsEnglishOnly` 要求 UI 资源零 CJK）：断线用 `Terminal connection unavailable` / `Input is disabled until the connection is restored.`，pending 用 `Terminal connecting` / `Input is unavailable until the connection is ready.`；详细 connecting/retrying 状态仍由 Transport 展示，不新增第二套重连状态机。
 
 ### 2.3 输入硬门禁契约
 
@@ -188,7 +189,7 @@ sendPath      = wsInputReady ? WS : (sseInputReady ? HTTP : NONE)
   → 当前活动终端 blur（既有终结/清空逻辑运行时发送仍被拒绝）
   → 禁用 helper textarea，阻止阻塞期间重新聚焦/开始新 composition
   → 取消应用层输入缓冲并复位 IME pending/composition/model
-  → 显示局部灰色遮罩
+  → 显示局部高对比遮罩
   → 保留现有状态栏与重连逻辑
 ```
 
@@ -211,9 +212,10 @@ SSE 恢复同样先启用 helper textarea 再隐藏遮罩，但不新增焦点�
 
 | 文件 | 限定内容 |
 |---|---|
-| `internal/ui/static/index.html` | 局部遮罩 CSS/DOM、共享可用判定、DOM 同步、pending/IME 清理、helper disabled、legacy 门禁、必要状态迁移接线 |
+| `internal/ui/static/index.html` | 局部遮罩 CSS/DOM、共享可用判定、DOM 同步、pending/IME 清理、helper disabled、legacy 门禁、必要状态迁移接线；T06 反馈的 Transport 状态栏 warning/error 胶囊样式 |
 | `internal/ui/static/kinds/pty.js` | renderer 消费共享门禁及其必要测试接线；不顺手重构 renderer |
 | `internal/ui/testdata/terminal_status.test.mjs` | 状态矩阵、双工厂输入、遮罩、重连、SSE、实例切换和现有 READY 焦点回归 |
+| `internal/ui/testdata/monitor_alerts.test.mjs` | 仅补充 T06 反馈的 Transport 状态栏 warning/error 分类断言（updateStatus），不改其他 monitor 行为 |
 | `internal/ui/testdata/quick_keys.test.mjs` | 不可用时不进入快捷按键/composition 队列，恢复后不补发 |
 | `internal/ui/testdata/ios_ime_direct_input.test.mjs` | 229 pending、composition、延迟 timer、拒绝发送与 UNKNOWN 模型的断线用例 |
 | `CHANGELOG.md` | **只同步上述三个既有 suite 的用例计数**，满足既有计数守护；不顺手修改其他条目 |
@@ -312,3 +314,17 @@ go test ./internal/ui -run '^(TestTerminalStatusHandling|TestQuickKeysHandling|T
 - 实际 diff 未超出批准范围，相关既有测试通过；
 - 真机验收已通过；若结果为 Not verified，只能宣称实现与自动验证完成，不能宣称计划完整收口；
 - 未遗留本任务启动的进程、浏览器、端口、临时文件或敏感证据。
+
+---
+
+## 8. 执行记录（2026-12-17）
+
+- **实现提交**：`505cf7d`（本地原子提交，未 push）。提交只包含 `internal/ui/static/index.html`、`internal/ui/static/kinds/pty.js`、三个 Node suite 与 `CHANGELOG.md`；PLAN/TASK 状态登记不在该提交内。
+- **自动验证**：`terminal_status` 106/106（顶层 `^test(`=104）、`quick_keys` 28/28、`ios_ime_direct_input` 24/24、`focus_terminal_guard` 5/5、`connection_overlay_auth` 8/8、`auth_revoke_teardown` 16/16；`go test ./internal/ui -run '^(TestTerminalStatusHandling|TestQuickKeysHandling|TestConnectionOverlayAuthHandling|TestAuthRevokeTeardown|TestResponsiveLayerChangelogCounts|TestTerminalStatusChangelogCount)$' -count=1` 通过。
+- **先失败后通过**：T01 在旧实现上取得 11 个真实断言失败红灯（0 个 harness/语法/切片错误）；按 TASK.md:80 与 PLAN §0.2/§2.1 记录了被 owner 决策替换的契约断言来源，并保留正向对照。
+- **双评审与仲裁**：评审1 `deepseek/deepseek-flash` APPROVE；评审2 首节点 `minimax-cn/MiniMax-M3.1-Flash` 因 provider 429 未产出，切换至 `opencode-go-openai/minimax-m3.1-flash` 后 APPROVE。仲裁 `kimi-cn/k3.1-pro` 裁定评审发现 F1/F2/F3（证据覆盖缺口）VALID、须收口前补齐；builder 仅改测试补齐真实 `renderTerminalSessions` 切片、`disconnectTTY` 零 POST 用例与 `showAuthExpired` 锚点，并以隔离变异 M15/M28/M38/M18b/M33 验证可失败；两位评审差量复审均 APPROVE。F4（CHANGELOG L29/L86 散文计数不被既有 Go 守护覆盖）登记为后续项，未改守护。
+- **过程偏差**：T04 builder 自测了 3 轮（名义预算 2 轮，均为测试自身接线/假语义并已归因）；T04 在 PLAN §4.1 允许下顺带同步了 `CHANGELOG.md` 的 terminal_status 计数；#143 源码锚点以“保留原 `es.onerror` 行 + 追加 error 监听”兼容，未修改 `auth_revoke_teardown.test.mjs`。
+- **T06 owner 验收完成**：owner 于 2026-12-17 在独立沙盒真机测试中发现三项反馈：断连提示应为英文（既有 issue #73 的 `TestUICopyIsEnglishOnly` 要求 UI 资源零 CJK；上一轮 T05 未运行该测试，属验证遗漏）；浅灰底白字可读性不足、应参考 #137/#143 认证失效遮罩；Transport 状态栏异常时需要 warning/error 样式。三项已分别在实现提交 `505cf7d`（初版）与 `f97c894`（反馈返工）中完成；owner 在最终版本上测试完成并明确表示无其他意见，T06 按 owner 验收完成。真机设备/OS/浏览器与逐项检查明细未补录，不额外宣称未观察到的行为。
+- **T06 反馈（Transport 状态栏）**：`#status-bar-transport.transport-warn` / `.transport-error` 复用 warning/danger token，只改胶囊配色/字重；`updateStatus` 按 transport 文案分级（connecting/retrying/stale/stream reset/pending=warning；disconnected/stopped/connect+handshake timeout=error；健康与非 transport 文案清空）；`monitor_alerts` 24/24、`terminal_status` 106/106、`go test ./internal/ui` 全包通过（含 `TestUICopyIsEnglishOnly`）；`internal/ui/testdata/monitor_alerts.test.mjs` 已登记为 §4.1 验证面。Transport 位置、尺寸、层级、交互与 alert badge 样式未改。
+- **接受边界**：`isTTYInputReady` 存在而 `isTTYWsInputReady` 缺失时 renderer 走 HTTP 批处理的分支未专测（需改 `kinds/pty.js`，本计划未纳入）；T04 焦点矩阵在 heartbeat-stale 窗口驱动；`CHANGELOG` L29/L86 数值正确但不受守护覆盖。
+- **隐私与清理**：提交前对 staged diff 扫描 token/API key/Bearer/密码/私钥/私网 IP/主机名/账户名/含用户名路径/邮箱/电话/原始证据，0 命中；T06 沙盒使用独立 worktree、独立二进制与端口 41850，未触碰现有 mw daemon/Portal；验证结束后已停止沙盒进程、注销 worktree、删除沙盒数据目录并确认端口释放；auth.json 基线未变；未读写认证 token。证据保留在任务专用目录 `/tmp/fix-issue150-evidence/`。

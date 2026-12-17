@@ -2,7 +2,8 @@
 
 > **配套计划**：[PLAN.md](PLAN.md)  
 > **日期**：2026-12-16  
-> **状态**：草案；T01–T07 均未开始，不代表产品行为已实现  
+> **实现日期**：2026-12-17  
+> **状态**：T01–T07 完成（自动验证、双评审与 owner 真机验收；实现提交 `505cf7d`、`f97c894`）；PR [#169](https://github.com/linletian/myworktree/pull/169) 已开往 `develop`；issue 待合并关闭  
 > **目标**：把“TTY 断线置灰、禁止输入、不排队，READY 后恢复”拆成可独立派发、独立验证的窄任务
 
 ## 0. 执行规则
@@ -11,13 +12,13 @@
 
 | ID | 任务 | 优先级 | 依赖 | 建议执行者 | 状态 |
 |---|---|---:|---|---|---|
-| T01 | 建立旧行为失败证据与新契约测试 | P0 | 无 | 前端测试工程师/agent | 未开始 |
-| T02 | 实现共享输入可用判定与局部阻塞层 | P0 | T01 | 前端工程师/agent | 未开始 |
-| T03 | 双工厂硬门禁、未发送输入与 IME 状态清理 | P0 | T02 | 前端工程师/agent | 未开始 |
-| T04 | 核对恢复顺序、焦点与实例边界 | P0 | T03 | 前端工程师/agent | 未开始 |
-| T05 | 相关回归、实际 diff 评审与返工归因 | 门禁 | T04 | 主集成者 | 未开始 |
-| T06 | 独立沙盒真机验收 | 门禁 | T05 | owner + 主集成者 | 未开始 |
-| T07 | 隐私检查、交付与完成登记 | 门禁 | T05；真机项按 PLAN 边界 | 主集成者 | 未开始 |
+| T01 | 建立旧行为失败证据与新契约测试 | P0 | 无 | 前端测试工程师/agent | 完成 |
+| T02 | 实现共享输入可用判定与局部阻塞层 | P0 | T01 | 前端工程师/agent | 完成 |
+| T03 | 双工厂硬门禁、未发送输入与 IME 状态清理 | P0 | T02 | 前端工程师/agent | 完成 |
+| T04 | 核对恢复顺序、焦点与实例边界 | P0 | T03 | 前端工程师/agent | 完成 |
+| T05 | 相关回归、实际 diff 评审与返工归因 | 门禁 | T04 | 主集成者 | 完成 |
+| T06 | 独立沙盒真机验收 | 门禁 | T05 | owner + 主集成者 | 完成（owner 验收） |
+| T07 | 隐私检查、交付与完成登记 | 门禁 | T05；真机项按 PLAN 边界 | 主集成者 | 完成 |
 
 任务按依赖串行执行。T01 允许测试在旧实现上失败；T02 完成时 T01 的输入门禁用例仍可持续失败，直到 T03 接通，不能把中间状态写成全部通过。
 
@@ -81,13 +82,13 @@
 
 ### 执行步骤
 
-- [ ] 记录基线 commit 和干净工作区；确认两个现有 harness 分别执行真实 legacy `onData` 与 renderer `onData`。
-- [ ] 为两个工厂添加 running 实例、无可用 WS/SSE 的输入用例，目标断言为零 WS send、零 HTTP POST、零新增输入缓冲/timer。
-- [ ] 添加 half-open（READY + OPEN + stale）且 SSE 非 OPEN 的用例，目标断言为不写旧 socket、不走 HTTP。
-- [ ] 为 quick keys 添加 composition 中遇到不可用状态的用例，目标断言为不进入 `quickKeysQueue`，恢复后也不补发。
-- [ ] 给现有 IME harness 注入默认 true 的共享 `isTTYInputReady`，确保旧用例语义不变；新增 false 时 229 flush 的用例，目标断言为零 `term.input` 且模型 UNKNOWN。旧桥接会忽略该判定并继续发送，由此取得修复前失败证据。
-- [ ] 为“当前活动 PTY 断线有局部遮罩、READY 后消失”预留行为测试锚点；若旧代码缺少被测函数，记录为缺失能力，不以复制一套预期实现代替。
-- [ ] 在旧产品代码上运行最小 Node 测试并保存失败摘要；区分新测试失败与 harness 自身错误。
+- [x] 记录基线 commit 和干净工作区；确认两个现有 harness 分别执行真实 legacy `onData` 与 renderer `onData`。
+- [x] 为两个工厂添加 running 实例、无可用 WS/SSE 的输入用例，目标断言为零 WS send、零 HTTP POST、零新增输入缓冲/timer。
+- [x] 添加 half-open（READY + OPEN + stale）且 SSE 非 OPEN 的用例，目标断言为不写旧 socket、不走 HTTP。
+- [x] 为 quick keys 添加 composition 中遇到不可用状态的用例，目标断言为不进入 `quickKeysQueue`，恢复后也不补发。
+- [x] 给现有 IME harness 注入默认 true 的共享 `isTTYInputReady`，确保旧用例语义不变；新增 false 时 229 flush 的用例，目标断言为零 `term.input` 且模型 UNKNOWN。旧桥接会忽略该判定并继续发送，由此取得修复前失败证据。
+- [x] 为“当前活动 PTY 断线有局部遮罩、READY 后消失”预留行为测试锚点；若旧代码缺少被测函数，记录为缺失能力，不以复制一套预期实现代替。
+- [x] 在旧产品代码上运行最小 Node 测试并保存失败摘要；区分新测试失败与 harness 自身错误。
 
 ### 最小验证 / 预算
 
@@ -113,7 +114,7 @@ node --test internal/ui/testdata/ios_ime_direct_input.test.mjs
 
 - **优先级**：P0
 - **依赖**：T01
-- **目标**：建立唯一输入可用判定，并把当前活动 PTY 的不可用状态投影为 TTY 局部灰色遮罩；Transport 保持可见。
+- **目标**：建立唯一输入可用判定，并把当前活动 PTY 的不可用状态投影为 TTY 局部遮挡层；Transport 保持可见。
 
 ### 允许修改
 
@@ -130,16 +131,16 @@ node --test internal/ui/testdata/ios_ime_direct_input.test.mjs
 
 ### 执行步骤
 
-- [ ] 按 PLAN §2.1 实现只读 `isTTYInputReady(session)`：`wsInputReady || sseInputReady`；WS READY + OPEN + fresh，或 SSE 确实 OPEN；不得读成“存在 socket/EventSource 即可用”。
-- [ ] SSE OPEN 只作为浏览器观察到的近似可用条件；onerror 后转为不可用，POST 失败保留现有可见错误。不得新增 named heartbeat、freshness 阈值或 Go 改动。
-- [ ] 以现有 window export 方式向 renderer 提供生产判定，并用测试钉住导出；不在 pty.js 复制另一套规则，读取不到生产判定时必须 fail closed。
-- [ ] 在 `#workspace` 内增加 PTY 专用阻塞层及最小样式，覆盖终端与终端控制区；阻塞层与既有 controls/Transport 同为 z-index 20，DOM 顺序固定为 controls → blocker → status-bar，blocker 自身 `pointer-events: auto`，从而盖住快捷控件而不盖住最后绘制的 Transport。
-- [ ] 使用遮罩自身灰色背景和明确文案；不给 `#app` / `#workspace` / Transport 祖先添加 filter 或 transform。
-- [ ] 实现 `syncTTYInputBlocker()`，只依据当前活动实例和共享判定写遮罩，不发送网络请求、不拨号、不调用 focus。
-- [ ] 覆盖新会话、activate/deactivate、实例切换、CONNECTING、HANDSHAKING、READY、onclose、stale teardown、SSE onopen/onerror、stopped 和 authExpired 的必要同步点；优先挂在现有统一入口。
-- [ ] 添加总函数真值表测试：WS READY + OPEN + fresh 时无论 SSE 状态都只走 WS；WS CONNECTING/HANDSHAKING/stale/CLOSED 与 SSE OPEN 的重叠态都允许 HTTP；只有 WS 不可用且 SSE 非 OPEN 时才显示遮罩。
-- [ ] 添加停止、认证失效、非 PTY 不显示本次遮罩的测试。
-- [ ] 添加实例切换测试：A 断线、B 健康时，激活 B 不显示 A 的遮罩，切回 A 后恢复 A 的阻塞状态。
+- [x] 按 PLAN §2.1 实现只读 `isTTYInputReady(session)`：`wsInputReady || sseInputReady`；WS READY + OPEN + fresh，或 SSE 确实 OPEN；不得读成“存在 socket/EventSource 即可用”。
+- [x] SSE OPEN 只作为浏览器观察到的近似可用条件；onerror 后转为不可用，POST 失败保留现有可见错误。不得新增 named heartbeat、freshness 阈值或 Go 改动。
+- [x] 以现有 window export 方式向 renderer 提供生产判定，并用测试钉住导出；不在 pty.js 复制另一套规则，读取不到生产判定时必须 fail closed。
+- [x] 在 `#workspace` 内增加 PTY 专用阻塞层及最小样式，覆盖终端与终端控制区；阻塞层与既有 controls/Transport 同为 z-index 20，DOM 顺序固定为 controls → blocker → status-bar，blocker 自身 `pointer-events: auto`，从而盖住快捷控件而不盖住最后绘制的 Transport。
+- [x] 使用与 #137/#143 认证失效遮罩一致的深色遮罩样式与英文文案；不给 `#app` / `#workspace` / Transport 祖先添加 filter 或 transform。
+- [x] 实现 `syncTTYInputBlocker()`，只依据当前活动实例和共享判定写遮罩，不发送网络请求、不拨号、不调用 focus。
+- [x] 覆盖新会话、activate/deactivate、实例切换、CONNECTING、HANDSHAKING、READY、onclose、stale teardown、SSE onopen/onerror、stopped 和 authExpired 的必要同步点；优先挂在现有统一入口。
+- [x] 添加总函数真值表测试：WS READY + OPEN + fresh 时无论 SSE 状态都只走 WS；WS CONNECTING/HANDSHAKING/stale/CLOSED 与 SSE OPEN 的重叠态都允许 HTTP；只有 WS 不可用且 SSE 非 OPEN 时才显示遮罩。
+- [x] 添加停止、认证失效、非 PTY 不显示本次遮罩的测试。
+- [x] 添加实例切换测试：A 断线、B 健康时，激活 B 不显示 A 的遮罩，切回 A 后恢复 A 的阻塞状态。
 
 ### 最小验证 / 预算
 
@@ -183,19 +184,19 @@ node --test internal/ui/testdata/terminal_status.test.mjs
 
 ### 执行步骤
 
-- [ ] 在两个 `onData` 工厂的任何 WS send、HTTP buffer/timer 之前调用同一 `isTTYInputReady(session)`；不可用时直接返回。
-- [ ] 按总函数执行发送选择：WS 可用时只走 WS；WS 不可用但 SSE OPEN 时只走 HTTP；两者皆不可用时直接丢弃。覆盖 WS CONNECTING/HANDSHAKING/stale 与 SSE OPEN 的重叠态。
-- [ ] 实现窄清理职责，取消并清空 legacy `termSendTimer` / `termInputBuffer` 与 renderer `_inputFlushTimer` / `_inputBuffer`。
-- [ ] 快捷按键在写入 `quickKeysQueue` 前检查可用性；进入不可用状态时清空既有待发送 queue。
-- [ ] 给 `iosImeSendPayload` 增加发送前共享判定，不可用时返回 false；验证 flush、composition reconcile 和删除 reconcile 的既有调用方都会因此把 `iosImeTermText` 置为 UNKNOWN。
-- [ ] 给 IME watermark 增加不可用守卫：被共同 onData 门禁拒绝的数据不得推进 `iosImeTermText`，模型保持 UNKNOWN。
-- [ ] 当前活动终端进入不可用状态时，按“硬门禁已生效 → term.blur() → helper textarea.disabled=true → 清理/复位”的固定顺序执行；后台实例不 blur，不操作其 DOM 焦点。
-- [ ] 复位 `iosImeFailsafeTimer`、`iosImeReconcileTimer`、pending、emissions、failsafe armed、composition prefix/base、composing/line-key 标志，并令模型 UNKNOWN；未保存 handle 的 keyup-defer 在稍后触发时必须因 pending 为空而退出。
-- [ ] 利用既有 blur 清空 textarea 的行为覆盖 xterm 已排队 composition；不得修改 vendored xterm。测试旧 composition 回调在 blur 后只能看到清空值，READY 后也不能补发阻塞期间的内容。
-- [ ] 每次进入不可用状态的清理必须幂等，不得发起 POST；可用状态恢复正常 IME 算法、750ms/0ms 时序和终端行模型规则。
-- [ ] 添加两个工厂在 WS 不可用且 SSE 非 OPEN 时零发送/零新缓冲的测试，以及 pending timer 取消后 READY 不补发的测试。
-- [ ] 添加 IME 229 pending、keyup-defer、failsafe、composition、watermark 和删除 reconcile 的阻断/模型一致性测试，并验证恢复后的第一次全新 IME 输入不携带旧状态。
-- [ ] 统计 terminal_status、quick_keys、ios_ime_direct_input 三个文件的实际顶层 `test(...)` 总数，同步 CHANGELOG 中每一处对应旧计数及 ios_ime suite 顶部的固定场景数注释；不改计数守护本身，不通过子测试隐藏新增场景。
+- [x] 在两个 `onData` 工厂的任何 WS send、HTTP buffer/timer 之前调用同一 `isTTYInputReady(session)`；不可用时直接返回。
+- [x] 按总函数执行发送选择：WS 可用时只走 WS；WS 不可用但 SSE OPEN 时只走 HTTP；两者皆不可用时直接丢弃。覆盖 WS CONNECTING/HANDSHAKING/stale 与 SSE OPEN 的重叠态。
+- [x] 实现窄清理职责，取消并清空 legacy `termSendTimer` / `termInputBuffer` 与 renderer `_inputFlushTimer` / `_inputBuffer`。
+- [x] 快捷按键在写入 `quickKeysQueue` 前检查可用性；进入不可用状态时清空既有待发送 queue。
+- [x] 给 `iosImeSendPayload` 增加发送前共享判定，不可用时返回 false；验证 flush、composition reconcile 和删除 reconcile 的既有调用方都会因此把 `iosImeTermText` 置为 UNKNOWN。
+- [x] 给 IME watermark 增加不可用守卫：被共同 onData 门禁拒绝的数据不得推进 `iosImeTermText`，模型保持 UNKNOWN。
+- [x] 当前活动终端进入不可用状态时，按“硬门禁已生效 → term.blur() → helper textarea.disabled=true → 清理/复位”的固定顺序执行；后台实例不 blur，不操作其 DOM 焦点。
+- [x] 复位 `iosImeFailsafeTimer`、`iosImeReconcileTimer`、pending、emissions、failsafe armed、composition prefix/base、composing/line-key 标志，并令模型 UNKNOWN；未保存 handle 的 keyup-defer 在稍后触发时必须因 pending 为空而退出。
+- [x] 利用既有 blur 清空 textarea 的行为覆盖 xterm 已排队 composition；不得修改 vendored xterm。测试旧 composition 回调在 blur 后只能看到清空值，READY 后也不能补发阻塞期间的内容。
+- [x] 每次进入不可用状态的清理必须幂等，不得发起 POST；可用状态恢复正常 IME 算法、750ms/0ms 时序和终端行模型规则。
+- [x] 添加两个工厂在 WS 不可用且 SSE 非 OPEN 时零发送/零新缓冲的测试，以及 pending timer 取消后 READY 不补发的测试。
+- [x] 添加 IME 229 pending、keyup-defer、failsafe、composition、watermark 和删除 reconcile 的阻断/模型一致性测试，并验证恢复后的第一次全新 IME 输入不携带旧状态。
+- [x] 统计 terminal_status、quick_keys、ios_ime_direct_input 三个文件的实际顶层 `test(...)` 总数，同步 CHANGELOG 中每一处对应旧计数及 ios_ime suite 顶部的固定场景数注释；不改计数守护本身，不通过子测试隐藏新增场景。
 
 ### 最小验证 / 预算
 
@@ -240,13 +241,13 @@ node --test internal/ui/testdata/ios_ime_direct_input.test.mjs
 
 ### 执行步骤
 
-- [ ] 核对当前 WS `ready` 顺序：READY → helper textarea.disabled=false → 输入可用性/遮罩同步 → 既有 watchdog/resize 流程 → 既有 0ms focus 回调。
-- [ ] 如顺序不满足，只移动本 issue 新增同步/disabled 调用，不重排既有 resize/watchdog 语义。
-- [ ] 测试当前活动 socket READY 后 textarea 已启用、遮罩消失、输入恢复，随后现有 `focusTerminalIfPossible()` 仍被调用。
-- [ ] 测试旧 socket 的迟到 READY、非活动实例 READY 不启用当前 textarea、不解除当前实例阻塞、不抢焦点。
-- [ ] 测试断线顺序为硬门禁先生效 → 当前活动终端 blur → helper disabled → pending/IME 复位；后台实例不 blur、不操作 DOM 焦点。
-- [ ] 测试 stopped/failed/exited、authExpired 和非 PTY 激活不被本次遮罩覆盖。
-- [ ] 核对没有为焦点增加新 timer；既有 READY 的 0ms timer 仍是 WS 的唯一恢复焦点入口，SSE 不新增焦点策略。
+- [x] 核对当前 WS `ready` 顺序：READY → helper textarea.disabled=false → 输入可用性/遮罩同步 → 既有 watchdog/resize 流程 → 既有 0ms focus 回调。
+- [x] 如顺序不满足，只移动本 issue 新增同步/disabled 调用，不重排既有 resize/watchdog 语义。
+- [x] 测试当前活动 socket READY 后 textarea 已启用、遮罩消失、输入恢复，随后现有 `focusTerminalIfPossible()` 仍被调用。
+- [x] 测试旧 socket 的迟到 READY、非活动实例 READY 不启用当前 textarea、不解除当前实例阻塞、不抢焦点。
+- [x] 测试断线顺序为硬门禁先生效 → 当前活动终端 blur → helper disabled → pending/IME 复位；后台实例不 blur、不操作 DOM 焦点。
+- [x] 测试 stopped/failed/exited、authExpired 和非 PTY 激活不被本次遮罩覆盖。
+- [x] 核对没有为焦点增加新 timer；既有 READY 的 0ms timer 仍是 WS 的唯一恢复焦点入口，SSE 不新增焦点策略。
 
 ### 最小验证 / 预算
 
@@ -279,14 +280,14 @@ node --test internal/ui/testdata/focus_terminal_guard.test.mjs
 
 ### 执行步骤
 
-- [ ] 审查实际 diff 和文件清单，确认只有 PLAN 批准的文件。
-- [ ] 检查遮罩与输入门禁同时存在，没有只交付视觉或只交付硬阻断。
-- [ ] 检查 WS/SSE 重叠态、双工厂、quick keys、IME 延迟状态、helper disabled、焦点、认证、停止和实例切换矩阵均有直接证据。
-- [ ] 核对三个受影响 Node suite 的顶层测试总数与 CHANGELOG 每一处对应计数；不得通过新增子测试、删除计数或修改守护来规避。
-- [ ] 执行相关 Node suite 和既有 Go wrapper，包括 `TestResponsiveLayerChangelogCounts` 与 `TestTerminalStatusChangelogCount`。
-- [ ] 检查没有新依赖、无关格式化、诊断开关、生产调试日志或协议变化。
-- [ ] 对失败项先归因；需要复跑时只复跑失败项，禁止无条件整组重跑。
-- [ ] 明确自动验证覆盖与真机尚未覆盖的边界。
+- [x] 审查实际 diff 和文件清单，确认只有 PLAN 批准的文件。
+- [x] 检查遮罩与输入门禁同时存在，没有只交付视觉或只交付硬阻断。
+- [x] 检查 WS/SSE 重叠态、双工厂、quick keys、IME 延迟状态、helper disabled、焦点、认证、停止和实例切换矩阵均有直接证据。
+- [x] 核对三个受影响 Node suite 的顶层测试总数与 CHANGELOG 每一处对应计数；不得通过新增子测试、删除计数或修改守护来规避。
+- [x] 执行相关 Node suite 和既有 Go wrapper，包括 `TestResponsiveLayerChangelogCounts` 与 `TestTerminalStatusChangelogCount`。
+- [x] 检查没有新依赖、无关格式化、诊断开关、生产调试日志或协议变化。
+- [x] 对失败项先归因；需要复跑时只复跑失败项，禁止无条件整组重跑。
+- [x] 明确自动验证覆盖与真机尚未覆盖的边界。
 
 ### 验证命令 / 预算
 
@@ -313,6 +314,8 @@ go test ./internal/ui -run '^(TestTerminalStatusHandling|TestQuickKeysHandling|T
 ---
 
 ## T06 — 独立沙盒真机验收
+
+> **实际结果（2026-12-17）**：**完成（owner 验收）** — owner 在独立沙盒真机测试中反馈三项问题（英文文案；遮罩可读性/认证遮罩风格；Transport 状态栏 warning/error 样式），均已修正；owner 在最终版本上测试完成并明确表示无其他意见。设备/OS/浏览器与逐项检查明细未补录。
 
 - **优先级**：门禁
 - **依赖**：T05
@@ -365,14 +368,14 @@ go test ./internal/ui -run '^(TestTerminalStatusHandling|TestQuickKeysHandling|T
 
 ### 执行步骤
 
-- [ ] 汇总实际修改文件、行为变化、验证命令、结果、未验证项和回退方式。
-- [ ] 若用户要求提交，逐项检查 staged diff、新增文件和 commit message，不默认把工作区全部内容纳入。
-- [ ] 扫描 token 及片段、API key、Bearer、密码、私钥、私网 IP、主机名、本机账户名、含用户名路径、邮箱/手机号、终端与浏览器原始证据。
-- [ ] 对已知敏感串使用固定字符串全文搜索，不靠肉眼；无法判定的内容剥离或先问，未解决命中不提交。
-- [ ] 只处理本次引入内容，不为清理历史而 amend/rebase/filter-branch 或改写稳定回退点。
-- [ ] 确认没有本任务遗留的 daemon、浏览器、监听端口、可执行文件、临时 profile、日志或构建缓存。
-- [ ] 按实际证据更新 PLAN/TASK 状态；真机未执行时保留 Not verified，不写“全部通过”。
-- [ ] 交付明确列出“实际改了什么、验证了什么、尚未验证什么”，达到目标后停止。
+- [x] 汇总实际修改文件、行为变化、验证命令、结果、未验证项和回退方式。
+- [x] 若用户要求提交，逐项检查 staged diff、新增文件和 commit message，不默认把工作区全部内容纳入。
+- [x] 扫描 token 及片段、API key、Bearer、密码、私钥、私网 IP、主机名、本机账户名、含用户名路径、邮箱/手机号、终端与浏览器原始证据。
+- [x] 对已知敏感串使用固定字符串全文搜索，不靠肉眼；无法判定的内容剥离或先问，未解决命中不提交。
+- [x] 只处理本次引入内容，不为清理历史而 amend/rebase/filter-branch 或改写稳定回退点。
+- [x] 确认没有本任务遗留的 daemon、浏览器、监听端口、可执行文件、临时 profile、日志或构建缓存。
+- [x] 按实际证据更新 PLAN/TASK 状态；真机未执行时保留 Not verified，不写“全部通过”。
+- [x] 交付明确列出“实际改了什么、验证了什么、尚未验证什么”，达到目标后停止。
 
 ### 完成证据
 
@@ -380,3 +383,15 @@ go test ./internal/ui -run '^(TestTerminalStatusHandling|TestQuickKeysHandling|T
 - 本次提交内容（如有）隐私扫描结论明确，历史问题只登记不回溯；
 - 回退方式明确，且不覆盖既有稳定回退点；
 - 所有任务状态都有主集成者核实过的证据。
+
+---
+
+## 执行记录（2026-12-17）
+
+- **原子提交**：`505cf7d`（初版实现，只含 PLAN §4.1 允许的 6 个文件）与 `f97c894`（T06 反馈返工：英文 overlay-style blocker + Transport warning/error 胶囊；测试 pin 于 terminal_status / monitor_alerts）；分支 `fix/fix-issue150` 已推送，PR [#169](https://github.com/linletian/myworktree/pull/169) 指向 `develop`（Closes #150）；PLAN/TASK 状态登记随文档提交。
+- **验证与评审**：见 [PLAN.md](PLAN.md) §8。自动验证全绿（`terminal_status` 顶层 `^test(`=104、`quick_keys` 28、`ios_ime` 24；Go 定向守护通过）；双评审与返工后差量复审均 APPROVE。
+- **T06**：**完成（owner 验收）** — owner 在最终沙盒版本上测试完成并明确表示无其他意见；三项反馈均已返工并通过自动验证。设备/OS/浏览器与逐项检查明细未补录。
+- **F4 后续项**：`CHANGELOG` L29/L86 的散文计数数值正确但不受现有 Go 守护覆盖；不阻塞本任务，未修改守护。
+- **过程偏差登记**：T04 builder 自测超出名义 2 轮（均为测试侧接线/假语义）；T04 按 PLAN §4.1 同步了 `CHANGELOG.md` 的 terminal_status 计数；#143 源码锚点以“保留原 `es.onerror` 行 + 追加 error 监听”兼容，未修改 `auth_revoke_teardown.test.mjs`。
+- **隐私与清理**：提交前对 staged diff 扫描 token/API key/Bearer/密码/私钥/私网 IP/主机名/账户名/含用户名路径/邮箱/电话/原始证据，0 命中；T06 沙盒使用独立 worktree、独立二进制与端口 41850，未触碰现有 mw daemon/Portal，验证结束后已停止沙盒进程、注销 worktree、删除沙盒数据目录并确认端口释放；auth.json 基线未变；证据在任务专用目录 `/tmp/fix-issue150-evidence/`。
+- **验证遗漏登记**：上一轮 T05 未运行 `TestUICopyIsEnglishOnly`，导致 T06 真机发现中文 UI 文案；本轮已补跑并纳入 T06 反馈返工的验证（`go test ./internal/ui` 全包通过）。后续 UI 改动应默认将其纳入回归。
