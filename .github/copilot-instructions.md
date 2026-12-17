@@ -35,6 +35,7 @@ Important behavior notes:
 
 ## Key conventions
 - **Run location matters**: the server is started by the default command (e.g. `myworktree -listen ...`) and should be executed *inside the target git repo* you want to manage, because repo detection and the per-project data dir derive from CWD.
+- **`mw start` parsing**: `mw start <flags>` and bare `mw <flags>` are equivalent; strip `start` before flag parsing and reject additional positional arguments rather than silently ignoring flags.
 - **Branch naming**:
   - Branch name is whatever the user provides in the form (manually entered or LLM-generated).
   - LLM mode: calls LLM to convert task description into a branch name (e.g. `fix/auth-bug`).

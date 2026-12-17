@@ -16,8 +16,9 @@
 5. 单用户远程访问：非 loopback 必须认证；可选内置 HTTPS。
 6. 每个 daemon 进程拥有独立客户端 master token、token 文件和 lease audience；一个进程的启动、轮换、清空、损坏、重启或关闭不得改变其他进程的认证结果。
 7. 客户端 token 与 opencode/dsh 上游凭据分离，配置命令必须显式指定目标 daemon。
-8. 预留扩展为 MCP server 的接口形态。
-9. **agent 实例与终端语义一致**：web 类 agent 实例的会话/历史按项目（worktree）组织，同一项目内与终端直接运行的 agent CLI/TUI **互通**（共享同一会话池，可互相切换）；myworktree 仅做工作区与实例管理，**不介入 agent 的会话/项目/分支产品逻辑**。
+8. `mw start <flags>` 与 `mw <flags>` 等价，多余位置参数明确报错。
+9. 预留扩展为 MCP server 的接口形态。
+10. **agent 实例与终端语义一致**：web 类 agent 实例的会话/历史按项目（worktree）组织，同一项目内与终端直接运行的 agent CLI/TUI **互通**（共享同一会话池，可互相切换）；myworktree 仅做工作区与实例管理，**不介入 agent 的会话/项目/分支产品逻辑**。
 
 ## 3. 非目标（Non-Goals）
 - **不解决**同一 worktree 内多 instance 并发写文件导致的冲突/竞态。
@@ -58,6 +59,7 @@
 - **Portal 认证**：登录与受保护路由只接受当前 holder 所属 daemon 的 token/Portal lease，不使用全局 token 或 legacy `mw_token` 建立会话；登录/登出保留 double-submit CSRF。登出只清自己的 Portal lease 和 legacy `mw_token`，不清其他 daemon 的 main/dsh Cookie。legacy `mw_token` 仅清理、不迁移。
 - **Cookie 残余风险**：Cookie 按 host 而非端口发送；同 host 其他端口的恶意 HTTP 服务仍可能收到 `mw_*` lease 并重放给原 daemon。per-daemon 名称与 purpose/audience 只防覆盖、误用和跨 daemon 认证，不提供跨端口保密；更强隔离需要独立 hostname 等部署边界。
 - **速率限制**：实例端认证失败限流 20 次/分钟/IP；Portal 端 CSRF token 生成限流 1 req/s/IP，认证尝试限流 20 次/分钟/IP。
+- **`mw start` 参数分派**：`mw start <flags>` 与裸 `mw <flags>` 等价；`start` 先单独剥离再解析 flags，多余位置参数明确报错，不得静默忽略。
 - **Shutdown 与残留文件**：graceful Shutdown 先停止 main/Portal/dsh 新请求并 join poller 等 loader 使用方；普通 HTTP 在途请求最多等待 5 秒，TTY/SSE/WebSocket 等长连接不等待自然结束。仅正常关闭成功且 loader 使用方全部退出后才删除本进程 token 文件；超时或任何错误保留 0600 文件并记录不含 token/本机路径的警告。异常退出残留不由其他 daemon 自动删除，操作员确认进程退出后再清理。`--portal-port 0` 只关闭 Portal 注册和监听，不改变本进程 token 初始化、读取与轮换语义。
 - **升级边界**：升级前停止旧 daemon 与旧 Portal，不承诺新旧版本混跑时认证域兼容；不自动迁移或删除 legacy token。每进程 token 不是同 OS 用户之间的安全沙箱，同用户恶意进程仍可能读取其拥有的文件。
 - 可选内置 HTTPS：`--tls-cert/--tls-key`；Portal 可绑定 `0.0.0.0`，远程登录使用当前 holder 的 Portal lease 与 CSRF，而非 legacy `mw_token`。
@@ -76,6 +78,7 @@
   - 不受影响：`~/.reasonix`、自定义 Reasonix home、旧 `home/` 与其中的会话/配置/凭据、上游 reasonix CLI/Studio 的安装与卸载，以及 PTY / OpenCode Web / DSH Web 与通用 Tag 能力——自行安装的 Reasonix CLI/TUI 仍可作为普通终端实例运行，但产品不再提供专用 Web 集成。
   - 历史决策与当时的取证保留在 `docs/plans/reasonix-native-ui/` 与本 issue 的计划目录，本次移除不重写那些当时事实，也不回溯 Git 历史；移除记录见 `CHANGELOG.md`。
 - **每进程认证（issue #139，本批交付契约）**：token store/loader 与启动凭据分离按 §6 的独立进程边界接线；空 token fail-closed、实例化 config 命令和 Shutdown 收尾须由对应实现与验收全部落地后才算整批完成，不能仅凭先行接线宣称验收通过。运行时文件缺失/损坏只产生新会话 `503`，既有连接保持；`clear-auth` 则产生成功加载的空 token 并关闭新会话。
+- **`mw start` 参数分派（issue #139，独立 CLI 修复）**：两种启动形式的 flags 等价与多余位置参数报错须由独立解析测试验证，不与 token 认证行为混作同一完成项。
 - 已实现：worktree/instance 管理、Web UI、API、输出回放、脱敏、认证与可选 HTTPS、MCP tools 列表接口。
 - 已实现：侧栏主工作区/各 worktree 项提供两个快捷入口，可一键在宿主机打开对应目录的 Terminal（zsh）与 Finder 窗口，便于在 Web UI 与本机 GUI/CLI 间快速切换。
 - **已实现 Git Changes 面板暂存/未暂存分离**：侧栏底部 CHANGES 区域拆分为 Staged 和 Unstaged 两个互锁折叠 section。默认展开 Unstaged，点击任一标题栏展开当前 section 并自动折叠另一个。每个 section 独立显示暂存/未暂存的文件列表和行数汇总。
@@ -131,6 +134,7 @@
   - `mw config get-auth --instance <daemonID>` 默认掩码，`--reveal` 与 `regen --instance <daemonID>` 才显示完整 token；`set-auth` 隐藏输入并二次确认，`clear-auth` 保留合法空 token JSON；缺少/重复/非法 ID 均失败，B 与 legacy 全局文件不变。
   - opencode 上游密码不通过 main/dsh/Portal 客户端 gate；dsh 与 Portal 不保留启动 token 快照。启动横幅无 token 值或片段，日志与证据无 token。
   - 普通 Shutdown 5 秒有界等待、长连接不等待自然结束；成功且 loader 使用方退出后才删自身文件，超时/错误保留并警告。
+- **`mw start` 参数分派**：`mw start <flags>` 与 `mw <flags>` 的 listen/Portal/open/opencode 等 flags 解析结果相同，多余位置参数非零报错；不得静默忽略 `start` 后的 flags。
 - **Portal Dashboard MVP**：
   - `mw config` 的认证操作必须显式指定 `--instance <daemonID>`，可完成目标进程 Token 的设置、查看（默认掩码/显式 reveal）、清除与重新生成
   - `mw start --listen 0.0.0.0:0` 自动启动 Portal 仪表板，多实例中仅一个持有 Portal 端口

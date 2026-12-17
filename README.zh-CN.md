@@ -263,6 +263,10 @@ mw config clear-auth --instance <daemonID>            # 保留合法空 Token JS
 mw config regen --instance <daemonID>                 # 重新生成并显示新 Token
 ```
 
+### `mw start` 参数解析
+
+`mw start <flags>` 与裸 `mw <flags>` 等价：CLI 先移除 `start`，再解析相同的 listen、Portal、open、opencode 与 TLS flags。多余位置参数会明确报错，不再导致后续 flags 被静默忽略。例如，`mw --listen 127.0.0.1:0` 与 `mw start --listen 127.0.0.1:0` 选择相同监听地址，而 `mw start --listen 127.0.0.1:0 unexpected` 是用法错误。
+
 ```bash
 # 启动并启用远程访问 + Portal（明确禁用 IPv6）
 mw start --listen 0.0.0.0:0                     # LAN 访问，使用本进程独立 Token

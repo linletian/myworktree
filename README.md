@@ -268,6 +268,10 @@ mw config clear-auth --instance <daemonID>            # retain valid empty-token
 mw config regen --instance <daemonID>                 # regenerate and print the new token
 ```
 
+### `mw start` flag parsing
+
+`mw start <flags>` is equivalent to bare `mw <flags>`: the CLI removes `start` before parsing the same listen, Portal, open, opencode and TLS flags. Extra positional arguments are rejected instead of causing flags to be silently ignored. For example, `mw --listen 127.0.0.1:0` and `mw start --listen 127.0.0.1:0` select the same listener, while `mw start --listen 127.0.0.1:0 unexpected` is a usage error.
+
 ```bash
 # start with remote access & Portal (IPv6 is explicitly disabled)
 mw start --listen 0.0.0.0:0                     # LAN access with this process's own token

@@ -26,6 +26,10 @@ Exactly one valid 64-lowercase-hex `--instance` is required; missing, repeated o
 
 A daemon restart creates a new daemonID and, unless `--auth` is explicitly reused, a new token. Old leases fail on the new audience even when the master token is reused. Before upgrading, stop old daemons and old Portal holders; mixed old/new authentication domains are not guaranteed compatible, and legacy tokens are not migrated automatically.
 
+### `mw start` argument dispatch
+
+`mw start <flags>` and bare `mw <flags>` parse the same startup flags and are equivalent. The `start` token is removed before flag parsing; any additional positional argument is an error rather than silently ignoring subsequent flags.
+
 Common response header:
 - `X-Myworktree-Server-Rev: <rev>` is returned by API and UI responses.
 - Clients can treat this value as a backend revision fingerprint; if it changes after reconnect, reload the page to align frontend assets/runtime with the upgraded backend.

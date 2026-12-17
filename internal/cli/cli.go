@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -60,18 +61,119 @@ func Run(args []string, logger *log.Logger) int {
 				return 1
 			}
 			return 0
+		case "start":
+			// T15 (PLAN §2.3 第 7 条, §8 第 3 项): `mw start <flags>` is the
+			// SAME command as bare `mw <flags>`. Only the exact lowercase
+			// `start` token is stripped here, so the startup parser receives
+			// byte-identical input for both spellings. `startfoo` is not a
+			// subcommand: it reaches the parser as a positional argument and
+			// is a usage error instead of launching anything.
+			if err := startCmdFn(logger, args[0], args[2:]); err != nil {
+				logger.Print(err)
+				return 1
+			}
+			return 0
 		}
 	}
 
-	if err := startCmd(logger, args[0], args[1:]); err != nil {
+	// Bare `mw <flags>` keeps working (compat promise). Everything after the
+	// program name is startup flag material; parseStartConfig rejects stray
+	// positional arguments instead of starting a daemon with flags silently
+	// ignored past the first positional (issue #139).
+	if err := startCmdFn(logger, args[0], args[1:]); err != nil {
 		logger.Print(err)
 		return 1
 	}
 	return 0
 }
 
-func startCmd(logger *log.Logger, prog string, args []string) error {
-	fs := flag.NewFlagSet("start", flag.ExitOnError)
+// startCmdFn is the launch path Run dispatches to. It is a package-level
+// variable purely so the T15 dispatch tests can observe the prog/args Run
+// passes and force a parse failure without ever starting a daemon; nothing in
+// production ever reassigns it, so the default stays startCmd.
+var startCmdFn = startCmd
+
+// startUsageText is the static usage line for the startup flags (T15). Like
+// the config grammar errors above and below, it deliberately quotes nothing
+// the user typed: a rejected argument can itself be a token or a local path,
+// so the flag package's own messages — which echo the offending flag name or
+// value — are never surfaced.
+const startUsageText = "usage: mw [start] [--listen addr] [--auth token] [--opencode-auth credential] [--tls-cert path] [--tls-key path] [--open] [--worktrees-dir dir] [--portal-port port]"
+
+// startPositionalError reports extra positional arguments without echoing
+// them: `mw start --listen 127.0.0.1:0 <value>` is a usage error, never a
+// daemon started with a silently ignored trailing flag.
+func startPositionalError() error {
+	return errors.New("unexpected positional argument(s); " + startUsageText)
+}
+
+// startFlagError reports an unknown flag, a missing flag value or an invalid
+// flag value, again with static text only.
+func startFlagError() error {
+	return errors.New("invalid start flags; " + startUsageText)
+}
+
+// errStartHelp is the sentinel parseStartConfig returns for flag.ErrHelp. It
+// is deliberately NOT folded into startFlagError: `-h`/`--help` keeps the
+// baseline contract of static flag help plus exit code 0, while every real
+// grammar failure stays an error with exit code 1.
+var errStartHelp = errors.New("startup flag help requested")
+
+// startHelpTextTemplate is the static startup help. Every default shown here
+// is the literal the parser uses (pinned by the T15 help tests against a
+// no-flag parse), and the text never quotes anything the operator typed.
+const startHelpTextTemplate = `Usage: mw [start] [flags]
+
+"mw <flags>" and "mw start <flags>" are equivalent. An unknown first
+argument and any extra positional argument are usage errors (exit 1); they are
+never swallowed into a daemon started with silently ignored flags.
+
+Flags:
+  -auth string
+        this process's initial client auth token; when omitted a per-process token is generated, an explicit empty value means an empty token
+  -listen string
+        listen address (default "0.0.0.0:0")
+  -open
+        open browser (%s)
+  -opencode-auth string
+        opencode upstream credential only; when omitted an independent in-memory random value is generated
+  -portal-port int
+        portal port (0=disabled) (default 12345)
+  -tls-cert string
+        path to TLS certificate PEM
+  -tls-key string
+        path to TLS private key PEM
+  -worktrees-dir string
+        worktrees root dir (default: sibling <repo>-myworktree; set to 'data' for legacy DataDir/worktrees)
+`
+
+// startHelpText renders the startup help for one program name. Only the --open
+// default depends on the program (the basename rule predates T15); nothing else
+// reflects user input, so the help line cannot echo a token or a local path.
+func startHelpText(prog string) string {
+	openNote := `default false here; it is true only when the program basename is "mw"`
+	if filepath.Base(strings.TrimSpace(prog)) == "mw" {
+		openNote = `default true here, because the program basename is "mw"`
+	}
+	return fmt.Sprintf(startHelpTextTemplate, openNote)
+}
+
+// parseStartConfig is the pure startup-flag parser shared by startCmd and the
+// T15 tests. args is the vector AFTER Run has stripped an optional exact
+// `start` token, so `mw start --listen a` and `mw --listen a` arrive here
+// identically and must produce an identical app.Config. The flags and their
+// defaults are exactly the historical startup flags: listen 0.0.0.0:0, Portal
+// 12345, and --open defaulted from the program basename (`mw` → true).
+// ClientAuthTokenSet is true only when --auth was actually provided, the
+// explicit `--auth ""` spelling included.
+//
+// Parsing never exits and never writes a usage dump anywhere: the FlagSet runs
+// with flag.ContinueOnError and its output discarded, and every grammar
+// failure (unknown flag, missing value, invalid value, extra positional)
+// becomes one of the static errors above, so no user value is echoed.
+func parseStartConfig(prog string, args []string) (app.Config, error) {
+	fs := flag.NewFlagSet("start", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 
 	var listen string
 	var auth string
@@ -103,7 +205,23 @@ func startCmd(logger *log.Logger, prog string, args []string) error {
 	fs.BoolVar(&open, "open", defaultOpen, "open browser")
 	fs.StringVar(&worktreesDir, "worktrees-dir", "", "worktrees root dir (default: sibling <repo>-myworktree; set to 'data' for legacy DataDir/worktrees)")
 	fs.IntVar(&portalPort, "portal-port", 12345, "portal port (0=disabled)")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			// `-h`/`--help` (either spelling, with or without trailing args) is
+			// a request, not a failure: startCmd prints the static help and
+			// returns before app.New, so Run exits 0 without a daemon.
+			return app.Config{}, errStartHelp
+		}
+		// ContinueOnError: no os.Exit, and the FlagSet output is discarded so
+		// the flag package cannot echo the offending name or value.
+		return app.Config{}, startFlagError()
+	}
+	if rest := fs.Args(); len(rest) > 0 {
+		// Go's flag package stops at the first positional argument, which is
+		// precisely how `mw start --listen a b` used to start a daemon while
+		// quietly ignoring b and everything after it (issue #139).
+		return app.Config{}, startPositionalError()
+	}
 
 	// fs.Visit reports only the flags the user actually set: the one bit the
 	// app layer needs to separate "not provided" from "explicitly empty".
@@ -125,6 +243,26 @@ func startCmd(logger *log.Logger, prog string, args []string) error {
 		WorktreesDir:       worktreesDir,
 		PortalPort:         portalPort,
 	}
+	return cfg, nil
+}
+
+// startCmd launches the daemon from the configuration parsed by
+// parseStartConfig. The banner, the interactive 'o' browser shortcut and the
+// signal shutdown path are untouched by T15 — the fix only decides which
+// arguments are allowed to reach this point.
+func startCmd(logger *log.Logger, prog string, args []string) error {
+	cfg, err := parseStartConfig(prog, args)
+	if err != nil {
+		if errors.Is(err, errStartHelp) {
+			// Help goes to stdout and returns nil BEFORE app.New: no listener
+			// is opened, no token file is touched, and Run reports 0 — the same
+			// exit code `mw --help` had before the flag parsing was tightened.
+			fmt.Fprint(os.Stdout, startHelpText(prog))
+			return nil
+		}
+		return err
+	}
+	portalPort := cfg.PortalPort
 
 	srv, err := app.New(cfg, logger)
 	if err != nil {
