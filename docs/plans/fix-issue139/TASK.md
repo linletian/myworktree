@@ -2,7 +2,7 @@
 
 > **配套计划**：[PLAN.md](PLAN.md)<br>
 > **日期**：2026-12-17<br>
-> **状态**：计划与任务草案已落盘；T01、T04 未批准，所有产品实现和验证任务未开始<br>
+> **状态**：D1 已签署（2026-12-17，见 PLAN §4.1.1）；T02–T04 设计门禁进行中；产品实现与验证任务未开始<br>
 > **目标**：把每进程 token/Cookie、Portal self/external 最小元数据、独立新窗口认证和相关验收拆成可独立派发、可核实的窄任务。
 
 ## 0. 执行规则
@@ -74,7 +74,7 @@
 
 ## 2. Phase 0：产品与设计
 
-- [ ] **T01 — 签署 D1 产品语义并记录实施基线**
+- [x] **T01 — 签署 D1 产品语义并记录实施基线**
   - **执行者**：产品 owner + 主集成者。
   - **依赖**：无。
   - **允许修改**：仅 PLAN 的 D1 签署记录、必要的契约同步修订和本任务状态。
@@ -82,8 +82,9 @@
   - **禁止**：不得由计划作者或实现 agent 代签；不得在此任务修改产品代码。
   - **验证**：PLAN §2、§4.1、任务卡和验收矩阵一致；记录实际 HEAD、分支和工作区状态，不虚构“干净基线”。
   - **完成判据**：owner 明确 APPROVE 或给出已同步落盘的修订版；此后 T10–T15、T20 才可开始。
+  - **状态（2026-12-17，主集成者登记）**：owner 在本任务会话逐项确认 PLAN §4.1 九项默认决策，结论 **APPROVE**（按原文、无修改）；实施基线 `bdf72d2`，工作树干净；同时授权按 PLAN §8 做原子本地提交，以及 T51–T54 独立沙盒/真实浏览器验收。签署记录见 PLAN §4.1.1。T04 的 Portal 设计批准仍待完成。
 
-- [ ] **T02 — 制作 Portal self/external 设计源文件**
+- [x] **T02 — 制作 Portal self/external 设计源文件**
   - **执行者**：设计工程师/agent。
   - **依赖**：T01。
   - **允许修改**：只新增 `design/portal-process-scope.figcraft`。
@@ -91,8 +92,9 @@
   - **禁止**：不得改 `dashboard.html`；不得使用真实 token、主机名、本机路径、私网 IP 或项目名；不得修改冻结的主 UI 设计。
   - **验证**：逐画面核对所有状态和决策标注；本任务不宣称 info 重开或 PNG 导出通过。
   - **完成判据**：源文件和四画面清单交 T03。
+  - **状态（2026-12-17，主集成者登记）**：设计 agent（docs 路由 `kimi-cn/k3.1-pro`）在独立 worktree 完成 `docs/plans/fix-issue139/design/portal-process-scope.figcraft` 与四画面；经主线程合并，worktree 已移除。
 
-- [ ] **T03 — 重开设计并实际导出四张 PNG**
+- [x] **T03 — 重开设计并实际导出四张 PNG**
   - **执行者**：设计工程师/agent。
   - **依赖**：T02。
   - **允许修改**：设计源文件为重开/导出所必需的修正，以及 PLAN §4.2 指定的四张 PNG。
@@ -100,14 +102,16 @@
   - **禁止**：工具不可用时不得假报 PASS；不得启动浏览器替代导出。
   - **验证**：记录工具、命令、退出码、重开结果、PNG 清单和尺寸；敏感信息扫描为零。
   - **完成判据**：info PASS 和四张真实 PNG 全部存在，交 T04 审批。
+  - **状态（2026-12-17，主集成者登记）**：`info` 退出 0（1 页、topLevel=4、missingFonts=[]、四 FRAME 匹配）；四张 PNG 实际 `export --format png --scale 1` 退出 0，尺寸 1400×1580 / 1440×1080 / 1600×1120 / 390×844，非空；主线程独立重开 `info` 通过；详见 VALIDATION §2 与 `.task-issue139-evidence/design/`。
 
-- [ ] **T04 — owner 审批 Portal 设计并开启 UI 门禁**
-  - **执行者**：产品 owner + 主集成者。
+- [x] **T04 — 仲裁审批 Portal 设计并开启 UI 门禁**
+  - **执行者**：仲裁（owner 委托）+ 主集成者；owner 保留最终接受权。
   - **依赖**：T03。
-  - **允许修改**：仅 PLAN 的设计确认记录；视觉返工回到 T02/T03。
-  - **执行**：逐张确认 self 详情、external 遮罩、独立认证说明、Open 入口和窄屏行为。
-  - **禁止**：agent 自审不能替代 owner；不得借审批扩大 iPadOS 范围。
-  - **完成判据**：四张 PNG 均有明确 APPROVE；T21 才可开始。
+  - **允许修改**：仅 PLAN/TASK 的设计确认记录、`ui/portal-process-scope/` 正式设计档与 `ui/README.md` 登记；视觉返工回到 T02/T03。
+  - **执行**：仲裁逐张确认 self 详情、external 遮罩、独立认证说明、Open 入口和窄屏行为，对照 PLAN §2.4/§2.5/§4.2 与源文件/实际 PNG；通过后主集成者把正式档放到 `ui/` 下。
+  - **禁止**：agent 自审不能替代仲裁；不得借审批扩大 iPadOS 范围；不得在通过前修改 `dashboard.html`。
+  - **完成判据**：仲裁对四张 PNG/源文件明确 `APPROVE`，正式档在 `ui/` 下；T21 才可开始。
+  - **状态（2026-12-17，主集成者登记）**：仲裁 `kimi-cn/k3.1-pro` 结论 **APPROVE**（四画面 PASS；T04-01 导出证据隐私阻塞已关闭，设计交付物 hash 未变）；正式档已落 `ui/portal-process-scope/` 并登记 `ui/README.md`；T21 门禁开启（仍待 T20）。
 
 ## 3. 每进程 token store 与 daemon 接线
 
@@ -132,8 +136,12 @@
 - [ ] **T12 — 分离启动凭据并把 daemon 认证中心绑定本进程**
   - **执行者**：后端工程师/agent。
   - **依赖**：T11。
-  - **允许修改**：`internal/app` 的 Config、进程初始化、auth lifecycle、validateSecurity、Start/Shutdown 及直接测试；`internal/cli/cli.go` 的启动 flags；opencode driver 的字段接线。
+  - **允许修改**：`internal/app` 的 Config、进程初始化、auth lifecycle、validateSecurity、Start/Shutdown 及直接测试；`internal/cli/cli.go` 的启动 flags；opencode driver 的字段接线；`internal/instance/dsh_web/proxy.go` 与直接测试仅删除已无读取者的 `ProxyConfig.AuthToken` 启动快照及过时注释；`internal/portal/portal.go` 仅更新启动横幅的认证措辞（`Config.AuthToken` 字段的删除移交 T20 并随其测试一起做，避免在 T12 撕裂 Portal 测试面）。
   - **执行**：按 PLAN §6.B 区分客户端初始 token 与 opencode token；生成 daemonID 后初始化自己的 store；main/dsh/Portal 共用该 loader；删除生产全局 fallback 和无读取者的 Portal/dsh 快照；opencode 默认独立内存随机凭据。Shutdown 停止新请求和后台 loader 使用方，普通请求沿用 5 秒上限，长连接不等待自然结束；仅在成功关闭且所有 loader 使用方退出后删除自己的 token 文件，超时/错误保留文件并警告。
+  - **执行拆分（2026-12-17 主线程）**：T12a = Config 拆分、进程 token 初始化、loader 注入、opencode/dsh/Portal 接线、CLI 启动 flags/横幅与直接测试；T12b = Shutdown 生命周期（停新请求、5 秒普通请求等待、长连接不等待自然结束、成功才删自身文件、超时/错误保留并告警）与直接测试。两小批同属 per-process token 行为提交。
+  - **启动 flags 口径**：`--auth` 显式提供时按原值初始化（含显式空值，须能区分“未提供”与“显式空串”，如 set 标记/指针）；未提供时生成 32 字符 hex 并写入本进程文件。`--opencode-auth` 未提供或为空时生成独立内存随机凭据，不写任何客户端 token 文件。
+  - **失败清理**：`New` 在自身 token 文件创建后若后续初始化失败、或 `Start` 失败，清理本实例自建的 poller/文件等资源（不触碰其他 daemon/legacy 文件）；清理失败输出 token-free 警告。
+  - **主线程接缝决定（2026-12-17）**：保留现有公开 `Shutdown()` 调用兼容性，可在 `internal/app` 内增加 unexported 的关闭结果/长连接关闭信号；5 秒等待只约束普通 HTTP 请求，TTY/SSE/WebSocket 等已建立长连接不得让其自然结束拖延删除；删除自身 token 文件前确认 loader 使用方已退出，任何关闭错误或普通请求超时均保留 0600 文件并输出 token-free 警告。
   - **禁止**：本任务不修改 Portal list DTO 或 dashboard；不得保留启动写 legacy 全局 token 的路径。
   - **验证**：两个 Server 使用不同文件和 token；显式/自动初始化只写本进程文件；legacy 全局文件内容、mtime 不变；opencode token 不通过任何客户端 gate。
   - **完成判据**：受影响 app/cli/opencode 测试通过，启动横幅无 token 值或片段。
@@ -172,7 +180,7 @@
 - [ ] **T20 — 用 typed DTO 实现 self/external 服务端字段白名单**
   - **执行者**：后端工程师/agent。
   - **依赖**：T12。
-  - **允许修改**：`internal/portal/portal.go` 和 Portal 后端测试。
+  - **允许修改**：`internal/portal/portal.go` 和 Portal 后端测试；本任务同时删除已无读取者的 `portal.Config.AuthToken` 字段及其测试 fixture，不改 `dashboard.html`。
   - **执行**：以当前 holder instanceID 判定唯一 self；external 只序列化 `scope`、`repo_name`、`open_port`；在 `/api/list` 的 `withAuth` 入口、任何认证提前返回前设置 `Cache-Control: no-store`；按 PLAN §2.4 先按内容 ID 去重再校验文件名，并实现 alive 与 open_port 分离、无效端口零探测和每行至多一次 1 秒 TCP 探测。
   - **禁止**：不得输出 external 的 PID、path、repo hash、instance ID、started_at、alive 或认证状态；不得新增 Portal→daemon 认证 RPC。
   - **验证**：真实注册 fixture + 敏感标记值检查响应 body；allowed-keys、handleList 成功及 withAuth 401/503 no-store/无名称详情、同 repo 多进程、文件名/内容 ID 不一致、内容 ID 去重后 holder 重复 503、空名称、非整数/越界端口、PID 死亡/TCP 失败 open_port=0、self stale 详情保留、无效端口零探测和每行至多一次探测；全程无 panic 或多 self。
@@ -181,7 +189,7 @@
 - [ ] **T21 — 按批准设计实现 Portal 两种行和安全 Open**
   - **执行者**：前端工程师/agent。
   - **依赖**：T04、T20。
-  - **允许修改**：`internal/portal/dashboard.html` 和直接 UI/source 测试。
+  - **允许修改**：`internal/portal/dashboard.html`、`internal/portal/csp_gen.go`（inline JS/CSS 变更后由 `go generate ./internal/portal` 重新生成，必须随改动提交）和直接 UI/source 测试；不得修改 `gen.go` 的哈希生成逻辑。
   - **执行**：self 保持现有详情；external 只显示名称、固定隐藏占位、独立认证说明和 Open；以当前页面 protocol/hostname + open_port 构造 `/` URL；加入 noopener、noreferrer 和 no-referrer。
   - **禁止**：不得从 registry 使用任意 host/URL；不得附 token、lease、query、fragment 或 postMessage；不得只加 CSS 遮罩而后端仍全量下发。
   - **验证**：真实 served source/现有测试模式覆盖两种行、URL、rel、textContent、空列表、不可用入口和窄屏。
@@ -226,6 +234,8 @@
   - **完成判据**：所有禁用字段和凭据标记零命中，Open 安全属性有实际断言。
 
 ## 7. PRD、架构、API 与当前文档
+
+> **文档提交归属（2026-12-17 主线程决定，依据 PLAN §6.F/§8）**：PRD/ARCHITECTURE/API 的认证章节随每进程 token 行为提交；`mw start` 章节随独立 CLI 修复提交；Portal 章节随 Portal 行为提交。T40–T42 仍执行最终一致性审查并补齐剩余章节，不以“未到 T40”为由让行为提交缺失其直接契约。
 
 - [ ] **T40 — 更新 PRD 的产品契约与验收标准**
   - **执行者**：产品 owner + 文档工程师/agent。

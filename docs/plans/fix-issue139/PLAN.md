@@ -1,7 +1,7 @@
 # Issue #139 开发计划：每进程认证与 Portal 最小元数据
 
 > **日期**：2026-12-17<br>
-> **状态**：计划草案；D1 产品签署与 Portal 设计批准前不得开始对应实现<br>
+> **状态**：D1 已由 owner 于 2026-12-17 签署（见 §4.1.1）；Portal 设计（T02–T04）待完成并批准。后端每进程 token 与 `mw start` 修复可在 D1 后先行；`dashboard.html` 修改须待 T04 设计批准。<br>
 > **来源**：[issue #139](https://github.com/linletian/myworktree/issues/139)及 owner 关于“每进程 token/Cookie、Portal 只展示自己的进程、其他进程仅显示名称与新窗口入口”的连续讨论<br>
 > **分支**：`fix/fix-issue139`；起草基线 `0923a3c`<br>
 > **配套清单**：[TASK.md](TASK.md)
@@ -175,6 +175,14 @@ Portal 仍可读取本地 registry 并执行现有存活清理，但不得把 re
 
 任一决策改变，都必须同步修订 §2、设计、任务依赖和验收矩阵后再实施。计划作者和实现 agent 不得代签。
 
+### 4.1.1 D1 签署记录（T01）
+
+- **决策**：产品 owner 于 2026-12-17 在本任务会话中逐项确认 §4.1 第 1–9 项默认决策，结论为 **APPROVE**（按原文签署，未修改任何一条口径）。
+- **实施基线**：分支 `fix/fix-issue139`，HEAD `bdf72d2`（docs(issue139): draft per-process auth plan and narrow task breakdown）；签署时工作树干净。
+- **同时取得的授权**：owner 授权在每批双评审 APPROVE、证据齐备后按 §8 做原子本地提交（不 push、不建 MR）；并授权实现完成后按 §7.3/T51–T54 在独立沙盒启动两个测试 daemon、用真实浏览器验收并清理（不碰生产配置、端口或 token）。
+- **设计批准委托**：owner 于 2026-12-17 将 T04 的 Portal 设计批准委托给仲裁（`kimi-cn/k3.1-pro`）；正式档落盘 `ui/portal-process-scope/`。仲裁通过前不得修改 `dashboard.html`。
+- **口径说明**：本签署不改变 §2 的产品契约；若实施中发现契约疑点，按 §4.1 要求先修订 §2、设计、任务依赖与验收矩阵，不得由实现 agent 自行改口径。
+
 ### 4.2 Portal 设计门禁
 
 新增 `design/portal-process-scope.figcraft`，实际导出并评审：
@@ -185,6 +193,10 @@ Portal 仍可读取本地 registry 并执行现有存活清理，但不得把 re
 4. `scene-narrow-external.png`：窄屏 external 行的名称、遮罩字段、独立认证说明和 Open 操作。
 
 设计只使用中性占位名称、端口和 RFC 5737 地址，不出现真实 token、主机名、本机路径或账户名。交付前必须用 `figcraft-cli info` 重开并实际 `render`/`export`。owner 逐张批准前不得修改 `dashboard.html`；后端 token store 和纯函数测试可在 D1 后先行。
+
+**T04 审批委托与正式档位置（owner 于 2026-12-17 本会话指示）**：Portal 设计由仲裁（`kimi-cn/k3.1-pro`）逐张审核并给出 `APPROVE`/`REQUEST_CHANGES`，通过后即满足 T04 门禁；正式设计档（`.figcraft` + 四张 PNG）落盘在 `ui/portal-process-scope/` 并登记到 `ui/README.md`，`docs/plans/fix-issue139/design/` 保留为计划与评审记录。owner 保留最终接受权；仲裁未通过前不得修改 `dashboard.html`。
+
+**T04 审批记录（2026-12-17）**：仲裁 `kimi-cn/k3.1-pro` 逐张审核四张 PNG 与源文件，结论 **APPROVE**（四画面视觉/契约/字段白名单/隐私均 PASS；唯一证据隐私阻塞 T04-01 已通过脱敏 `commands.txt` 与全量重扫关闭，设计交付物 hash 未变）。正式档已复制到 `ui/portal-process-scope/` 并登记 `ui/README.md`；T21 `dashboard.html` 门禁开启（仍受 T20 依赖约束）。
 
 不修改冻结的 iPadOS 主 UI 兼容基线；Portal 自身已有响应式规则只按批准设计做必要调整。
 
@@ -334,7 +346,7 @@ go test ./internal/app/ ./internal/portal/ ./internal/instance/opencode_web/ \
 3. **`mw start` 参数分派**：独立 CLI 修复与测试，可单独回退。
 4. **Portal 最小元数据与 Open**：typed DTO、dashboard、直接测试，以及 PRD Portal/验收、ARCHITECTURE 数据流与威胁模型、API list schema 和对应用户文档。回退后不影响每进程 token 隔离。
 
-每批只包含直接相关测试和文档，不混入其他重构。是否提交由用户另行指示；执行者不得自行 commit、amend 或 rebase。
+每批只包含直接相关测试和文档，不混入其他重构。owner 已于 2026-12-17 授权按本节做原子本地提交（不 push、不建 MR）；执行者不得自行 amend、rebase 或 push。PRD/ARCHITECTURE/API 的认证部分随 token 认证提交、`mw start` 部分随 CLI 修复提交、Portal 部分随 Portal 提交；T40–T42 负责最终一致性审查与剩余章节。
 
 ## 9. 隐私与提交检查
 

@@ -21,3 +21,7 @@ myworktree_netgo
 # issue159 orchestration evidence dirs (raw logs, overlays, mutants) —
 # referenced by docs/plans/fix-issue159/TASKS.md handover records; local only.
 .task-issue159-*/
+
+# issue139 orchestration evidence dirs (raw logs, figcraft exports, sandbox scratch) —
+# referenced by docs/plans/fix-issue139/VALIDATION.md; local only, never commit.
+.task-issue139-*/
