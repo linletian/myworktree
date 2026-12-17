@@ -62,7 +62,7 @@ function sliceStatement(src, header) {
 
 const factory = new Function("deps", `
   "use strict";
-  const { document, navigator, updateStatus, getActiveTerminalSession, WebSocket, EventSource } = deps;
+  const { state, document, navigator, updateStatus, getActiveTerminalSession, WebSocket, EventSource } = deps;
   ${sliceStatement(inlineScript(indexSource), "const QUICK_KEYS_PASTE_MAX_CHARS")}
   ${sliceStatement(inlineScript(indexSource), "let quickKeysPasteSession = null;")}
   ${[
@@ -203,6 +203,7 @@ function quickKeysHarness({ navigatorStub = {} } = {}) {
     execCommand: (cmd) => { execCalls.push(cmd); return execOk; },
   };
   const api = factory({
+    state: { authExpired: false },
     document: documentStub,
     navigator: navigatorStub,
     updateStatus: (msg) => statusCalls.push(msg),

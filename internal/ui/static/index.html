@@ -3417,6 +3417,11 @@
         }
 
         function isTTYInputReady(session) {
+            // issue #150 review P1: a revoked credential closes the shared gate
+            // before any teardown blur (which can emit a focus-report sequence).
+            // The auth latch is set at the first line of the revoke entry, so a
+            // READY/OPEN/fresh socket or an OPEN SSE is no longer an input path.
+            if (state.authExpired === true) return false;
             return isTTYWsInputReady(session) || isTTYSSEInputReady(session);
         }
 
@@ -7722,6 +7727,11 @@
                     }
                 }
             }
+            // issue #150 review P2: the no-renderer fallback creates its PTY
+            // session in ensureTerminalSession() here, after the earlier render()
+            // already ran. Mirror kinds/pty.js activate()'s immediate projection.
+            if (typeof dropPendingTTYInput === "function") dropPendingTTYInput(getActiveTerminalSession());
+            if (typeof syncTTYInputBlocker === "function") syncTTYInputBlocker();
             maybeDestroyInactiveStoppedSession(previousID);
         }
 
@@ -9682,9 +9692,6 @@
             // pending xterm callback - can touch the session afterwards.
             bumpTTYGeneration(session);
             teardownTTYDecompressor(session);
-            if (session.term && typeof session.term.blur === "function" && state.activeInst === session.id) {
-                session.term.blur();
-            }
             if (session.ttyStateCheckInterval) {
                 clearInterval(session.ttyStateCheckInterval);
                 session.ttyStateCheckInterval = null;
@@ -9733,6 +9740,14 @@
                 session.logStream = null;
             }
             if (session.ttySocket) { session.ttySocket.close(); session.ttySocket = null; }
+            // issue #150 review P1: the send gate is now closed (the socket and
+            // stream are gone, and authExpired already made the shared predicate
+            // false for a revoke). Only then does the existing blur run, so an
+            // xterm focus-report sequence emitted by _handleTextAreaBlur can
+            // never reach the socket being torn down.
+            if (session.term && typeof session.term.blur === "function" && state.activeInst === session.id) {
+                session.term.blur();
+            }
             session.termInputBuffer = "";
             // issue #150 (PLAN §2.3): the same teardown is where the renderer
             // factory's _inputFlushTimer / _inputBuffer die with the legacy
@@ -11631,6 +11646,11 @@
         // function): the renderer must pick WS vs HTTP without re-deriving any
         // rule of its own, so this export is load-bearing for kinds/pty.js too.
         window.isTTYWsInputReady = isTTYWsInputReady;
+        // issue #150 review P2: kinds/pty.js activate() creates the session after
+        // the unified render already ran. These two exports let it run the same
+        // drop + projection immediately after creation, for pending and live.
+        window.dropPendingTTYInput = dropPendingTTYInput;
+        window.syncTTYInputBlocker = syncTTYInputBlocker;
         window.hasTerminalTransportInFlight = hasTerminalTransportInFlight;
         window.ensureTerminalSession = ensureTerminalSession;
         window.maybeDestroyInactiveStoppedSession = maybeDestroyInactiveStoppedSession;

@@ -97,6 +97,13 @@ class PtyRenderer {
             : null;
         if (!inst) return;
         s.lastKnownStatus = inst.status;
+        // issue #150 review P2: renderTerminalSessions() ran before this
+        // renderer created the session, so a first activation (pending or live)
+        // never dropped pending input or disabled the helper on the new session
+        // until the next poll/connect. Project right now, before the status
+        // branches below (pending returns without any other sync).
+        if (typeof window.dropPendingTTYInput === 'function') window.dropPendingTTYInput(s);
+        if (typeof window.syncTTYInputBlocker === 'function') window.syncTTYInputBlocker();
 
         // `status !== 'running'` does NOT mean stopped: Manager.Start persists
         // a new record as `starting` and flips it to `running` on the kind's

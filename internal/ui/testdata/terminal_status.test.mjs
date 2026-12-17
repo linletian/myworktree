@@ -1109,6 +1109,7 @@ function applyTransport(session, transport, staleMs) {
       readyState: transport.readyState ?? 1,
       sent: [],
       send(d) { this.sent.push(d); },
+      close() { this.readyState = 3; },
     };
   }
   session.ttyState = transport.ttyState || "READY";
@@ -1164,9 +1165,13 @@ function ptySessionHarness(status, transport = null, { publishExport = true } = 
   // those are only observable before the old 40ms flush has reset them. Pure
   // addition: every pre-existing case keeps driving `type` exactly as before.
   const typeNow = (data) => { onDataHandler(data); };
+  // issue #150 review P1: xterm's blur can emit a focus-report sequence
+  // through its own onData listener; the regression needs to inject that
+  // exact path without going through a key press.
+  const emitData = (data) => { if (onDataHandler) onDataHandler(data); };
   // window/api ride out with the harness: the #83 gate cases assert against
   // the very export the renderer reads, not a parallel copy of it.
-  return { posts, session, type, typeNow, window: h.window, api: h.api };
+  return { posts, session, type, typeNow, emitData, window: h.window, api: h.api };
 }
 
 test("pty input: a starting instance with no available transport accepts no keystrokes (issue #150)", async () => {
@@ -4453,4 +4458,110 @@ test("issue #150 T05 F3 credential-layer wiring (the SHIPPED showAuthExpired is 
     "showAuthExpired still carries the guarded blocker sync as its last act");
   assert.ok(authBody.indexOf("stopAuthPolling()") < authBody.indexOf("syncTTYInputBlocker()"),
     "and it runs after the polling stop, i.e. after the render loop is known dead");
+});
+
+test("issue #150 review P1: auth expiry closes the shared gate before any blur-emitted focus report; teardown still blurs but sends nothing", () => {
+  // xterm's _handleTextAreaBlur() emits a focus-report sequence when DECSET
+  // 1004 is enabled. This control proves that the blur path really can reach
+  // the socket while the shared gate is open.
+  const open = ptySessionHarness("running", { ttyState: "READY" });
+  const openSocket = open.session.ttySocket;
+  open.session.term.blur = () => open.emitData("\x1b[O");
+  open.session.term.blur();
+  assert.deepEqual(openSocket.sent, ["\x1b[O"],
+    "control: the blur-emitted focus report reaches a READY/OPEN/fresh socket while input is allowed");
+
+  const h = ptySessionHarness("running", { ttyState: "READY" });
+  const socket = h.session.ttySocket;
+  let blurCalls = 0;
+  h.session.term.blur = () => { blurCalls += 1; h.emitData("\x1b[O"); };
+  h.window.state.authExpired = true;
+  assert.equal(h.api.isTTYInputReady(h.session), false,
+    "authExpired closes the shared predicate even with a READY/OPEN/fresh socket");
+  h.emitData("\x1b[O");
+  assert.deepEqual(socket.sent, [], "the focus report is rejected before the teardown even starts");
+
+  const td = t05TeardownFactory({
+    state: h.window.state,
+    terminalSessions: {},
+    window: h.window,
+    WebSocket: { OPEN: 1 },
+    EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
+    document: { getElementById: (id) => (id === "tty-input-blocker" ? makeTTYBlocker() : null) },
+    clearTimeout: (id) => clearTimeout(id),
+    clearInterval: (id) => clearInterval(id),
+    console: { warn: () => {}, error: () => {}, log: () => {} },
+  });
+  td.disconnectTTY(h.session);
+  assert.equal(blurCalls, 1, "the active terminal still receives the existing blur during auth teardown");
+  assert.deepEqual(socket.sent, [], "and the blur-triggered focus report never reaches the old socket");
+});
+
+test("issue #150 review P2: first PTY activation immediately runs drop + blocker sync on the newly created session (pending and live)", () => {
+  const makeFirstActivation = (status) => {
+    const termContainer = { appendChild() {}, style: {}, dataset: {} };
+    const host = { appendChild() {}, style: {}, dataset: {} };
+    const blocker = makeTTYBlocker();
+    const document = {
+      getElementById: (id) => id === "terminal-container" ? termContainer
+        : id === "tty-input-blocker" ? blocker : null,
+      createElement: () => host,
+    };
+    const h = ptyHarness({ doc: document });
+    h.window.Terminal = class {
+      constructor() { this.cols = 80; this.rows = 24; this.options = {}; this.textarea = { disabled: false }; }
+      loadAddon() {}
+      open() {}
+      resize() {}
+      onData() { return { dispose() {} }; }
+      blur() {}
+      focus() {}
+      write() {}
+      dispose() {}
+    };
+    h.window.state.instances = [{ id: "A", kind: "pty", status }];
+    h.window.state.activeInst = "A";
+    const sync = new Function("deps", `
+      const { state, terminalSessions, window, document, WebSocket, EventSource } = deps;
+      ${t05PredicateSlices}
+      return { dropPendingTTYInput, syncTTYInputBlocker, isTTYInputReady };
+    `)({
+      state: h.window.state,
+      terminalSessions: {},
+      window: h.window,
+      document,
+      WebSocket: { OPEN: 1 },
+      EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
+    });
+    h.window.dropPendingTTYInput = sync.dropPendingTTYInput;
+    h.window.syncTTYInputBlocker = sync.syncTTYInputBlocker;
+    // The render projection that ran before the renderer created the session:
+    // a missing session reads as not input-ready, so the blocker is already up.
+    sync.syncTTYInputBlocker();
+    assert.equal(blocker.hidden, false, `${status}: the pre-session render projection already shows the blocker`);
+    blocker.hidden = true; // reset so activate must project it again itself
+    h.renderer.activate({ id: "A" }, termContainer);
+    return { h, blocker, sync };
+  };
+
+  for (const [status, expectedTitle, expectedSub, expectLoadLog] of [
+    ["starting", "Terminal connecting", "Input is unavailable until the connection is ready.", false],
+    ["running", "Terminal connection unavailable", "Input is disabled until the connection is restored.", true],
+  ]) {
+    const { h, blocker } = makeFirstActivation(status);
+    const session = h.renderer.getSession("A");
+    assert.ok(session, `${status}: activate created the session`);
+    assert.equal(blocker.hidden, false, `${status}: activate re-projects the blocker immediately`);
+    assert.equal(blocker.title.textContent, expectedTitle, `${status}: the copy follows the pending/live status`);
+    assert.equal(blocker.sub.textContent, expectedSub, `${status}: and the sub-line follows the same status`);
+    assert.equal(session.term.textarea.disabled, true, `${status}: the new helper textarea is disabled immediately`);
+    assert.equal(h.calls.loadLog.length, expectLoadLog ? 1 : 0,
+      `${status}: pending still returns without a replay; live schedules its existing loadLog path`);
+  }
+
+  // Parity for the legacy/no-renderer activation branch: the same drop + sync
+  // sits after its ensureTerminalSession work.
+  const selectSrc = sliceBlockQuoted(t05SliceSrc, "function selectInstance");
+  assert.match(selectSrc, /dropPendingTTYInput\(getActiveTerminalSession\(\)\)[\s\S]*syncTTYInputBlocker\(\)/,
+    "the selectInstance fallback carries the matching drop + blocker sync");
 });
