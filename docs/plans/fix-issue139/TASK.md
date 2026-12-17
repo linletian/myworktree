@@ -115,7 +115,7 @@
 
 ## 3. 每进程 token store 与 daemon 接线
 
-- [ ] **T10 — 实现安全的每进程 token 文件 store**
+- [x] **T10 — 实现安全的每进程 token 文件 store**
   - **执行者**：后端工程师/agent。
   - **依赖**：T01。
   - **允许修改**：新增 `internal/config/process_auth.go` 和 `process_auth_test.go`；如需调整既有 config 文件，仅限复用原子写原语。
@@ -123,8 +123,9 @@
   - **禁止**：不得读取或修改真实配置；不得让 Load 自动生成 token；不得提供按目录批量删除。
   - **验证**：临时目录覆盖空/`.`/`..`/分隔符/超长 ID、目录与文件权限、预存在 0755 目录的启动收紧和运行 Load 拒绝/不改权限、符号链接、非普通文件、唯一临时文件清理、原子写、缺失、损坏和删除边界；process Load 缺失必须返回错误，不得沿用 legacy `config.Load()` 的“缺失=空”。
   - **完成判据**：`go test ./internal/config/` 通过，测试失败输出无 token 值。
+  - **状态（2026-12-17，主集成者登记）**：T10 实现与 23 个新测试完成（`go test ./internal/config/` 通过）；批 B 独立 tester-b 回归与 **Slice A 评审 2 APPROVE / 评审 1 无 P0/P1-A1 归属 T14** 已核对 store 权限/原子写/符号链接/只删自身；P2 残余（中间 `myworktree` 符号链接未检）记录为同用户威胁模型下加固项。
 
-- [ ] **T11 — 提供绑定明确实例 ID 的认证 loader**
+- [x] **T11 — 提供绑定明确实例 ID 的认证 loader**
   - **执行者**：后端工程师/agent。
   - **依赖**：T10。
   - **允许修改**：`internal/authn` 中 loader 适配文件和直接测试；本任务不改 Revocation/Poller/Lease 算法。
@@ -132,8 +133,9 @@
   - **禁止**：不得在 loader 内写文件、自动初始化或回退到另一个实例；不得新增文件 watcher。
   - **验证**：fake filesystem/临时目录证明同值、异值、空值、缺失和损坏投影正确；两个 loader 不共享状态。
   - **完成判据**：`go test ./internal/authn/` 通过，现有代际测试不回归。
+  - **状态（2026-12-17，主集成者登记）**：T11 `ProcessConfigLoader(daemonID)` 与直接测试完成、旧 `ConfigLoader` 移除；`go test ./internal/authn/` 与 `-race` 通过；批 B tester-b 回归通过。
 
-- [ ] **T12 — 分离启动凭据并把 daemon 认证中心绑定本进程**
+- [x] **T12 — 分离启动凭据并把 daemon 认证中心绑定本进程**
   - **执行者**：后端工程师/agent。
   - **依赖**：T11。
   - **允许修改**：`internal/app` 的 Config、进程初始化、auth lifecycle、validateSecurity、Start/Shutdown 及直接测试；`internal/cli/cli.go` 的启动 flags；opencode driver 的字段接线；`internal/instance/dsh_web/proxy.go` 与直接测试仅删除已无读取者的 `ProxyConfig.AuthToken` 启动快照及过时注释；`internal/portal/portal.go` 仅更新启动横幅的认证措辞（`Config.AuthToken` 字段的删除移交 T20 并随其测试一起做，避免在 T12 撕裂 Portal 测试面）。
@@ -145,8 +147,9 @@
   - **禁止**：本任务不修改 Portal list DTO 或 dashboard；不得保留启动写 legacy 全局 token 的路径。
   - **验证**：两个 Server 使用不同文件和 token；显式/自动初始化只写本进程文件；legacy 全局文件内容、mtime 不变；opencode token 不通过任何客户端 gate。
   - **完成判据**：受影响 app/cli/opencode 测试通过，启动横幅无 token 值或片段。
+  - **状态（2026-12-17，主集成者登记）**：T12a 与 T12b 实现/自测完成；主线程独立复跑 `gofmt`、`go test -count=1 ./internal/app/ ./internal/portal/`（113.4s / 35.2s）及此前六包均通过；T26/T33 基线漂移已仅做测试对齐。详见 VALIDATION §3；独立 tester/双评审待批次执行。
 
-- [ ] **T13 — 将每进程空 token 与读失败语义接入所有 gate**
+- [x] **T13 — 将每进程空 token 与读失败语义接入所有 gate**
   - **执行者**：后端工程师/agent。
   - **依赖**：T12。
   - **允许修改**：`internal/app`、`internal/portal`、`internal/instance/dsh_web` 的认证决策与直接测试。
@@ -154,10 +157,11 @@
   - **禁止**：不得改变 Cookie TTL、WS/SSE 协议或实例生命周期；不得把读失败当作 token mismatch。
   - **验证**：main 无凭据 200 反回归、POST login 的空 token 400/错误 token 401/读失败 503、Portal auth/list、dsh gate 和 A/B 隔离矩阵。
   - **完成判据**：受影响包测试通过，#143 撤销/到期直接测试保持通过。
+  - **状态（2026-12-17，主集成者登记）**：实现与自测完成（app 106.8s/portal 35.3s/dsh 29.9s 全绿；主线程 T13 focused 4 PASS）；空 token 不计失败限流；T46 首轮 flake 已单列记录。详见 VALIDATION §3；独立 tester/双评审待批次执行。
 
 ## 4. CLI 行为
 
-- [ ] **T14 — 将 config auth 命令改为显式实例寻址**
+- [x] **T14 — 将 config auth 命令改为显式实例寻址**
   - **执行者**：后端工程师/agent。
   - **依赖**：T10、T12。
   - **允许修改**：`internal/cli/cli.go`、必要的 CLI 辅助文件和 `internal/cli` 测试。
@@ -165,8 +169,9 @@
   - **禁止**：缺少 ID 时不得默认当前 repo或唯一进程；不得写 legacy 全局 token；错误和日志不得泄露真实路径或 token。
   - **验证**：缺失/重复/非法 ID、默认掩码、显式 reveal、隐藏输入、确认、clear 后文件仍存在且为合法空 token JSON，以及操作 A 时 B 和 legacy 文件不变。
   - **完成判据**：`go test ./internal/cli/` 通过，命令帮助与 PLAN 语法一致。
+  - **状态（2026-12-17，主集成者登记）**：实现与 14 个新测试完成；主线程独立复跑 `go test -count=1 ./internal/cli/` 24 PASS。文档已补记 get/regen 读已存在目标、set/clear 缺失时创建；set 不一致返回 error、clear 缺失创建、regen 缺失报错均为已记录口径。详见 VALIDATION §3；独立 tester/双评审待批次执行。
 
-- [ ] **T15 — 修复 `mw start <flags>` 参数分派**
+- [x] **T15 — 修复 `mw start <flags>` 参数分派**
   - **执行者**：后端工程师/agent。
   - **依赖**：T01；与 T14 串行修改 CLI。
   - **允许修改**：`internal/cli/cli.go` 的 start 分派/参数校验和直接测试。
@@ -174,10 +179,11 @@
   - **禁止**：不得在此任务改变 token 语义或其他子命令解析；不得与 T14 混成一个行为提交。
   - **验证**：表驱动覆盖 `mw --listen ...`、`mw start --listen ...`、portal/open/opencode flags 和非法位置参数；可用窄解析 seam 避免启动长期进程。
   - **完成判据**：两种形式解析结果相同，非法输入非零/返回错误，直接测试通过。
+  - **状态（2026-12-17，主集成者登记）**：实现与 10 个新 top-level 测试完成；主线程复跑 `go test -count=1 ./internal/cli/` 通过；`--help`/未知 flag 退出码 2→1 已记录；T15 代码 hunk 与 T14 分离信息见证据。详见 VALIDATION §3；独立 tester/双评审待批次执行。
 
 ## 5. Portal 最小元数据与新窗口
 
-- [ ] **T20 — 用 typed DTO 实现 self/external 服务端字段白名单**
+- [x] **T20 — 用 typed DTO 实现 self/external 服务端字段白名单**
   - **执行者**：后端工程师/agent。
   - **依赖**：T12。
   - **允许修改**：`internal/portal/portal.go` 和 Portal 后端测试；本任务同时删除已无读取者的 `portal.Config.AuthToken` 字段及其测试 fixture，不改 `dashboard.html`。
@@ -185,8 +191,9 @@
   - **禁止**：不得输出 external 的 PID、path、repo hash、instance ID、started_at、alive 或认证状态；不得新增 Portal→daemon 认证 RPC。
   - **验证**：真实注册 fixture + 敏感标记值检查响应 body；allowed-keys、handleList 成功及 withAuth 401/503 no-store/无名称详情、同 repo 多进程、文件名/内容 ID 不一致、内容 ID 去重后 holder 重复 503、空名称、非整数/越界端口、PID 死亡/TCP 失败 open_port=0、self stale 详情保留、无效端口零探测和每行至多一次探测；全程无 panic 或多 self。
   - **完成判据**：`go test ./internal/portal/` 通过，响应证明后端省略字段而非置空。
+  - **状态（2026-12-17，主集成者登记）**：T20a（typed DTO/畸形/去重/探测/no-store）+ T20b（删除 Config.AuthToken 与 fixture 迁移、结构守卫）完成；builder 实跑 portal 105 PASS（32.8s）、T52 focused 13.7s；见 VALIDATION §3。批测试/双评审待 Portal 批。
 
-- [ ] **T21 — 按批准设计实现 Portal 两种行和安全 Open**
+- [x] **T21 — 按批准设计实现 Portal 两种行和安全 Open**
   - **执行者**：前端工程师/agent。
   - **依赖**：T04、T20。
   - **允许修改**：`internal/portal/dashboard.html`、`internal/portal/csp_gen.go`（inline JS/CSS 变更后由 `go generate ./internal/portal` 重新生成，必须随改动提交）和直接 UI/source 测试；不得修改 `gen.go` 的哈希生成逻辑。
@@ -194,8 +201,9 @@
   - **禁止**：不得从 registry 使用任意 host/URL；不得附 token、lease、query、fragment 或 postMessage；不得只加 CSS 遮罩而后端仍全量下发。
   - **验证**：真实 served source/现有测试模式覆盖两种行、URL、rel、textContent、空列表、不可用入口和窄屏。
   - **完成判据**：Portal 直接测试通过，实际渲染与四张批准 PNG 一致。
+  - **状态（2026-12-17，主集成者登记）**：独立 worktree 实现并合入主工作区（`dashboard.html`/由 `go generate` 重生成的 `csp_gen.go`/`portal_lease_test.go` 1 行/`dashboard_scope_test.go` 6 源测试；92 PASS）；合并后 Portal 34.6s 通过。**真实渲染/窄屏几何与四张批准 PNG 的视觉核对待 T52/T50**。T52/T50 后：桌面 1213×744 真实 Chrome 语义/数据边界通过；视觉/文案与 PNG 的差异（生产壳保留、Alive/Dead vs Running、认证说明措辞、无 ↗、外卡 extra 子注、无底部 JSON）按评审 P2-3 由主集成者显式接受为生产壳适配；像素级一致与 390px 窄屏几何**未验证**（见 VALIDATION §6/§8）。
 
-- [ ] **T22 — 验证 Portal holder 迁移、logout 和 Cookie 边界**
+- [x] **T22 — 验证 Portal holder 迁移、logout 和 Cookie 边界**
   - **执行者**：后端工程师/agent。
   - **依赖**：T20；UI 相关断言另依赖 T21。
   - **允许修改**：`internal/portal`、`internal/app` 的 Portal bridge/multi-daemon 直接测试；仅在测试暴露接线错误时回到 T12/T20。
@@ -203,10 +211,11 @@
   - **禁止**：不得为通过测试引入跨 daemon SSO 或清除其他 main/dsh Cookie。
   - **验证**：双 Portal/双 Server 和同 host CookieJar 测试。
   - **完成判据**：迁移和 logout 矩阵全绿，其他 daemon 会话不受影响。
+  - **状态（2026-12-17，主集成者登记）**：`portal_migration_test.go` + `TestT22PortalSelfSwitchAndBLogoutMatrix` 完成；portal 106 PASS（44.3s），app focused 30.8s；零生产改动；见 VALIDATION §3。批 C 双评审/独立测试进行中。
 
 ## 6. 集成与回归
 
-- [ ] **T30 — 建立双 daemon token、轮换和 Cookie 隔离矩阵**
+- [x] **T30 — 建立双 daemon token、轮换和 Cookie 隔离矩阵**
   - **执行者**：测试工程师/agent。
   - **依赖**：T13、T14、T20、T22。
   - **允许修改**：`internal/app`、`internal/authn`、`internal/portal` 的直接集成测试；发现生产缺陷时返工原任务，不在本卡顺手改实现。
@@ -214,8 +223,9 @@
   - **禁止**：不得使用真实用户配置或在测试失败时打印 token。
   - **验证**：真实 `httptest`、双 Server/Authority、现有 TTY/SSE/opencode/dsh 撤销测试；认证核心 race。
   - **完成判据**：矩阵逐项有结果，无 A/B 交叉代际或会话影响。
+  - **状态（2026-12-17，主集成者登记）**：tester-c 独立审计 PASS（focused app 26 PASS、config/authn/cli focused、T52 矩阵映射）；见 VALIDATION §3/批 C。
 
-- [ ] **T31 — 覆盖损坏、丢失、启动失败、Shutdown 和重启生命周期**
+- [x] **T31 — 覆盖损坏、丢失、启动失败、Shutdown 和重启生命周期**
   - **执行者**：测试工程师/agent。
   - **依赖**：T13、T14。
   - **允许修改**：config/authn/app/cli 的直接测试；生产返工回到 T10–T14。
@@ -223,8 +233,9 @@
   - **禁止**：不得自动删除外部或异常退出残留文件来简化测试。
   - **验证**：注入 RNG/loader/clock 和临时目录，检查文件内容、权限和代际。
   - **完成判据**：生命周期矩阵全绿，无跨实例文件删除。
+  - **状态（2026-12-17，主集成者登记）**：tester-c 独立审计 PASS（T12b 全套、portal Stop、T52Restarted、config/authn 冻结快照）；见 VALIDATION §3/批 C。
 
-- [ ] **T32 — 做 Portal 数据泄漏与入口安全专项回归**
+- [x] **T32 — 做 Portal 数据泄漏与入口安全专项回归**
   - **执行者**：安全评审 + 测试工程师/agent。
   - **依赖**：T21、T22、T30。
   - **允许修改**：Portal/app 直接测试和 VALIDATION；产品缺陷回到 T20/T21。
@@ -232,6 +243,7 @@
   - **禁止**：不能只用截图判断安全；不能读取生产 registry 作为测试 fixture。
   - **验证**：自动化 allowed-keys + body 标记扫描 + 真实 served source；记录残余共享字段仅为名称、scope、open_port。
   - **完成判据**：所有禁用字段和凭据标记零命中，Open 安全属性有实际断言。
+  - **状态（2026-12-17，主集成者登记）**：tester-c 独立 overlay 探针 + focused 49 PASS（T32 PASS）；reviewer2-c T32 安全结论 PASS；见 VALIDATION §3/批 C。
 
 ## 7. PRD、架构、API 与当前文档
 
@@ -245,6 +257,7 @@
   - **禁止**：不得只追加 issue #139 链接而保留冲突正文；不得修改无关产品条目；对应行为尚未实现时不得提前写成“已实现”。
   - **验证**：重点检查现有 `docs/PRD.md:3`、`:45-48`、`:75-82`、`:111-119` 的旧全局 token、`mw_token`、统一 opencode token、Portal 全量列表和旧验收描述均已按最终行为更新；与 PLAN §2 和实际代码逐项一致。
   - **完成判据**：PRD 产品规则与验收可独立指导本次交付，不再要求读者从计划文档推断当前产品契约。
+  - **状态（2026-12-17，主集成者登记）**：docs-auth（认证/start）+ docs-portal（Portal，80+/32-）两批已合并；docs 评审核对与实现/状态码/字段一致，未虚称浏览器验收；T42 补端口类型边界。见 VALIDATION §5。
 
 - [ ] **T41 — 更新 ARCHITECTURE 与 API 主文档**
   - **执行者**：架构负责人 + 文档工程师/agent。
@@ -254,6 +267,7 @@
   - **禁止**：不得复制 PRD 代替技术细节；不得记录尚未实现的字段或状态码；不得改其他 API 契约。
   - **验证**：对照实际 struct、route、loader 和状态码逐项核对；`GET /api/list` 示例中的 external 只含 `scope`、`repo_name`、`open_port`，禁用字段不出现在示例正文。
   - **完成判据**：架构和接口主文档足以让维护者理解数据边界并实现客户端，不再与代码冲突。
+  - **状态（2026-12-17，主集成者登记）**：ARCH/API 认证、start、Portal §6.4、Open/迁移/logout 已同步；旧全量列表与 `?directory=` 主文档清零；双评审逐键核对；见 VALIDATION §5。
 
 - [ ] **T42 — 同步用户文档、协作规则与受影响旧注释**
   - **执行者**：主集成者 + 文档工程师/agent。
@@ -263,10 +277,11 @@
   - **禁止**：不得用 README 更新替代 T40/T41；不得回写 #143 历史计划/证据制造当时已支持的假象；不得保留“全局 token 热读”“-auth 仅 opencode”或“空 token 放开 main”的现行说明。
   - **验证**：逐项搜索旧措辞并核对实际代码；中英文 README 命令一致，AGENTS 沙盒步骤不会操作生产或错误的认证域。
   - **完成判据**：PRD、架构、API、用户文档、协作规则和代码注释形成一致交付，历史文档未被改写。
+  - **状态（2026-12-17，主集成者登记）**：8 文件文档两批已合并；T42 注释/隐私清扫（14 文件，`5ce1dc7`）完成：旧 auth.json/ConfigLoader/pass-through/gate-off/?directory= 注释更新、dashboard 既有本地路径中性化+CSP 重生成、T22 失败输出 sanitize、端口类型边界补注；`go test` 验证；见 VALIDATION §5。
 
 ## 8. 自动验证与独立沙盒
 
-- [ ] **T50 — 执行针对性测试、race 和设计对照**
+- [x] **T50 — 执行针对性测试、race 和设计对照**
   - **执行者**：主集成者 + 测试执行者。
   - **依赖**：T42。
   - **允许修改**：VALIDATION 和为修复本计划缺陷回到原任务产生的返工。
@@ -274,8 +289,9 @@
   - **禁止**：不得无条件重复同一失败；不得用全仓测试代替失败归因。
   - **验证**：记录命令、退出码、测试数量和未执行项；只单独复跑失败项。
   - **完成判据**：所有直接相关检查通过，失败已归因并返工，无未解释红项。
+  - **状态（2026-12-17，主集成者登记）**：PASS（`t50/t50.log`：gofmt 空、build 0、portal 41.719s/cli 0.377s、race authn 10.347s；T42 portal 47.177s/133 PASS、app focused 20.113s；tester-c 六包 139s 绿）。设计对照：桌面 1213×744 真实渲染语义/数据边界通过；与批准 PNG 的视觉/文案差异显式接受为生产壳适配（P2-3）；**390px 窄屏真实几何/像素级一致未验证**（tester-c、reviewer1/2 同记）。见 VALIDATION §6。
 
-- [ ] **T51 — 取得专项授权并建立双 daemon 隔离沙盒**
+- [x] **T51 — 取得专项授权并建立双 daemon 隔离沙盒**
   - **执行者**：主集成者。
   - **依赖**：T50；用户专项授权真实沙盒轮换。
   - **允许修改**：独立沙盒 worktree/临时配置根、外部脱敏证据目录和 VALIDATION；主工作区只更新证据状态。
@@ -283,8 +299,9 @@
   - **禁止**：不得使用生产 token、token argv、生产端口或额外长期服务；不得启动第二个浏览器。
   - **验证**：确认两个 daemon 使用预期隔离配置根，端口空闲且配置不指向生产。
   - **完成判据**：专项授权和完整沙盒清单存在；未获授权则 T52–T54 保持 BLOCKED，issue 不得宣称完整验收。
+  - **状态（2026-12-17，主集成者登记）**：用户已专项授权 T51–T54 真实沙盒/轮换/浏览器验收；`sandbox/REGISTRATION.md` 登记 owner、沙盒 worktree/二进制、固定端口 48131/48132/48133、共享临时配置根例外、日志/清理命令、生产基线。见 VALIDATION §6。
 
-- [ ] **T52 — 真实浏览器验证 Portal self/external 与独立新窗口**
+- [x] **T52 — 真实浏览器验证 Portal self/external 与独立新窗口**
   - **执行者**：主集成者 + 真机/浏览器操作者。
   - **依赖**：T51。
   - **允许修改**：VALIDATION 和脱敏外部证据；产品返工回到对应任务。
@@ -292,8 +309,9 @@
   - **禁止**：截图、URL、日志和证据不得包含 token/lease、本机账户、hostname 或私网地址；不得用 Headless Chrome 代替。
   - **验证**：记录每个用户可见结果和原始响应的脱敏检查；Cookie 只记录名称/归属，不记录值。
   - **完成判据**：真实浏览器完整走通，A/B 会话独立且 Portal 无数据泄漏。
+  - **状态（2026-12-17，主集成者登记）**：PASS（真实 Chrome 159 非 headless，CDP；非 Headless）。A token 登录 Portal→self A 9 键/external B 仅 3 键→原始 `/api/list` no-store/键集证明→点击 Open 新窗口无凭据 URL→A token 在 B 失败（`Invalid token`，无 mw_token）→B token 成功→A Portal 仍有效；Cookie 只记名称/归属；截图/证据已脱敏。Orca 嵌入浏览器因 Wayland 最小化截图超时，改用系统真实 Chrome（T52.md 记录）。未验证：390px 窄屏、像素级设计一致。见 VALIDATION §6。
 
-- [ ] **T53 — 沙盒验证 A 轮换与清空只影响 A**
+- [x] **T53 — 沙盒验证 A 轮换与清空只影响 A**
   - **执行者**：主集成者。
   - **依赖**：T52。
   - **允许修改**：沙盒临时配置和 VALIDATION。
@@ -301,32 +319,36 @@
   - **禁止**：不得操作生产 `auth.json`；不得记录新旧 token 或片段；不得为了“恢复”重启生产 Portal。
   - **验证**：记录代际、状态码、连接关闭原因和实例 ID/PID 存续，不记录凭据值。
   - **完成判据**：A/B 隔离和实例保留均有真实证据；失败则回到对应实现任务，T50 重跑受影响项。
+  - **状态（2026-12-17，主集成者登记）**：PASS（`sandbox/T53.md`）：`regen` A→旧 A token/旧 Portal 会话 401/登录墙、新 A token 200、B API/页面/会话 200、两实例 PID 2919830/2919833 与三端口存活；`clear-auth` A→A 文件合法空 JSON、A Portal 401/主站登录墙、B 不变、实例/listener 存活；B 文件未变。限制：B 页对共享实例显示终端连接不可用（共享配置根导致两 daemon 同见实例；未验证终端 WS 附着，非认证失败）。见 VALIDATION §6。
 
-- [ ] **T54 — 清理沙盒并复核生产认证基线**
+- [x] **T54 — 清理沙盒并复核生产认证基线**
   - **执行者**：主集成者。
   - **依赖**：T52/T53 已完成或明确终止。
   - **允许修改**：只清理本任务创建的进程、端口、配置、临时辅助程序、缓存和沙盒 worktree；更新 VALIDATION。
   - **执行**：停止两个 daemon 的进程树，确认端口释放，删除临时 fake token 和配置根，注销沙盒 worktree，复核生产 `auth.json` mtime/长度/哈希未变。
   - **禁止**：不得误杀其他任务进程或删除其他沙盒；不得触碰生产 token。
   - **完成判据**：本任务资源全部释放，真实认证文件基线不变，清理结果已登记。
+  - **状态（2026-12-17，主集成者登记）**：PASS（`sandbox/T54.md`/`T54-cleanup.log`）：Chrome profile/Orca test tabs 关闭；A/B SIGTERM 停止、实例 PID 随退出；三端口 free；sandbox worktree 注销；`/tmp/issue139-sandbox` 删除；生产 `auth.json` 基线逐字段相等、`auth/` 仍不存在；`/tmp/issue139.json` 为 16:12 既有文件未动。见 VALIDATION §6。
 
 ## 9. 最终交付
 
-- [ ] **T60 — 执行最终全仓门禁并检查交付物**
+- [x] **T60 — 执行最终全仓门禁并检查交付物**
   - **执行者**：主集成者。
   - **依赖**：T54；若沙盒 BLOCKED，则只能登记中间交付，不能完成 T62。
   - **允许修改**：为修复本计划问题回到原任务的返工、VALIDATION/TASK 状态。
   - **执行**：最终运行一次 `go test ./...` 和 `go build ./...`；检查 `git status`、实际文件清单、设计/PNG/文档和本任务生成的临时产物；清理自建 Go/临时缓存。
   - **禁止**：不得修复无关红测试；不得删除无法确认归属的用户文件。
   - **完成判据**：标准测试/build 通过，交付目录只有计划需要的文件和证据，无关问题已单列。
+  - **状态（2026-12-17，主集成者登记）**：PASS（`t60/t60.log`，HEAD `5ce1dc7`）：`gofmt -l internal cmd` 空；`go build ./...` exit 0（1s）；`go test -count=1 -timeout 600s ./...` 全部 ok（131s，含 app 125.674s/opencode_web 106.003s/portal 44.557s/dsh 29.944s/ui 16.222s）；仅 TASK/VALIDATION 台账脏、无临时产物。见 VALIDATION §7。
 
-- [ ] **T61 — 对本次交付做隐私和原子性检查**
+- [x] **T61 — 对本次交付做隐私和原子性检查**
   - **执行者**：主集成者。
   - **依赖**：T60。
   - **允许修改**：仅移除本次新增敏感信息或拆分越界改动所需的返工；不改写历史。
   - **执行**：按 PLAN §9 逐文件检查拟提交 diff、新增文件和拟用 commit message；确认 PLAN §8 各提交只含一个独立行为。
   - **禁止**：不得靠 `.gitignore` 掩盖已暂存敏感文件；不得 filter-branch/rebase/amend 清理历史；未解决命中不得提交。
   - **完成判据**：记录扫描范围、命中处理、零命中类别和历史遗留项；提交动作仍等待用户明确要求。
+  - **状态（2026-12-17，主集成者登记）**：PASS（`t61/T61.md`）：用户已授权本地原子提交（不 push/不 MR），按 PLAN §8 完成 5 个产品/文档/清扫提交（`f55d036`/`cfa7e82`/`6adb39c`/`5ce1dc7` + 台账提交）；提交与 evidence 隐私扫描分类记录（合成测试值/公开 GitHub handle/通用 `/home/` 守卫）；真实沙盒 IP/账户/token 0 命中；历史遗留（6adb39c 中既有 dashboard 路径，5ce1dc7 已中性化当前文件）记录不回溯。见 VALIDATION §7/§8。
 
 - [ ] **T62 — 对照 DoD 完成最终评审并决定 issue 收口**
   - **执行者**：产品 owner + 主集成者。
@@ -335,3 +357,4 @@
   - **执行**：逐项核对 PLAN §11、实际 diff、自动测试、真实浏览器、双进程轮换/清空、文档和清理证据。
   - **禁止**：不得把 agent 报告、单纯编译或部分自动测试当成完整用户行为通过；任何必需项 BLOCKED 时不得关闭 issue。
   - **完成判据**：owner 接受交付，所有必需证据齐全，未验证项为零或已明确缩小范围并重新签署；最终回复说明实际改动、验证和残余边界。
+  - **状态（2026-12-17，主集成者登记）**：主集成者 DoD 评审完成（实际改动/验证/残余边界见最终回复与 VALIDATION §7/§8）；所有技术任务 PASS，**待 owner（用户）验收/收口确认**（本会话无 push/MR）。未验证项已列：按批准 PNG 的像素级一致与 390px 真实窄屏几何（T21 视觉/文案差异已显式接受为生产壳适配）、B 页共享实例终端 WS 附着、真实 Tailscale/HTTPS 前置。
