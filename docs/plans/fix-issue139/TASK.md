@@ -249,7 +249,7 @@
 
 > **文档提交归属（2026-12-17 主线程决定，依据 PLAN §6.F/§8）**：PRD/ARCHITECTURE/API 的认证章节随每进程 token 行为提交；`mw start` 章节随独立 CLI 修复提交；Portal 章节随 Portal 行为提交。T40–T42 仍执行最终一致性审查并补齐剩余章节，不以“未到 T40”为由让行为提交缺失其直接契约。
 
-- [ ] **T40 — 更新 PRD 的产品契约与验收标准**
+- [x] **T40 — 更新 PRD 的产品契约与验收标准**
   - **执行者**：产品 owner + 文档工程师/agent。
   - **依赖**：T15、T21、T30、T31、T32。
   - **允许修改**：仅 `docs/PRD.md` 的直接相关认证、opencode/dsh 凭据、Portal 和验收条目。
@@ -259,7 +259,7 @@
   - **完成判据**：PRD 产品规则与验收可独立指导本次交付，不再要求读者从计划文档推断当前产品契约。
   - **状态（2026-12-17，主集成者登记）**：docs-auth（认证/start）+ docs-portal（Portal，80+/32-）两批已合并；docs 评审核对与实现/状态码/字段一致，未虚称浏览器验收；T42 补端口类型边界。见 VALIDATION §5。
 
-- [ ] **T41 — 更新 ARCHITECTURE 与 API 主文档**
+- [x] **T41 — 更新 ARCHITECTURE 与 API 主文档**
   - **执行者**：架构负责人 + 文档工程师/agent。
   - **依赖**：T40。
   - **允许修改**：仅 `docs/ARCHITECTURE.md` 和 `docs/API.md` 的直接相关章节。
@@ -269,7 +269,7 @@
   - **完成判据**：架构和接口主文档足以让维护者理解数据边界并实现客户端，不再与代码冲突。
   - **状态（2026-12-17，主集成者登记）**：ARCH/API 认证、start、Portal §6.4、Open/迁移/logout 已同步；旧全量列表与 `?directory=` 主文档清零；双评审逐键核对；见 VALIDATION §5。
 
-- [ ] **T42 — 同步用户文档、协作规则与受影响旧注释**
+- [x] **T42 — 同步用户文档、协作规则与受影响旧注释**
   - **执行者**：主集成者 + 文档工程师/agent。
   - **依赖**：T41。
   - **允许修改**：`README.md`、`README.zh-CN.md`、`CHANGELOG.md`、`AGENTS.md`、`.github/copilot-instructions.md` 和受影响源码注释；同步 TASK 状态。
