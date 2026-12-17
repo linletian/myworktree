@@ -272,10 +272,39 @@ test("applyMonitorAlerts paints badge and bar class, transport span untouched", 
 
 test("updateStatus writes ONLY the transport span", () => {
   const { m, document } = harness();
-  document.els["status-bar-alerts"].textContent = "\u26A0 3 alerts";
+  const bar = document.els["status-bar"];
+  const badge = document.els["status-bar-alerts"];
+  const transport = document.els["status-bar-transport"];
+  badge.textContent = "\u26A0 3 alerts";
   m.updateStatus("connecting");
-  assert.equal(document.els["status-bar-transport"].textContent, "Transport: connecting");
-  assert.equal(document.els["status-bar-alerts"].textContent, "\u26A0 3 alerts", "badge survives a transport repaint");
+  assert.equal(transport.textContent, "Transport: connecting");
+  assert.equal(badge.textContent, "\u26A0 3 alerts", "badge survives a transport repaint");
+  assert.equal(bar._classes.size, 0, "updateStatus never touches the alert badge's bar classes");
+
+  // T06 feedback: the pill grades transport words itself — amber while the
+  // link is not live yet/healing, red for a terminal failure word — and a
+  // healthy or non-transport message clears both classes.
+  for (const msg of ["connecting...", "connecting ws...", "ws stale, reconnecting...",
+    "ws closed, retrying...", "websocket live (status refresh failed)",
+    "starting...", "stopping...", "stream reset: slow link, data dropped"]) {
+    m.updateStatus(msg);
+    assert.equal(transport._classes.has("transport-warn"), true, `${msg} is a warning`);
+    assert.equal(transport._classes.has("transport-error"), false, `${msg} is not an error`);
+  }
+  for (const msg of ["disconnected", "stopped", "ws connect timeout", "handshake timeout"]) {
+    m.updateStatus(msg);
+    assert.equal(transport._classes.has("transport-error"), true, `${msg} is an error`);
+    assert.equal(transport._classes.has("transport-warn"), false, `${msg} is not a warning`);
+  }
+  for (const msg of ["websocket live", "sse live", "idle", "Copied", "opencode web ui"]) {
+    m.updateStatus(msg);
+    assert.equal(transport._classes.has("transport-warn"), false, `${msg} clears warning`);
+    assert.equal(transport._classes.has("transport-error"), false, `${msg} clears error`);
+  }
+  assert.match(indexSource, /#status-bar-transport\.transport-warn\s*\{[^}]*var\(--warning-text\)/s,
+    "the warning pill uses the warning text token");
+  assert.match(indexSource, /#status-bar-transport\.transport-error\s*\{[^}]*var\(--danger-text\)/s,
+    "the error pill uses the danger text token");
 });
 
 test("DOM glue degrades without document / missing spans", () => {

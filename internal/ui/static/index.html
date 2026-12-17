@@ -1658,6 +1658,26 @@
             overflow: hidden;
             text-overflow: ellipsis;
         }
+        /* T06 feedback: grade only the Transport pill for abnormal transport
+           words. Amber = the link is not live yet or is healing (connecting,
+           retrying, stale, a dropped stream, a pending instance); red = a
+           terminal failure word (disconnected, stopped, connect/handshake
+           timeout). Only the pill's colors and weight change; its position,
+           size, z-index, the bar's alert-badge classes and the click wiring
+           stay exactly as they were. Healthy and non-transport messages clear
+           both classes. */
+        #status-bar-transport.transport-warn {
+            color: var(--warning-text);
+            background: var(--warning-bg);
+            border-color: var(--warning-border);
+            font-weight: 600;
+        }
+        #status-bar-transport.transport-error {
+            color: var(--danger-text);
+            background: var(--danger-bg);
+            border-color: var(--danger-border);
+            font-weight: 600;
+        }
         @media (hover: hover) {
         #status-bar:hover {
             background: var(--safe-area-bg);
@@ -2258,34 +2278,41 @@
             }
 
             /* issue #150 (PLAN §2.2): the PTY-only local input blocker over the
-               ACTIVE terminal. absolute inset:0 resolves against #workspace
-               (position:relative), covering the terminal and the quick-keys
-               column with this layer's own translucent grey — no filter /
-               transform is added to #app, #workspace or any Transport ancestor,
-               so #status-bar's fixed containing block (the viewport) is
-               untouched. z-index 20 is the SAME value #terminal-controls and
-               #status-bar already carry: paint order comes from the DOM
-               sibling order (controls -> blocker -> status-bar), so this layer
-               covers the quick keys and the last-drawn Transport covers this
-               one — "below Transport" is DOM order, never a smaller number.
-               pointer-events:auto is the interceptor: terminal and quick-key
-               hits land here while input is blocked. The keyboard-avoidance
-               contract stays out of this rule: only #terminal-controls joins
-               the occlusion hosts, and this layer's geometry is never written
-               by JS (only its hidden state and text). */
+               ACTIVE terminal. It mirrors the #137/#143 connection overlay's
+               visual language — the same var(--overlay-bg) backdrop, overlay
+               text, 24px bold title and short sub-line — while staying local to
+               #workspace (absolute inset:0 against position:relative), so the
+               terminal and the quick-keys column are covered and the last-drawn
+               Transport still paints on top. No filter / transform is added to
+               #app, #workspace or any Transport ancestor; z-index 20 is the
+               SAME value #terminal-controls and #status-bar already carry and
+               paint order comes from DOM sibling order (controls -> blocker ->
+               status-bar). pointer-events:auto is the interceptor. The
+               keyboard-avoidance contract stays out of this rule: only
+               #terminal-controls joins the occlusion hosts, and this layer's
+               geometry is never written by JS (only its hidden state and text). */
             #tty-input-blocker {
                 position: absolute;
                 inset: 0;
                 display: flex;
                 align-items: center;
                 justify-content: center;
+                flex-direction: column;
                 padding: 0 24px;
-                background: rgba(128, 128, 128, 0.55);
-                color: #f2f2f2;
-                font-size: 13px;
+                background: var(--overlay-bg);
+                color: var(--overlay-text);
+                font-family: sans-serif;
                 text-align: center;
                 z-index: 20;
                 pointer-events: auto;
+            }
+            #tty-input-blocker .tty-blocker-title {
+                font-size: 24px;
+                font-weight: bold;
+                margin-bottom: 10px;
+            }
+            #tty-input-blocker .tty-blocker-sub {
+                color: var(--overlay-text);
             }
             #tty-input-blocker[hidden] { display: none !important; }
 
@@ -2616,11 +2643,16 @@
                      position is load-bearing: AFTER #terminal-controls and BEFORE
                      #status-bar, all three at z-index 20, so this layer covers the
                      terminal + quick keys and Transport (last sibling) still paints
-                     on top of it. Facts-only copy — the connecting/retrying detail
-                     remains the Transport's job; syncTTYInputBlocker() is the only
-                     writer (hidden state + text), projecting the shared
-                     isTTYInputReady predicate of the ACTIVE instance. -->
-                <div id="tty-input-blocker" hidden>终端连接不可用，恢复前无法输入</div>
+                     on top of it. Facts-only, English-only copy (issue #73) — the
+                     connecting/retrying detail remains the Transport's job;
+                     syncTTYInputBlocker() is the only writer (hidden state +
+                     title/sub text), projecting the shared isTTYInputReady
+                     predicate of the ACTIVE instance. The title/sub pair mirrors
+                     the #137/#143 connection overlay's visual language. -->
+                <div id="tty-input-blocker" hidden>
+                    <div class="tty-blocker-title">Terminal connection unavailable</div>
+                    <div class="tty-blocker-sub">Input is disabled until the connection is restored.</div>
+                </div>
                 <div id="status-bar"><span id="status-bar-alerts" hidden></span><span id="status-bar-transport">Transport: idle</span></div>
             </div>
         </div>
@@ -3357,8 +3389,9 @@
         // half-open socket is not an input path), and sseInputReady requires
         // the browser-OBSERVED EventSource.OPEN — a stream that was merely
         // dialed is CONNECTING, and the es.close() the existing onerror runs
-        // lands it on CLOSED, which is exactly how "onerror 后转入不可用"
-        // reads here without a second transport state machine (PLAN §2.4:
+        // lands it on CLOSED, which is exactly how the "onerror goes
+        // unavailable" transition reads here without a second transport state
+        // machine (PLAN §2.4:
         // the 2s re-dial stays startSSE's own, unchanged, and a POST failure
         // keeps reporting through reportSessionError). WS-first only picks the
         // send path; a genuinely OPEN SSE alone still admits new input.
@@ -3388,12 +3421,12 @@
         }
 
         // issue #150 (PLAN §2.2/§3.1): the DOM projection of that predicate
-        // for the CURRENTLY ACTIVE instance onto #tty-input-blocker — one
-        // element's hidden flag and text, nothing else. No dial, no focus, no
-        // request, no timer, and no stored state of its own: every call
-        // re-reads the instance and the predicate, so it can never drift from
-        // the transport truth it mirrors, and instance/global-state rules
-        // outrank transport state:
+        // for the CURRENTLY ACTIVE instance onto #tty-input-blocker — the
+        // blocker's hidden flag and its title/sub copy, nothing else. No dial,
+        // no focus, no request, no timer, and no stored state of its own:
+        // every call re-reads the instance and the predicate, so it can never
+        // drift from the transport truth it mirrors, and instance/global-state
+        // rules outrank transport state:
         //   * no active instance, or an opencode-web / dsh-web kind -> hidden
         //     (this predicate does not apply to the web UIs);
         //   * state.authExpired -> hidden: the #137/#143 credential layer
@@ -3402,8 +3435,10 @@
         //     stays the picture, this is not a "recovering" promise for a
         //     process that is gone;
         //   * pending (starting/stopping) with no transport -> visible with
-        //     the 连接不可用 copy, never a Process-Stopped facade;
-        //   * live but no ready transport -> visible with the blocker copy.
+        //     the connecting copy, never a Process-Stopped facade;
+        //   * live but no ready transport -> visible with the unavailable copy.
+        // The copy is English-only (issue #73) and follows the #137/#143
+        // overlay's title/sub visual language.
         function syncTTYInputBlocker() {
             const blocker = document.getElementById('tty-input-blocker');
             if (!blocker) return;
@@ -3413,10 +3448,15 @@
                 && state.authExpired !== true
                 && !isInstanceTerminalStatus(inst.status);
             if (applies && !isTTYInputReady(getTerminalSession(inst.id))) {
-                const text = isInstancePendingStatus(inst.status)
-                    ? '连接不可用，暂不可输入'
-                    : '终端连接不可用，恢复前无法输入';
-                if (blocker.textContent !== text) blocker.textContent = text;
+                const pending = isInstancePendingStatus(inst.status);
+                const title = blocker.querySelector('.tty-blocker-title');
+                const sub = blocker.querySelector('.tty-blocker-sub');
+                const titleText = pending ? 'Terminal connecting' : 'Terminal connection unavailable';
+                const subText = pending
+                    ? 'Input is unavailable until the connection is ready.'
+                    : 'Input is disabled until the connection is restored.';
+                if (title && title.textContent !== titleText) title.textContent = titleText;
+                if (sub && sub.textContent !== subText) sub.textContent = subText;
                 blocker.hidden = false;
                 return;
             }
@@ -9313,7 +9353,27 @@
             // Resource Monitor) is untouched and still catches both spans.
             if (typeof document === "undefined") return;
             const el = document.getElementById("status-bar-transport");
-            if (el) el.textContent = "Transport: " + msg;
+            if (!el) return;
+            el.textContent = "Transport: " + msg;
+            // T06 feedback: grade only the transport words on the pill itself.
+            // Amber = the link is not live yet or is healing; red = a terminal
+            // failure word. Paste/copy feedback and healthy/neutral words
+            // clear both classes; the alert badge and the bar stay untouched.
+            const text = String(msg);
+            const level = (text === "disconnected" || text === "stopped"
+                || text === "ws connect timeout" || text === "handshake timeout")
+                ? "error"
+                : (text === "connecting..." || text === "connecting ws..."
+                    || text === "ws stale, reconnecting..." || text === "ws closed, retrying..."
+                    || text === "websocket live (status refresh failed)"
+                    || text === "starting..." || text === "stopping..."
+                    || text.indexOf("stream reset: ") === 0)
+                    ? "warn"
+                    : "";
+            if (el.classList) {
+                el.classList.toggle("transport-warn", level === "warn");
+                el.classList.toggle("transport-error", level === "error");
+            }
         }
 
         function reportSessionError(session, prefix, err) {
@@ -10573,8 +10633,8 @@
                         // (gate → blur → disabled → reset) is complete before the mask projects.
                         // issue #150 (PLAN §3.2): the blocker flips on the
                         // drop itself, after the socket/state cleanup above —
-                        // the user sees 置灰 with the "ws closed, retrying..."
-                        // badge, not up to 2s later at the next render.
+                        // the user sees the greyed workspace with the "ws closed,
+                        // retrying..." badge, not up to 2s later at the next render.
                         // A replaced socket never reaches here (its onclose
                         // was detached by disconnectTTY before close()).
                         if (typeof syncTTYInputBlocker === "function") syncTTYInputBlocker();

@@ -272,6 +272,24 @@ function makeSession(id, extra = {}) {
   };
 }
 
+// issue #150: the shipped blocker is a container with a title and a sub-line
+// (the #137/#143 overlay's title/sub visual language). The fake mirrors that
+// shape, and syncTTYInputBlocker reaches both children through querySelector.
+function makeTTYBlocker() {
+  const title = { textContent: "" };
+  const sub = { textContent: "" };
+  return {
+    hidden: true,
+    title,
+    sub,
+    querySelector(selector) {
+      if (selector === ".tty-blocker-title") return title;
+      if (selector === ".tty-blocker-sub") return sub;
+      throw new Error("unexpected TTY blocker selector: " + selector);
+    },
+  };
+}
+
 // Fresh page state plus call recorders for every collaborator the sliced
 // functions talk to.
 function indexHarness({ instances = [], activeInst = null, sessions = [] } = {}) {
@@ -2724,6 +2742,7 @@ test("issue #150 pending drop through the shipped transitions: the CONNECTING di
   FakeWebSocket.OPEN = 1;
   const opened = [];
   const sockets = [];
+  const blocker = makeTTYBlocker();
   const session = makeSession("inst1", { ttyState: "IDLE" });
   const api = followLiveEndFactory({
     state: { instances: [{ id: "inst1", kind: "pty", status: "running" }], activeInst: "inst1" },
@@ -2752,7 +2771,7 @@ test("issue #150 pending drop through the shipped transitions: the CONNECTING di
     setInterval: () => 0,
     clearInterval: () => {},
     console: { warn: () => {}, error: () => {}, log: () => {} },
-    document: { getElementById: (id) => (id === "tty-input-blocker" ? { hidden: true, textContent: "" } : null) },
+    document: { getElementById: (id) => (id === "tty-input-blocker" ? blocker : null) },
   });
   const arm = () => {
     session.termInputBuffer = "queued-legacy";
@@ -2798,7 +2817,7 @@ test("issue #150 pending drop through the shipped transitions: the CONNECTING di
 });
 
 // Behaviour anchor for the local blocker (PLAN §2.2/§2.5: a blocked active
-// PTY shows a grey blocker over the terminal workspace that disappears on
+// PTY shows a local blocker over the terminal workspace that disappears on
 // the CURRENT socket's ready; Transport stays visible). The shipped page has
 // NO product function to observe that behaviour yet, so this case pins the
 // PLAN §3.1 vocabulary as an explicit MISSING-CAPABILITY failure instead of
@@ -2814,7 +2833,7 @@ test("issue #150 anchor: the shipped index.html carries isTTYInputReady / syncTT
   if (!src.includes("function syncTTYInputBlocker")) missing.push("function syncTTYInputBlocker");
   assert.deepEqual(missing, [],
     "issue #150 anchor (T01 red; capability landed in T02 — the former MISSING CAPABILITY wording was left stale by T03a and is corrected in T03b without changing the assertion): index.html lacks " + missing.join(" / ") +
-    " — the blocker contract (blocked active PTY shows the local grey blocker, the current socket's ready hides it) must stay bound to product code; PLAN §3.1 names them");
+    " — the blocker contract (blocked active PTY shows the local blocker, the current socket's ready hides it) must stay bound to product code; PLAN §3.1 names them");
 });
 
 // --- issue #150 T02: the shared predicate and the local blocker -------------
@@ -2857,7 +2876,7 @@ const ttyInputBlockerFactory = new Function("deps", `
 `);
 
 function ttyBlockerHarness({ instances = [], activeInst = null, authExpired = false } = {}) {
-  const blocker = { hidden: true, textContent: "" };
+  const blocker = makeTTYBlocker();
   const terminalSessions = {};
   // The SAME state object the sliced getActiveInstance closes over: a test
   // switches the active tab by writing activeInst here.
@@ -2921,7 +2940,7 @@ test("issue #150 predicate (PLAN §2.1): isTTYInputReady is the WS×SSE truth ta
   assert.equal(h.api.isTTYInputReady(null), false, "no session at all fails closed");
 });
 
-test("issue #150 blocker: the grey layer is the ACTIVE instance's predicate projected onto one element — READY hides it, an instance switch follows each session's own transport, never the last-painted state", () => {
+test("issue #150 blocker: the local blocker is the ACTIVE instance's predicate projected onto the overlay title/sub — READY hides it, an instance switch follows each session's own transport, never the last-painted state", () => {
   const staleStamp = Date.now() - 30000 - 1000;
   const h = ttyBlockerHarness({
     instances: [{ id: "A", kind: "pty", status: "running" }, { id: "B", kind: "pty", status: "running" }],
@@ -2935,7 +2954,8 @@ test("issue #150 blocker: the grey layer is the ACTIVE instance's predicate proj
 
   h.api.syncTTYInputBlocker();
   assert.equal(blockState.hidden, false, "active A with no transport shows the blocker");
-  assert.equal(blockState.textContent, "终端连接不可用，恢复前无法输入", "facts-only copy");
+  assert.equal(blockState.title.textContent, "Terminal connection unavailable", "English title copy (issue #73)");
+  assert.equal(blockState.sub.textContent, "Input is disabled until the connection is restored.", "English sub-line copy (issue #73)");
 
   // Switching tabs is a write to the SAME state object the sliced
   // getActiveInstance closes over — that is how the shipped page switches.
@@ -2993,14 +3013,16 @@ test("issue #150 blocker boundaries: stopped/failed/exited keep the stopped bann
   }
 });
 
-test("issue #150 blocker: a pending instance with no transport says 连接不可用，暂不可输入 — a blocked truth, never a Process-Stopped facade", () => {
+test("issue #150 blocker: a pending instance with no transport says Terminal connecting — a blocked truth, never a Process-Stopped facade", () => {
   for (const status of ["starting", "stopping"]) {
     const h = ttyBlockerHarness({ instances: [{ id: "A", kind: "pty", status }], activeInst: "A" });
     h.terminalSessions.A = { ttySocket: null, ttyState: "IDLE", lastDataAt: 0, logStream: null };
     h.api.syncTTYInputBlocker();
     assert.equal(h.blocker.hidden, false, `${status} with no available transport is blocked (PLAN §2.1 pending row)`);
-    assert.equal(h.blocker.textContent, "连接不可用，暂不可输入", `${status}: the pending copy states the connection fact only`);
-    assert.ok(!h.blocker.textContent.includes("Stopped") && !h.blocker.textContent.includes("stopped"),
+    assert.equal(h.blocker.title.textContent, "Terminal connecting", `${status}: the pending title states the connection fact only`);
+    assert.equal(h.blocker.sub.textContent, "Input is unavailable until the connection is ready.", `${status}: the pending sub-line states the connection fact only`);
+    assert.ok(!h.blocker.title.textContent.includes("Stopped") && !h.blocker.title.textContent.includes("stopped")
+      && !h.blocker.sub.textContent.includes("Stopped") && !h.blocker.sub.textContent.includes("stopped"),
       `${status}: must not read as Process Stopped`);
   }
 });
@@ -3047,7 +3069,7 @@ test("issue #150 blocker through the shipped startSSE: dialing is not OPEN, the 
   FakeEventSource.CONNECTING = 0; FakeEventSource.OPEN = 1; FakeEventSource.CLOSED = 2;
   const opened = [];
   const timers = [];
-  const blocker = { hidden: true, textContent: "" };
+  const blocker = makeTTYBlocker();
   const session = makeSession("inst1", { ttyState: "IDLE" });
   const api = followLiveEndFactory({
     state: { instances: [{ id: "inst1", kind: "pty", status: "running" }], activeInst: "inst1" },
@@ -3122,7 +3144,15 @@ test("issue #150 layering: DOM order controls -> blocker -> status-bar with all 
   assert.match(blockerRule, /position:\s*absolute/, "the blocker resolves against #workspace (position:relative), never the viewport");
   assert.match(blockerRule, /inset:\s*0/, "it covers the terminal AND the quick-key column in one box");
   assert.match(blockerRule, /pointer-events:\s*auto/, "it intercepts pointer/touch itself (controls' own none must not leak through)");
-  assert.match(blockerRule, /rgba\(/, "the grey is this layer's own translucent background, not a filter on an ancestor");
+  assert.match(blockerRule, /background:\s*var\(--overlay-bg\)/, "the blocker reuses the #137/#143 overlay backdrop token for contrast");
+  assert.match(blockerRule, /color:\s*var\(--overlay-text\)/, "and the overlay text token, never the old pale-on-grey pair");
+  assert.match(cssRule("#tty-input-blocker .tty-blocker-title"), /font-size:\s*24px/, "the title matches the connection overlay's 24px heading");
+  assert.match(cssRule("#tty-input-blocker .tty-blocker-title"), /font-weight:\s*bold/, "and its bold weight");
+  assert.match(cssRule("#tty-input-blocker .tty-blocker-sub"), /color:\s*var\(--overlay-text\)/, "the sub-line uses the overlay text token");
+  assert.ok(indexSource.includes('<div class="tty-blocker-title">Terminal connection unavailable</div>'),
+    "the shipped blocker starts with the English disconnected title");
+  assert.ok(indexSource.includes('<div class="tty-blocker-sub">Input is disabled until the connection is restored.</div>'),
+    "and the English sub-line (issue #73 English-only copy)");
   assert.ok(!/\bfilter\b|\btransform\b/.test(blockerRule), "no filter/transform on the blocker itself");
   // The fixed containing block stays the viewport: none of the Transport's
   // positioning ancestors gained a filter/transform through this change.
@@ -3256,7 +3286,7 @@ function followLiveEndHarness({ offset = "4096", fail = false, tail = "TAIL", no
     ttyState: "IDLE", logCursor: -1, ttyOffset: -1, term: noTerm ? null : term,
   });
   // issue #150: the one element the blocker sync is allowed to write.
-  const blocker = { hidden: true, textContent: "" };
+  const blocker = makeTTYBlocker();
   // issue #150 T03b: the recorded state object (a case drives the
   // background-instance rule by moving activeInst on it) and the focus-call
   // recorder for the EXISTING 0 ms ready focus (pinned, not re-implemented).
@@ -3925,7 +3955,7 @@ function t04SurfaceHarness() {
 
   // The one element syncTTYInputBlocker is allowed to write (change-only, the
   // same side-effect discipline as the helper).
-  const blocker = { textContent: "" };
+  const blocker = makeTTYBlocker();
   let hidden = true;
   Object.defineProperty(blocker, "hidden", {
     get: () => hidden,
@@ -4171,7 +4201,8 @@ test("issue #150 T05 F1 render call site (the SHIPPED renderTerminalSessions is 
   assert.equal(h.sessions.inst1.termSendTimer, null, "with its debounce timer cancelled");
   assert.equal(h.terms.inst2.textarea.disabled, false, "the background instance still gets no DOM work");
   // The vocabulary pin: this is the blocker's own copy, not a stopped banner.
-  assert.match(h.blocker.textContent, /终端连接不可用，恢复前无法输入/, "the projection came from the shipped syncTTYInputBlocker");
+  assert.equal(h.blocker.title.textContent, "Terminal connection unavailable", "the projection came from the shipped syncTTYInputBlocker");
+  assert.equal(h.blocker.sub.textContent, "Input is disabled until the connection is restored.", "with the shipped English sub-line");
 });
 
 test("issue #150 T04 surfaces this blocker does not own: stopped / failed / exited, an auth-expired page and a web-kind active instance get no blur, no disabled helper and no mask - the live-PTY control still gets all three (issue #150)", () => {
