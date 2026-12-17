@@ -16,7 +16,12 @@
 // row, and the iosImeSending flag excluding the bridge's OWN mid-send echo.
 // The 2026-11-10 bridge follow-up folds the composition-side deletion
 // (B-2/B-6) and mid-line composition reconcile (B-1) stages into scenarios 3
-// and 11 — no new `^test(` rows, so the count stays twenty.
+// and 11 — no new `^test(` rows, so the count stayed twenty. The 2026-12-16
+// issue #150 adds FOUR rows: the T01 gate case (scenario 21) plus the T03b
+// unavailable-state coverage (scenarios 22–24) — 24 `^test(` rows total; the
+// CHANGELOG count wording and this header are synced together by issue #150 T03
+// (the guard's phrase needs the DIGIT form "24" — a hyphenated word would
+// make its (\w+) capture only the last segment).
 // Run: node --test testdata/ios_ime_direct_input.test.mjs
 // (the Go wrapper wiring is T3's job; the wrapper skips only when node absent).
 import test from "node:test";
@@ -93,10 +98,16 @@ const iosImeBlock = sliceIosImeBlock(indexSource);
 // Date INJECTED (§四 T0/T2 slice discipline: the block introduces no new free
 // module-level identifiers; location is read only behind the block's own typeof
 // guard, so the debug gate is driven via globalThis.location per test).
-function buildBridge(consoleStub, setTimeoutStub, clearTimeoutStub) {
-  return new Function("session", "console", "Date", "setTimeout", "clearTimeout",
+// issue #150 adds ONE more injection: `isTTYInputReady`, the shared read-only
+// availability predicate of PLAN §3.1 that iosImeSendPayload will consult
+// before every term.input (PLAN §2.3 item 1). It DEFAULTS to always-true and
+// the shipped block does not read the parameter at all, so every pre-existing
+// scenario keeps its exact semantics — while the false case below turns the
+// ignored parameter into the #150 red: the old bridge keeps sending.
+function buildBridge(consoleStub, setTimeoutStub, clearTimeoutStub, isTTYInputReady = () => true) {
+  return new Function("session", "console", "Date", "setTimeout", "clearTimeout", "isTTYInputReady",
     iosImeBlock + "\n;return { ensureIosImeDirectInputBridge, iosImeDeltaBytes, iosImeReconcileBytes, iosImeResidualPayload, flushIosIme, iosImeResidualBranch, iosImeFailsafeMs, iosImeEmissionsMaxCount, iosImeEmissionsMaxChars };"
-  )(null, consoleStub, Date, setTimeoutStub, clearTimeoutStub);
+  )(null, consoleStub, Date, setTimeoutStub, clearTimeoutStub, isTTYInputReady);
 }
 
 // Scenario 15 needs the REAL app-layer query-response filter, sliced from
@@ -141,11 +152,23 @@ function makeTerm(textarea) {
       if (term.throwScript[n]) throw term.throwScript[n];
       term.inputCalls.push(bytes);
     },
+    blur() {
+      // Mirrors the vendored xterm: term.blur() dispatches the helper
+      // textarea's blur listener and clears the value programmatically (NO
+      // input event). issue #150 T03b disconnect scenarios only; no
+      // pre-existing scenario calls term.blur.
+      textarea.value = "";
+      for (const reg of textarea.registrations) if (reg.type === "blur") reg.fn({});
+    },
   };
   return term;
 }
 
-function makeHarness({ debug = false } = {}) {
+function makeHarness({ debug = false, ttyInputReady = true } = {}) {
+  // issue #150 T03b: ttyInputReady may ALSO be a predicate function, so one
+  // harness can flip availability mid-scenario (the old-callbacks-across-
+  // READY case); the boolean form keeps every pre-existing scenario as-is.
+  const gate = typeof ttyInputReady === "function" ? ttyInputReady : () => ttyInputReady;
   // the gate: the block reads location only behind its own typeof guard; set
   // or delete globalThis.location per test — it never leaks across tests
   // because every test builds its harness first.
@@ -168,7 +191,7 @@ function makeHarness({ debug = false } = {}) {
   };
 
   const session = { id: "s1", term: makeTerm(makeTextarea()) };
-  const api = buildBridge(consoleStub, setTimeoutStub, clearTimeoutStub);
+  const api = buildBridge(consoleStub, setTimeoutStub, clearTimeoutStub, gate);
 
   const fire = (type, ev = {}) => {
     for (const reg of session.term.textarea.registrations) if (reg.type === type) reg.fn(ev);
@@ -963,4 +986,156 @@ test("ios-ime 20: a non-229 keydown is inert — no window, no timer, no pending
   assert.equal(h.bridgeTimers().length, 0, "no failsafe timer");
   assert.deepEqual(h.rows("pending"), [], "no pending row");
   assert.equal(h.session.iosImeFailsafeArmed, false, "armed untouched");
+});
+
+test("ios-ime 21 (#150 gate): the shared availability predicate blocks the 229 flush — zero term.input, model UNKNOWN", () => {
+  // issue #150 T01 (PLAN §2.3 items 1/2 + §5.1 item 4): the bridge must ask
+  // the SAME read-only input-availability predicate as the onData factories
+  // BEFORE calling term.input, and a rejected send must leave the terminal-
+  // line model UNKNOWN (null) — never claim bytes that never left. The
+  // injected isTTYInputReady defaults true for every pre-existing scenario
+  // (the shipped block ignores the parameter entirely, so their semantics
+  // are byte-identical); the false half below is the #150 red: the old
+  // bridge sends anyway and marks the model as if delivered.
+  //
+  // Control (gate open): the scenario-1 pure-append rescue still delivers —
+  // proving the injection is real plumbing, not a vacuous parameter.
+  const open = makeHarness({ debug: false, ttyInputReady: true });
+  open.bind();
+  open.keydown(229); // baseline ""
+  open.textarea.value = "a";
+  open.input();
+  open.keyup();
+  open.runDeferred();
+  assert.deepEqual(open.term.inputCalls, ["a"], "gate open: the rescue still delivers the appended code point");
+  assert.equal(open.session.iosImeTermText, "a", "gate open: the model tracks the delivered terminal line");
+
+  // Gate closed: hard refusal before term.input. Under the new contract the
+  // payload path returns false, the flush marks the model UNKNOWN, and zero
+  // bytes may reach the term. The shipped bridge reads none of this — it
+  // delivers "a" and advances the model to "a" — which is the failing
+  // pre-fix behaviour this case exists to pin (TASK T01 completion evidence:
+  // "IME 用例在旧实现上确实发送…证明注入判定真实参与而非 vacuous pass").
+  const shut = makeHarness({ debug: false, ttyInputReady: false });
+  shut.bind();
+  shut.keydown(229); // baseline ""
+  shut.textarea.value = "a";
+  shut.input();
+  shut.keyup();
+  shut.runDeferred();
+  assert.deepEqual(shut.term.inputCalls, [], "gate closed: ZERO term.input (the old bridge ignores the predicate and sends — expected red until T03)");
+  assert.equal(shut.session.iosImeTermText, null, "gate closed: iosImeTermText is UNKNOWN (null), not the un-sent text");
+});
+
+// --- issue #150 T03b: the unavailable-state coverage ------------------------
+// The shipped entering-unavailable cleanup, sliced REAL. dropPendingTTYInput
+// lives OUTSIDE the banner block (index.html's narrow duty, PLAN §3.1); its
+// bridge-side half is what the three scenarios below drive. Its own
+// collaborators are sliced from the shipped source or injected — never
+// restated here.
+const gateStatusFn = new Function(
+  sliceStatement(indexSource, "const INSTANCE_LIVE_STATUSES") + "\n" +
+  sliceStatement(indexSource, "const INSTANCE_PENDING_STATUSES") + "\n" +
+  ["function isInstanceLiveStatus", "function isInstancePendingStatus", "function isInstanceTerminalStatus"]
+    .map((h) => sliceBlock(indexSource, h)).join("\n") +
+  "\n;return isInstanceTerminalStatus;"
+)();
+const dropPendingTTYInputFactory = new Function(
+  "state", "isTTYInputReady", "isInstanceTerminalStatus", "clearTimeout",
+  sliceBlock(indexSource, "function dropPendingTTYInput") + "\n;return dropPendingTTYInput;"
+);
+
+test("ios-ime 22 (#150 unavailable): every bridge send path — failsafe flush, composition reconcile, deletion reconcile — sends ZERO term.input and leaves the model UNKNOWN", () => {
+  const gate = { on: false };
+  // (a) the 229 window closed by the 750 ms FAILSAFE instead of keyup-defer:
+  const a = makeHarness({ ttyInputReady: () => gate.on });
+  a.bind();
+  a.keydown(229);
+  a.textarea.value = "a";
+  a.input();
+  a.runFailsafe();
+  assert.deepEqual(a.term.inputCalls, [], "failsafe flush: zero term.input");
+  assert.equal(a.session.iosImeTermText, null, "failsafe flush: model UNKNOWN, not the un-sent text");
+  // (b) the compositionend reconcile timer's send:
+  const b = makeHarness({ ttyInputReady: () => gate.on });
+  b.bind();
+  b.compositionstart();
+  b.setValueRaw("\u4f60");
+  b.compositionend();
+  b.runDeferred();
+  assert.deepEqual(b.term.inputCalls, [], "composition reconcile: zero term.input");
+  assert.equal(b.session.iosImeTermText, null, "composition reconcile: model UNKNOWN");
+  // (c) the windowless candidate-bar deletion reconcile:
+  const c = makeHarness({ ttyInputReady: () => gate.on });
+  c.bind();
+  c.setValueRaw("ab");
+  c.input();
+  c.session.iosImeTermText = "ab"; // the model claims ab is delivered
+  c.setValueRaw("a");
+  c.fire("input", { inputType: "deleteContentBackward", data: null });
+  assert.deepEqual(c.term.inputCalls, [], "delete reconcile: zero term.input");
+  assert.equal(c.session.iosImeTermText, null, "delete reconcile: model UNKNOWN, not a half-rewritten lie");
+});
+
+test("ios-ime 23 (#150 watermark): gate-rejected onData never advances iosImeTermText or emissions — the model stays UNKNOWN across the blocked window", () => {
+  const gate = { on: false };
+  const h = makeHarness({ ttyInputReady: () => gate.on });
+  h.bind();
+  h.keydown(229); // a window opens (the state machine itself is unchanged)
+  h.setValueRaw("a");
+  h.input();      // the tap moved the textarea; the gate still refuses any send
+  h.fireWatermark("x"); // xterm onData carrying data the shared gate refused
+  assert.deepEqual(h.session.iosImeEmissions, [], "the watermark records NO gate-rejected data");
+  h.session.iosImeCompositionPrefix = "p"; // an anchored composition: without the guard this onData would apply AND reconcile
+  h.fireWatermark("q");
+  assert.equal(h.session.iosImeTermText, "", "the model is NOT advanced by rejected onData");
+  assert.equal(h.session.iosImeCompositionPrefix, "p", "and it never entered the reconcile path");
+  h.runFailsafe(); // the window closes as usual — the send attempt is refused
+  assert.deepEqual(h.term.inputCalls, [], "zero term.input across the whole blocked window");
+  assert.equal(h.session.iosImeTermText, null, "the flush that could not send leaves the model UNKNOWN");
+});
+
+test("ios-ime 24 (#150 disconnect/recovery): the shipped dropPendingTTYInput resets blur/helper/IME state in order; old handle-less callbacks crossing READY exit silently; the first post-recovery IME input carries no blocked pending/composition", () => {
+  const gate = { on: true };
+  const h = makeHarness({ ttyInputReady: () => gate.on });
+  const state = { instances: [{ id: "s1", kind: "pty", status: "running" }], activeInst: "s1" };
+  const drop = dropPendingTTYInputFactory(state, () => gate.on, gateStatusFn, clearTimeout);
+  h.bind();
+  h.compositionstart();
+  h.setValueRaw("a");
+  h.compositionend();                                          // reconcile 0 ms timer queued
+  h.keydown(229);                                              // fresh 229 window, baseline "a"
+  h.setValueRaw("ab");
+  h.input();                                                   // tap moves the textarea
+  h.keyup();                                                   // handle-LESS 0 ms defer queued
+  assert.ok(h.session.iosImePending, "precondition: window open, defer + reconcile queued");
+  // Enter unavailable: the shipped cleanup runs gate-first, then the fake
+  // term.blur mirrors xterm (dispatch blur + clear the value), then the
+  // helper disabled write, then the resets — all inside ONE drop call.
+  gate.on = false;
+  drop(h.session);
+  assert.equal(h.session.term.textarea.disabled, true, "the blocked helper textarea is disabled");
+  assert.deepEqual(h.term.inputCalls, [], "the blur flush ran under the closed gate and sent nothing");
+  assert.equal(h.session.iosImePending, null);
+  assert.equal(h.session.iosImeComposing, false, "the composition latch/anchor is gone");
+  assert.equal(h.session.iosImeCompositionPrefix, null);
+  assert.equal(h.session.iosImeCompositionBase, null);
+  assert.equal(h.session.iosImeEmissions.length, 0);
+  assert.equal(h.session.iosImeTermText, null, "the model is UNKNOWN");
+  for (const t of h.bridgeTimers()) assert.ok(t.cleared || t.ran, "every failsafe timer of the blocked window is cancelled");
+  // READY arrives. The keyup-defer (NO saved handle) fires now — pending is
+  // empty, so it must exit silently, never replaying the blocked "ab".
+  gate.on = true;
+  h.runAllZero();
+  assert.deepEqual(h.term.inputCalls, [], "the deferred keyup flush crossing READY exits silently on the empty window");
+  // The FIRST post-recovery IME input is fully fresh: xterm's own blur
+  // handler cleared the textarea, the baseline is new, composition state
+  // was never inherited.
+  h.keydown(229);
+  h.setValueRaw("b");
+  h.input();
+  h.keyup();
+  h.runDeferred();
+  assert.deepEqual(h.term.inputCalls, ["b"], "post-recovery input carries ONLY the new tap — no blocked pending, no composition residue");
+  assert.equal(h.session.iosImeTermText, "b", "the model re-synced and tracks the delivered line");
 });
