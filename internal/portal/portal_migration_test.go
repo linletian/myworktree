@@ -29,6 +29,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -73,13 +74,27 @@ func (r t22Real) setNames() []string {
 	return out
 }
 
-// t22Get runs a real GET against a label (never a credential-bearing URL) so
-// a dial failure cannot print a query token.
+// t22URLSafe strips the *url.Error wrapper from a transport failure: that
+// wrapper prints the FULL request URL, and a query row's target carries the
+// fixture's synthetic ?token=. The underlying cause (dial, TLS, context)
+// carries no URL, so no token or query value can reach a failure message.
+func t22URLSafe(err error) error {
+	if ue, ok := err.(*url.Error); ok && ue.Err != nil {
+		return ue.Err
+	}
+	return err
+}
+
+// t22Get runs a real GET for a label. A query row's target MAY carry the
+// fixture's synthetic token, so both construction and transport failures are
+// reported by label with the cause only — t22URLSafe removes the URL-bearing
+// wrapper, keeping the comment's promise that failure output never prints a
+// query token.
 func t22Get(t *testing.T, c *http.Client, label, target, cookie, bearer string) t22Real {
 	t.Helper()
 	req, err := http.NewRequest(http.MethodGet, target, nil)
 	if err != nil {
-		t.Fatalf("new request %s: %v", label, err)
+		t.Fatalf("new request %s: %v", label, t22URLSafe(err))
 	}
 	if cookie != "" {
 		req.Header.Set("Cookie", cookie)
@@ -89,7 +104,7 @@ func t22Get(t *testing.T, c *http.Client, label, target, cookie, bearer string) 
 	}
 	resp, err := c.Do(req)
 	if err != nil {
-		t.Fatalf("GET %s: %v", label, err)
+		t.Fatalf("GET %s: %v", label, t22URLSafe(err))
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)

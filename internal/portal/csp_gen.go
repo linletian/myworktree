@@ -4,5 +4,5 @@ package portal
 
 var CSPHashes = [][2]string{
 	{"script", "'sha256-/yeQC/8Yt2XhkQzKgSpQR85olFa3KcIQkG3Gh9P0fRM='"},
-	{"style", "'sha256-sOKhUzBLxzIgIbA8WSC4UyumgemLaqoH/tvth+DNImo='"},
+	{"style", "'sha256-Q2v6GlsOYpDWgQihpmKjF938UWxCi+CQSMluHY0uKgc='"},
 }

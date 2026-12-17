@@ -10,7 +10,7 @@
 //   - stdout scanning for the "listening on http://..." line that
 //     signals the upstream port is ready
 //   - the reverse proxy at /__opencode/<id>/... that injects Basic
-//     auth and the ?directory=<worktree> query parameter
+//     auth and the x-opencode-directory=<worktree> header
 //   - the periodic JSON health probe (/api/info on v2, /global/health on
 //     v1) that surfaces transient failures as StatusUnhealthy
 //

@@ -148,10 +148,13 @@ func (s *Server) shutdownSequence() {
 			defer cancel()
 			if err := s.httpSrv.Shutdown(ctx); err != nil {
 				httpErr = err
-				// Best-effort hard close so a stalled ordinary request cannot
-				// keep the process's sockets alive past the bound. The token
-				// file is retained in this branch, so the still-running
-				// request keeps its authentication instead of answering 503.
+				// Best-effort hard close: past the bound, Close force-closes
+				// every connection that did not drain, so a stalled ordinary
+				// request cannot keep the process's sockets alive. The token
+				// file is retained in this branch (step 5 below) because the
+				// shutdown did not complete cleanly — with these sockets
+				// severed nothing may assume an in-flight request is still
+				// authenticated.
 				_ = s.httpSrv.Close()
 			}
 		}()

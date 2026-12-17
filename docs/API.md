@@ -1646,7 +1646,7 @@ Each successful **lease-Cookie** request refreshes that Portal lease to a new 24
 
 Malformed and duplicate registrations are handled before projection:
 
-- Bad JSON, missing/invalid `instance_id`, blank `repo_name`, a present non-integer `port` (including null, string, float, bool, object or array), or a non-integer `pid` skips the row. Missing `port`, integer `0`, negative or `>65535` keeps the row but forces `open_port: 0`. Missing/null `pid` is PID 0 and therefore dead.
+- Bad JSON, missing/invalid `instance_id`, blank `repo_name`, a present non-integer `port` (including null, string, float, bool, object or array), or a non-integer `pid` skips the row. A present integer literal that Go's `json.Unmarshal` cannot decode into `int` — outside the Go `int` range, or written with an exponent/fraction (`1e3`, `40001.0`) — is likewise a type error and skips the row. A missing `port`, or an integer within the `int` range but `0`, negative or `>65535`, keeps the row but forces `open_port: 0`. Missing/null `pid` is PID 0 and therefore dead.
 - Content IDs are deduplicated across all parsed rows **before** filename validation, including rows whose filename disagrees with their content. Every duplicate external ID is skipped in full; any duplicate current-holder ID returns one static `503` with no list or names. Malformed rows do not create duplicates.
 - After deduplication, a unique content ID whose filename is not exactly `<instance_id>.json` is skipped. No alternate self is selected.
 

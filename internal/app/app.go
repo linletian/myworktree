@@ -671,8 +671,8 @@ func (s *Server) portalConfig(instancePort int) (portal.Config, error) {
 		InstancePort: instancePort,
 		Host:         "0.0.0.0",
 		// T12a (§6.B 第 3 条): no startup token assignment any more — the
-		// portal.Config.AuthToken field has no producer or reader left (its
-		// declaration retires with T20). T50: the Portal's ONLY client-token
+		// portal.Config.AuthToken field retired with T20b and no longer
+		// exists. T50: the Portal's ONLY client-token
 		// source is the SAME bridge the dsh gate got in T40 over the SAME
 		// centre handle (s.authRev), so main/dsh/portal answer from one live
 		// snapshot; nil authRev ⇒ nil bridge ⇒ portal login and every
@@ -1107,8 +1107,9 @@ func (s *Server) Start() (string, error) {
 		return "", err
 	}
 	// T13 §5.A 第 6 条 / §2.2 第 2 条: the daemon's ONE token poller
-	// (default 1s, authn.ConfigLoader — and only when this server actually has a
-	// loader, see startAuthPoller) starts here, BEFORE any listener is bound, so
+	// (default 1s, authn.ProcessConfigLoader — this daemon's own loader — and
+	// only when this server actually has a loader, see startAuthPoller) starts
+	// here, BEFORE any listener is bound, so
 	// a refused start (the authority's single poller slot already held by another
 	// poller — a wiring bug with no sane fallback) fails without leaving a socket
 	// behind.
@@ -1472,7 +1473,7 @@ func (s *Server) registerAPIs(mux *http.ServeMux) {
 	// One handler for ALL instances; path format /__opencode/<id>/<rest...>.
 	// The handler extracts <id>, looks up the instance, reads host:port
 	// from the kind blob, and proxies <rest> to the opencode server with
-	// Basic auth injection and ?directory=<worktree> for API paths.
+	// Basic auth injection and the x-opencode-directory header for API paths.
 	//
 	// T32: the bridge goes in at the SAME mount step, before the handler can
 	// ever serve, and on every Server construction (NOT a package init, so a
@@ -1682,12 +1683,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		// T13 §4.2 第 4 条 / §5.B 第 1 条 — EXPLICIT behaviour change, the one
 		// status code this task alters: a config/centre read failure used to be
 		// reported as 401 next to a wrong token, and is now 503, because "we
-		// could not load auth.json" is not "your credential is invalid" (§2.1
-		// 读取失败行). A wrong token still answers the pinned 401 body, and the
-		// success path still sets mw_token and redirects (login_page_test.go is
-		// the tripwire for both). The failure is not logged: config's error text
-		// embeds auth.json's absolute path (AGENTS.md §9) and this endpoint is
-		// unauthenticated, so it is a log-spam surface.
+		// could not load this process's token state" is not "your credential
+		// is invalid" (§2.1 读取失败行). A wrong token still answers the pinned
+		// 401 body, and the success path still sets mw_token and redirects
+		// (login_page_test.go is the tripwire for both). The failure is not
+		// logged: this endpoint is unauthenticated, so per-request logging is
+		// a log-spam surface (AGENTS.md §9; the loader's sentinel errors are
+		// static and never echo the local token path, the daemon ID or the
+		// token itself).
 		current, ok := s.authRefreshForRequest()
 		if !ok {
 			http.Error(w, "auth config unavailable", http.StatusServiceUnavailable)

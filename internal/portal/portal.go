@@ -1091,7 +1091,9 @@ func (p *Portal) handleAuth(w http.ResponseWriter, r *http.Request) {
 	// Mismatch against the CURRENT centre token is 401 (T50 第 2 条) — the
 	// constant-time shape matches the dsh gate and the main site (完成证据);
 	// the pre-T50 comparison against the startup snapshot / explicit -auth
-	// value is gone, so a flag value can no longer mask auth.json (第 1 条).
+	// value is gone: no AuthToken snapshot field remains after T20b and the
+	// bridge is the only source, so no flag value can mask the live centre
+	// token (第 1 条).
 	if subtle.ConstantTimeCompare([]byte(req.Token), []byte(master)) != 1 {
 		http.Error(w, "Invalid token", http.StatusUnauthorized)
 		return
@@ -1616,7 +1618,7 @@ type authOutcome struct {
 //     token is UNKNOWN — never answered as 401, never bypassed with the
 //     last successfully loaded token (§5.C.4 第 1 条);
 //   - loadOK=true + empty centre token → 401 for every protected route,
-//     whatever was presented: fail-closed, an empty auth.json never turns
+//     whatever was presented: fail-closed, an empty token state never turns
 //     the remote portal into an unauthenticated surface (T50 第 2/4 条);
 //   - an explicit Bearer/query master token → exact constant-time
 //     comparison against the centre, 200 STATELESS: no cookie is minted or

@@ -39,18 +39,21 @@ var ErrNoLoader = errors.New("authn: no token loader supplied")
 // (process_loader.go), bound to exactly one daemon ID; unit tests inject a
 // closure so that no test ever touches a real user configuration file. A
 // Loader reports the raw token exactly as stored: an empty string with a nil
-// error means "successfully loaded an empty token" (authentication switched
-// off), while a non-nil error means "unknown" and must freeze the state.
+// error means "successfully loaded an empty token" (a token-free process —
+// every gate then fails closed, nothing switches authentication off), while a
+// non-nil error means "unknown" and must freeze the state.
 //
 // The loader itself carries no state: nothing here caches a previous value,
 // so the caller (Refresh, and through it the poller) observes exactly what
 // the one injection point read at call time.
 type Loader func() (string, error)
 
-// IsTokenEmpty is the emptiness predicate shared with the main-site gate
-// (internal/app/app.go uses strings.TrimSpace(cfg.AuthToken) == ""). It is
-// used to decide whether the remote token gate is switched on; it is never
-// used to decide whether a value changed.
+// IsTokenEmpty is the emptiness predicate shared by the main, dsh and Portal
+// gates: an empty process-token state makes every non-loopback gate REJECT
+// (fail-closed) — it never switches a gate off. It is never used to decide
+// whether a value changed (that is the exact string comparison in
+// applyLoadResult). There is no cfg.AuthToken any more: the per-process
+// token files behind the Loader are the only client-token source (T12a).
 func IsTokenEmpty(token string) bool {
 	return strings.TrimSpace(token) == ""
 }

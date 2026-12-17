@@ -262,7 +262,7 @@ func TestConfigUnknownSubcommandIsStaticError(t *testing.T) {
 }
 
 // TestConfigGetAuthMaskRevealShortEmpty pins §2.3 第 3 条: masked by default
-// (prefix4****suffix4, **** under 8 chars), full output only with an
+// (prefix4****suffix4, **** under 12 chars), full output only with an
 // explicit --reveal, and a legitimately empty token stated as unconfigured
 // even under --reveal (nothing fabricated).
 func TestConfigGetAuthMaskRevealShortEmpty(t *testing.T) {
