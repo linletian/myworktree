@@ -3,7 +3,7 @@
 > **配套计划**：[PLAN.md](PLAN.md)  
 > **日期**：2026-12-16  
 > **实现日期**：2026-12-17  
-> **状态**：T01–T07 完成（自动验证、双评审与 owner 真机验收；实现提交 `505cf7d`、`f97c894`）；PR [#169](https://github.com/linletian/myworktree/pull/169) 已开往 `develop`；issue 待合并关闭  
+> **状态**：T01–T07 完成（自动验证、双评审与 owner 真机验收；实现提交 `505cf7d`、`f97c894`）；PR [#169](https://github.com/linletian/myworktree/pull/169) 已开往 `develop`（含评审返工 `c7e0aca`）；issue 待合并关闭  
 > **目标**：把“TTY 断线置灰、禁止输入、不排队，READY 后恢复”拆成可独立派发、独立验证的窄任务
 
 ## 0. 执行规则
@@ -389,9 +389,10 @@ go test ./internal/ui -run '^(TestTerminalStatusHandling|TestQuickKeysHandling|T
 ## 执行记录（2026-12-17）
 
 - **原子提交**：`505cf7d`（初版实现，只含 PLAN §4.1 允许的 6 个文件）与 `f97c894`（T06 反馈返工：英文 overlay-style blocker + Transport warning/error 胶囊；测试 pin 于 terminal_status / monitor_alerts）；分支 `fix/fix-issue150` 已推送，PR [#169](https://github.com/linletian/myworktree/pull/169) 指向 `develop`（Closes #150）；PLAN/TASK 状态登记随文档提交。
-- **验证与评审**：见 [PLAN.md](PLAN.md) §8。自动验证全绿（`terminal_status` 顶层 `^test(`=104、`quick_keys` 28、`ios_ime` 24；Go 定向守护通过）；双评审与返工后差量复审均 APPROVE。
+- **验证与评审**：见 [PLAN.md](PLAN.md) §8。自动验证全绿（`terminal_status` 顶层 `^test(`=106、`quick_keys` 28、`ios_ime` 24；Go 定向守护通过）；双评审与返工后差量复审均 APPROVE。
 - **T06**：**完成（owner 验收）** — owner 在最终沙盒版本上测试完成并明确表示无其他意见；三项反馈均已返工并通过自动验证。设备/OS/浏览器与逐项检查明细未补录。
 - **F4 后续项**：`CHANGELOG` L29/L86 的散文计数数值正确但不受现有 Go 守护覆盖；不阻塞本任务，未修改守护。
 - **过程偏差登记**：T04 builder 自测超出名义 2 轮（均为测试侧接线/假语义）；T04 按 PLAN §4.1 同步了 `CHANGELOG.md` 的 terminal_status 计数；#143 源码锚点以“保留原 `es.onerror` 行 + 追加 error 监听”兼容，未修改 `auth_revoke_teardown.test.mjs`。
 - **隐私与清理**：提交前对 staged diff 扫描 token/API key/Bearer/密码/私钥/私网 IP/主机名/账户名/含用户名路径/邮箱/电话/原始证据，0 命中；T06 沙盒使用独立 worktree、独立二进制与端口 41850，未触碰现有 mw daemon/Portal，验证结束后已停止沙盒进程、注销 worktree、删除沙盒数据目录并确认端口释放；auth.json 基线未变；证据在任务专用目录 `/tmp/fix-issue150-evidence/`。
 - **验证遗漏登记**：上一轮 T05 未运行 `TestUICopyIsEnglishOnly`，导致 T06 真机发现中文 UI 文案；本轮已补跑并纳入 T06 反馈返工的验证（`go test ./internal/ui` 全包通过）。后续 UI 改动应默认将其纳入回归。
+- **PR #169 评审返工**：P1（认证失效 gate/blur）VALID、P2（首次 activate 的 drop/helper 同步）部分成立；修复提交 `c7e0aca`；`terminal_status` 108/108（顶层 `^test(`=106）、`quick_keys` 28/28、`go test ./internal/ui` 全包通过；两条行内评审回复已发布。
