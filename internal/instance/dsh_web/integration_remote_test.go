@@ -86,7 +86,7 @@ func TestDshWebRemoteEndToEnd(t *testing.T) {
 	// exist (proxy.go: bridge only when cfg.RequireToken && remoteCapable).
 	// The test client is loopback, so the mw gate itself is bypassed
 	// (loopbackClient) — the gate's purpose here is enabling remote mode.
-	drv.Proxy = ProxyConfig{BindHost: "127.0.0.1", RequireToken: true, AuthToken: "mw-test-token"}
+	drv.Proxy = ProxyConfig{BindHost: "127.0.0.1", RequireToken: true}
 	drv.ProxyStarter = drv.ProxyStarterFn()
 	reg := framework.NewRegistry()
 	reg.Register(drv)

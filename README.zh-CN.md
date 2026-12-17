@@ -30,8 +30,8 @@ curl -fsSL https://raw.githubusercontent.com/linletian/myworktree/main/scripts/i
 - **单个 Go 二进制，运行时零依赖** —— 无桌面端、不绑编辑器，一个 `mw` + 一个浏览器标签页就够了。
 - **原生对无头环境友好** —— 放到服务器、虚拟机、CI 机器上都行；Tailscale 隧道打通远程访问。
 - **Portal 仪表板** —— 单一共享入口端口，自动发现本机所有仓库里正在跑的实例。
-- **开箱即用的全局认证 + CSRF** —— HttpOnly Cookie + double-submit CSRF，首次启动自动生成 32 字符 hex token。
-- **配置热加载** —— `mw config regen` 重新生成 token / 重新载入配置，无需重启 daemon；远程活跃页面会断开并要求重新登录，实例进程继续运行。
+- **开箱即用的每进程认证 + CSRF** —— 每个 daemon 使用独立 0600 token 文件与签名 lease Cookie，Portal 保留 double-submit CSRF；未提供 `--auth` 时自动生成本进程的 32 字符 hex 客户端 token。
+- **按进程配置热加载** —— `mw config regen --instance <daemonID>` 只轮换目标 daemon 的 token 并重新载入配置，无需重启该 daemon；其远程活跃页面会断开并要求重新登录，实例进程与其他 daemon 继续运行。
 - **Changes 面板里的文件预览 & 差异** —— 点击任意已变更或未跟踪文件即可看带行号的预览和 diff。
 - **dsh Web 实例** —— 把 DeepSeek Harness 浏览器 UI 作为受管实例内嵌（工作区注册表按 worktree 隔离、会话池共享、越界只提醒；见 `docs/plans/dsh-native-ui/`）。**需要 dsh 0.2.x**（`[0.2.0, 0.3.0)`；**不再支持 0.1.x**——0.2 起 RPC 方法名改为 `<namespace>/<method>` 斜线端点，参数嵌套在 `payload.args.request`）。支持远程访问（LAN/Tailnet）：每实例反代上的 WS↔SSE 桥（`/api/remote.mux`）+ 注入式连接 shim；loopback 访问在整个受支持的 0.2.x 区间均可用。
 - **分支 divergence 徽标** —— 一眼看清分支相对上游 ahead / behind 状态，支持定时刷新。
@@ -59,16 +59,15 @@ myworktree 只做管理，不碰项目具体内容：
 - 前端页面关闭/刷新后：后端 instance 继续运行；重新打开可回放输出并继续交互
 - UI 提供传输状态标记（websocket/sse/polling）和 WS 重连按钮
 - 服务重启后会自动把历史残留的 `running` 记录回收到 `stopped`
-- 可选内置 HTTPS（`--tls-cert/--tls-key`），非 loopback 客户端认证统一读取全局 `auth.json`
+- 可选内置 HTTPS（`--tls-cert/--tls-key`），非 loopback 客户端认证只读取本 daemon 的进程 token 文件，并使用 per-daemon lease Cookie 与 Portal CSRF 防护（Tailscale Serve 自动集成仍停用）
 - 回放落盘日志脱敏（覆盖常见 secret 与 `sk-...`）
 - MCP 接口（`/api/mcp/tools`、`/api/mcp/call`）
 - Portal 仪表板：共享入口端口，跨仓库自动发现运行实例
-- 全局认证 Token（HttpOnly Cookie、CSRF 防护、Tailscale Serve 自动集成）
 - 侧栏主工作区项目名旁在仓库 remote 指向 `github.com` 时渲染 GitHub 图标；点击在新窗口打开 `https://github.com/<owner>/<repo>` 规范 URL。GitHub Enterprise 与非 GitHub remote 不展示。
 - **PTY 日志改为内存环形缓冲** — 每个实例的 PTY 日志存放在有界的内存环形缓冲（默认每实例 32 MB、硬上限 256 MB、全局预算不超过系统内存的 25%）而不是磁盘日志文件，消除长时间 PTY 重负载会话的磁盘写放大。`LogBufferBytes` 可覆盖单实例上限；启动后若超出全局预算，接口返回 `503` 及结构化 `log_buffer_budget_exceeded` 响应体。
 - **Changes 面板文件预览** — 点击任意已变更或未跟踪文件即可预览：带行号、格式化视图与差异视图（未跟踪文件提供合成 diff，已处理 `quotePath`）。
 - **分支 divergence 徽标** — 侧栏在分支相对上游 ahead/behind 时显示分歧徽标，支持定时刷新。
-- **`mw config regen` 与认证热加载** — 命令行重新生成配置；认证 token / 配置变更无需重启 daemon 即生效。轮换或 Cookie 到期会断开远程活跃页面并要求重新登录，但不会停止实例。
+- **`mw config regen --instance <daemonID>` 与按进程认证热加载** —— 从命令行重新生成一个 daemon 的 token；变更无需重启该 daemon 即生效。轮换或 Cookie 到期只断开其远程活跃页面并要求重新登录，不停止实例，也不影响其他 daemon。
 - **Tags 配置目录** — 可直接从 UI 打开 tags 配置目录，开箱自带合理的默认 tags。
 - **daemon 资源监控** — 资源统计 API 现在把 mw daemon 进程本身计入全局合计，UI 中以独立行展示。
 
@@ -255,17 +254,20 @@ myworktree instance start --worktree <worktreeId>  # 启动一个可交互 shell
 myworktree instance list
 myworktree instance stop <instanceId>
 
-# config（全局认证 Token）
-mw config              # 交互式引导（设置/查看/清除/重新生成 Token）
-mw config set-auth     # 直接设置 Token
-mw config get-auth     # 查看 Token（掩码显示）
-mw config clear-auth   # 清除 Token
-mw config regen        # 重新生成 Token（需确认）
+# config（每进程客户端 Token；daemonID 见启动输出）
+mw config                                             # 交互式引导；选择明确的 daemon 目标
+mw config get-auth --instance <daemonID>              # 查看 Token（掩码显示）
+mw config get-auth --instance <daemonID> --reveal     # 显式显示完整 Token
+mw config set-auth --instance <daemonID>              # 隐藏输入 + 二次确认
+mw config clear-auth --instance <daemonID>            # 保留合法空 Token JSON
+mw config regen --instance <daemonID>                 # 重新生成并显示新 Token
+```
 
-# 启动并启用远程访问 + Portal
-mw start --listen 0.0.0.0:0                     # LAN 访问，自动继承全局 Token
+```bash
+# 启动并启用远程访问 + Portal（明确禁用 IPv6）
+mw start --listen 0.0.0.0:0                     # LAN 访问，使用本进程独立 Token
 mw start --listen 0.0.0.0:0 --portal-port 12346 # 自定义 Portal 端口
-mw start --listen 0.0.0.0:0 --portal-port 0     # 禁用 Portal
+mw start --listen 0.0.0.0:0 --portal-port 0     # 仅禁用 Portal
 ```
 
 ## Tag 配置
@@ -313,25 +315,36 @@ GitHub Actions（`.github/workflows/go-ci.yml`）会在以下场景运行：
 
 ## 远程访问
 
-### 全局 Token
+### 每进程 Token
 
-一次性配置全局认证 Token，所有实例自动继承：
+每次 daemon 启动都会生成新的 64 位小写 hex `daemonID`，并且只初始化 `<os.UserConfigDir()>/myworktree/auth/<daemonID>.json`（`auth/` 为 `0700`，文件为 `0600`）。未提供 `--auth` 时，CLI 生成随机 32 字符 hex 客户端 Token；显式 `--auth` 按原值使用，包括显式空值。启动横幅显示 daemonID 与本地查询命令，绝不显示 Token 或其片段。
 
 ```bash
-mw config
-# → 交互式引导：[1] 设置 Token  [2] 查看 Token  [3] 清除 Token  [4] 重新生成 Token  [q] 退出
-# Token 存储在 ~/.config/myworktree/auth.json（0600 权限）
+mw config get-auth --instance <daemonID>              # 默认掩码
+mw config get-auth --instance <daemonID> --reveal     # 显式输出完整 Token
+mw config set-auth --instance <daemonID>              # 推荐：隐藏输入 + 二次确认
+mw config regen --instance <daemonID>                 # 显式输出完整 Token
+mw config clear-auth --instance <daemonID>            # 保留 {"auth_token":""}，不删除文件
 ```
 
-当未提供 `--auth` 且 `auth.json` 中无已有 Token 时，CLI 会**自动生成一个随机的 32 字符 hex Token** 并持久化。显式 `--auth` 不再覆盖主站、dsh 或 Portal 的客户端认证 gate：这些 gate 统一读取 `auth.json`，该 flag 仅保留为 opencode 上游进程凭证来源。使用 `mw config set-auth` 自定义 Token 时必须选择足够强的随机值；泄露的签名 lease 可用于对弱 master token 做离线 HMAC 猜测。
+每个命令都必须且只能提供一个合法 `--instance`；缺失、重复或非法 ID 都是用法错误。操作只影响目标 daemon 的文件与远程会话，不影响其他 daemon 或 legacy 全局 `auth.json`。运行期加载只读：文件缺失、损坏、权限过宽、符号链接或非普通文件都会使认证状态不可用（新会话 `503`），不会自动生成或修复。
+
+`--auth` 只初始化客户端 Token。`--opencode-auth` 只配置 opencode 上游密码；缺省或为空时生成独立内存随机凭据，绝不写入客户端 Token 文件。因此 `OPENCODE_SERVER_PASSWORD` 不再等于客户端 master token，dsh/Portal 客户端 gate 也只读取本 daemon authn 中心的当前快照，而不是上游凭据或启动快照。两个显式 flag 的值都会通过 argv 暴露给同机观察者；推荐自动初始化客户端 Token 后使用隐藏输入的 `set-auth --instance`，并且绝不把 Token 放进沙盒 argv、日志、截图或证据。自定义 Token 必须足够随机，因为泄露的签名 lease 可用于对弱 master token 做离线 HMAC 猜测。
 
 ### 热加载与浏览器会话
 
-- daemon 无需重启即可发现 Token 变化；主站热加载只读取 `auth.json`，不会改写该文件。轮换会撤销旧远程连接，主站/dsh 固定 24 小时 Cookie 到期也会断开远程活跃页面。重新登录并刷新页面/iframe 后可连接**原实例**；实例进程、每实例 listener 和服务端历史保留，不会另起第二个实例。
-- 确认为空的 Token 只放开主站远程 gate。dsh 远程入口（`401`）与 Portal（受保护路由 `401`、`/api/auth` 返回 `400`）继续 fail-closed。浏览器重新登录和 master-token API 认证不受 Cookie 到期影响：显式 Bearer/query API 凭证在各端点支持的形式下持续有效，直到 Token 被撤销。
-- 浏览器只保存 per-daemon lease Cookie：`mw_main_<instance_id>_lease`、`mw_dsh_<instance_id>_lease`、`mw_portal_<instance_id>_lease`。主站/dsh 固定 24 小时；当前 Portal holder 的 lease 在每次 Cookie 认证成功后滑动续期 24 小时。旧版 `mw_token` 会被清除且不做迁移，因此升级后的浏览器或 daemon 重启（audience 更换）都需要重新登录。
+- daemon 无需重启即可发现自己的进程 Token 文件变化，读取路径绝不改写文件。轮换只撤销该 daemon 的旧远程连接；主站/dsh 固定 24 小时 Cookie 到期同样只断开其远程活跃页面。重新登录并刷新页面/iframe 后可连接**原实例**；实例进程、每实例 listener 和服务端历史保留，不会另起第二个实例，也不影响其他 daemon。
+- 确认为空的 Token 对所有非 loopback 新会话 fail-closed：主站 API `401`、浏览器 `302` 到 `/login`、主站 `POST /login` `400`，dsh `401`，Portal 受保护路由 `401`、`/api/auth` `400`。非空 master 下的错误 Token 仍为 `401`；进程文件读失败在各 gate 返回 `503`。非 loopback 启动拒绝空/不可读 Token，loopback 保持既有信任模型。空/未知状态不签发 lease，也不新增 `WWW-Authenticate`。
+- 浏览器只保存 per-daemon lease Cookie：`mw_main_<daemonID>_lease`、`mw_dsh_<daemonID>_lease`、`mw_portal_<daemonID>_lease`。主站/dsh 固定 24 小时；当前 Portal holder 的 lease 在每次 Cookie 认证成功后滑动续期 24 小时。旧版 `mw_token` 只清理，不迁移、不接受，因此升级后的浏览器或 daemon 重启（audience 更换）都需要重新登录。
 - 主站首次 Token bootstrap 成功后会清除地址栏 Token，后续同源 API/WS/SSE 使用 lease Cookie。显式保存的 `?token=` 书签仍可在 master token 有效时申请新 lease。同一 daemon 的多个标签页共享并替换同用途 Cookie，已建连接仍按原 expiry 断开；不同 daemon 使用不同 Cookie 名，不再相互覆盖。
-- Portal 登录保持独立。Open 链接只是不带 token/lease/handoff 的普通目标 daemon URL，不做自动 SSO，目标按需要求自己的登录。Portal holder 迁移后需重新登录 Portal；Portal 登出/到期不会撤销其他 daemon 的主站/dsh 会话。
+- Cookie 按 **host 而非端口**发送。同 host 其他端口上的恶意服务可以收到 `mw_*` lease 并重放给原 daemon；per-daemon 名称和 purpose/audience 只防覆盖与跨 daemon 认证，不提供跨端口保密。需要消除该残余风险时，应使用独立 hostname 或等价部署边界。
+- Portal 登录只接受当前 holder 所属 daemon 的 Token，并与主站/dsh 会话独立。Portal 登出只清自己的 Portal lease 和 legacy `mw_token`，不清其他 daemon 的主站/dsh Cookie。
+
+### 升级、关闭与残留文件
+
+启动新版本前停止旧 daemon 与旧 Portal；不保证新旧版本混跑时认证域兼容。legacy 全局 `auth.json` 不会被自动导入、清空或删除，其中 Token 不再是客户端 Token 来源；`log_buffer_bytes` 等既有非 auth 配置仍使用该文件。每进程 Token 不能隔离同一 OS 用户下的恶意进程。
+
+graceful Shutdown 停止新请求、join Token loader 使用方，普通 HTTP 最多等待 5 秒，长连接不等待自然结束。只有成功关闭才删除本 daemon 的 Token 文件；超时/错误或崩溃会留下 0600 文件，graceful 错误路径只记录不含 Token 的警告。操作员确认所属进程已经退出后可清理残留文件，其他 daemon 绝不自动删除。`--portal-port 0` 只关闭 Portal 注册/监听，不改变进程 Token 生命周期。
 
 ### Portal 仪表板
 
@@ -339,11 +352,11 @@ mw config
 
 - 自动发现并列出所有跨仓库运行中的实例
 - 点击实例直接跳转到其 Web UI（通过实例端口直连——Portal 反向代理 `/s/<repo-hash>/` 计划中但尚未实现）
-- 仅使用当前 holder 的 **HttpOnly lease Cookie**（`mw_portal_<instance_id>_lease`）认证仪表板；旧版 `mw_token` 会被清除且不再接受。`/api/*?token=` 仍是无状态 master-token API 调用，不建立浏览器会话；请通过显式仪表板登录建立会话。
+- 仅使用当前 holder 的 **HttpOnly lease Cookie**（`mw_portal_<daemonID>_lease`）认证仪表板；旧版 `mw_token` 会被清除且不再接受。`/api/*?token=` 仍是无状态 master-token API 调用，不建立浏览器会话；请通过显式仪表板登录建立会话。
 - 登录/登出端点采用 **CSRF 防护**（double-submit cookie 模式）
 - Portal lease 具备 24 小时**滑动过期**机制（每次 Cookie 认证成功后刷新）；Bearer/query master-token API 调用不会续期。
 
-设置 `--portal-port 0` 可禁用 Portal。
+设置 `--portal-port 0` 仅关闭 Portal 注册/监听，本 daemon 的 Token 生命周期不变。
 
 ### Tailscale HTTPS
 
@@ -353,11 +366,11 @@ mw config
 
 | 访问路径 | 协议 | 加密层级 |
 |----------|------|----------|
-| 实例直连（本地/LAN IP） | `http://192.168.1.18:PORT` → 实例 | 无（仅 LAN 可及） |
+| 实例直连（本地/LAN IP） | `http://203.0.113.10:PORT` → 实例（文档示例） | 无（仅 LAN 可及） |
 | 实例直连（Tailscale IP） | `http://100.x.x.x:PORT` → 实例 | WireGuard 隧道加密 |
-| 仪表板 + 代理（本地/LAN） | `http://host:12345` → 代理 `http://127.0.0.1:PORT` | 无（仅 LAN 可及） |
-| 仪表板 + 代理（Tailscale IP） | `http://100.x.x.x:12345` → 代理 `http://127.0.0.1:PORT` | WireGuard 隧道加密 |
-| `tailscale serve` 域名 | `https://machine.ts.net` → 代理 `http://127.0.0.1:PORT` | Let's Encrypt TLS + WireGuard |
+| 仪表板 + 实例直连（本地/LAN） | `http://host:12345` → 直接链接到 `http://host:PORT` | 无（仅 LAN 可及） |
+| 仪表板 + 实例直连（Tailscale IP） | `http://100.x.x.x:12345` → 直接链接到 `http://100.x.x.x:PORT` | WireGuard 隧道加密 |
+| `tailscale serve` 域名（已停用） | 计划中的 HTTPS 域名访问 | 启用后为 Let's Encrypt TLS + WireGuard |
 
 > **说明**：Tailscale 的 WireGuard 隧道已对网络层加密。仅通过 `tailscale serve` 域名访问时使用应用层 HTTPS（Let's Encrypt 证书）。
 

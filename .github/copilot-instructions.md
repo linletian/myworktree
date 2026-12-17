@@ -53,8 +53,19 @@ Important behavior notes:
     - Global: `$(os.UserConfigDir())/myworktree/tags.json`
     - Project: `.../<repoHash>/tags.json`
 - **Security defaults**:
-  - Server defaults to loopback listen; non-loopback listen requires `--auth`.
+  - The server defaults to `0.0.0.0:0`; non-loopback startup requires a readable, non-empty token for this daemon. Loopback retains its existing trust model, but all new non-loopback sessions fail closed for empty/unknown token state.
+  - Each process mints a 64-lowercase-hex daemonID and uses `<os.UserConfigDir()>/myworktree/auth/<daemonID>.json` (`auth/` 0700, file 0600). Omitted `--auth` generates a 32-character hex client token; explicit `--auth` is preserved verbatim. Runtime loads are read-only and never repair missing/damaged/over-permissive/symlinked files or fall back to legacy global `auth.json`.
+  - `--opencode-auth` is upstream-only and has an independent in-memory random default; `OPENCODE_SERVER_PASSWORD` is not the client master token. Main/dsh/Portal gates share only the current process authn center.
+  - Use `mw config get-auth --instance <daemonID> [--reveal]`, `set-auth --instance <daemonID>`, `regen --instance <daemonID>` and `clear-auth --instance <daemonID>`; missing/repeated/invalid IDs are errors. Clear retains valid empty-token JSON. Explicit credential flags expose argv; prefer hidden-input set-auth and never print tokens in banners/logs.
+  - Empty main API requests return 401, browser navigation redirects to `/login`, and main `/login` returns 400 for empty, 401 for mismatch and 503 for read failure. dsh/Portal retain their documented 401/400/503 gates. Browser Cookies are per-daemon leases (`mw_main_`, `mw_dsh_`, `mw_portal_` with daemonID audience); legacy `mw_token` is cleanup-only.
   - Optional TLS is supported via `--tls-cert/--tls-key`.
 - **Redaction**:
   - Stored output is redacted for common secret patterns (e.g. `sk-...`).
   - Env values are sanitized based on key names (TOKEN/SECRET/KEY/PASSWORD, etc.).
+
+## Sandbox authentication rules
+
+- Runtime probes require an independent worktree, binary, configuration root, fixed non-production ports and log directory. Never read, generate, rotate, clear or delete real user process-token files or run instance-targeted config commands against production; legacy global `auth.json` is not a sandbox client-token fallback.
+- Keep fixed fake tokens only in the temporary configuration root. Never place them in argv (including `--auth`/`--opencode-auth`), logs, screenshots, failure output, commits or evidence. Record only metadata baselines for real auth files, never token values.
+- Default to one sandbox daemon. A two-daemon authentication matrix requires an explicit registered exception listing its owner, both binaries/configuration roots/ports, logs and cleanup commands before launch; browser concurrency remains one.
+- Stop only task-owned process trees, verify ports are released, then remove only the temporary fake-token/configuration resources created by the task. Shutdown timeout/error residue from other or real instances is off-limits.

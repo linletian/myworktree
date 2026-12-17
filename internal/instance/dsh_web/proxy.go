@@ -76,15 +76,10 @@ type ProxyConfig struct {
 	BindHost string
 	// RequireToken: mandatory token gate (remote mode / TLS).
 	RequireToken bool
-	// AuthToken: the myworktree token captured at startup.
-	//
-	// T40 REMOVED the token gate's dependency on this value: checkToken no
-	// longer reads it, so neither the startup snapshot nor an explicit -auth
-	// can mask the shared auth.json state (PLAN §5.C.3 第 1 条, §2.2 第 1 条,
-	// §2.1 显式 -auth 新语义). It survives for its one remaining consumer —
-	// the remote iframe_src generation in internal/app — which T41 migrates
-	// to the same dynamic source; until then that line is the only reader.
-	AuthToken string
+	// T12a (§6.B 第 3 条): the former AuthToken startup-snapshot field is
+	// REMOVED. Its last reader disappeared with T41, and under the
+	// per-process token store a startup snapshot would be a stale second
+	// truth — the gate and iframe_src read the ClientToken bridge below.
 	// ClientToken is the gate's ONLY client-token source (T40, PLAN §5.C.3
 	// 第 1 条, §2.2 第 1/2/4 条): the narrow bridge to the daemon-wide authn
 	// centre installed by internal/app at the dsh injection point. It reports
@@ -121,9 +116,9 @@ type ProxyConfig struct {
 	//
 	// nil means "no authority wired" — a hand-assembled fixture, never
 	// production, where app.New always installs the bridge. Unknown is then
-	// reported as unknown (503) instead of silently falling back to the
-	// AuthToken snapshot this task removes. loopbackClient bypasses the gate
-	// in every one of these states.
+	// reported as unknown (503); there is no startup-snapshot fallback any
+	// more (the AuthToken field was removed with T12a). loopbackClient
+	// bypasses the gate in every one of these states.
 	ClientToken func() (token string, gen uint64, loadOK bool)
 	// RemoteBind is the T42 bridge into the daemon-wide auth centre's
 	// connection ledger (PLAN §5.C.3 第 1/3 条, §2.2 第 7 条; VALIDATION.md
@@ -852,9 +847,10 @@ func (b *sessionCreateBody) finish() {
 // audience — is 401. No Bearer header is consulted anywhere.
 //
 // The master token it verifies against is the shared authn centre's CURRENT
-// snapshot through cfg.ClientToken (T40, PLAN §5.C.3 第 1 条) — never
-// cfg.AuthToken, the startup snapshot / explicit -auth value the gate used to
-// hold. The bridge answers from memory, so this hot path adds no file I/O
+// snapshot through cfg.ClientToken (T40, PLAN §5.C.3 第 1 条) — never a
+// startup snapshot / explicit -auth copy, a field the T12a per-process token
+// store removed outright. The bridge answers from memory, so this hot path
+// adds no file I/O
 // (§2.2 第 4 条); it also publishes nothing and registers nothing, the
 // authority's own refresh loop and generation bump stay in internal/app. The
 // token and the lease never leave this function: they are not logged, not put

@@ -12,27 +12,32 @@ package app
 //   - One handle: Server.authRev (the *authn.Revocation published by
 //     AuthnCenter) is the single client-token truth for the main site. withAuth
 //     and POST /login ask the centre to refresh and then read its snapshot;
-//     neither calls config.Load() to decide a gate any more. The dsh proxy,
-//     the dsh iframe src and the opencode upstream credential keep using
-//     s.cfg.AuthToken unchanged — that value is the upstream process
-//     credential (§4.2 第 7 条), not a client gate, and rewriting it is the
-//     job of T40/T41/T62, not of this file.
+//     neither calls config.Load() to decide a gate any more. The dsh proxy and
+//     the dsh iframe src read the SAME centre through their bridge (T40/T41),
+//     and the opencode upstream credential is the separate in-memory
+//     s.opencodeAuthToken (T12a, §2.3 第 1 条) — that value is the upstream
+//     process credential (§4.2 第 7 条), not a client gate, and rewriting the
+//     upstream protocol is the job of T40/T41/T62, not of this file.
 //   - Request-level refresh is RETAINED, not replaced: the main site keeps the
 //     hot-reload behaviour it always had, it just now publishes through the
 //     authority (so a per-request change also bumps authGen and feeds the
 //     revocation fan-out of T14). The poller added in Start is the detector
 //     for rotations that happen while nobody is requesting (§2.2 第 2 条).
 //   - Semantics preserved verbatim (T10's pure state machine): read/parse error
-//     freezes token and generation and the caller answers 503; a successfully
-//     loaded empty token keeps the remote gate off (§2.1 空 token 行); a token
-//     mismatch keeps 401 / 429 / redirect. The one intentional change is
-//     POST /login's config-error classification, 401 → 503 (§4.2 第 4 条).
+//     freezes token and generation and the caller answers 503; a token
+//     mismatch keeps 401 / 429 / redirect. Two intentional changes: POST
+//     /login's config-error classification, 401 → 503 (§4.2 第 4 条), and
+//     #139 §2.2's empty-token row — a successfully loaded EMPTY token is no
+//     longer a remote pass-through: withAuth fail-closes non-loopback requests
+//     (API 401 / browser 302, never counted by the failure limiter) and POST
+//     /login answers 400 "auth token not configured on server" for ANY form
+//     token, minting nothing (T13).
 //   - T14 request binding (bottom of this file): a remote request that passed
 //     the token gate registers its generation in the ledger and detaches it
-//     again when it returns (§5.B 第 2 条). An EMPTY-token pass-through binds
-//     exactly like an authenticated one — that is what lets a later set-auth
-//     revoke connections established while the gate was off — while the
-//     loopback bypass and the /login + csrf-token passthrough bind nothing. A
+//     again when it returns (§5.B 第 2 条). Since T13 (#139 §2.2) there is no
+//     empty-token pass-through any more — every bound request carries a real
+//     credential — while the loopback bypass, the /login + csrf-token
+//     passthrough and the empty-token rejection bind nothing. A
 //     refused registration is never clamped and never retried (arbitration H4):
 //     ErrStaleGeneration means "already revoked", so the request is rejected
 //     outright, and ErrFutureGeneration means a caller handed this authority a
@@ -49,9 +54,9 @@ package app
 // authn.PollEvent.String() — generations and counts only — and never calls
 // Stop, never waits and never touches the network (T12 arbitration K1,
 // poller.go's verbatim contract). Loader errors are deliberately not printed
-// either: config's error text embeds the absolute path of auth.json, which
-// carries the account name (AGENTS.md §9), and the per-request 503 path must
-// not spam the log anyway (§6.1 行「错误不连续刷敏感日志」 — the poller's
+// either: a loader failure can still surface the resolved token-file path,
+// which embeds the account name (AGENTS.md §9), and the per-request 503 path
+// must not spam the log anyway (§6.1 行「错误不连续刷敏感日志」 — the poller's
 // debounced edge events are the reporting channel). The bind-refusal line
 // added by T14 is the second print surface and carries a generation number plus
 // authn's own error text, which names generations and nothing else; a refused
@@ -94,32 +99,31 @@ func (s *Server) authAuthority() *authn.Revocation {
 	return s.authRev
 }
 
-// tokenLoader returns the Loader bound to the authority. Production is
-// authn.ConfigLoader (config.Load semantics verbatim: a missing file is a
-// successful EMPTY load, a permission or parse error is "unknown").
+// tokenLoader returns the Loader bound to the authority (T12a, §6.B 第 3 条).
+// Production is authn.ProcessConfigLoader for THIS daemon's ID, assigned in
+// New() next to the authority; a missing, damaged or over-permissive file is a
+// load error ("unknown" → 503), never a silent empty success.
 //
 // authLoader is written once — in New(), or by a test before the server
 // serves its first request — and never mutated afterwards, so the poller's
 // goroutine and the request path may read it without synchronisation.
 //
-// The ConfigLoader fallback serves the REQUEST path only: it keeps a
-// hand-assembled Server (the package's `&Server{}` and newIsolatedTestServer
-// fixtures) answering its gate through one authority instead of panicking or
-// inventing a second token source. It is deliberately NOT what the background
-// poller uses — see startAuthPoller, which starts nothing without an explicit
-// loader (rework M3①) so no fixture puts a 1-second poll on the real
-// ~/.config/myworktree/auth.json.
+// There is NO global fallback any more: with a nil authLoader (hand-assembled
+// fixtures only) this returns nil, Refresh answers ErrNoLoader and every gate
+// reports 503. Falling back to the legacy global config would re-open exactly
+// the cross-process coupling T12a removes, so a fixture that wants a gate
+// must inject its own loader or per-process file. startAuthPoller likewise
+// starts nothing without an explicit loader (rework M3①).
 func (s *Server) tokenLoader() authn.Loader {
-	if s.authLoader != nil {
-		return s.authLoader
-	}
-	return authn.ConfigLoader()
+	return s.authLoader
 }
 
 // authInitialize performs the one baseline refresh of startup (PLAN §5.B 第 1
-// 条): it establishes authGen AND the initial client token — the
-// auth.json-successfully-loaded value — that validateSecurity answers with.
-// It is called from New(), i.e. before Start can bind anything.
+// 条): it establishes authGen AND the initial client token — the per-process
+// token file's successfully-loaded value — that validateSecurity answers with.
+// It is called from New(), i.e. before Start can bind anything. Because New()
+// has just written that file (T12a), a successful Save normally makes this
+// refresh succeed; a failure keeps the unbaselined behaviour described below.
 //
 // A failed load is not fatal here: the authority keeps its empty, unbaselined
 // state, every remote request then answers 503, and validateSecurity refuses a
@@ -302,8 +306,9 @@ type authRequestBinding struct {
 	reg     *authn.Registration
 
 	// ac is T19's authentication context (PLAN §5.F 第 3 条): purpose/audience/
-	// expiry for a cookie-session request, the zero value for a master-token or
-	// empty-token pass-through, whose lifetime stays bounded by authGen alone.
+	// expiry for a cookie-session request, the zero value for a master-token
+	// request, whose lifetime stays bounded by authGen alone (the empty-token
+	// pass-through that also used to land here is gone since T13 #139 §2.2).
 	// Written before the binding is published, never mutated afterwards — the
 	// same discipline as the fields above — so a handler holding the request
 	// needs no synchronisation to read it.
@@ -319,8 +324,8 @@ type authRequestBinding struct {
 //   - a cookie-session request authenticated with a signed main lease: the
 //     purpose, the process audience and the lease's absolute expiry, exactly
 //     what authn.VerifyLease vouched for and nothing else;
-//   - a master-token API request (Bearer or query) or the empty-token
-//     pass-through: CookieSession false and Expiry zero, i.e. no lease
+//   - a master-token API request (Bearer or query): CookieSession false and
+//     Expiry zero, i.e. no lease
 //     lifetime is invented for a credential that never had one — such a
 //     session is retired by an authGen revocation only, never by a 24h clock
 //     (§2.5 第 4 条, T19 禁止项 "不给 API token 强加 24h").
@@ -454,7 +459,7 @@ func AuthGeneration(r *http.Request) (gen uint64, bound bool) {
 //     false — no credential was ever accepted, so there is nothing to report;
 //   - cookie-session request: CookieSession true with the purpose, audience and
 //     absolute expiry the lease verification vouched for;
-//   - master-token or empty-token pass-through: bound true with the ZERO
+//   - master-token request: bound true with the ZERO
 //     context — Expiry is deliberately zero, because such a credential has no
 //     lease lifetime and must not acquire one (§2.5 第 4 条).
 func AuthRequestContext(r *http.Request) (AuthContext, bool) {
@@ -527,7 +532,7 @@ func (s *Server) authBindRemoteRequest(r *http.Request, gen uint64) (*http.Reque
 // (PLAN §5.F 第 3/4 条). The ONLY thing an authentication context changes is
 // which ledger entry point the session enters through:
 //
-//   - zero expiry (master token, empty-token pass-through): plain Register —
+//   - zero expiry (master token; since T13 the only zero-expiry binding): plain Register —
 //     bit-for-bit the T14 behaviour, no clock read, no timer (§2.5 第 4 条);
 //   - a lease expiry (cookie session): RegisterExpiring, so the registry arms
 //     exactly one server-side timer for the lease's fixed deadline and the
@@ -578,9 +583,10 @@ func (s *Server) authUnbindRequest(r *http.Request) {
 
 // authBindAndServeRemote serves a remote request that has PASSED the token
 // gate: bind its generation, serve it with the bound request, unregister it on
-// the way out. It is the single call site shape for both authenticated paths of
-// withAuth — the non-empty token match and the empty-token pass-through — so
-// neither can forget the bind or the unregister (§5.B 第 2 条).
+// the way out. Since T13 (#139 §2.2) withAuth's token-match path reaches the
+// bind through the Context variant below, and this shape is the shared
+// zero-expiry body — tests and any future master-token call site use it — so
+// no path can forget the bind or the unregister (§5.B 第 2 条).
 //
 // Refusals are mapped here and nowhere else:
 //

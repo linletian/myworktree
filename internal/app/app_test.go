@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"myworktree/internal/config"
 	"myworktree/internal/framework"
 	"myworktree/internal/gitx"
 	"myworktree/internal/instance/opencode_web"
@@ -897,20 +896,11 @@ func TestHandleMain(t *testing.T) {
 }
 
 func TestWithAuth_LoopbackBypass(t *testing.T) {
-	tmpDir := t.TempDir()
-	testConfigPath := filepath.Join(tmpDir, "myworktree", "auth.json")
-	reset := config.SetPathForTest(func() (string, error) { return testConfigPath, nil })
-	defer reset()
-
-	if err := os.MkdirAll(filepath.Dir(testConfigPath), 0o755); err != nil {
-		t.Fatalf("mkdir failed: %v", err)
-	}
-	if err := os.WriteFile(testConfigPath, []byte(`{"auth_token":"test-token"}`), 0o600); err != nil {
-		t.Fatalf("write failed: %v", err)
-	}
-
+	// T12a: the client gate's source is the per-process token file New()
+	// initializes for THIS daemon — the legacy global auth.json seam is no
+	// longer part of the fixture.
 	nullLogger := log.New(os.Stderr, "", 0)
-	srv, err := New(Config{AuthToken: "test-token"}, nullLogger)
+	srv, err := New(Config{ClientAuthToken: "test-token", ClientAuthTokenSet: true}, nullLogger)
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
@@ -976,7 +966,8 @@ func TestWithAuth_LoopbackBypass(t *testing.T) {
 
 func TestWithAuth_NonLoopbackRequiresToken(t *testing.T) {
 	nullLogger := log.New(os.Stderr, "", 0)
-	srv, err := New(Config{AuthToken: "test-token"}, nullLogger)
+	// T12a: this daemon's own per-process token (TestMain's temp root).
+	srv, err := New(Config{ClientAuthToken: "test-token", ClientAuthTokenSet: true}, nullLogger)
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
@@ -998,20 +989,11 @@ func TestWithAuth_NonLoopbackRequiresToken(t *testing.T) {
 }
 
 func TestWithAuth_CookieToken(t *testing.T) {
-	tmpDir := t.TempDir()
-	testConfigPath := filepath.Join(tmpDir, "myworktree", "auth.json")
-	reset := config.SetPathForTest(func() (string, error) { return testConfigPath, nil })
-	defer reset()
-
-	if err := os.MkdirAll(filepath.Dir(testConfigPath), 0o755); err != nil {
-		t.Fatalf("mkdir failed: %v", err)
-	}
-	if err := os.WriteFile(testConfigPath, []byte(`{"auth_token":"test-token"}`), 0o600); err != nil {
-		t.Fatalf("write failed: %v", err)
-	}
-
+	// T12a: the client gate's source is the per-process token file New()
+	// initializes for THIS daemon — the legacy global auth.json seam is no
+	// longer part of the fixture.
 	nullLogger := log.New(os.Stderr, "", 0)
-	srv, err := New(Config{AuthToken: "test-token"}, nullLogger)
+	srv, err := New(Config{ClientAuthToken: "test-token", ClientAuthTokenSet: true}, nullLogger)
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
@@ -1083,20 +1065,11 @@ func TestWithAuth_CookieToken(t *testing.T) {
 }
 
 func TestWithAuth_RateLimiting(t *testing.T) {
-	tmpDir := t.TempDir()
-	testConfigPath := filepath.Join(tmpDir, "myworktree", "auth.json")
-	reset := config.SetPathForTest(func() (string, error) { return testConfigPath, nil })
-	defer reset()
-
-	if err := os.MkdirAll(filepath.Dir(testConfigPath), 0o755); err != nil {
-		t.Fatalf("mkdir failed: %v", err)
-	}
-	if err := os.WriteFile(testConfigPath, []byte(`{"auth_token":"test-token"}`), 0o600); err != nil {
-		t.Fatalf("write failed: %v", err)
-	}
-
+	// T12a: the client gate's source is the per-process token file New()
+	// initializes for THIS daemon — the legacy global auth.json seam is no
+	// longer part of the fixture.
 	nullLogger := log.New(os.Stderr, "", 0)
-	srv, err := New(Config{AuthToken: "test-token"}, nullLogger)
+	srv, err := New(Config{ClientAuthToken: "test-token", ClientAuthTokenSet: true}, nullLogger)
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
@@ -1212,20 +1185,11 @@ func TestIsValidRedirectPath(t *testing.T) {
 // authenticate on their plain relative navigations without ever carrying the
 // token in their own URL. The response also clears the legacy mw_token.
 func TestWithAuth_SyncsURLTokenToCookie(t *testing.T) {
-	tmpDir := t.TempDir()
-	testConfigPath := filepath.Join(tmpDir, "myworktree", "auth.json")
-	reset := config.SetPathForTest(func() (string, error) { return testConfigPath, nil })
-	defer reset()
-
-	if err := os.MkdirAll(filepath.Dir(testConfigPath), 0o755); err != nil {
-		t.Fatalf("mkdir failed: %v", err)
-	}
-	if err := os.WriteFile(testConfigPath, []byte(`{"auth_token":"test-token"}`), 0o600); err != nil {
-		t.Fatalf("write failed: %v", err)
-	}
-
+	// T12a: the client gate's source is the per-process token file New()
+	// initializes for THIS daemon — the legacy global auth.json seam is no
+	// longer part of the fixture.
 	nullLogger := log.New(os.Stderr, "", 0)
-	srv, err := New(Config{AuthToken: "test-token"}, nullLogger)
+	srv, err := New(Config{ClientAuthToken: "test-token", ClientAuthTokenSet: true}, nullLogger)
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}

@@ -29,11 +29,15 @@ import (
 //
 // Every token below is a synthetic test value and is NEVER printed, not even
 // on a mismatch (§2.2 第 8 条): assertToken reports lengths only. Scoped claim
-// (rework M5): in THIS file, every test that reaches config.Load — directly or
-// through authn.ConfigLoader — points it at a t.TempDir() path (the M3①
-// fixture counts its reads through that path function itself), so nothing in
-// this file reads or writes the real ~/.config/myworktree/auth.json
-// (AGENTS.md §8). Tests that inject a loader never touch any file at all.
+// (rework M5 + T12a): in THIS file every token file a test touches lives
+// under a t.TempDir()/TestMain temp root — the process-auth store AND the
+// legacy config path seam — so nothing here reads or writes the real
+// ~/.config/myworktree (AGENTS.md §8). Tests that inject a loader never
+// touch any file at all.
+// T12a: this file's client-token tests run on the per-process token store
+// (TestMain's temp root + rotateProcessToken), NOT on the legacy global
+// auth.json; remaining config.SetPathForTest uses in this package belong to
+// the global-config (LogBufferBytes) surfaces that still legitimately exist.
 // Nothing here claims the same for tests in other files of this package.
 
 // Synthetic, distinct and deliberately different in length, so the token-free
@@ -57,8 +61,11 @@ func assertToken(t *testing.T, got, want, what string) {
 	}
 }
 
-// writeAuthToken writes auth.json holding token ("" = a successfully loaded
-// EMPTY token) without ever echoing it.
+// writeAuthToken writes a raw auth.json-shaped file at path ("" = a
+// successfully loaded EMPTY token) without ever echoing the token. Tests use
+// it on per-process token paths for the rotate/corrupt shapes; rotation of a
+// healthy file normally goes through rotateProcessToken (production atomicity).'
+
 func writeAuthToken(t *testing.T, path, token string) {
 	t.Helper()
 	body := `{"auth_token":""}`
@@ -70,26 +77,22 @@ func writeAuthToken(t *testing.T, path, token string) {
 	}
 }
 
-// authTestConfigFile points config.Load at a temp auth.json holding token and
-// returns its path so a test can rotate it like an external `mw config` would.
-func authTestConfigFile(t *testing.T, token string) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "auth.json")
-	writeAuthToken(t, path, token)
-	restore := config.SetPathForTest(func() (string, error) { return path, nil })
-	t.Cleanup(restore)
-	return path
-}
-
 // newAuthLifecycleServer builds the package's isolated test server with the
-// exact authentication fields New() assigns (centre + ConfigLoader + 1s), so
-// the production accessors are exercised without touching the real user data
-// dir. The injecting tests then replace authLoader.
+// exact authentication fields New() assigns (centre + per-process loader for
+// a fresh valid daemonID + 1s), so the production accessors are exercised
+// without touching the real user data dir; the process-auth base is TestMain's
+// temp root, so each fixture owns its own token file. The injecting tests then
+// replace authLoader or rotate the per-process file.
 func newAuthLifecycleServer(t *testing.T) *Server {
 	t.Helper()
 	srv, _ := newIsolatedTestServer(t, store.State{})
+	id, err := newDaemonInstanceID()
+	if err != nil {
+		t.Fatalf("mint fixture daemon id: %v", err)
+	}
+	srv.daemonID = id
 	srv.authRev = authn.New()
-	srv.authLoader = authn.ConfigLoader()
+	srv.authLoader = authn.ProcessConfigLoader(id)
 	srv.authPollInterval = authn.DefaultPollInterval
 	return srv
 }
@@ -116,15 +119,16 @@ func loginPost(token string) *http.Request {
 	return req
 }
 
-// TestNewEstablishesCentreBaselineAndClientToken proves §5.B 第 1 条 through the
-// production constructor: New() creates the centre and performs ONE initial
-// Refresh through authn.ConfigLoader, establishing the baseline and the initial
-// client token — and it never consults s.cfg.AuthToken for that.
+// TestNewEstablishesCentreBaselineAndClientToken proves §5.B 第 1 条 + T12a
+// §6.B 第 2 条 through the production constructor: New() initializes THIS
+// process's token file (explicit ClientAuthToken verbatim here), creates the
+// centre and performs ONE initial Refresh through the per-process loader,
+// establishing the baseline and the initial client token — and no startup
+// config field other than the client token pair feeds that decision.
 func TestNewEstablishesCentreBaselineAndClientToken(t *testing.T) {
-	authTestConfigFile(t, authTokAlpha)
 	out := &lockedLogBuffer{}
 
-	srv, err := New(Config{ListenAddr: "127.0.0.1:0", AuthToken: authTokFlag}, log.New(out, "", 0))
+	srv, err := New(Config{ListenAddr: "127.0.0.1:0", ClientAuthToken: authTokFlag, ClientAuthTokenSet: true}, log.New(out, "", 0))
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
@@ -134,50 +138,56 @@ func TestNewEstablishesCentreBaselineAndClientToken(t *testing.T) {
 	if !snap.BaselineSet || !snap.LastLoadOK {
 		t.Fatalf("New() must leave a baselined, healthy authority: baseline=%v lastOK=%v", snap.BaselineSet, snap.LastLoadOK)
 	}
-	assertToken(t, snap.Token, authTokAlpha, "centre baseline token comes from auth.json")
+	assertToken(t, snap.Token, authTokFlag, "centre baseline token comes from the per-process file New() just wrote")
 	tok, ok := srv.authClientToken()
 	if !ok {
 		t.Fatal("the initial client token must be available after New()")
 	}
-	assertToken(t, tok, authTokAlpha, "initial client token is the file value, not the flag")
+	assertToken(t, tok, authTokFlag, "initial client token is the per-process file value")
 	if strings.Contains(out.String(), "[authn] initial token load failed") {
 		t.Fatal("a healthy initial load must not log the failure line")
 	}
-	if strings.Contains(out.String(), authTokAlpha) || strings.Contains(out.String(), authTokFlag) {
+	if strings.Contains(out.String(), authTokFlag) {
 		t.Fatal("no token, fragment or path may reach the log")
+	}
+	// The opencode upstream credential is INDEPENDENT: no explicit
+	// --opencode-auth means a fresh in-memory random value, never the client
+	// token (§2.3 第 1 条, §6.B 第 5 条).
+	if srv.opencodeAuthToken == authTokFlag || srv.opencodeAuthToken == "" {
+		t.Fatal("the opencode upstream credential must be independent from the client token")
 	}
 }
 
-// TestNewLogsTokenFreeFailureOnUnreadableFile proves the failure side of the
-// same initial refresh: the authority stays unbaselined, the log line carries
-// no token and no path, and the client token reports "unknown".
-func TestNewLogsTokenFreeFailureOnUnreadableFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "auth.json")
-	if err := os.WriteFile(path, []byte(`{"auth_token":`), 0o600); err != nil {
-		t.Fatalf("write truncated auth.json: %v", err)
+// TestNewFailsTokenFreeWhenStoreUnusable is the T12a failure side: when the
+// per-process store itself cannot be written (the auth directory is shadowed
+// by a regular file here), New() refuses startup with a STATIC error — no
+// token, no path, no account name — and no half-built Server escapes.
+func TestNewFailsTokenFreeWhenStoreUnusable(t *testing.T) {
+	base := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(base, "myworktree"), 0o700); err != nil {
+		t.Fatalf("seed base: %v", err)
 	}
-	restore := config.SetPathForTest(func() (string, error) { return path, nil })
+	blocker := filepath.Join(base, "myworktree", "auth")
+	if err := os.WriteFile(blocker, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatalf("shadow the auth dir: %v", err)
+	}
+	restore := config.SetProcessAuthConfigDirForTest(func() (string, error) { return base, nil })
 	t.Cleanup(restore)
 
 	out := &lockedLogBuffer{}
-	srv, err := New(Config{ListenAddr: "127.0.0.1:0", AuthToken: authTokFlag}, log.New(out, "", 0))
-	if err != nil {
-		t.Fatalf("New() must not fail on an unreadable token file (the gate answers 503 instead): %v", err)
+	srv, err := New(Config{ListenAddr: "127.0.0.1:0", ClientAuthToken: authTokFlag, ClientAuthTokenSet: true}, log.New(out, "", 0))
+	if err == nil {
+		srv.Shutdown()
+		t.Fatal("New() must refuse startup when its own token store cannot be written")
 	}
-	t.Cleanup(srv.Shutdown)
-
-	if _, ok := srv.authClientToken(); ok {
-		t.Fatal("a parse failure must leave the client token unknown, not empty-and-fine")
+	if srv != nil {
+		t.Fatal("a refused New() must not hand back a Server")
 	}
-	if srv.AuthnCenter().Snapshot().BaselineSet {
-		t.Fatal("a failed initial load must not set a baseline")
+	if !strings.Contains(err.Error(), "per-process auth token initialization failed") {
+		t.Fatalf("New() error must be the static initialization failure, got: %v", err)
 	}
-	logged := out.String()
-	if !strings.Contains(logged, "[authn] initial token load failed") {
-		t.Fatalf("the startup failure must be observable once in the log; log=%q", logged)
-	}
-	if strings.Contains(logged, path) || strings.Contains(logged, authTokFlag) {
-		t.Fatalf("the failure line must carry neither the path nor a token; log=%q", logged)
+	if strings.Contains(err.Error(), base) || strings.Contains(err.Error(), blocker) || strings.Contains(err.Error(), authTokFlag) {
+		t.Fatalf("the New() error must carry neither a path nor a token; err=%q", err.Error())
 	}
 }
 
@@ -203,8 +213,8 @@ func TestLoginPostSplitsConfigError503FromBadToken401(t *testing.T) {
 	})
 
 	t.Run("bad token stays 401", func(t *testing.T) {
-		authTestConfigFile(t, authTokAlpha)
 		srv := newAuthLifecycleServer(t)
+		rotateProcessToken(t, srv.DaemonInstanceID(), authTokAlpha)
 
 		rec := httptest.NewRecorder()
 		srv.handleLogin(rec, loginPost("wrong-"+authTokBravo))
@@ -220,8 +230,8 @@ func TestLoginPostSplitsConfigError503FromBadToken401(t *testing.T) {
 	})
 
 	t.Run("good token still 302 with lease cookie", func(t *testing.T) {
-		authTestConfigFile(t, authTokAlpha)
 		srv := newAuthLifecycleServer(t)
+		rotateProcessToken(t, srv.DaemonInstanceID(), authTokAlpha)
 		srv.daemonID = t16Audience
 
 		rec := httptest.NewRecorder()
@@ -255,23 +265,45 @@ func TestLoginPostSplitsConfigError503FromBadToken401(t *testing.T) {
 		}
 	})
 
-	t.Run("empty token file keeps the pre-existing accept and the flag never overrides", func(t *testing.T) {
-		authTestConfigFile(t, "")
+	t.Run("empty token file answers 400 for any form token", func(t *testing.T) {
+		// #139 §2.2 (T13): the old 401-on-empty-master is REPLACED by a 400
+		// "auth token not configured on server" — empty master is a config
+		// state, and NO form token (the flag value here, or an empty one) can
+		// log in under it. Intent preserved: the flag never overrides the file.
 		srv := newAuthLifecycleServer(t)
-		srv.cfg.AuthToken = authTokFlag
+		rotateProcessToken(t, srv.DaemonInstanceID(), "")
+		srv.cfg.OpencodeAuthToken = authTokFlag
 
 		rec := httptest.NewRecorder()
 		srv.handleLogin(rec, loginPost(authTokFlag))
-		if rec.Code != http.StatusUnauthorized {
-			t.Fatalf("POST /login with the FLAG token while auth.json is empty = %d, want 401 (§2.1: auth.json is the client truth)", rec.Code)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST /login with the FLAG token while the per-process file is EMPTY = %d, want 400 (§2.2: token-free master is a configuration state)", rec.Code)
+		}
+		if body := strings.TrimSpace(rec.Body.String()); body != "auth token not configured on server" {
+			t.Fatalf("400 body = %q, want the fixed token-free text", body)
+		}
+		if cookies := rec.Result().Cookies(); len(cookies) != 0 {
+			t.Fatalf("an empty-master login must mint nothing, got %d cookies", len(cookies))
+		}
+		// An EMPTY form token under an EMPTY master: same 400, never 302/200.
+		rec = httptest.NewRecorder()
+		srv.handleLogin(rec, loginPost(""))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST /login with an EMPTY form token under an EMPTY master = %d, want 400", rec.Code)
+		}
+		if body := strings.TrimSpace(rec.Body.String()); body != "auth token not configured on server" {
+			t.Fatalf("empty-form 400 body = %q, want the fixed token-free text", body)
+		}
+		if cookies := rec.Result().Cookies(); len(cookies) != 0 {
+			t.Fatalf("the empty-form rejection must mint nothing, got %d cookies", len(cookies))
 		}
 	})
 }
 
 // TestWithAuthGatesThroughCentre pins that withAuth's decision comes from the
 // centre and that every preserved behaviour is intact: 503 on unknown, empty
-// token switches the remote gate off, mismatch keeps 401/302, loopback and
-// same-origin bypass run before any refresh.
+// token fail-closes remote requests (#139 §2.2, T13), mismatch keeps 401/302,
+// loopback and same-origin bypass run before any refresh.
 func TestWithAuthGatesThroughCentre(t *testing.T) {
 	newHandler := func(t *testing.T, loader authn.Loader) (*Server, http.Handler) {
 		t.Helper()
@@ -296,12 +328,42 @@ func TestWithAuthGatesThroughCentre(t *testing.T) {
 		}
 	})
 
-	t.Run("empty token passes", func(t *testing.T) {
+	t.Run("empty token fails remote requests closed", func(t *testing.T) {
+		// #139 §2.2 (T13): the old "empty token passes" 200 is EXPLICITLY
+		// reversed — a successfully loaded EMPTY token is a configuration
+		// state that verifies nothing, so an uncredentialed remote API client
+		// now gets 401, never 200 and never a mint.
 		_, h := newHandler(t, func() (string, error) { return "", nil })
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, remoteRequest(http.MethodGet, "/test", ""))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("a successfully loaded EMPTY token = %d, want 200 (remote gate off, not everyone locked out)", rec.Code)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("a successfully loaded EMPTY token = %d, want 401 for an API client (§2.2: no more uncredentialed 200)", rec.Code)
+		}
+		if body := strings.TrimSpace(rec.Body.String()); body != "unauthorized" {
+			t.Fatalf("401 body = %q, want the pinned %q", body, "unauthorized")
+		}
+		if cookies := rec.Result().Cookies(); len(cookies) != 0 {
+			t.Fatalf("the empty-token rejection must mint nothing, got %d cookies", len(cookies))
+		}
+		// Browsers take the SAME re-login shape as a mismatch: 302 with next.
+		browserReq := remoteRequest(http.MethodGet, "/worktrees/wt-1", "")
+		browserReq.Header.Set("Accept", "text/html")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, browserReq)
+		if rec.Code != http.StatusFound {
+			t.Fatalf("empty-token browser request = %d, want 302", rec.Code)
+		}
+		if loc := rec.Header().Get("Location"); loc != "/login?next=%2Fworktrees%2Fwt-1" {
+			t.Fatalf("empty-token redirect = %q, want the next-carrying login redirect", loc)
+		}
+		if cookies := rec.Result().Cookies(); len(cookies) != 0 {
+			t.Fatalf("the empty-token redirect must mint nothing, got %d cookies", len(cookies))
+		}
+		// A presented credential changes nothing in this state: still 401.
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, remoteRequest(http.MethodGet, "/test", authTokBravo))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("any credential under an EMPTY master = %d, want 401", rec.Code)
 		}
 	})
 
@@ -337,13 +399,13 @@ func TestWithAuthGatesThroughCentre(t *testing.T) {
 		}
 	})
 
-	t.Run("flag token is not a client credential", func(t *testing.T) {
+	t.Run("opencode upstream token is not a client credential", func(t *testing.T) {
 		srv, h := newHandler(t, func() (string, error) { return authTokAlpha, nil })
-		srv.cfg.AuthToken = authTokFlag
+		srv.cfg.OpencodeAuthToken = authTokFlag
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, remoteRequest(http.MethodGet, "/test", authTokFlag))
 		if rec.Code != http.StatusUnauthorized {
-			t.Fatalf("the -auth value must not authenticate a remote client (now %d, want 401) — §4.2 第 7 条", rec.Code)
+			t.Fatalf("the opencode upstream credential must not authenticate a remote client (now %d, want 401) — §2.3 第 1 条, §4.2 第 7 条", rec.Code)
 		}
 	})
 
@@ -395,8 +457,8 @@ func TestWithAuthGatesThroughCentre(t *testing.T) {
 	})
 
 	t.Run("cookie session and rate limit survive", func(t *testing.T) {
-		authTestConfigFile(t, authTokAlpha)
 		srv, h := newHandler(t, nil)
+		rotateProcessToken(t, srv.DaemonInstanceID(), authTokAlpha)
 		srv.daemonID = t16Audience
 
 		// T16: the legacy mw_token cookie no longer authenticates — re-login.
@@ -461,8 +523,8 @@ func TestValidateSecurityUsesCentreClientToken(t *testing.T) {
 	}
 
 	t.Run("empty file on non-loopback fails", func(t *testing.T) {
-		authTestConfigFile(t, "")
 		srv := newAuthLifecycleServer(t)
+		rotateProcessToken(t, srv.DaemonInstanceID(), "")
 		srv.cfg.ListenAddr = "0.0.0.0:8080"
 		centreAt(t, srv)
 		if err := srv.validateSecurity(); err == nil {
@@ -471,44 +533,46 @@ func TestValidateSecurityUsesCentreClientToken(t *testing.T) {
 	})
 
 	t.Run("flag token cannot mask an empty file", func(t *testing.T) {
-		authTestConfigFile(t, "")
 		srv := newAuthLifecycleServer(t)
+		rotateProcessToken(t, srv.DaemonInstanceID(), "")
 		srv.cfg.ListenAddr = "0.0.0.0:8080"
-		srv.cfg.AuthToken = authTokFlag
+		srv.cfg.OpencodeAuthToken = authTokFlag
 		centreAt(t, srv)
 		if err := srv.validateSecurity(); err == nil {
 			t.Fatal("a non-empty --auth must not validate a listener whose auth.json is empty (§2.1 显式 -auth 新语义)")
 		}
 	})
 
-	t.Run("unreadable file cannot be masked either", func(t *testing.T) {
-		// A directory in place of auth.json: os.ReadFile fails with EISDIR
-		// deterministically, permission bits and root included.
-		path := t.TempDir()
-		restore := config.SetPathForTest(func() (string, error) { return path, nil })
-		t.Cleanup(restore)
-
+	t.Run("damaged file cannot be masked either", func(t *testing.T) {
+		// Truncated JSON in the per-process file: the parse fails
+		// deterministically, permission bits and root included, and the
+		// loader never repairs or regenerates it.
 		srv := newAuthLifecycleServer(t)
+		rotateProcessToken(t, srv.DaemonInstanceID(), authTokAlpha)
+		path := processAuthPathOfTest(t, srv.DaemonInstanceID())
+		if err := os.WriteFile(path, []byte(`{"auth_token":`), 0o600); err != nil {
+			t.Fatalf("corrupt process token file: %v", err)
+		}
 		srv.cfg.ListenAddr = "0.0.0.0:8080"
-		srv.cfg.AuthToken = authTokFlag
+		srv.cfg.OpencodeAuthToken = authTokFlag
 		if _, ok := srv.authClientToken(); ok {
-			t.Fatal("an unreadable auth.json must report no client token")
+			t.Fatal("a damaged per-process token file must report no client token")
 		}
 		if err := srv.validateSecurity(); err == nil {
-			t.Fatal("an unreadable auth.json must fail a non-loopback startup even with --auth set")
+			t.Fatal("a damaged per-process token file must fail a non-loopback startup")
 		}
 	})
 
 	t.Run("file value wins over a different flag value", func(t *testing.T) {
-		authTestConfigFile(t, authTokAlpha)
 		srv := newAuthLifecycleServer(t)
+		rotateProcessToken(t, srv.DaemonInstanceID(), authTokAlpha)
 		srv.cfg.ListenAddr = "0.0.0.0:8080"
-		srv.cfg.AuthToken = authTokFlag
+		srv.cfg.OpencodeAuthToken = authTokFlag
 		centreAt(t, srv)
 		if err := srv.validateSecurity(); err != nil {
 			t.Fatalf("a non-empty auth.json must validate the listener whatever the flag says: %v", err)
 		}
-		assertToken(t, srv.cfg.AuthToken, authTokFlag, "--auth keeps its own value for the opencode upstream")
+		assertToken(t, srv.cfg.OpencodeAuthToken, authTokFlag, "--auth keeps its own value for the opencode upstream")
 		h := srv.withAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		}))
@@ -525,8 +589,8 @@ func TestValidateSecurityUsesCentreClientToken(t *testing.T) {
 	})
 
 	t.Run("loopback is unaffected", func(t *testing.T) {
-		authTestConfigFile(t, "")
 		srv := newAuthLifecycleServer(t)
+		rotateProcessToken(t, srv.DaemonInstanceID(), "")
 		srv.cfg.ListenAddr = "127.0.0.1:8080"
 		if err := srv.validateSecurity(); err != nil {
 			t.Fatalf("loopback keeps the existing trust model, got %v", err)
@@ -534,10 +598,10 @@ func TestValidateSecurityUsesCentreClientToken(t *testing.T) {
 	})
 
 	t.Run("non-loopback Start fails before binding anything", func(t *testing.T) {
-		authTestConfigFile(t, "")
 		srv := newAuthLifecycleServer(t)
+		rotateProcessToken(t, srv.DaemonInstanceID(), "")
 		srv.cfg.ListenAddr = "0.0.0.0:0"
-		srv.cfg.AuthToken = authTokFlag
+		srv.cfg.OpencodeAuthToken = authTokFlag
 		if _, err := srv.Start(); err == nil {
 			srv.Shutdown()
 			t.Fatal("Start must refuse a non-loopback listener without a client token")
@@ -556,8 +620,9 @@ func TestValidateSecurityUsesCentreClientToken(t *testing.T) {
 // temp auth.json bumps authGen without any request, and the gate then accepts
 // the new token and rejects the old one.
 func TestStartRunsPollerAndDetectsExternalRotation(t *testing.T) {
-	path := authTestConfigFile(t, authTokAlpha)
 	srv := newAuthLifecycleServer(t)
+	path := processAuthPathOfTest(t, srv.DaemonInstanceID())
+	rotateProcessToken(t, srv.DaemonInstanceID(), authTokAlpha)
 	srv.authPollInterval = 20 * time.Millisecond
 	if res := srv.authInitialize(); !res.OK || !res.Initialized {
 		t.Fatalf("the initial refresh must establish the baseline, ok=%v initialized=%v", res.OK, res.Initialized)
@@ -616,8 +681,9 @@ func TestStartRunsPollerAndDetectsExternalRotation(t *testing.T) {
 // Shutdown the loop is gone (no further ticks, no detection), Shutdown is
 // idempotent, and the authority's poller slot is free again.
 func TestShutdownStopsPollerAndJoins(t *testing.T) {
-	path := authTestConfigFile(t, authTokAlpha)
 	srv := newAuthLifecycleServer(t)
+	path := processAuthPathOfTest(t, srv.DaemonInstanceID())
+	rotateProcessToken(t, srv.DaemonInstanceID(), authTokAlpha)
 	srv.authPollInterval = 20 * time.Millisecond
 	if _, err := srv.Start(); err != nil {
 		t.Fatalf("Start failed: %v", err)
@@ -661,9 +727,10 @@ func TestShutdownStopsPollerAndJoins(t *testing.T) {
 // poller stays alive and keeps ticking through it — i.e. the hook neither
 // self-joined Stop nor blocked the daemon's only detector.
 func TestPollEventHookIsTokenFreeAndNonBlocking(t *testing.T) {
-	path := authTestConfigFile(t, authTokAlpha)
 	out := &lockedLogBuffer{}
 	srv := newAuthLifecycleServer(t)
+	path := processAuthPathOfTest(t, srv.DaemonInstanceID())
+	rotateProcessToken(t, srv.DaemonInstanceID(), authTokAlpha)
 	srv.logger = log.New(out, "", 0)
 	srv.authPollInterval = 20 * time.Millisecond
 	// Baseline BEFORE Start, exactly as New() does it in production. Without
@@ -745,11 +812,11 @@ func TestNoRegisterCallSitesYet(t *testing.T) {
 // be bound. It also pins the converse: the rollback of a failed Start must not
 // touch the FOREIGN poller that is legitimately holding the slot.
 func TestStartRollsBackPollerWhenRoguePollerHoldsSlot(t *testing.T) {
-	authTestConfigFile(t, authTokAlpha)
 	srv := newAuthLifecycleServer(t)
+	rotateProcessToken(t, srv.DaemonInstanceID(), authTokAlpha)
 	srv.cfg.ListenAddr = "127.0.0.1:0"
 
-	rogue := authn.NewPollerWithInterval(srv.AuthnCenter(), authn.ConfigLoader(), 10*time.Millisecond)
+	rogue := authn.NewPollerWithInterval(srv.AuthnCenter(), func() (string, error) { return authTokAlpha, nil }, 10*time.Millisecond)
 	if err := rogue.Start(); err != nil {
 		t.Fatalf("the foreign poller must be able to claim the slot: %v", err)
 	}
@@ -778,8 +845,8 @@ func TestStartRollsBackPollerWhenRoguePollerHoldsSlot(t *testing.T) {
 // hand back the goroutine and release the authority's single slot. Removing the
 // stopPollerOnErr() call at the bind site turns this red (变异探针).
 func TestStartRollsBackPollerWhenListenFails(t *testing.T) {
-	authTestConfigFile(t, authTokAlpha)
 	srv := newAuthLifecycleServer(t)
+	rotateProcessToken(t, srv.DaemonInstanceID(), authTokAlpha)
 	// ":99999" is non-loopback to the host splitter, so the centre's client
 	// token has to be loaded for validateSecurity to let Start proceed as far
 	// as the bind — which is exactly where this test wants to fail.
@@ -806,7 +873,7 @@ func TestStartRollsBackPollerWhenListenFails(t *testing.T) {
 	}
 	// The authoritative proof of the join: the authority's single slot is free
 	// again, so another poller can claim it.
-	reclaim := authn.NewPollerWithInterval(srv.AuthnCenter(), authn.ConfigLoader(), 10*time.Millisecond)
+	reclaim := authn.NewPollerWithInterval(srv.AuthnCenter(), func() (string, error) { return authTokAlpha, nil }, 10*time.Millisecond)
 	if err := reclaim.Start(); err != nil {
 		t.Fatalf("the rollback must have released the poller slot: %v", err)
 	}
@@ -856,17 +923,21 @@ func TestStartStartsNoPollerWithoutExplicitLoader(t *testing.T) {
 	// withdraws the background poll only), and then the counter stays frozen
 	// across six production poll intervals: no goroutine is polling behind the
 	// scenes.
-	if _, ok := srv.authRefreshForRequest(); !ok {
-		t.Fatal("the per-request gate must still resolve a loader and answer ok")
+	// T12a (§6.B 第 3 条) hardened M3① further: with NO loader there is also
+	// no global fallback any more. The per-request gate answers "unknown"
+	// (its caller answers 503) and the legacy config path is resolved ZERO
+	// times — a loader-less server touches no token source at all.
+	if _, ok := srv.authRefreshForRequest(); ok {
+		t.Fatal("T12a: a loader-less server must answer unknown (503), not fall back to the legacy global config")
 	}
-	if got := atomic.LoadInt64(&pathResolutions); got != 1 {
-		t.Fatalf("one explicit request must cost exactly one resolution, got %d", got)
+	if got := atomic.LoadInt64(&pathResolutions); got != 0 {
+		t.Fatalf("T12a: no request path may resolve the legacy config, got %d", got)
 	}
 	// Two and a half production poll intervals: enough to catch a poller that
 	// exists but ticks slowly, cheap enough for the suite. The structural proof
 	// above (no poller was ever built) is the primary one.
 	time.Sleep(2*authn.DefaultPollInterval + 500*time.Millisecond)
-	if got := atomic.LoadInt64(&pathResolutions); got != 1 {
+	if got := atomic.LoadInt64(&pathResolutions); got != 0 {
 		t.Fatalf("M3①: the background must stay silent, resolutions=%d after 2.5 poll intervals", got)
 	}
 	// The goroutine-level proof: no poller loop exists anywhere in this process
@@ -879,7 +950,7 @@ func TestStartStartsNoPollerWithoutExplicitLoader(t *testing.T) {
 	}
 
 	// And because nothing claimed it, the authority's slot is free.
-	free := authn.NewPollerWithInterval(srv.AuthnCenter(), authn.ConfigLoader(), 10*time.Millisecond)
+	free := authn.NewPollerWithInterval(srv.AuthnCenter(), func() (string, error) { return authTokAlpha, nil }, 10*time.Millisecond)
 	if err := free.Start(); err != nil {
 		t.Fatalf("the poller slot must be unclaimed, got %v", err)
 	}
@@ -909,7 +980,7 @@ func assertPollerRolledBack(t *testing.T, srv *Server, branch string) {
 	if stats.Running {
 		t.Fatalf("%s: the poller still reports running after the rollback: %+v", branch, stats)
 	}
-	reclaim := authn.NewPollerWithInterval(srv.AuthnCenter(), authn.ConfigLoader(), 10*time.Millisecond)
+	reclaim := authn.NewPollerWithInterval(srv.AuthnCenter(), func() (string, error) { return authTokAlpha, nil }, 10*time.Millisecond)
 	if err := reclaim.Start(); err != nil {
 		t.Fatalf("%s: the rollback must have released the authority's poller slot: %v", branch, err)
 	}
@@ -920,8 +991,8 @@ func assertPollerRolledBack(t *testing.T, srv *Server, branch string) {
 // dataDir is a path UNDER A REGULAR FILE, so os.MkdirAll fails with ENOTDIR
 // deterministically (root included, no permissions involved, no sandbox).
 func TestStartRollsBackPollerWhenDataDirCreationFails(t *testing.T) {
-	authTestConfigFile(t, authTokAlpha)
 	srv := newAuthLifecycleServer(t)
+	rotateProcessToken(t, srv.DaemonInstanceID(), authTokAlpha)
 	srv.cfg.ListenAddr = "127.0.0.1:0"
 	blocker := filepath.Join(t.TempDir(), "not-a-dir")
 	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
@@ -942,8 +1013,8 @@ func TestStartRollsBackPollerWhenDataDirCreationFails(t *testing.T) {
 // EISDIR — a real read error, deliberately NOT errInvalidRepoListenPort, which
 // is the branch resolveRepoListenAddr propagates as its own failure.
 func TestStartRollsBackPollerWhenListenAddrResolutionFails(t *testing.T) {
-	authTestConfigFile(t, authTokAlpha)
 	srv := newAuthLifecycleServer(t)
+	rotateProcessToken(t, srv.DaemonInstanceID(), authTokAlpha)
 	srv.cfg.ListenAddr = "127.0.0.1:0"
 	if err := os.MkdirAll(filepath.Join(srv.dataDir, "server.json"), 0o755); err != nil {
 		t.Fatalf("make server.json a directory: %v", err)
@@ -1100,11 +1171,14 @@ func TestWithAuthBindsRemoteTokenMatchAndUnregistersOnReturn(t *testing.T) {
 	}
 }
 
-// TestWithAuthEmptyTokenPassThroughBindsAndSetAuthRevokesIt is the second half
-// of §5.B 第 2 条: 空 token 放行也绑定. A remote request that got in while the
-// gate was off is still bound, so the moment an operator runs set-auth the
-// connection is revoked — the whole purpose of binding the pass-through. The
-// handler blocks so the revocation provably lands WHILE the request is live.
+// TestWithAuthEmptyTokenPassThroughBindsAndSetAuthRevokesIt is the #139 §2.2
+// rework of the old "空 token 放行也绑定" pin: since T13 an EMPTY token admits
+// NOTHING, so the empty-token era leaves no connection to revoke — the
+// fail-closed gate is the strongest form of the original guarantee. The test
+// keeps the same shape and intent: remote requests under an empty token are
+// rejected without ever entering the ledger; the set-auth bump therefore
+// revokes zero connections; and the empty → non-empty transition restores
+// authentication for the new token, bound to the new generation.
 func TestWithAuthEmptyTokenPassThroughBindsAndSetAuthRevokesIt(t *testing.T) {
 	srv := newAuthLifecycleServer(t)
 	var loaded atomic.Value
@@ -1113,73 +1187,72 @@ func TestWithAuthEmptyTokenPassThroughBindsAndSetAuthRevokesIt(t *testing.T) {
 	if res := srv.authInitialize(); !res.OK || !res.Initialized {
 		t.Fatalf("an empty token must still baseline the authority: ok=%v initialized=%v", res.OK, res.Initialized)
 	}
-	wantGen := srv.AuthnCenter().Snapshot().AuthGen
-
-	var (
-		bound          *http.Request
-		genDuring      uint64
-		boundDuring    bool
-		liveDuring     int
-		revokedAtServe bool
-	)
-	inside := make(chan struct{})
-	release := make(chan struct{})
-	done := make(chan struct{})
+	genAtEmpty := srv.AuthnCenter().Snapshot().AuthGen
 
 	h := srv.withAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		bound = r
-		genDuring, boundDuring = AuthGeneration(r)
-		liveDuring = int(srv.AuthnCenter().LiveRegistrations())
-		close(inside)
-		<-release
-		revokedAtServe = AuthRevoked(r)
+		t.Error("an empty-token request must never reach the handler")
 		w.WriteHeader(http.StatusOK)
 	}))
-	go func() {
-		defer close(done)
-		h.ServeHTTP(httptest.NewRecorder(), remoteRequest(http.MethodGet, "/stream/logs", ""))
-	}()
 
-	<-inside
-	if genDuring != wantGen || !boundDuring {
-		t.Fatalf("empty-token pass-through must bind the current generation: gen=%d bound=%v", genDuring, boundDuring)
+	// The very request the old pass-through served (a log-stream GET, Accept
+	// json) is now an API 401 that binds nothing.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, remoteRequest(http.MethodGet, "/stream/logs", ""))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("empty-token remote request = %d, want 401 (fail-closed, no pass-through)", rec.Code)
 	}
-	if liveDuring != 1 {
-		t.Fatalf("the pass-through must occupy the ledger while live, live=%d", liveDuring)
+	// And a browser GET takes the 302 re-login shape, again binding nothing.
+	browserReq := remoteRequest(http.MethodGet, "/stream/logs", "")
+	browserReq.Header.Set("Accept", "text/html")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, browserReq)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("empty-token browser request = %d, want 302", rec.Code)
 	}
-	if authBindingFromRequest(bound) == nil {
-		t.Fatal("an empty-token pass-through must carry a binding")
+	if live := srv.AuthnCenter().LiveRegistrations(); live != 0 {
+		t.Fatalf("empty-token rejections must bind nothing, live=%d", live)
 	}
 
 	// `mw config set-auth` from another process, as the poller would see it.
+	// Nothing was admitted while the token was empty, so the bump revokes
+	// exactly zero connections — the original "set-auth revokes the
+	// empty-token-era connections" guarantee, now vacuously and structurally
+	// true because such connections were never established.
 	loaded.Store(authTokBravo)
-	if res := srv.AuthnCenter().Refresh(srv.tokenLoader()); !res.Bumped || res.RevokedConns != 1 {
-		t.Fatalf("set-auth must bump and revoke the pass-through: bumped=%v revokedConns=%d", res.Bumped, res.RevokedConns)
-	}
-	requireClosed(t, AuthRevokeNotify(bound), "empty-token request after set-auth")
-	if !AuthRevoked(bound) {
-		t.Fatal("the revoked pass-through must report revoked")
+	if res := srv.AuthnCenter().Refresh(srv.tokenLoader()); !res.Bumped || res.Gen != genAtEmpty+1 || res.RevokedConns != 0 {
+		t.Fatalf("empty → non-empty must bump without revoking phantom connections: bumped=%v gen=%d revokedConns=%d", res.Bumped, res.Gen, res.RevokedConns)
 	}
 
-	close(release)
-	<-done
-	if !revokedAtServe {
-		t.Fatal("the handler must observe the revocation before it returns")
+	// 空 → 非空: authentication resumes for the NEW token, bound to the NEW
+	// generation (§2.2 空 → 非空 行).
+	var (
+		boundGen  uint64
+		boundLive bool
+	)
+	served := srv.withAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		boundGen, boundLive = AuthGeneration(r)
+		w.WriteHeader(http.StatusOK)
+	}))
+	rec = httptest.NewRecorder()
+	served.ServeHTTP(rec, remoteRequest(http.MethodGet, "/stream/logs", authTokBravo))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("the new token after set-auth = %d, want 200", rec.Code)
 	}
-	// After the revoke the entry is already detached by the authority, so the
-	// request's own unregister is the documented false, and the channel stays
-	// closed — a late teardown never erases the revocation.
-	b := authBindingFromRequest(bound)
-	if b.reg != nil && b.reg.Unregister() {
-		t.Fatal("unregister after a revoke must report false (the authority detached it first)")
+	if !boundLive || boundGen != genAtEmpty+1 {
+		t.Fatalf("the post-set-auth request must bind the new generation: gen=%d bound=%v", boundGen, boundLive)
+	}
+	// The old (empty-credential) request still answers 401 in the new state.
+	rec = httptest.NewRecorder()
+	served.ServeHTTP(rec, remoteRequest(http.MethodGet, "/stream/logs", ""))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("no credential after set-auth = %d, want 401", rec.Code)
 	}
 	if live := srv.AuthnCenter().LiveRegistrations(); live != 0 {
-		t.Fatalf("no leak after revoke + return, live=%d", live)
+		t.Fatalf("finished requests must detach, live=%d", live)
 	}
-	if st := srv.AuthnCenter().RegistryStats(); st.Registered != 1 || st.Published != 1 || st.Panics != 0 {
-		t.Fatalf("ledger accounting after one revoked request: registered=%d published=%d panics=%d", st.Registered, st.Published, st.Panics)
+	if st := srv.AuthnCenter().RegistryStats(); st.Registered != 1 || st.Published != 0 || st.Panics != 0 {
+		t.Fatalf("ledger accounting across two rejections and one bound request: %+v", st)
 	}
-	requireClosed(t, AuthRevokeNotify(bound), "revoked channel after unbind")
 }
 
 // TestWithAuthBindsNothingOnLoopbackPassthroughAndRejections pins the negative

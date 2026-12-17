@@ -45,7 +45,7 @@ func srcToken(t *testing.T, src string) string {
 // false — not merely empty. A src of "...?token=" carries a PRESENT-but-empty
 // param whose Get("token") is ""; the old `== ""` check accepted it, so the
 // two surviving mutations hid behind it: B appended the STARTUP snapshot
-// Proxy.AuthToken when the dynamic token went empty, and C appended an empty
+// copy when the dynamic token went empty, and C appended an empty
 // "?token=" on a read failure instead of omitting it. Both leave the param
 // present, so strict absence kills them. The literal "token=" substring check
 // is a belt-and-braces backstop for an unparseable src.
@@ -68,7 +68,7 @@ func assertSrcToken(t *testing.T, src, want string, wantPresent bool) {
 }
 
 // assertNoStartupTokenBackstop pins the NON-emptiness of the startup-snapshot
-// decoy so mutation B (append Proxy.AuthToken when the dynamic token is empty)
+// decoy so mutation B (append the startup-snapshot copy when the dynamic token is empty)
 // produces a VISIBLE wrong token instead of an indistinguishable empty
 // "?token=". It reports only the decoy's length, never its value (§2.2 第 8
 // 条); callers pair it with the strict wantPresent=false rows on which a
@@ -76,7 +76,7 @@ func assertSrcToken(t *testing.T, src, want string, wantPresent bool) {
 func assertNoStartupTokenBackstop(t *testing.T, src, decoy string) {
 	t.Helper()
 	if strings.Contains(src, decoy) {
-		t.Fatalf("iframe_src embeds the Proxy.AuthToken startup decoy (len=%d) while the dynamic token is empty/unknown; the handler must omit the token entirely", len(decoy))
+		t.Fatalf("iframe_src embeds the startup-snapshot decoy (len=%d) while the dynamic token is empty/unknown; the handler must omit the token entirely", len(decoy))
 	}
 }
 
@@ -247,12 +247,13 @@ func TestHandleInstanceDshInfoTokenizesRemoteSrc(t *testing.T) {
 	// T41 (§5.C.3 第 2 条): the token source is the gate's OWN dynamic
 	// bridge Proxy.ClientToken — the SAME value checkToken compares against
 	// below this URL — installed over the daemon auth centre exactly like
-	// New() does. Proxy.AuthToken (the startup snapshot this replaces) and
-	// cfg.AuthToken (the opencode upstream credential) are set to DIFFERENT
-	// decoys so the assertion fails if the handler ever regresses to either.
-	srv.cfg = Config{ListenAddr: "0.0.0.0:0", AuthToken: "sekret-cfg"}
+	// New() does. T12a: the former startup snapshot fields are gone — the
+	// decoys are now OPENDCODE-upstream-shaped config values and bare
+	// presented-token strings, so the assertion fails if the handler ever
+	// regresses to either credential shape.
+	srv.cfg = Config{ListenAddr: "0.0.0.0:0", OpencodeAuthToken: "sekret-cfg"}
 	srv.dshDrv.Proxy.RequireToken = true
-	srv.dshDrv.Proxy.AuthToken = "startup-snapshot-decoy"
+	_ = "startup-snapshot-decoy"
 	rev := dshTokenBridgeRev(srv)
 	rev.Refresh(func() (string, error) { return "sekret-dynamic", nil })
 
@@ -280,10 +281,10 @@ func TestHandleInstanceDshInfoTokenizesRemoteSrc(t *testing.T) {
 		t.Errorf("the src lease does not verify as dsh / this audience: %v", err)
 	}
 	if strings.Contains(src, "sekret-cfg") {
-		t.Error("iframe_src carries cfg.AuthToken; the handler must use the dynamic bridge")
+		t.Error("iframe_src carries the opencode upstream credential; the handler must use the dynamic bridge")
 	}
 	if strings.Contains(src, "startup-snapshot-decoy") {
-		t.Error("iframe_src carries the Proxy.AuthToken startup snapshot; T41 must read Proxy.ClientToken")
+		t.Error("iframe_src carries a startup-snapshot-shaped token; the handler must read Proxy.ClientToken")
 	}
 
 	// Gate off (local loopback bind): the iframe must stay token-free
@@ -322,21 +323,22 @@ func TestHandleInstanceDshInfoIframeSrcFollowsDynamicToken(t *testing.T) {
 	})
 	srv.dshDrv.Proxy.RequireToken = true
 	rev := dshTokenBridgeRev(srv)
-	// T41-B1 discrimination: Proxy.AuthToken is the STARTUP snapshot /
-	// explicit -auth decoy, kept NON-EMPTY and different from every dynamic
-	// token. This is what makes mutations observable: B (append Proxy.AuthToken
-	// when the dynamic token is empty) and C (append an empty "?token=" on a
-	// read failure) both now leave a VISIBLE wrong src, which the strict
+	// T41-B1 discrimination (T12a wording): startupDecoy is the
+	// STARTUP-SNAPSHOT-shaped decoy a stale copy of an old -auth value would
+	// carry, kept NON-EMPTY and different from every dynamic token. This is
+	// what makes mutations observable: B (append the snapshot when the dynamic
+	// token goes empty) and C (append an empty "?token=" on a read failure)
+	// both now leave a VISIBLE wrong src, which the strict
 	// wantPresent=false assertion + assertNoStartupTokenBackstop reject. With
 	// an empty decoy the two states were indistinguishable (that was the gap).
 	const startupDecoy = "startup-snapshot-decoy-not-used"
-	srv.dshDrv.Proxy.AuthToken = startupDecoy
-	// R2-F2: cfg.AuthToken is a second, NON-EMPTY decoy (the opencode
-	// upstream credential shape). Mutation M2 — the handler regressing to
-	// cfg.AuthToken — then produces a VISIBLE wrong src instead of an
-	// indistinguishable one; assertNoDecoy rejects it on every row.
+	// R2-F2: the opencode upstream credential is a second, NON-EMPTY decoy
+	// shape (s.cfg.OpencodeAuthToken since T12a). Mutation M2 — the handler
+	// regressing to a config credential — then produces a VISIBLE wrong src
+	// instead of an indistinguishable one; assertNoDecoy rejects it on every
+	// row.
 	const cfgDecoy = "cfg-authtoken-decoy-not-used"
-	srv.cfg = Config{ListenAddr: "192.168.1.5:0", AuthToken: cfgDecoy}
+	srv.cfg = Config{ListenAddr: "192.168.1.5:0", OpencodeAuthToken: cfgDecoy}
 
 	// assertNoDecoy pins that NEITHER decoy ever reaches the src
 	// (§2.2 第 8 条 — lengths only, values never echoed).
@@ -478,7 +480,7 @@ func TestHandleInstanceDshInfoRemoteSrcPassesGateAtTheSeam(t *testing.T) {
 	})
 	srv.dshDrv.Proxy.RequireToken = true
 	rev := dshTokenBridgeRev(srv) // bridge FIRST, ProxyStarterFn captured after (R2-F5)
-	srv.dshDrv.Proxy.AuthToken = "startup-snapshot-decoy-not-used"
+	const startupDecoy = "startup-snapshot-decoy-not-used"
 	rev.Refresh(func() (string, error) { return authTokBravo, nil })
 
 	// The caller's MAIN lease, minted by the production issuer (T16).
@@ -572,13 +574,13 @@ func TestHandleInstanceDshInfoRemoteSrcPassesGateAtTheSeam(t *testing.T) {
 	if _, status5, _ := gateReq("", "mw_token", authTokBravo); status5 != http.StatusUnauthorized {
 		t.Errorf("the legacy mw_token cookie must 401 after T45, got %d", status5)
 	}
-	// The startup snapshot, presented as a MASTER-TOKEN query, is still refused:
-	// the gate never reads cfg.AuthToken (T40) and after T45 a master-token
+	// A startup-snapshot-shaped token, presented as a MASTER-TOKEN query, is
+	// still refused: the gate never reads any config credential (T40/T12a) and after T45 a master-token
 	// query authenticates only the CURRENT dynamic value — so the decoy must
 	// never be accepted as a master token, and 401s without planting anything
 	// (§2.1 状态矩阵, §5.F 第 5 条; this is the "快照被当作 master token 接受"
 	// regression pin).
-	decoyReq := httptest.NewRequest(http.MethodGet, "http://192.168.1.5:40002/?token="+url.QueryEscape(srv.dshDrv.Proxy.AuthToken), nil)
+	decoyReq := httptest.NewRequest(http.MethodGet, "http://192.168.1.5:40002/?token="+url.QueryEscape(startupDecoy), nil)
 	decoyReq.RemoteAddr = "192.168.1.5:51000"
 	decoyRec := httptest.NewRecorder()
 	if status6, expiry6 := gate.CheckTokenGate(decoyRec, decoyReq); status6 != http.StatusUnauthorized || !expiry6.IsZero() {

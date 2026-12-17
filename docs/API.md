@@ -6,10 +6,25 @@ Base URL: printed when starting `myworktree` or `mw`, e.g. `http://127.0.0.1:500
 `mw` opens the browser automatically by default; `myworktree` prints the URL unless you pass `-open=true`.
 
 Auth:
-- Main/dsh/Portal client gates read the current `auth.json` token. Explicit `--auth` no longer overrides those gates; it only supplies the opencode upstream process credential.
-- Main and Portal API clients may send `Authorization: Bearer <token>` or `?token=<token>` (explicit-credential priority: header, then query); dsh retains only the direct-API `?token=` form and adds no Bearer support. Prefer the header where supported so tokens do not enter browser or shell history.
-- Browser sessions use per-daemon signed lease Cookies, never the master-token `mw_token` Cookie: `mw_main_<instance_id>_lease`, `mw_dsh_<instance_id>_lease`, or `mw_portal_<instance_id>_lease`.
-- **Auto-generate token**: When `--auth` is not provided and no token exists in `auth.json`, the CLI generates and persists a random 32-char hex token. Custom tokens must be equally strong: a captured signed lease allows offline HMAC guesses of a weak master token.
+- Each daemon process owns its client master token at `<os.UserConfigDir()>/myworktree/auth/<daemonID>.json` (64-lowercase-hex daemonID; the token file must be exactly `0600` — no group/other bits and no execute bit; `auth/` `0700`). Main/dsh/Portal gates share only that process's authn center. Initialization/Save targets `auth/` `0700`; runtime Load also accepts an owner-only directory such as `0500`, but rejects group/other permission bits. Runtime Load is read-only; missing, damaged, over-permissive, symlinked or non-regular files are errors and are never auto-created/repaired. Legacy global `auth.json` is not a client-token source and is not automatically imported, cleared or deleted; non-auth settings such as `log_buffer_bytes` still live there.
+- Startup initializes only the current process file: omitted `--auth` generates a random 32-character hex token; explicit `--auth` is used verbatim, including explicit empty. `--opencode-auth` is exclusively the opencode upstream credential, with an independent in-memory random default; it is never written to a client token file and never passes a client gate.
+- Main and Portal API clients may send `Authorization: Bearer <token>` or `?token=<token>` (explicit-credential priority: header, then query); dsh retains only the direct-API `?token=` form and adds no Bearer support. Prefer the header where supported so tokens do not enter browser or shell history. Explicit `--auth`/`--opencode-auth` values are visible in argv; prefer automatic initialization followed by hidden-input `mw config set-auth --instance <daemonID>`.
+- Browser sessions use per-daemon signed lease Cookies, never the master-token `mw_token` Cookie: `mw_main_<daemonID>_lease`, `mw_dsh_<daemonID>_lease`, or `mw_portal_<daemonID>_lease`. Main/dsh leases are fixed for 24 hours; the current Portal holder lease slides for 24 hours. Cookies are sent by host rather than port, so same-host malicious services can still receive and replay a lease to its original daemon; purpose/audience prevents cross-daemon authentication, not cross-port disclosure.
+- Custom tokens must be high-entropy: a captured signed lease allows offline HMAC guesses of a weak master token. Startup banners may show daemonID and a local instance-targeted query command but never a token or fragment.
+
+### Daemon startup and token-management CLI
+
+```sh
+mw config get-auth   --instance <daemonID>
+mw config get-auth   --instance <daemonID> --reveal
+mw config set-auth   --instance <daemonID>
+mw config regen      --instance <daemonID>
+mw config clear-auth --instance <daemonID>
+```
+
+Exactly one valid 64-lowercase-hex `--instance` is required; missing, repeated or malformed IDs are usage errors and never default to the current repo or a sole daemon. `get-auth` masks by default; only `--reveal` and `regen` print a complete token. `set-auth` uses hidden input and confirmation. Writes atomically affect only the named process file and revoke only that daemon's old remote generation; other daemon files and legacy global configuration remain unchanged. `clear-auth` retains the file with valid `{"auth_token":""}` JSON, producing the empty-token behavior below rather than a missing-file `503`. `get-auth` and `regen` read the target first: a missing or corrupt target is an error, creates/repairs nothing, and `regen` only rotates an existing target file. `set-auth` and `clear-auth` write only the named target (creating its file when absent).
+
+A daemon restart creates a new daemonID and, unless `--auth` is explicitly reused, a new token. Old leases fail on the new audience even when the master token is reused. Before upgrading, stop old daemons and old Portal holders; mixed old/new authentication domains are not guaranteed compatible, and legacy tokens are not migrated automatically.
 
 Common response header:
 - `X-Myworktree-Server-Rev: <rev>` is returned by API and UI responses.
@@ -23,8 +38,9 @@ Version commands:
 
 ### Authentication state, browser bootstrap, and lease lifetime
 
-- A successful token change revokes the old generation, including transitions to/from an empty token. Old explicit credentials and leases signed by the old token fail with `401`. A configuration read/parse failure does **not** revoke existing connections, but new gated main/dsh/Portal sessions return `503` rather than treating an unknown token as invalid.
-- Empty-token behavior is entry-specific: the main site's remote gate is open, a dsh gate with `RequireToken=true` returns `401`, Portal protected routes return `401`, and Portal `POST /api/auth` retains its `400 auth token not configured on server` response. No empty-token path mints a lease.
+- A successful target-process token change revokes only that daemon's old generation, including transitions to/from an empty token. Old explicit credentials and leases signed by the old token fail with `401`; other daemons' tokens, generations, Cookies and connections are unchanged. A process-file read/parse/type/permission failure does **not** revoke existing connections, but new gated main/dsh/Portal sessions return `503` rather than treating an unknown token as invalid or silently recreating the file.
+- Empty-token behavior is fail-closed for every new non-loopback session: main API requests return `401`, browser navigation returns the existing `302` to `/login`, and no path mints a lease or serves protected content. Main `POST /login` returns `400 auth token not configured on server` for a confirmed empty master token, `401` for a wrong token against a non-empty master, and `503` for a read failure. A dsh gate with `RequireToken=true` returns `401` for empty and `503` for unknown. Portal protected routes return `401` for empty and `503` for unknown; Portal `POST /api/auth` returns `400 auth token not configured on server` for empty and `503` for unknown. Loopback retains its existing trust model. Existing `401`/`429`/`403`/`400`/`503` distinctions remain and no `WWW-Authenticate` header is added.
+- `validateSecurity` refuses a non-loopback listener when the initial process token is empty or unreadable. A loopback listener may start with an empty token, but this does not relax any non-loopback gate. `--portal-port 0` disables Portal registration/listening only; process-token initialization and reload semantics are unchanged.
 - Main and dsh browser leases have a fixed 24-hour expiry and are never renewed by ordinary requests. Portal's current-holder lease slides to 24 hours after each successful Cookie-authenticated request. Cookie expiry disconnects that lease's established remote transports without incrementing the token generation; explicit master-token API requests have no Cookie expiry and remain valid until token revocation.
 - A successful main-site `POST /login` or qualifying page-navigation `?token=` bootstrap plants only the current daemon's main lease and best-effort clears legacy `mw_token`. Non-navigation API query authentication and Bearer authentication never emit those session `Set-Cookie` headers. A browser holding only legacy `mw_token`, an expired lease, or a lease for another purpose/audience receives `401` for API requests or the existing login redirect for browser navigation.
 - Navigation bootstrap is deliberately narrower than token authentication: `GET`/`HEAD`, a path not beginning `/api/`, `Sec-Fetch-Mode: navigate` when that header is present, or `Accept` containing `text/html` only when the header is absent. The literal `/api` path does not begin `/api/` and therefore qualifies when the other navigation conditions hold; this is only the Cookie-bootstrap classifier, not a new `/api` endpoint or a change to normal routing. `/api/...` never bootstraps a Cookie.
@@ -1372,18 +1388,18 @@ Response (200):
 }
 ```
 
-`host` and `port` are the opencode server's bound address. `iframe_src` is the full-page SPA root to load in the iframe (the deep `/session/` link was replaced by the full page — see `docs/plans/opencode-native-ui/WORKTREE-ISOLATION.md` §0.4). `version` is the installed `opencode --version` probed at spawn; `version_supported` is `false` when it is outside the `1.18.x` range the injected hide script targets (advisory only — the instance still starts). The upstream `OPENCODE_SERVER_PASSWORD` is `cfg.AuthToken` (unified auth token — every opencode-web instance shares the same upstream password, gated by the myworktree bearer token at the proxy); see `docs/ARCHITECTURE.md` §8 for the threat model and the review checklist.
+`host` and `port` are the opencode server's bound address. `iframe_src` is the full-page SPA root to load in the iframe (the deep `/session/` link was replaced by the full page — see `docs/plans/opencode-native-ui/WORKTREE-ISOLATION.md` §0.4). `version` is the installed `opencode --version` probed at spawn; `version_supported` is `false` when it is outside the `1.18.x` range the injected hide script targets (advisory only — the instance still starts). The upstream `OPENCODE_SERVER_PASSWORD` is the daemon's resolved opencode-only credential from `--opencode-auth` or its independent in-memory random default. It is shared by this daemon's opencode-web instances and injected by their proxy as Basic Auth, but it is not the client master token, is not persisted to a client token file, and does not pass main/dsh/Portal gates; see `docs/ARCHITECTURE.md` §8 for the threat model and review checklist.
 
 ### 5.12 opencode reverse proxy
 
 `/__opencode/<id>/*`
 
-Reverse proxy to the opencode HTTP server backing the given instance. Protected by myworktree's global token authentication (same as all instance routes). Go-side proxy injects `Authorization: Basic base64("opencode:"+password)` and adds `?directory=<worktree>` to GET/HEAD API requests when missing from the original query. HTML navigation responses are rewritten (assets re-routed through the proxy, `<base>` + injected script for URL rewriting, localStorage server-list normalization, and cross-worktree switch-entry hiding) with a matching CSP hash.
+Reverse proxy to the opencode HTTP server backing the given instance. Protected by the current daemon's process-token/lease authentication (same as all instance routes). Go-side proxy injects `Authorization: Basic base64("opencode:"+password)` using the separate opencode upstream credential and adds `?directory=<worktree>` to GET/HEAD API requests when missing from the original query. HTML navigation responses are rewritten (assets re-routed through the proxy, `<base>` + injected script for URL rewriting, localStorage server-list normalization, and cross-worktree switch-entry hiding) with a matching CSP hash.
 
 - Returns `404` if the instance does not exist or `kind` is not `"opencode-web"`
 - Returns `503` if the opencode server is not yet listening
 - Returns `502` if the opencode server is unreachable during proxying
-- The myworktree `token` and `mw_lease` query credentials are stripped before forwarding upstream (`authq.StripToken`), and `authq.StripMyworktreeCookies` removes every `mw_` Cookie while preserving unrelated Cookies. Remote-access iframe navigations authenticate with the current daemon's `mw_main_<instance_id>_lease`; no master token is needed in the iframe URL. On revocation or lease expiry, the proxy closes both downstream and upstream data paths while retaining the opencode process and instance.
+- The myworktree `token` and `mw_lease` query credentials are stripped before forwarding upstream (`authq.StripToken`), and `authq.StripMyworktreeCookies` removes every `mw_` Cookie while preserving unrelated Cookies. Remote-access iframe navigations authenticate with the current daemon's `mw_main_<daemonID>_lease`; no master token is needed in the iframe URL. On revocation or lease expiry, the proxy closes both downstream and upstream data paths while retaining the opencode process and instance.
 
 ### 5.13 opencode-web scope (out-of-scope state)
 
@@ -1446,7 +1462,7 @@ Failed instance — `missing_dsh` is present **only** when spawn failed because 
 ```
 
 - `host`/`port` are the upstream `dsh web` server's bound address; `proxy_host`/`proxy_port` are the per-instance myworktree reverse-proxy listener (a **dedicated loopback origin** — the dsh SPA hardcodes its API base to `location.origin + '/api'`, so same-origin subpath mounting is not possible). `iframe_src` is what the iframe loads (plain `http://127.0.0.1:<proxyPort>/` locally).
-- **Remote access**: when `RequireToken=true`, every non-loopback request, including WebSocket upgrades, must pass the current dynamic gate; loopback bypass remains. The browser credential is `mw_dsh_<instance_id>_lease`, verified for dsh purpose and this daemon audience. Same-host Cookies do cross ports, so a main/portal/other-daemon lease can be sent here but is rejected with `401` rather than being "unreachable". A remote response without a valid main lease, or with empty/unknown token state, returns an **empty `iframe_src`** and never substitutes a master-token URL. Otherwise the server appends a one-shot `?mw_lease=` carrying the same audience and exact main-lease expiry. The proxy validates it, plants the dsh lease Cookie with only the remaining lifetime, best-effort clears legacy `mw_token`, and 302-redirects to a URL without `mw_lease` or `token`. Ordinary Cookie-authenticated requests do not Set-Cookie or extend expiry.
+- **Remote access**: when `RequireToken=true`, every non-loopback request, including WebSocket upgrades, must pass the current dynamic gate; loopback bypass remains. The browser credential is `mw_dsh_<daemonID>_lease`, verified for dsh purpose and this daemon audience. Same-host Cookies do cross ports, so a main/portal/other-daemon lease can be sent here but is rejected with `401` rather than being "unreachable". A remote response without a valid main lease, or with empty/unknown token state, returns an **empty `iframe_src`** and never substitutes a master-token URL. Otherwise the server appends a one-shot `?mw_lease=` carrying the same audience and exact main-lease expiry. The proxy validates it, plants the dsh lease Cookie with only the remaining lifetime, best-effort clears legacy `mw_token`, and 302-redirects to a URL without `mw_lease` or `token`. Ordinary Cookie-authenticated requests do not Set-Cookie or extend expiry.
 - **Direct master-token API boundary**: dsh accepts legacy `?token=` for direct API clients until token revocation, with no Cookie expiry and no `Set-Cookie`; it does not add Bearer support. Such a token cannot bootstrap an iframe session. Token-bearing `GET`/`HEAD` still receives a 302 to a credential-free address, after which the absence of a lease can yield `401`. Stale/expired/wrong-purpose/wrong-audience leases and legacy `mw_token` Cookies return `401`; an unreadable token configuration returns `503`; a confirmed empty token keeps the remote gate `401`. Both query credentials and all `mw_` Cookies are stripped before upstream forwarding (see `docs/ARCHITECTURE.md` §9). Revocation/expiry closes ordinary and bridge downstream/upstream connections without stopping the dsh process or its per-instance proxy listener; re-login reloads the iframe against the original instance.
 - `version` is the installed `dsh --version` probed at spawn — the **parsed core** (`x.y.z`; npx mode records the raw pinned version instead); `version_supported` is `false` when it is outside the `[0.2.0, 0.3.0)` range the restrict overlay and the slash-style RPC wire target (advisory — the instance still starts; the hard gate below `0.2.0` blocks startup — 0.1.x is out of support). `overlay_verified` (L2 check) is `false` when a spawn-time `dsh web --dump-config --patch <restrict.yml>` run did not confirm the four overlay rows (`storage-json` root redirect, `directory-picker` composer disabled, `directory-picker-browse` host backend inserted and not disabled, `client-hmr` disabled) — the frontend then shows the "裁剪失效" (restriction not effective) warning. `missing_dsh` belongs to the **failed instance only** (second example above): it is present only when the `dsh` executable was not found at spawn (instance `failed`, `host`/`port`/`version` empty — never alongside a live `version`); `npm_available` tells the frontend whether the install option is offered, `suggested_pin` is the pinned npx version.
 - Design: `docs/plans/dsh-native-ui/FEASIBILITY.md`; threat model: `docs/ARCHITECTURE.md` §9.
@@ -1533,7 +1549,7 @@ The Portal dashboard provides a shared entry point for discovering and accessing
 
 Base URL: `http://<host>:<portal-port>/` (default portal port: 12345).
 
-**Auth model**: a successful CSRF-protected `/api/auth` login plants only the current holder's `mw_portal_<instance_id>_lease` HttpOnly Cookie and best-effort clears legacy `mw_token`. The lease is valid only for portal purpose and that holder audience, and slides to 24 hours after each successful Cookie-authenticated request. Bearer/query master-token API calls are stateless until revocation and neither plant nor renew a Cookie; in particular `/api/*?token=` does not establish a browser dashboard session. Legacy `mw_token` is not accepted. The Portal startup banner prints no token value or fragment and points to `auth.json`.
+**Auth model**: a successful CSRF-protected `/api/auth` login authenticates against the current holder daemon's process token and plants only that holder's `mw_portal_<daemonID>_lease` HttpOnly Cookie, with best-effort cleanup of legacy `mw_token`. The lease is valid only for portal purpose and that holder audience, and slides to 24 hours after each successful Cookie-authenticated request. Bearer/query master-token API calls are stateless until revocation and neither plant nor renew a Cookie; in particular `/api/*?token=` does not establish a browser dashboard session. Legacy `mw_token` is not accepted or migrated. The startup banner prints no token value or fragment and may show the daemonID plus `mw config get-auth --instance <daemonID>` as the local query command.
 
 **CSRF protection**: `/api/auth` and `/api/logout` endpoints use double-submit cookie pattern. Client must fetch a CSRF token from `/api/csrf-token`, then include it in the request body. CSRF tokens are single-use with a 5-minute TTL.
 
@@ -1563,7 +1579,7 @@ Sets Cookie: `mw_csrf=<token>; Path=/; SameSite=Strict` (non-HttpOnly — JS mus
 ### Authenticate (login)
 `POST /api/auth`
 
-Authenticates with the global auth token. Requires valid CSRF token.
+Authenticates with the current holder daemon's process token. Requires valid CSRF token.
 
 Body:
 ```json
@@ -1572,7 +1588,7 @@ Body:
 
 Rate limit: 20 attempts per minute per IP.
 
-Success (200): Sets `mw_portal_<instance_id>_lease` HttpOnly Cookie (`Max-Age=86400, SameSite=Lax`, `Secure` on HTTPS), best-effort clears legacy `mw_token`, and returns:
+Success (200): Sets `mw_portal_<daemonID>_lease` HttpOnly Cookie (`Max-Age=86400, SameSite=Lax`, `Secure` on HTTPS), best-effort clears legacy `mw_token`, and returns:
 ```json
 { "status": "ok" }
 ```
@@ -1587,7 +1603,7 @@ Errors:
 ### List instances
 `GET /api/list`
 
-**Authentication required**: the current holder's `mw_portal_<instance_id>_lease`, or an explicit Bearer/query master token for a stateless API call. Empty token state returns `401`, stale/invalid credentials return `401`, and unavailable token configuration returns `503`.
+**Authentication required**: the current holder's `mw_portal_<daemonID>_lease`, or an explicit Bearer/query master token for a stateless API call. Empty token state returns `401`, stale/invalid credentials return `401`, and unavailable token configuration returns `503`.
 
 Returns JSON with all running instances and Portal status. Each successful **lease-Cookie** request refreshes that Portal lease to a new 24-hour expiry; a Bearer/query request emits no session `Set-Cookie`.
 
@@ -1598,13 +1614,14 @@ Response:
   "portal_port": 12345,
   "processes": [
     {
-      "instance_id": "12345-1710000000-a1b2c3",
+      "instance_id": "<daemonID>",
       "pid": 12345,
       "port": 50053,
       "host": "0.0.0.0",
       "repo_name": "myproject",
       "repo_hash": "a1b2c3d4e5f6",
       "started_at": "2024-03-10T12:00:00Z",
+      "path": "/abs/path/to/repo",
       "alive": true
     }
   ]
@@ -1613,7 +1630,8 @@ Response:
 
 - `is_portal`: whether the current process holds the Portal port
 - `portal_port`: Portal port number
-- `alive`: determined by PID liveness and TCP port reachability
+- `alive`: the existing registry-list liveness result (PID liveness with the current TCP-probe semantics)
+- The current response retains the registered process details shown above, including `instance_id`, `pid`, `port`, `host`, `repo_hash`, `started_at`, `path` and `alive`. No token or lease is included.
 
 ### Portal status
 `GET /api/portal-status`
@@ -1628,7 +1646,7 @@ Response:
 ### Logout
 `POST /api/logout`
 
-**CSRF required**. Clears legacy `mw_token` and the current holder's `mw_portal_<instance_id>_lease` only. It does not clear main/dsh/other-daemon Cookies or trigger token-generation revocation. Portal has no long-connection registry and logout does not actively disconnect main/dsh transports; an already-issued stateless Portal lease can still authenticate until it expires or the token rotates.
+**CSRF required**. Clears legacy `mw_token` and the current holder's `mw_portal_<daemonID>_lease` only. It does not clear main/dsh/other-daemon Cookies or trigger token-generation revocation. Portal has no long-connection registry and logout does not actively disconnect main/dsh transports; an already-issued stateless Portal lease can still authenticate until it expires or the token rotates.
 
 Body:
 ```json
@@ -1670,12 +1688,13 @@ Errors:
 
 The instance server serves an HTML login form at `/login` for browser-based authentication (separate from the Portal JSON API). Non-loopback browser requests that lack valid auth are redirected to this page.
 
-- `GET /login` — Returns an HTML login page with password input and form. If the user already has a valid current-daemon `mw_main_<instance_id>_lease`, they are redirected to `/` immediately; a legacy `mw_token`, an expired lease, or a lease for another purpose/audience does not count as logged in.
-- `POST /login` — Accepts `token` and optional `next` form fields. On successful auth, sets only `mw_main_<instance_id>_lease` (fixed 24-hour expiry, Max-Age=86400, SameSite=Lax, Secure on HTTPS), best-effort clears legacy `mw_token`, and redirects to the `next` path (or `/` if not provided). Ordinary subsequent requests do not renew the main lease. **Note**: `/login` is explicitly exempt from `withAuth` middleware rate limiting; no per-IP rate limits apply to this endpoint.
+- `GET /login` — Returns an HTML login page with password input and form. If the user already has a valid current-daemon `mw_main_<daemonID>_lease`, they are redirected to `/` immediately; a legacy `mw_token`, an expired lease, or a lease for another purpose/audience does not count as logged in.
+- `POST /login` — Accepts `token` and optional `next` form fields. On successful auth, sets only `mw_main_<daemonID>_lease` (fixed 24-hour expiry, Max-Age=86400, SameSite=Lax, Secure on HTTPS), best-effort clears legacy `mw_token`, and redirects to the `next` path (or `/` if not provided). Ordinary subsequent requests do not renew the main lease. **Note**: `/login` is explicitly exempt from `withAuth` middleware rate limiting; no per-IP rate limits apply to this endpoint.
 
 Errors:
-- `401`: Invalid token (including a mismatch against the current `auth.json` token)
-- `503`: Auth configuration could not be read/parsed; this is deliberately distinct from an invalid token and does not reuse a last-success token.
+- `400`: The current process master token is confirmed empty (auth token not configured); no token is accepted and no lease is issued.
+- `401`: Invalid token against a non-empty current process master token.
+- `503`: Current process auth-token state is unavailable (including a configuration read/parse/type/permission failure); this is deliberately distinct from an invalid token and does not reuse a last-success token.
 
 ## 8) LLM 配置
 ### 获取当前配置

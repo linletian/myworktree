@@ -21,8 +21,8 @@ package app
 // channel + cancel signal the proxy's forwarder waits on, and never a
 // stand-in stream of its own.
 //
-// Every token here is synthetic and config.Load is pointed at a t.TempDir()
-// path through authTestConfigFile (AGENTS.md §8); no token value is ever
+// Every token here is synthetic and the per-process token store is pinned to
+// the package TestMain temp root (AGENTS.md §8); no token value is ever
 // reported (§2.2 第 8 条).
 
 import (
@@ -60,12 +60,12 @@ func waitRemoteLedger(t *testing.T, d time.Duration, what string, cond func() bo
 // unregister the proxy runs on return is symmetric (no second entry, no
 // residue).
 func TestDshRemoteBindRegistersRemoteGatePassAndRotationEndsStream(t *testing.T) {
-	path := authTestConfigFile(t, authTokAlpha)
 
-	srv, err := New(Config{ListenAddr: "192.168.1.5:0", AuthToken: authTokFlag}, log.New(io.Discard, "", 0))
+	srv, err := New(Config{ListenAddr: "192.168.1.5:0", ClientAuthToken: authTokAlpha, ClientAuthTokenSet: true, OpencodeAuthToken: authTokFlag}, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
+	path := processAuthPathOfTest(t, srv.DaemonInstanceID())
 	t.Cleanup(srv.Shutdown)
 
 	if !srv.dshDrv.Proxy.RequireToken {
@@ -186,11 +186,11 @@ func TestDshRemoteBindRegistersRemoteGatePassAndRotationEndsStream(t *testing.T)
 // is the whole point of R2-F1 — the gate's read and the bind's generation are
 // one read.
 func TestDshRemoteBindRefusesTheGateStaleGeneration(t *testing.T) {
-	path := authTestConfigFile(t, authTokAlpha)
-	srv, err := New(Config{ListenAddr: "192.168.1.9:0", AuthToken: authTokFlag}, log.New(io.Discard, "", 0))
+	srv, err := New(Config{ListenAddr: "192.168.1.9:0", ClientAuthToken: authTokAlpha, ClientAuthTokenSet: true, OpencodeAuthToken: authTokFlag}, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
+	path := processAuthPathOfTest(t, srv.DaemonInstanceID())
 	t.Cleanup(srv.Shutdown)
 
 	rev := srv.AuthnCenter()
@@ -245,8 +245,7 @@ func TestDshRemoteBindShapeNilAuthorityAndUnboundFailClosed(t *testing.T) {
 		t.Error("dshRemoteBind(nil) must hand back a nil bridge, not a fallback")
 	}
 
-	authTestConfigFile(t, authTokAlpha)
-	srv, err := New(Config{ListenAddr: "192.168.1.5:0", AuthToken: authTokFlag}, log.New(io.Discard, "", 0))
+	srv, err := New(Config{ListenAddr: "192.168.1.5:0", ClientAuthToken: authTokAlpha, ClientAuthTokenSet: true, OpencodeAuthToken: authTokFlag}, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
@@ -276,8 +275,7 @@ func TestDshRemoteBindShapeNilAuthorityAndUnboundFailClosed(t *testing.T) {
 // proxy is still not registered — is pinned by
 // dsh_web's TestProxyLoopbackIsNeverRegistered.
 func TestDshRemoteBindLoopbackListenerEntersNoLedger(t *testing.T) {
-	authTestConfigFile(t, authTokAlpha)
-	srv, err := New(Config{ListenAddr: "127.0.0.1:0", AuthToken: authTokFlag}, log.New(io.Discard, "", 0))
+	srv, err := New(Config{ListenAddr: "127.0.0.1:0", ClientAuthToken: authTokAlpha, ClientAuthTokenSet: true, OpencodeAuthToken: authTokFlag}, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
@@ -311,8 +309,7 @@ func TestDshRemoteBindLoopbackListenerEntersNoLedger(t *testing.T) {
 // Real clock, short deadline: the registry owns the timer, so the assertion is
 // on the observed close and the live count, never on a fake time.
 func TestDshRemoteBindLeaseExpiryArmsTimerMasterTokenDoesNot(t *testing.T) {
-	authTestConfigFile(t, authTokAlpha)
-	srv, err := New(Config{ListenAddr: "192.168.1.5:0", AuthToken: authTokFlag}, log.New(io.Discard, "", 0))
+	srv, err := New(Config{ListenAddr: "192.168.1.5:0", ClientAuthToken: authTokAlpha, ClientAuthTokenSet: true, OpencodeAuthToken: authTokFlag}, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}

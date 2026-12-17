@@ -130,7 +130,7 @@ func TestOpenCodeProxyBridgeMountRevokesProxiedStream(t *testing.T) {
 	srv, _ := newIsolatedTestServer(t, store.State{
 		Instances: []store.ManagedInstance{{ID: "inst1", Kind: "opencode-web", Status: "running", KindBlob: blob}},
 	})
-	srv.cfg.AuthToken = "t32-upstream-secret"
+	srv.opencodeAuthToken = "t32-upstream-secret"
 	srv.ocScope = opencode_web.NewScopeTracker()
 	srv.authRev = authn.New()
 	srv.authLoader = func() (string, error) { return authTokAlpha, nil }

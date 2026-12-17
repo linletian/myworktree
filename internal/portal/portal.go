@@ -152,6 +152,13 @@ type Portal struct {
 	tailscaleServeOK bool
 
 	csrfState *csrfState
+	// shutdownTimeout is how long Stop waits for in-flight Portal requests
+	// before giving up (T12b). It is WRITTEN ONLY in New(), seeded from
+	// defaultPortalShutdownTimeout so production keeps the pre-T12b 5 s bound;
+	// a test may override it on its own instance before Start(). Stop reports
+	// the resulting error to its caller — the daemon needs it to decide whether
+	// its per-process token file may be removed (PLAN §2.1 第 6 条).
+	shutdownTimeout time.Duration
 	// startedAt is captured once at construction so heartbeat rewrites of the
 	// registration file keep reporting the true process start time instead of
 	// the last heartbeat time (issue #131).
@@ -192,6 +199,12 @@ const (
 	// cleanup self-heals within one interval because writeRegistration()
 	// recreates the file whole.
 	defaultHeartbeatInterval = 60 * time.Second
+	// defaultPortalShutdownTimeout is the PRODUCTION bound Stop gives in-flight
+	// Portal requests before it gives up (the pre-T12b literal, kept verbatim).
+	// T12b: the resulting error is no longer swallowed here — Stop returns it so
+	// the owning daemon can retain its per-process token file instead of
+	// manufacturing authentication 503s (PLAN §2.1 第 6 条).
+	defaultPortalShutdownTimeout = 5 * time.Second
 	// registrationLease is how long an external registration may go without a
 	// heartbeat before a failed TCP probe may delete it. Sized >= 2 *
 	// cleanupInterval and >= 10 heartbeat intervals, so GC pauses, clock
@@ -250,6 +263,9 @@ func New(cfg Config) (*Portal, error) {
 		// The ONLY write of heartbeatInterval outside a pre-Start test
 		// override: production always gets defaultHeartbeatInterval.
 		heartbeatInterval: defaultHeartbeatInterval,
+		// Same discipline for the shutdown bound (T12b): production always
+		// gets the pre-T12b 5 s, and Stop's error now reaches the caller.
+		shutdownTimeout: defaultPortalShutdownTimeout,
 	}
 	return p, nil
 }
@@ -281,15 +297,29 @@ func (p *Portal) Start() error {
 	return nil
 }
 
-func (p *Portal) Stop() {
+// Stop ends the Portal: its background loops, its listener and its in-flight
+// requests. It returns the shutdown error of the HTTP server it held — nil when
+// the Portal closed cleanly (T12b, PLAN §2.1 第 6 条): the owning daemon must
+// know that a Portal request outlived the bound, because deleting its own
+// per-process token file in that state would manufacture authentication 503s
+// for a request that is still running. The bound itself is unchanged (5 s), and
+// a second Stop is the same no-op it always was, reporting the clean nil it
+// already reported rather than repeating the warning.
+func (p *Portal) Stop() error {
+	var shutdownErr error
 	p.closeOnce.Do(func() {
 		close(p.done)
 		p.mu.Lock()
 		wasHolder := p.ln != nil
 		if p.srv != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			timeout := p.shutdownTimeout
+			if timeout <= 0 {
+				timeout = defaultPortalShutdownTimeout
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
 			if err := p.srv.Shutdown(ctx); err != nil {
+				shutdownErr = err
 				log.Printf("[portal] warning: srv.Shutdown failed: %v", err)
 			}
 			p.srv = nil
@@ -308,6 +338,7 @@ func (p *Portal) Stop() {
 		p.wg.Wait()
 		p.deleteRegistration(wasHolder)
 	})
+	return shutdownErr
 }
 
 func (p *Portal) isPortalHolder() bool {
@@ -395,13 +426,21 @@ func (p *Portal) claimerLoop() {
 // any fragment must never reach a log). A removal, not an equal-length
 // placeholder, is the deliberate choice here: a placeholder would still leak
 // the token LENGTH, and the whole point of the owner ruling is to drop the
-// "copy the token out of the banner" affordance entirely — the line now
-// points the operator at auth.json and carries zero token bytes. Banner
+// "copy the token out of the banner" affordance entirely — the line carries
+// zero token bytes and only ever points at a LOCAL query. Banner
 // structure is pinned by TestPortalStartupBannerCarriesNoToken, which scans
 // both this output and the whole source file for token-printf regressions.
+// T12a (§2.3 第 1/2 条): the pointer moved off the legacy auth.json — the
+// token now lives in this daemon's own per-process store and is queried by
+// instance, so the line names the daemonID (never a secret) and the local
+// query command; it still carries zero token bytes.
 func (p *Portal) logAccessBanner() {
 	log.Printf("[portal] Portal dashboard at: http://0.0.0.0:%d/", p.cfg.PortalPort)
-	log.Printf("[portal] remote access token: read it from auth.json (value not logged)")
+	if id := p.cfg.InstanceID; id != "" {
+		log.Printf("[portal] remote access token: value not logged; query this process only with: mw config get-auth --instance %s --reveal", id)
+		return
+	}
+	log.Printf("[portal] remote access token: value not logged; query this process's own token store by instance")
 }
 
 func (p *Portal) newServer() *http.Server {

@@ -61,7 +61,7 @@ func testDaemonInstanceID(t *testing.T) string {
 // never-started-safe), so a fixture leaves no goroutine behind.
 func newTestDaemonServer(t *testing.T) *Server {
 	t.Helper()
-	srv, err := New(Config{ListenAddr: "127.0.0.1:0", AuthToken: "test-token"}, log.New(io.Discard, "", 0))
+	srv, err := New(Config{ListenAddr: "127.0.0.1:0", ClientAuthToken: "test-token", ClientAuthTokenSet: true}, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatalf("New(): %v", err)
 	}
@@ -339,7 +339,7 @@ func TestStartRegistersPortalUnderDaemonAudience(t *testing.T) {
 	registryDir := filepath.Join(configHome, "myworktree", "portal")
 
 	portalPort := freeTCPPortForTest(t)
-	srv, err := New(Config{ListenAddr: "127.0.0.1:0", AuthToken: "test-token", PortalPort: portalPort}, log.New(io.Discard, "", 0))
+	srv, err := New(Config{ListenAddr: "127.0.0.1:0", ClientAuthToken: "test-token", ClientAuthTokenSet: true, PortalPort: portalPort}, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatalf("New(): %v", err)
 	}
@@ -379,7 +379,7 @@ func TestStartRegistersPortalUnderDaemonAudience(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read registry dir: %v", err)
 	}
-	bare, err := New(Config{ListenAddr: "127.0.0.1:0", AuthToken: "test-token", PortalPort: freeTCPPortForTest(t)}, log.New(io.Discard, "", 0))
+	bare, err := New(Config{ListenAddr: "127.0.0.1:0", ClientAuthToken: "test-token", ClientAuthTokenSet: true, PortalPort: freeTCPPortForTest(t)}, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatalf("New() (negative fixture): %v", err)
 	}

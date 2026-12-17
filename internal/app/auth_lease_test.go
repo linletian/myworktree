@@ -458,25 +458,33 @@ func TestT16LoginGetRedirectsOnlyWithValidLease(t *testing.T) {
 }
 
 // TestT16EmptyTokenAndErrorPathsMintNothing pins §5.F 第 2 条: the empty
-// master token path never mints, and the pinned 503/401 shapes stay cookie-
-// free.
+// master token path never mints, and the pinned 503/401/400 shapes stay
+// cookie-free. #139 §2.2 (T13) updated the empty-token answers: POST /login
+// is 400 (not the old 302 accept) and the remote gate fail-closes (401, not
+// the old 200 pass-through) — minting nothing either way.
 func TestT16EmptyTokenAndErrorPathsMintNothing(t *testing.T) {
-	t.Run("empty token login redirects without any cookie", func(t *testing.T) {
+	t.Run("empty token login answers 400 without any cookie", func(t *testing.T) {
 		srv, _ := t16Server(t, "")
 		rec := t16Login(t, srv, "")
-		if rec.Code != http.StatusFound {
-			t.Fatalf("POST /login with the EMPTY gate token = %d, want the pre-existing 302 accept", rec.Code)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST /login with the EMPTY gate token = %d, want 400 (§2.2: token-free master)", rec.Code)
+		}
+		if body := strings.TrimSpace(rec.Body.String()); body != "auth token not configured on server" {
+			t.Fatalf("400 body = %q, want the fixed token-free text", body)
 		}
 		if cookies := t16RawSetCookies(rec); len(cookies) != 0 {
 			t.Fatalf("empty master token must mint nothing, got %d Set-Cookie", len(cookies))
 		}
 	})
-	t.Run("empty token pass-through does not mint", func(t *testing.T) {
+	t.Run("empty token remote gate is closed and does not mint", func(t *testing.T) {
 		srv, _ := t16Server(t, "")
 		req := t16NavRequest(http.MethodGet, "/", "")
 		rec := t16ServeAuthed(srv, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("empty-token remote gate stays off, got %d", rec.Code)
+		if rec.Code != http.StatusFound {
+			t.Fatalf("empty-token remote browser request = %d, want 302 to /login (§2.2 fail-closed)", rec.Code)
+		}
+		if loc := rec.Header().Get("Location"); loc != "/login" {
+			t.Fatalf("root redirect = %q, want /login", loc)
 		}
 		if cookies := t16RawSetCookies(rec); len(cookies) != 0 {
 			t.Fatalf("no lease may be minted without a signing token, got %d Set-Cookie", len(cookies))
@@ -575,8 +583,13 @@ func TestT16PerDaemonsKeepDistinctCookieNames(t *testing.T) {
 func TestT16MintFailureIsTokenFreeAndNonBlocking(t *testing.T) {
 	out := &lockedLogBuffer{}
 	srv := newAuthLifecycleServer(t)
-	srv.logger = log.New(out, "", 0)
+	// This test pins the AUDIENCE-LESS mint-failure branch. The shared
+	// fixture mints an ID for its per-process loader, so the test clears the
+	// audience explicitly and swaps in an in-memory loader — the mint path
+	// still sees no daemonID and must refuse.
+	srv.daemonID = ""
 	srv.authLoader = func() (string, error) { return authTokAlpha, nil }
+	srv.logger = log.New(out, "", 0)
 	if res := srv.authInitialize(); !res.OK {
 		t.Fatalf("baseline required: ok=%v", res.OK)
 	}

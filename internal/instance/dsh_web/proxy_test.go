@@ -117,11 +117,12 @@ func TestProxyLocalModeForwardsAndRewrites(t *testing.T) {
 }
 
 func TestProxyTokenGate(t *testing.T) {
-	// T40: the gate answers from the shared dynamic source. AuthToken here is
-	// a deliberate decoy (the startup snapshot / explicit -auth shape): the
-	// gate must never read it, so a client presenting it gets 401 below.
+	// T40 + T12a: the gate answers ONLY from the shared dynamic source. The
+	// startup-snapshot shape no longer even exists as a config field; the
+	// string below is what a client presents (an old explicit -auth value):
+	// the gate must never accept it, so that client gets 401 below.
 	src := newDynToken("sekret")
-	cfg := ProxyConfig{BindHost: "127.0.0.1", RequireToken: true, AuthToken: "startup-snapshot-decoy", ClientToken: src.source}
+	cfg := ProxyConfig{BindHost: "127.0.0.1", RequireToken: true, ClientToken: src.source}
 	ph, _, _, _ := newProxyFixture(t, cfg, "/wt")
 
 	// No token, non-loopback client → 401, nothing forwarded.
@@ -239,7 +240,6 @@ func remoteGateFixture(t *testing.T, src *dynToken, authToken string, upstream *
 		cfg: ProxyConfig{
 			BindHost:     "0.0.0.0",
 			RequireToken: true,
-			AuthToken:    authToken,
 			ClientToken:  src.source,
 			// T45: the lease audience of this fixture daemon; a lease only ever
 			// verifies for the process that minted it (§2.5 第 4 条).
@@ -570,7 +570,7 @@ func TestProxyTokenGateLoadFailureAnswersNewSessions503(t *testing.T) {
 // TestProxyTokenGateNoBridgeIsUnknownNotUnauthorized pins the fail-closed
 // shape of an uninstalled bridge (a hand-assembled handler, never production,
 // where app.New always installs the centre): unknown is 503, and the gate
-// does NOT fall back to the AuthToken startup snapshot it no longer reads.
+// does NOT fall back to any startup snapshot (T12a removed that field).
 func TestProxyTokenGateNoBridgeIsUnknownNotUnauthorized(t *testing.T) {
 	var mu sync.Mutex
 	hits := 0
@@ -588,7 +588,7 @@ func TestProxyTokenGateNoBridgeIsUnknownNotUnauthorized(t *testing.T) {
 		upstreamPort: portOf(t, upstream.URL),
 		worktree:     "/wt",
 		instanceID:   "inst-1",
-		cfg:          ProxyConfig{BindHost: "0.0.0.0", RequireToken: true, AuthToken: "sekret"},
+		cfg:          ProxyConfig{BindHost: "0.0.0.0", RequireToken: true},
 		tracker:      NewScopeTracker(),
 		h:            &Handle{instanceID: "inst-1", cwd: "/wt"},
 	}
@@ -622,7 +622,7 @@ func TestProxyTokenGateNoBridgeIsUnknownNotUnauthorized(t *testing.T) {
 // myworktree credential — while unrelated cookies the SPA itself set still ride
 // through in their original order.
 func TestProxyStripsMwTokenCookieUpstream(t *testing.T) {
-	cfg := ProxyConfig{BindHost: "127.0.0.1", RequireToken: true, AuthToken: "sekret"}
+	cfg := ProxyConfig{BindHost: "127.0.0.1", RequireToken: true}
 	ph, _, _, _ := newProxyFixture(t, cfg, "/wt")
 
 	// Loopback client + mixed cookies: mw_token must not reach the
@@ -668,7 +668,7 @@ func TestProxyStripsMwTokenCookieUpstream(t *testing.T) {
 // outright, so BOTH credential shapes — the legacy token and the lease — are
 // stripped and the dsh subprocess never sees either (§5.F 第 5/9 条).
 func TestProxyStripsRefererUpstream(t *testing.T) {
-	cfg := ProxyConfig{BindHost: "127.0.0.1", RequireToken: true, AuthToken: "sekret"}
+	cfg := ProxyConfig{BindHost: "127.0.0.1", RequireToken: true}
 	ph, _, _, _ := newProxyFixture(t, cfg, "/wt")
 
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:39999/api/some/path", nil)
@@ -851,7 +851,6 @@ func TestProxyBridgeGatedOnRemoteCapable(t *testing.T) {
 	host, port, closeFn, err := startProxyListener(h, ProxyConfig{
 		BindHost:     "127.0.0.1",
 		RequireToken: true,
-		AuthToken:    "sekret",
 	}, u, portOf(t, upstream.URL), NewScopeTracker(), nil)
 	if err != nil {
 		t.Fatal(err)

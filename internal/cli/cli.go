@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -74,6 +75,7 @@ func startCmd(logger *log.Logger, prog string, args []string) error {
 
 	var listen string
 	var auth string
+	var opencodeAuth string
 	var tlsCert string
 	var tlsKey string
 	var open bool
@@ -85,7 +87,17 @@ func startCmd(logger *log.Logger, prog string, args []string) error {
 	// NOTE: Default listen changed from 127.0.0.1:0 to 0.0.0.0:0 (breaking change).
 	// This binds to all network interfaces to support remote access.
 	fs.StringVar(&listen, "listen", "0.0.0.0:0", "listen address")
-	fs.StringVar(&auth, "auth", "", "opencode upstream auth token (client gates use auth.json; auto-generated once and persisted if empty)")
+	// T12a (PLAN §2.1 第 3 条, §2.3 第 1 条): --auth is THIS process's
+	// initial client token. Whether it was provided at all is recorded via
+	// fs.Visit below, so an explicit --auth "" means an explicit EMPTY token
+	// while an absent flag means "generate this process's own token". The
+	// value only ever initializes this daemon's per-process token file; the
+	// legacy global auth.json is not read or written here any more.
+	fs.StringVar(&auth, "auth", "", "this process's initial client auth token; when omitted a per-process token is generated, an explicit empty value means an empty token")
+	// T12a (§2.3 第 1 条): the opencode UPSTREAM credential only. Omitted or
+	// empty → app.New generates an independent in-memory random value; this
+	// never touches any client token file and gates nothing.
+	fs.StringVar(&opencodeAuth, "opencode-auth", "", "opencode upstream credential only; when omitted an independent in-memory random value is generated")
 	fs.StringVar(&tlsCert, "tls-cert", "", "path to TLS certificate PEM")
 	fs.StringVar(&tlsKey, "tls-key", "", "path to TLS private key PEM")
 	fs.BoolVar(&open, "open", defaultOpen, "open browser")
@@ -93,16 +105,25 @@ func startCmd(logger *log.Logger, prog string, args []string) error {
 	fs.IntVar(&portalPort, "portal-port", 12345, "portal port (0=disabled)")
 	_ = fs.Parse(args)
 
-	auth = resolveGlobalAuthToken(auth, logger)
+	// fs.Visit reports only the flags the user actually set: the one bit the
+	// app layer needs to separate "not provided" from "explicitly empty".
+	authSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "auth" {
+			authSet = true
+		}
+	})
 
 	cfg := app.Config{
-		ListenAddr:   listen,
-		AuthToken:    auth,
-		TLSCert:      tlsCert,
-		TLSKey:       tlsKey,
-		Open:         open,
-		WorktreesDir: worktreesDir,
-		PortalPort:   portalPort,
+		ListenAddr:         listen,
+		ClientAuthToken:    auth,
+		ClientAuthTokenSet: authSet,
+		OpencodeAuthToken:  opencodeAuth,
+		TLSCert:            tlsCert,
+		TLSKey:             tlsKey,
+		Open:               open,
+		WorktreesDir:       worktreesDir,
+		PortalPort:         portalPort,
 	}
 
 	srv, err := app.New(cfg, logger)
@@ -117,9 +138,10 @@ func startCmd(logger *log.Logger, prog string, args []string) error {
 	// Print a friendly message with the server URL
 	fmt.Println("Server running at:")
 	fmt.Printf("  %s\n", url)
-	// Never echo the token value: stdout may be captured in terminals,
-	// scrollback or logs. Only the fact that a token is in use is printed.
-	if authLine := startupAuthTokenBanner(auth); authLine != "" {
+	// Never echo any token value: stdout may be captured in terminals,
+	// scrollback or logs. The banner names the per-process daemon ID (not a
+	// secret) and the LOCAL query command only (PLAN §2.3 第 1 条).
+	if authLine := startupAuthTokenBanner(srv.DaemonInstanceID()); authLine != "" {
 		fmt.Print(authLine)
 	}
 	fmt.Println("\nPress 'o' + Enter to open browser")
@@ -382,47 +404,144 @@ func projectDataDir(gitRoot string) (string, error) {
 	return filepath.Join(base, "myworktree", repoHash), nil
 }
 
+// configCmd implements the instance-addressed auth commands of PLAN §2.3
+// 第 2/3 条 and §6.C: every non-interactive form requires exactly one valid
+// --instance <daemonID> and only ever touches that process's token file.
+// Nothing here (or in parseConfigAuthArgs) ever defaults to the current repo
+// or a "sole" daemon, and no usage error echoes a user-supplied value.
 func configCmd(logger *log.Logger, args []string) error {
 	if len(args) == 0 {
 		return configInteractive(logger)
 	}
-	switch args[0] {
-	case "set-auth":
-		return configSetAuth(logger)
-	case "get-auth":
-		return configGetAuth()
-	case "clear-auth":
-		return configClearAuth()
-	case "regen":
-		return configRegenAuth(logger)
+	sub := args[0]
+	switch sub {
+	case "get-auth", "set-auth", "clear-auth", "regen":
 	default:
-		return fmt.Errorf("unknown config subcommand: %s", args[0])
+		// Static text (review P2-A3/F-02): the unknown subcommand itself
+		// may be a path or contain an account name, so it is never echoed.
+		return errors.New("unknown config subcommand; usage: mw config <get-auth|set-auth|regen|clear-auth> --instance <daemonID>")
 	}
+	instance, reveal, err := parseConfigAuthArgs(sub, args[1:], sub == "get-auth")
+	if err != nil {
+		return err
+	}
+	switch sub {
+	case "get-auth":
+		return configGetAuth(instance, reveal)
+	case "set-auth":
+		return configSetAuth(instance)
+	case "clear-auth":
+		return configClearAuth(instance)
+	case "regen":
+		return configRegenAuth(instance)
+	}
+	return nil
 }
 
+// configAuthUsage is the static usage text for one config auth subcommand.
+// It deliberately never quotes the offending argument: a rejected value can
+// itself be a local path or contain an account name (PLAN §6.C 3).
+func configAuthUsage(sub string) error {
+	if sub == "get-auth" {
+		return errors.New("usage: mw config get-auth --instance <daemonID> [--reveal] (exactly one 64-lowercase-hex daemon ID is required)")
+	}
+	return fmt.Errorf("usage: mw config %s --instance <daemonID> (exactly one 64-lowercase-hex daemon ID is required)", sub)
+}
+
+// parseConfigAuthArgs enforces the strict flag grammar shared by the four
+// config auth subcommands: exactly one --instance (either spelling or
+// = form), whose value must pass config.ValidateDaemonID, and --reveal only
+// for get-auth. Missing, repeated, empty, path-like or otherwise illegal
+// values, unknown flags (including --reveal elsewhere) and stray positional
+// arguments are usage errors. The parse is order-independent and touches no
+// filesystem.
+func parseConfigAuthArgs(sub string, args []string, allowReveal bool) (string, bool, error) {
+	fail := func() (string, bool, error) {
+		return "", false, configAuthUsage(sub)
+	}
+	seen := 0
+	value := ""
+	reveal := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--instance" || a == "-instance":
+			if i+1 >= len(args) {
+				return fail()
+			}
+			i++
+			seen++
+			value = args[i]
+		case strings.HasPrefix(a, "--instance=") || strings.HasPrefix(a, "-instance="):
+			seen++
+			value = a[strings.Index(a, "=")+1:]
+		case (a == "--reveal" || a == "-reveal") && allowReveal:
+			reveal = true
+		default:
+			// Unknown flag (--reveal on other subcommands included) or a
+			// positional argument: strict, no silent tolerance.
+			return fail()
+		}
+		if seen > 1 {
+			return fail()
+		}
+	}
+	if seen != 1 {
+		return fail()
+	}
+	if err := config.ValidateDaemonID(value); err != nil {
+		// Static sentinel; the rejected value is never echoed back.
+		return "", false, errors.New("usage: mw config " + sub + " --instance <daemonID> (daemon ID must be exactly 64 lowercase hex characters)")
+	}
+	return value, reveal, nil
+}
+
+// configInteractive guides the operator to an EXPLICIT target (PLAN §2.3 第 2
+// 条, §6.C): it never guesses or defaults a daemon. A blank or invalid ID
+// aborts without touching any file.
 func configInteractive(logger *log.Logger) error {
-	fmt.Println("Global auth configuration")
-	fmt.Println("  [1] Set auth token")
-	fmt.Println("  [2] View auth token")
-	fmt.Println("  [3] Clear auth token")
-	fmt.Println("  [4] Regenerate auth token")
-	fmt.Println("  [q] Quit")
-	fmt.Print("Choose an option: ")
+	fmt.Println("Per-process auth configuration")
+	fmt.Println("Each daemon keeps its own client token file; every change targets one explicit process.")
+	fmt.Println("The daemonID is shown in that daemon's startup output. Nothing here selects a target for you.")
+	fmt.Print("Target daemon ID (empty to abort): ")
 
 	br := bufio.NewReader(os.Stdin)
 	line, _, err := br.ReadLine()
 	if err != nil {
 		return err
 	}
+	id := strings.TrimSpace(string(line))
+	if id == "" {
+		fmt.Println("No target daemon ID given. Nothing changed.")
+		return nil
+	}
+	if err := config.ValidateDaemonID(id); err != nil {
+		fmt.Println("Invalid daemon ID (want exactly 64 lowercase hex characters). Nothing changed.")
+		return nil
+	}
+
+	// daemonID is an opaque random audience, not a credential (PLAN §2.1 第 1
+	// 条): echoing the chosen target back is safe and prevents mix-ups.
+	fmt.Println("Target: " + id)
+	fmt.Println("  [1] Set auth token (hidden input + confirmation)")
+	fmt.Println("  [2] View auth token (masked)")
+	fmt.Println("  [3] Clear auth token")
+	fmt.Println("  [4] Regenerate auth token")
+	fmt.Println("  [q] Quit")
+	fmt.Print("Choose an option: ")
+	line, _, err = br.ReadLine()
+	if err != nil {
+		return err
+	}
 	switch strings.TrimSpace(string(line)) {
 	case "1":
-		return configSetAuth(logger)
+		return configSetAuth(id)
 	case "2":
-		return configGetAuth()
+		return configGetAuth(id, false)
 	case "3":
-		return configClearAuth()
+		return configClearAuth(id)
 	case "4":
-		return configRegenAuth(logger)
+		return configRegenAuth(id)
 	case "q", "Q":
 		return nil
 	default:
@@ -431,62 +550,102 @@ func configInteractive(logger *log.Logger) error {
 	}
 }
 
-func configSetAuth(logger *log.Logger) error {
+// readSecretInput reads one hidden line from the terminal. Production always
+// routes to term.ReadPassword (characters never echoed); tests swap the
+// variable because a pipe has no TTY. Production code must never weaken it
+// to a plain line read (PLAN §2.3 第 3 条).
+var readSecretInput = readPassword
+
+func configSetAuth(instance string) error {
 	fmt.Print("Enter auth token: ")
-	token, err := readPassword()
+	token, err := readSecretInput()
 	if err != nil {
 		return fmt.Errorf("failed to read token: %w", err)
 	}
 	fmt.Print("Confirm auth token: ")
-	token2, err := readPassword()
+	token2, err := readSecretInput()
 	if err != nil {
 		return fmt.Errorf("failed to read token: %w", err)
 	}
 	if token != token2 {
-		fmt.Println("Tokens do not match. Please try again.")
-		return nil
+		// Loud error (automation can see it) and NO file is written.
+		fmt.Println("Tokens do not match. Nothing was written.")
+		return errors.New("confirmation mismatch: tokens do not match, no changes written")
 	}
-	gc := &config.GlobalConfig{AuthToken: token}
-	if err := config.Save(gc); err != nil {
-		return fmt.Errorf("failed to save config: %w", err)
+	// Only the target process file is written; the value is never echoed.
+	if err := config.SaveProcessAuth(instance, token); err != nil {
+		return fmt.Errorf("failed to save target token: %w", err)
 	}
 	fmt.Println("Auth token saved successfully.")
 	return nil
 }
 
-func configGetAuth() error {
-	gc, err := config.Load()
+// configGetAuth is strictly read-only: a missing, damaged, symlinked or
+// over-permissive target file is an error and is never created or repaired.
+// Masked by default: prefix4****suffix4 only at length >= 12, so at least
+// the middle 4 characters are always hidden (review P1-A1: an 8-char token
+// would otherwise be shown in full, and 9-11-char tokens leave at most 1-3
+// hidden characters). Anything shorter prints **** only. The complete token
+// is printed only for an explicit --reveal (PLAN §2.3 第 3 条).
+func configGetAuth(instance string, reveal bool) error {
+	token, err := config.LoadProcessAuth(instance)
 	if err != nil {
-		return fmt.Errorf("failed to load config: %w", err)
+		if errors.Is(err, config.ErrProcessAuthFileMissing) {
+			return errors.New("no token file for the target instance (config reads never create or repair files)")
+		}
+		return fmt.Errorf("failed to read target token: %w", err)
 	}
-	if gc.AuthToken == "" {
+	if token == "" {
+		// A legitimately empty token is stated as unconfigured; --reveal
+		// must not fabricate or create a value.
 		fmt.Println("No auth token configured.")
 		return nil
 	}
-	token := gc.AuthToken
-	if len(token) >= 8 {
+	if reveal {
+		fmt.Printf("Auth token: %s\n", token)
+		return nil
+	}
+	if len(token) >= 12 {
 		fmt.Printf("Auth token: %s****%s\n", token[:4], token[len(token)-4:])
 	} else {
+		// Review P1-A1: below 12 chars a prefix+suffix mask would expose
+		// (nearly) the whole token, so mask completely.
 		fmt.Println("Auth token: ****")
 	}
 	return nil
 }
 
-func configClearAuth() error {
-	gc := &config.GlobalConfig{AuthToken: ""}
-	if err := config.Save(gc); err != nil {
-		return fmt.Errorf("failed to save config: %w", err)
+// configClearAuth atomically keeps the target file with valid
+// {"auth_token":""} JSON and never deletes it (PLAN §2.3 第 4 条). A missing
+// target file is created by the atomic Save: an explicit operator-authorized
+// write of the empty token is the same write class as set/clear always do,
+// and it yields the empty-token behavior instead of a missing-file 503.
+// Only the target is touched; DeleteProcessAuth stays reserved for a
+// daemon's own lifecycle.
+func configClearAuth(instance string) error {
+	if err := config.SaveProcessAuth(instance, ""); err != nil {
+		return fmt.Errorf("failed to clear target token: %w", err)
 	}
 	fmt.Println("Auth token cleared.")
 	return nil
 }
 
-func configRegenAuth(logger *log.Logger) error {
-	gc, err := config.Load()
+// configRegenAuth rotates ONLY the target process. The initial read follows
+// the conservative runtime semantics: a missing or damaged target file is
+// refused and nothing is created or repaired — regen rotates an existing
+// target only. A non-empty token requires [y/N] confirmation (only y/Y
+// proceeds); an empty target regenerates without asking. The generated
+// 32-char hex value is printed explicitly: regen output is one of the two
+// sanctioned complete-token outputs (PLAN §2.3 第 3 条, §4.1 第 5 项).
+func configRegenAuth(instance string) error {
+	current, err := config.LoadProcessAuth(instance)
 	if err != nil {
-		return fmt.Errorf("failed to load config: %w", err)
+		if errors.Is(err, config.ErrProcessAuthFileMissing) {
+			return errors.New("no token file for the target instance; regen only rotates an existing target and creates nothing")
+		}
+		return fmt.Errorf("failed to read target token: %w", err)
 	}
-	if gc.AuthToken != "" {
+	if current != "" {
 		fmt.Print("This will replace the existing auth token. Continue? [y/N] ")
 		br := bufio.NewReader(os.Stdin)
 		line, _, err := br.ReadLine()
@@ -503,9 +662,8 @@ func configRegenAuth(logger *log.Logger) error {
 	if err != nil {
 		return fmt.Errorf("failed to generate token: %w", err)
 	}
-	gc.AuthToken = token
-	if err := config.Save(gc); err != nil {
-		return fmt.Errorf("failed to save config: %w", err)
+	if err := config.SaveProcessAuth(instance, token); err != nil {
+		return fmt.Errorf("failed to save target token: %w", err)
 	}
 	fmt.Printf("New auth token: %s\n", token)
 	fmt.Println("Auth token regenerated successfully.")
@@ -522,53 +680,25 @@ func readPassword() (string, error) {
 }
 
 // startupAuthTokenBanner renders the daemon startup line that tells the
-// operator a remote-access token is in effect. It deliberately never contains
-// the token value (not even a prefix/suffix fragment): the banner goes to
-// stdout, which easily ends up in scrollback, terminal capture or logs.
-// An empty token yields an empty string so the line is omitted, matching the
-// previous "only print when a token exists" behavior.
-func startupAuthTokenBanner(auth string) string {
-	if auth == "" {
+// operator this process runs on its own per-process client token (T12a,
+// PLAN §2.3 第 1 条). It takes the daemon instance ID — explicitly NOT a
+// token — and deliberately never contains any client or opencode token
+// value, not even a prefix/suffix fragment: the banner goes to stdout, which
+// easily ends up in scrollback, terminal capture or logs. The daemonID is
+// printed (it is an opaque random audience, not a credential) together with
+// the LOCAL query command for the operator. An empty daemonID (a Server not
+// built by New()) yields an empty string so the line is omitted.
+func startupAuthTokenBanner(daemonID string) string {
+	if daemonID == "" {
 		return ""
 	}
-	return "\nRemote access token: <redacted>\n"
+	return "\nPer-process client auth token in effect (value never printed). Query it locally: mw config get-auth --instance " + daemonID + "\n"
 }
 
-// resolveGlobalAuthToken returns the opencode upstream process credential.
-// An explicit flag is used as-is for that upstream purpose only; it never
-// overrides the main/dsh/Portal client gates, whose source is auth.json.
-// Otherwise, it reads from global config; if empty, a new 32-char hex token
-// is generated via crypto/rand and persisted to global config.
-func resolveGlobalAuthToken(auth string, logger *log.Logger) string {
-	if auth == "" {
-		gc, err := config.Load()
-		if err != nil {
-			if logger != nil {
-				logger.Printf("[config] failed to load auth config: %v", err)
-			}
-		} else if gc.AuthToken != "" {
-			return gc.AuthToken
-		}
-
-		token, err := generateAuthToken()
-		if err != nil {
-			if logger != nil {
-				logger.Printf("[config] failed to generate auth token: %v", err)
-			}
-			return ""
-		}
-		gc.AuthToken = token
-		if err := config.Save(gc); err != nil {
-			if logger != nil {
-				logger.Printf("[config] failed to persist auth token (session only, will not survive restart): %v", err)
-			}
-			return token
-		}
-		return token
-	}
-	return auth
-}
-
+// generateAuthToken returns a 32-char hex token from crypto/rand. It is the
+// generator behind `mw config regen --instance` (T14); the startup path no
+// longer writes or reads the legacy global auth.json — app.New owns
+// per-process initialization (T12a).
 func generateAuthToken() (string, error) {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {

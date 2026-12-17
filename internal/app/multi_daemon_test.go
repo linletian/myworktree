@@ -21,11 +21,14 @@ package app
 // overwrite each other (six dimensions: mw_main_A/mw_main_B, mw_dsh_A/B,
 // mw_portal_A/B).
 //
-// Credentials: ONE synthetic master token for both daemons, held in a
-// synthetic auth.json behind config.SetPathForTest (AGENTS §8 — the real
+// Credentials (T12a): ONE synthetic master token for both daemons, seeded
+// via ClientAuthToken(+Set) so EACH daemon writes it into its OWN
+// per-process token file (TestMain's temp root; AGENTS §8 — the real
 // ~/.config is never read or written; XDG_CONFIG_HOME/XDG_DATA_HOME are
 // redirected to a temp dir, which isolates the daemon data dir AND the Portal
-// registry). Config.AuthToken is set to a DECOY that no gate reads (T40/T50).
+// registry). OpencodeAuthToken is a DECOY that no client gate reads
+// (§2.3 第 1 条). Neither Config credential nor the legacy global auth.json
+// is a gate source any more.
 // No cookie value, lease value or token ever reaches a failure message: names,
 // booleans, segment counts and lengths only (T16/T51 digest discipline).
 //
@@ -64,7 +67,7 @@ const (
 	t52SuiteFile = "multi_daemon_test.go"
 	t52Master    = "t52-shared-master-AAAA"  // ONE master token, TWO daemons
 	t52Rotated   = "t52-rotated-master-BBBB" // the set-auth rotation
-	t52Decoy     = "t52-startup-decoy-CCCC"  // Config.AuthToken: no gate reads it
+	t52Decoy     = "t52-startup-decoy-CCCC"  // OpencodeAuthToken: no client gate reads it
 )
 
 // ---------------------------------------------------------------------------
@@ -207,11 +210,16 @@ func t52Assemble(t *testing.T, name, ip string) (*t52Daemon, error) {
 
 	srv, err := New(Config{
 		ListenAddr: net.JoinHostPort(ip, strconv.Itoa(mainPort)),
-		// The startup snapshot is a decoy: neither withAuth, the dsh gate nor
-		// the Portal reads it any more (T40/T50), so a cross-talk bug where
-		// some component fell back to it cannot masquerade as correct here.
-		AuthToken:  t52Decoy,
-		PortalPort: portalPort,
+		// T12a: both daemons are SEEDED with the same explicit client token,
+		// but each writes it only to its OWN per-process file and loads it
+		// only from there — shared file semantics are gone; cross-talk would
+		// need to read the OTHER daemon's file. The opencode credential is a
+		// decoy no client gate reads, so a cross-talk bug that fell back to a
+		// config credential still cannot masquerade as correct here.
+		ClientAuthToken:    t52Master,
+		ClientAuthTokenSet: true,
+		OpencodeAuthToken:  t52Decoy,
+		PortalPort:         portalPort,
 	}, log.New(io.Discard, "", 0))
 	if err != nil {
 		return nil, fmt.Errorf("New(): %w", err)
@@ -354,7 +362,6 @@ func t52WaitTCP(addr string, window time.Duration) error {
 type t52Env struct {
 	t      *testing.T
 	ip     string
-	path   string
 	jar    *cookiejar.Jar
 	client *http.Client
 	a      *t52Daemon
@@ -369,17 +376,14 @@ func t52EnvFor(t *testing.T) *t52Env {
 	home := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", home)
 	t.Setenv("XDG_DATA_HOME", home)
-	path := authTestConfigFile(t, t52Master)
-
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		t.Fatalf("cookiejar: %v", err)
 	}
 	e := &t52Env{
-		t:    t,
-		ip:   ip,
-		path: path,
-		jar:  jar,
+		t:   t,
+		ip:  ip,
+		jar: jar,
 		client: &http.Client{
 			Jar:     jar,
 			Timeout: 15 * time.Second,
@@ -1181,7 +1185,11 @@ func TestT52ThreeDimensionIsolationMatrixAndRevokedBaseline(t *testing.T) {
 	// Revoked baseline (抽验, §2.5 第 1 条): the set-auth rotation kills every
 	// old credential on BOTH daemons — lease signatures included — and only a
 	// fresh login under the rotated token restores service.
-	writeAuthToken(t, e.path, t52Rotated)
+	// T12a: rotation is per-process — each daemon's own token file is
+	// rewritten (the shape of two `mw config set-auth --instance` writes);
+	// the legacy shared auth.json no longer exists as a source.
+	rotateProcessToken(t, e.a.id, t52Rotated)
+	rotateProcessToken(t, e.b.id, t52Rotated)
 	for _, d := range []*t52Daemon{e.a, e.b} {
 		if res := d.srv.AuthnCenter().Refresh(d.srv.tokenLoader()); !res.Bumped {
 			t.Fatalf("%s: the rotation must bump authGen", d.name)

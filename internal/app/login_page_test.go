@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"myworktree/internal/config"
 )
 
 // The login page's failure UX (issue #137 follow-up): a bad token must keep the
@@ -25,16 +23,12 @@ import (
 // off (or the script failing) the native submit still works exactly as before.
 // That is also why nothing in this file asserts a new endpoint: there is none.
 
-// configWithToken points config.Load at a temp auth.json holding token.
-func configWithToken(t *testing.T, token string) {
-	t.Helper()
-	dir := t.TempDir()
-	path := filepath.Join(dir, "auth.json")
-	if err := os.WriteFile(path, []byte(`{"auth_token":"`+token+`"}`), 0o600); err != nil {
-		t.Fatalf("write auth.json: %v", err)
-	}
-	restore := config.SetPathForTest(func() (string, error) { return path, nil })
-	t.Cleanup(restore)
+// tokenLoaderFor hands a hand-assembled Server an explicit authority loader.
+// T12a: a bare Server has NO loader and its login answer is 503 (unknown),
+// never a guessed compare — the legacy global auth.json is no longer a token
+// source, so the login contract tests below pin their own loader instead.
+func tokenLoaderFor(token string) func() (string, error) {
+	return func() (string, error) { return token, nil }
 }
 
 func getLoginPage(t *testing.T, target string) string {
@@ -92,7 +86,6 @@ func TestLoginPageFailureUxMarkers(t *testing.T) {
 // future change starts returning HTML/JSON on failure, this test is the tripwire
 // for every non-browser client that parses the plain body.
 func TestLoginPostContractUnchanged(t *testing.T) {
-	configWithToken(t, "right-token")
 
 	postForm := func(target, body string) *http.Request {
 		req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
@@ -101,7 +94,8 @@ func TestLoginPostContractUnchanged(t *testing.T) {
 	}
 
 	bad := httptest.NewRecorder()
-	(&Server{}).handleLogin(bad, postForm("/login", url.Values{"token": {"wrong-token"}, "next": {"/"}}.Encode()))
+	badSrv := &Server{authLoader: tokenLoaderFor("right-token")}
+	badSrv.handleLogin(bad, postForm("/login", url.Values{"token": {"wrong-token"}, "next": {"/"}}.Encode()))
 	if bad.Code != http.StatusUnauthorized {
 		t.Fatalf("POST /login with a bad token = %d, want 401", bad.Code)
 	}
@@ -113,7 +107,7 @@ func TestLoginPostContractUnchanged(t *testing.T) {
 	}
 
 	good := httptest.NewRecorder()
-	goodSrv := &Server{daemonID: "loginfoo-aud"}
+	goodSrv := &Server{daemonID: "loginfoo-aud", authLoader: tokenLoaderFor("right-token")}
 	goodSrv.handleLogin(good, postForm("/login", url.Values{"token": {"right-token"}, "next": {"/worktrees"}}.Encode()))
 	if good.Code != http.StatusFound {
 		t.Fatalf("POST /login with a good token = %d, want 302", good.Code)

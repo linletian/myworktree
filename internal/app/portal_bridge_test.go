@@ -11,9 +11,9 @@ package app
 // through rotation and load failure, and nil authority ⇒ nil bridge.
 //
 // Every token here is synthetic and NEVER printed (assertToken reports lengths
-// only, AGENTS.md §9); the fixture points config.Load at a t.TempDir()
-// auth.json, so the real ~/.config/myworktree/auth.json is neither read nor
-// written (AGENTS.md §8).
+// only, AGENTS.md §9); the per-process token store is pinned to TestMain's
+// temp root, so the real ~/.config/myworktree is neither read nor written
+// (AGENTS.md §8).
 
 import (
 	"io"
@@ -41,15 +41,18 @@ const (
 // portal-side status of each state (200/503/…) is pinned by
 // portal_shared_token_test.go against the identical bridge shape.
 func TestPortalConfigClientTokenSharesTheDshAuthCentre(t *testing.T) {
-	path := authTestConfigFile(t, t50BridgeAlpha)
 	id := testDaemonInstanceID(t)
 	logger := log.New(io.Discard, "", 0)
-	srv, err := newServerWithMint(Config{ListenAddr: "127.0.0.1:0", AuthToken: t50BridgeFlag}, logger, func() (string, error) {
+	// T12a: the client token seeds the per-process file (alpha, written by
+	// New under TestMain's temp root); the flag-shaped value survives only as
+	// the opencode upstream decoy, which no gate may ever answer with.
+	srv, err := newServerWithMint(Config{ListenAddr: "127.0.0.1:0", ClientAuthToken: t50BridgeAlpha, ClientAuthTokenSet: true, OpencodeAuthToken: t50BridgeFlag}, logger, func() (string, error) {
 		return id, nil
 	})
 	if err != nil {
 		t.Fatalf("newServerWithMint: %v", err)
 	}
+	path := processAuthPathOfTest(t, id)
 	t.Cleanup(srv.Shutdown)
 
 	pcfg, err := srv.portalConfig(54321)
@@ -65,8 +68,8 @@ func TestPortalConfigClientTokenSharesTheDshAuthCentre(t *testing.T) {
 		t.Fatal("dsh gate lost its T40 bridge — the comparison below would prove nothing")
 	}
 
-	// Baseline: one snapshot answers both gates, and it is the auth.json
-	// value — not the retained cfg.AuthToken the flag used to own.
+	// Baseline: one snapshot answers both gates, and it is the per-process
+	// token file value — not the opencode upstream credential.
 	pTok, pGen, pOK := portalBridge()
 	dTok, dGen, dOK := dshBridge()
 	snap := srv.authRev.Snapshot()
@@ -79,11 +82,12 @@ func TestPortalConfigClientTokenSharesTheDshAuthCentre(t *testing.T) {
 	if pGen != snap.AuthGen || dGen != snap.AuthGen {
 		t.Fatalf("generations diverge: portal=%d dsh=%d centre=%d", pGen, dGen, snap.AuthGen)
 	}
-	if pTok == pcfg.AuthToken {
-		t.Fatal("portal bridge answers the retained cfg.AuthToken snapshot, not the centre")
+	if pTok == t50BridgeFlag {
+		t.Fatal("portal bridge answers the opencode upstream credential, not the centre")
 	}
 
-	// External rotation (a sibling `mw config` rewriting auth.json) then one
+	// External rotation (a sibling `mw config set-auth` rewriting THIS
+	// process's token file) then one
 	// centre Refresh — what the single poller does — and BOTH gates follow
 	// WITHOUT any restart or re-assembly of portalConfig. This is the datum
 	// that makes the Portal's login/protected surface follow the new token.
@@ -102,8 +106,8 @@ func TestPortalConfigClientTokenSharesTheDshAuthCentre(t *testing.T) {
 	if pGen2 != dGen2 || pGen2 != res.Gen {
 		t.Fatalf("post-rotation generations diverge: portal=%d dsh=%d centre=%d", pGen2, dGen2, res.Gen)
 	}
-	if pTok2 == pcfg.AuthToken || pTok2 == pTok {
-		t.Fatal("portal bridge still answers the old or retained value after rotation")
+	if pTok2 == t50BridgeFlag || pTok2 == pTok {
+		t.Fatal("portal bridge still answers the old or upstream value after rotation")
 	}
 
 	// Failed load: the token becomes UNKNOWN on both gates AT THE SAME TIME —
