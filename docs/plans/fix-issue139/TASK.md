@@ -363,4 +363,4 @@
   - **状态（2026-12-17，主集成者登记）**：主集成者 DoD 评审完成（实际改动/验证/残余边界见最终回复与 VALIDATION §7/§8）；所有技术任务 PASS，**待 owner（用户）验收/收口确认**（本会话无 push/MR）。未验证项已列：按批准 PNG 的像素级一致与 390px 真实窄屏几何（T21 视觉/文案差异已显式接受为生产壳适配）、B 页共享实例终端 WS 附着、真实 Tailscale/HTTPS 前置。
   - **追加（2026-12-18）**：用户确认并实施的登录页项目提示（`cae483a`）已通过全仓门禁与真实浏览器检查；其余结论不变，T62 仍待 owner 验收/收口确认；见 VALIDATION §9。
   - **追加（2026-12-18 16:25 JST）**：用户明确要求“推送并创建 PR 到 develop”；已推送 `origin/fix/fix-issue139` 并创建 PR #170（base `develop`）——覆盖此前“无 push/MR”的记录（原授权仅本地提交，本次由用户明确扩大）；T62 的 owner 验收/issue 收口仍待 review/merge 确认；见 VALIDATION §10。
-  - **追加（2026-12-18 17:0x JST）**：PR #170 reviewer 给出 COMMENTED（P0/P1=0，2 条非阻断 P2）已评估/处理/回复；修复提交 `2acc6f2` + 台账提交已推送；T62 仍待 owner 最终验收/merge/issue 收口；见 VALIDATION §11。
+  - **追加（2026-12-18 17:08 JST）**：PR #170 reviewer 给出 COMMENTED（P0/P1=0，2 条非阻断 P2）已评估/处理/回复；修复提交 `2acc6f2` + 台账提交已推送；T62 仍待 owner 最终验收/merge/issue 收口；见 VALIDATION §11。
