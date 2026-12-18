@@ -234,3 +234,17 @@
   4. **P2 留档（不阻断）**：`Portal.Stop()` 二次调用返回 nil（F-03）；`Config.DataDir` 写而不读；`isProcessAlive` 生产已死（仅测试）；排序末位 tiebreak 不可达；T21 静态守卫盲区（大小写/字段名/直接 Ident）；app 级 T22 共用合成 master token（异 token 由 Portal 级覆盖）；`-portal-port 0` 不可见；同 host Cookie 重放残余（PLAN §3 第 9 条）；`/api/list` registry 目录不可读返回空 200；5s 轮询可与 N×1s 探测重叠；`myworktree --help` usage 仍写 `mw`（cosmetic）；T22 app 级 B 旧 lease 401 按 cookie 已清→登录墙（显式重放 stateless lease 仍 200 属 T51 设计）。
   5. **历史遗留**：既有 `dashboard.html` 本地路径注释出现在基线及 `6adb39c` 文件内容，当前文件已在 `5ce1dc7` 中性化；不回溯历史。T14 测试中的合成 `192.168.1.5/1.9` 与 `/secret/home/linletian` 为测试字面量（公开 GitHub handle），保留并由评审记录。
 - **生产影响**：未操作生产 token/配置/daemon/Portal；生产 `auth.json` 基线未变、`auth/` 仍不存在；无 push/MR；无未提交产品改动。
+
+## 9. 追加：登录页项目提示（2026-12-18，用户确认后实施）
+
+- **需求确认**：后台长期运行的 daemon 重启/远程登录后需认出是哪个项目；用户选择只显示**脱敏项目名**一句，不显示 daemonID、复制按钮或取 token 命令（token 应由用户自行预存）；Portal 与 daemon 登录页都写，英文，区别仅为“本 Portal 属于”与“当前登录项目”；演示确认后**去掉**原 `Enter your auth token to continue` 副标题。演示证据 `.task-issue139-evidence/login-hint-demo/`（临时 worktree `/tmp/ABC-project-XYZ`，当时主分支未动，演示已清理）。
+- **实现（提交 `cae483a`，16 文件，+179/-9）**：
+  - `internal/redact.ProjectLabel`：去首尾空白后按 Unicode rune 脱敏——≥9 前 3 + `***` + 后 3；5–8 前 1 + `***` + 后 1；≤4/空/纯空白 `***`；不暴露完整名。
+  - Portal 登录卡片：`This Portal belongs to <masked repo_name>.`（`Config.RepoName`，HTML 转义）；daemon `/login`：`Currently signing in to project <masked project>.`（当前 daemon worktree basename，HTML 转义）。两页移除 `Enter your auth token to continue`；无 daemonID/复制/get-auth/token/其他 daemon。
+  - 两页新增 `Cache-Control: no-store`（防 holder 迁移/daemon 重启后缓存旧身份）；Portal CSP style 哈希经 `go generate ./internal/portal` 重生成（`sha256-0U3dN+i4+mOZ4nzy+uAp1Ha830/+GvxyT1LehfNqX4U=`；script 不变，`gen.go` 未动）。
+  - 登录失败文案、401/503 错误 body、POST /login 语义、Portal `/api/*`、Open URL 均不变；提示不是认证输入。
+- **测试/门禁**（`login-hint/gate.log`、`login-hint/REPORT.md`）：新增 redact `TestProjectLabel`；Portal `TestPortalLoginProjectHint`（5 子测试：正常/短名/中文/`<`/`&`，HTML 转义、无占位符、无旧副标题、无完整项目名/daemonID/get-auth、no-store/CSP）；daemon `TestLoginPageProjectHint`（3 子测试同上）。Portal full 38.7s ok；app full 149.0s ok；redact ok。全仓：`gofmt -l internal cmd` 空、`go vet` 三包 0、`go build ./...` 0、`go test -count=1 -timeout 600s ./...` **154s 全部 ok**，无失败/复跑。
+- **真实浏览器**：从改动后的临时 worktree `/tmp/ABC-project-XYZ` 构建单 daemon 沙盒（48131/48132，独立临时配置根）；真实 Chrome 159 非 headless 截图为 `login-hint/screens/portal-login-hint.png`、`daemon-login-hint.png`：两页均只显示标题 + 对应英文提示，无旧副标题；HTTP 复核 hint 正确、`no-store`、旧副标题不存在。清理：Chrome/daemon 停止、端口 48131/48132/9223 释放、worktree/临时根删除；生产认证基线与 `sandbox/live-baseline.json` 相等（`login-hint/production-auth-after.json`）。
+- **文档同步**：`docs/PRD.md`（当前实现 + 验收条目）、`docs/ARCHITECTURE.md` §6.4（登录页提示边界/no-store/不泄露项）、`docs/API.md`（Portal Dashboard 页头与 `GET /login`）、`README.md`/`README.zh-CN.md`（Portal Dashboard 小节）、`AGENTS.md` §8 Portal 边界、`.github/copilot-instructions.md`、`CHANGELOG.md`（Unreleased 顶部 `feat(portal)`）。
+- **未验证/边界**：未在 390px 窄屏重截新增提示（登录页既有响应式/字号变量未改；两页由完整单测/CSP 保护）；未改老版运行中 daemon/生产进程，升级重启后生效；其余 §8 残余边界不变。
+- **提交**：`cae483a`（产品/测试/文档）+ 本台账提交；无 push/MR；工作区干净。
