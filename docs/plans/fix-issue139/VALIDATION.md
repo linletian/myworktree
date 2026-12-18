@@ -256,3 +256,16 @@
 - **PR**：**#170** — https://github.com/linletian/myworktree/pull/170；base `develop`（`0923a3c`），head `fix/fix-issue139`，状态 OPEN；标题 `feat: per-process auth, Portal metadata minimization, and login project hints (issue #139)`。PR 正文汇总每进程认证/CLI/Portal/登录提示、验证（全仓 154s 全绿、Portal/app/登录 hint 测试、真实 Chrome 截图）与残余未验证项；使用 `Refs #139`，不自动关闭 issue（T62 owner 验收待确认）。
 - **最终预览沙盒清理**：登录页实时预览 daemon 停止、48131/48132 释放、`/tmp/ABC-project-XYZ` worktree 注销、`/tmp/i139-hint-live` 删除；生产认证基线与启动前相等；登记见 `.task-issue139-evidence/login-hint-live/LIVE.md`。
 - **此后状态**：工作区干净；`T62` 保持未勾选（owner 验收/合并/issue 收口待用户）；无其它未推送改动。
+
+## 11. PR #170 评审意见评估与处理（2026-12-18）
+
+- **评审输入**：`gh pr view 170 --json reviews` — `linletian` **COMMENTED**（2026-12-18T07:57:56Z）；P0=0、P1=0，确认两条非阻断 P2；reviewer 另报告 Node 20 下 `internal/instance/opencode_web` 的 `TestBuildInjectScriptSingleServer` 因 `navigator is not defined` 失败，并已在 base `0923a3c` 单独复现，判定基线/环境问题。无 inline review comments（`pulls/170/comments` count=0）。
+- **P2-1 评估：正确，已修（`2acc6f2`）**
+  - 原 `internal/cli/cli.go:833` 启动横幅提示 `mw config get-auth --instance <daemonID>`；`get-auth` 默认掩码，首次浏览器登录需要完整 token，该命令不能直接取得可用值；Portal 启动日志已带 `--reveal`。
+  - 处理：`startupAuthTokenBanner` 改为 `mw config get-auth --instance <daemonID> --reveal`；注释说明“显式 reveal 才能取完整 token，横幅自身仍不打印 token”；`TestStartupAuthTokenBanner_NamesInstanceCarriesNoToken` 增加“命令可直接使用（含 `--reveal`）”断言，保留 token 窗口泄露穷举与 AST 护栏；PRD/ARCHITECTURE/API/CHANGELOG 同步。未在横幅中打印 token 或片段，未改变 get-auth 掩码默认行为。
+- **P2-2 评估：正确，已修注释（`2acc6f2`）**
+  - 核实接线：`internal/app/app.go:851` `instanceMgr.AuthToken = opencodeToken`（`opencodeAuthToken` = `--opencode-auth` 或独立内存默认）；`opencode_web/driver.go:135/167` 用 `params.AuthToken` 作为上游 `OPENCODE_SERVER_PASSWORD`/Basic Auth；main/dsh/Portal 客户端 gate 不读它。`t12a_new_token_test.go:168` 已有 `instanceMgr.AuthToken == opencodeAuthToken` 断言，实现接线正确。
+  - 原 `framework.Manager.AuthToken`（`manager.go:63-66`）与 `SpawnParams.AuthToken`（`kind.go:41`）注释仍称 “myworktree bearer token / reused as upstream password”，会误导后续 kind 把上游凭据当客户端 bearer；`driver_smoke_test.go:87` 注释同步澄清。处理：仅更新三处注释，明确字段只承载 opencode 上游凭据、绝不作为 main/dsh/Portal 客户端 gate 凭据；不改字段名/行为/接线（reviewer 也建议重命名可另做）。
+- **Node 20 `TestBuildInjectScriptSingleServer`**：属 reviewer 已复现的 base/环境问题；本次未改 `BuildInjectScript` 或 `opencode_web` 运行代码；当前 Node 24 环境此前全仓门禁通过；不纳入本次修复。
+- **修复后验证**（`.task-issue139-evidence/pr-review-170/`）：`go test -count=1 ./internal/cli/` ok 0.398s（含新 banner 断言）；`./internal/framework/` ok 4.546s；`gofmt -l internal cmd` 空；`go vet ./internal/cli/ ./internal/framework/ ./internal/instance/opencode_web/` exit 0；`go build ./...` exit 0。修复后一次全仓 `go test -count=1 ./...` 中 `TestStartOpencodeWebEndToEnd` 在全仓并发负载下报 `port not populated within 15s`（`pr-review-170/gate.log`）；该失败项单独复跑 **PASS**（V1 5.94s / V2 5.86s，`opencode-rerun.log`），与本次 banner/注释改动无代码路径关系；改动前 `945ef02` 的全仓门禁为 154s 全绿。未无条件重跑全仓。
+- **回复**：已在 PR #170 评论中逐条确认评估、修复 commit `2acc6f2`、文档/测试与上述基线/超时说明；请求 re-review。T62 仍待 owner 验收/合并/issue 收口。
