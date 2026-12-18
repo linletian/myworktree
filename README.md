@@ -30,8 +30,8 @@ macOS and Linux · `~/.local/bin` · no `sudo` · see [Install (full reference)]
 - **Single Go binary, zero runtime deps** — no desktop app, no bundled editor; just `mw` and a browser tab.
 - **Headless-friendly by design** — drop it on a server, a VM, or a CI box; everything is reachable over Tailscale.
 - **Portal Dashboard** — a single shared entry port auto-discovers running instances across every repo on the host.
-- **Global auth & CSRF out of the box** — HttpOnly Cookie + double-submit CSRF, plus an auto-generated 32-char hex token on first run.
-- **Hot config reload** — `mw config regen` rotates the auth token and reapplies settings without restarting the daemon; active remote pages disconnect and require re-login, while instance processes keep running.
+- **Per-process auth & CSRF out of the box** — each daemon gets its own 0600 token file and signed lease Cookies, with double-submit CSRF at Portal and an auto-generated 32-char hex client token when `--auth` is omitted.
+- **Scoped hot config reload** — `mw config regen --instance <daemonID>` rotates only that daemon's token and reapplies settings without restarting it; that daemon's active remote pages disconnect and require re-login, while instance processes and other daemons keep running.
 - **File preview & diff in the Changes panel** — click any changed or untracked file for a line-numbered, diff-aware preview.
 - **dsh web instances** — embed the DeepSeek Harness browser UI as a managed instance (per-worktree workspace registry, shared session pool, out-of-scope warning; see `docs/plans/dsh-native-ui/`). Requires **dsh 0.2.x** (`[0.2.0, 0.3.0)`; 0.1.x is no longer supported — 0.2 replaced the dotted RPC method names with `<namespace>/<method>` endpoints and nested every verb's arguments at `payload.args.request`). Remote access (LAN/Tailnet) works via a WS↔SSE bridge on the per-instance proxy (`/api/remote.mux`) plus an injected connection shim; loopback access works across the supported 0.2.x range.
 - **Branch divergence badge** — see at a glance when a branch is ahead of or behind its upstream, with scheduled refresh.
@@ -62,12 +62,12 @@ myworktree is a thin management layer that:
 - Stored backlog redaction for common secrets (e.g. `sk-...`)
 - MCP tool endpoints (`/api/mcp/tools`, `/api/mcp/call`)
 - Portal Dashboard with shared entry port, auto-discovery of running instances across repos
-- Global auth token (HttpOnly Cookie, CSRF protection, tailscale serve integration)
+- Per-process client token auth for non-loopback access, with per-daemon lease Cookies and Portal CSRF protection (automatic Tailscale Serve remains disabled)
 - Sidebar main workspace shows a GitHub icon next to the project name when the repo's git remote points at `github.com`; clicking opens the canonical `https://github.com/<owner>/<repo>` URL in a new tab. GitHub Enterprise and non-GitHub remotes are intentionally not surfaced.
 - **In-memory PTY log ring buffer** — per-instance PTY logs live in a bounded in-memory ring buffer (default 32 MB per instance, hard ceiling 256 MB, total budget capped at 25% of system RAM) instead of on-disk log files, eliminating disk write amplification on long-running PTY-heavy sessions. `LogBufferBytes` overrides the per-instance cap; a start that would exceed the global budget returns `503` with a structured `log_buffer_budget_exceeded` body.
 - **File preview in the Changes panel** — click any changed or untracked file to preview it with line numbers, a formatted view, and a diff view (synthetic diff for untracked files, `quotePath` handled).
 - **Branch divergence badge** — the sidebar shows a diverge badge when a branch is ahead of / behind its upstream, backed by scheduled refresh.
-- **`mw config regen` & hot auth reload** — regenerate the config from the CLI; auth token / config changes take effect without restarting the daemon. Rotation or Cookie expiry disconnects active remote pages for re-login; it does not stop the instances.
+- **`mw config regen --instance <daemonID>` & scoped hot auth reload** — regenerate one daemon's token from the CLI; changes take effect without restarting that daemon. Rotation or Cookie expiry disconnects its active remote pages for re-login without stopping instances or affecting other daemons.
 - **Tags config directory** — open the tags config directory straight from the UI, with sensible default tags out of the box.
 - **Daemon resource monitoring** — the resource stats API now includes the mw daemon process itself in global totals, shown as a dedicated row in the UI.
 
@@ -259,17 +259,24 @@ myworktree instance start --worktree <worktreeId>  # starts an interactive shell
 myworktree instance list
 myworktree instance stop <instanceId>
 
-# config (global auth token)
-mw config              # interactive guided setup (set/view/clear/regen token)
-mw config set-auth     # set token directly
-mw config get-auth     # view token (masked)
-mw config clear-auth   # clear token
-mw config regen        # regenerate token (with confirmation)
+# config (per-process client token; daemonID is shown by startup output)
+mw config                                             # interactive guide; choose an explicit daemon target
+mw config get-auth --instance <daemonID>              # view token (masked)
+mw config get-auth --instance <daemonID> --reveal     # explicitly reveal the complete token
+mw config set-auth --instance <daemonID>              # hidden input + confirmation
+mw config clear-auth --instance <daemonID>            # retain valid empty-token JSON
+mw config regen --instance <daemonID>                 # regenerate and print the new token
+```
 
+### `mw start` flag parsing
+
+`mw start <flags>` is equivalent to bare `mw <flags>`: the CLI removes `start` before parsing the same listen, Portal, open, opencode and TLS flags. Extra positional arguments are rejected instead of causing flags to be silently ignored. For example, `mw --listen 127.0.0.1:0` and `mw start --listen 127.0.0.1:0` select the same listener, while `mw start --listen 127.0.0.1:0 unexpected` is a usage error.
+
+```bash
 # start with remote access & Portal (IPv6 is explicitly disabled)
-mw start --listen 0.0.0.0:0                     # LAN access, auto-inherits global token
+mw start --listen 0.0.0.0:0                     # LAN access with this process's own token
 mw start --listen 0.0.0.0:0 --portal-port 12346 # custom Portal port
-mw start --listen 0.0.0.0:0 --portal-port 0     # disable Portal
+mw start --listen 0.0.0.0:0 --portal-port 0     # disable Portal only
 ```
 
 Note: command starts are executed inside the instance shell, and you can continue sending input to the same running instance from the UI.
@@ -319,37 +326,50 @@ Tagged releases (`v*`) run `.github/workflows/release.yml`, which produces darwi
 
 ## Remote access
 
-### Global Token
+### Per-process token
 
-Configure a global auth token once, and all instances automatically inherit it:
+Every daemon startup mints a new 64-lowercase-hex `daemonID` and initializes only `<os.UserConfigDir()>/myworktree/auth/<daemonID>.json` (`auth/` `0700`, file `0600`). If `--auth` is omitted, the CLI generates a random 32-character hex client token; explicit `--auth` uses the supplied value verbatim, including an explicitly empty value. The startup banner shows the daemonID and local query command, never the token or a fragment.
 
 ```bash
-mw config
-# → Interactive guided setup: [1] set token [2] view token [3] clear token [4] regen token [q] quit
-# Token stored in ~/.config/myworktree/auth.json (0600 permissions)
+mw config get-auth --instance <daemonID>              # masked by default
+mw config get-auth --instance <daemonID> --reveal     # explicit full-token output
+mw config set-auth --instance <daemonID>              # recommended: hidden input + confirmation
+mw config regen --instance <daemonID>                 # explicit full-token output
+mw config clear-auth --instance <daemonID>            # keeps {"auth_token":""}; does not delete the file
 ```
 
-When `--auth` is not provided and no token exists in `auth.json`, the CLI **automatically generates a random 32-character hex token** and persists it. Explicit `--auth` no longer overrides the main, dsh or Portal client gates: those gates read `auth.json`, while the flag only supplies the opencode upstream process credential. If you use `mw config set-auth`, choose a high-entropy custom token; a captured signed lease can be used for offline HMAC guesses of a weak master token.
+Each command requires exactly one valid `--instance`; missing, repeated or malformed IDs are usage errors. Operations affect only that daemon's file and remote sessions, never another daemon or legacy global `auth.json`. `get-auth` and `regen` require an existing valid target file (missing or corrupt target is an error and creates nothing); `set-auth` and `clear-auth` write only the named target, creating its file when absent. Runtime loading is read-only: a missing, damaged, over-permissive, symlinked or non-regular file produces an unavailable auth state (`503` for new sessions) and is not automatically generated or repaired.
+
+`--auth` initializes only the client token. `--opencode-auth` configures only the opencode upstream password; when omitted or empty, an independent in-memory random credential is generated and never written to a client token file. `OPENCODE_SERVER_PASSWORD` therefore no longer equals the client master token, and dsh/Portal client gates read only the current daemon authn center snapshot rather than an upstream credential or startup snapshot. Both explicit flags expose their values in argv to same-host observers; prefer automatic client-token initialization followed by hidden-input `set-auth --instance`, and never put tokens in sandbox argv, logs, screenshots or evidence. Use high-entropy custom tokens because a captured signed lease permits offline HMAC guesses of a weak master token.
 
 ### Hot reload and browser sessions
 
-- The daemon notices token changes without a daemon restart; the main site's hot reload only reads `auth.json` and never rewrites it. Rotation revokes old remote connections, and a main/dsh Cookie reaching its fixed 24-hour expiry likewise disconnects active remote pages. Log in again and reload the page/iframe to reconnect to the **original instance**; its process, per-instance listener and server-side history are retained, with no second instance spawned.
-- A confirmed empty token opens only the main site's remote gate. Remote dsh (`401`) and Portal (`401` on protected routes, `400` from `/api/auth`) remain fail-closed. Browser re-login and master-token API authentication are independent of Cookie expiry: explicit Bearer/query API credentials remain valid until token revocation, subject to each endpoint's supported credential forms.
-- Browsers store only per-daemon lease Cookies: `mw_main_<instance_id>_lease`, `mw_dsh_<instance_id>_lease` and `mw_portal_<instance_id>_lease`. Main/dsh leases are fixed for 24 hours; the current Portal holder's lease slides for 24 hours after successful Cookie-authenticated requests. Legacy `mw_token` is cleared and not migrated, so an upgraded browser or a restarted daemon (new audience) requires re-login.
+- The daemon notices changes to its own process token file without a daemon restart and never rewrites it on the read path. Rotation revokes only that daemon's old remote connections, and a main/dsh Cookie reaching its fixed 24-hour expiry likewise disconnects its active remote pages. Log in again and reload the page/iframe to reconnect to the **original instance**; its process, per-instance listener and server-side history are retained, with no second instance spawned and no other daemon affected.
+- A confirmed empty token fails closed for every new non-loopback session: main API `401` and browser `302` to `/login`, main `POST /login` `400`, dsh `401`, Portal protected routes `401` and Portal `/api/auth` `400`. A wrong token against a non-empty master remains `401`; a process-file read failure returns `503` at each gate. Non-loopback startup refuses an empty/unreadable token, while loopback retains its existing trust model. No empty/unknown state mints a lease, and no `WWW-Authenticate` challenge is added.
+- Browsers store only per-daemon lease Cookies: `mw_main_<daemonID>_lease`, `mw_dsh_<daemonID>_lease` and `mw_portal_<daemonID>_lease`. Main/dsh leases are fixed for 24 hours; the current Portal holder's lease slides for 24 hours after successful Cookie-authenticated requests. Legacy `mw_token` is only cleared, never migrated or accepted, so an upgraded browser or a restarted daemon (new audience) requires re-login.
 - After the first successful main-site token bootstrap, the address-bar token is removed and same-origin API/WS/SSE traffic uses the lease Cookie. An explicit saved `?token=` bookmark can still request a new lease while that master token is valid. Multiple tabs on one daemon share and replace its same-purpose Cookie; existing connections keep their original expiry, while separate daemons use distinct Cookie names and do not overwrite one another.
-- Portal login is independent. Its Open links are ordinary target-daemon URLs without token/lease/handoff or automatic SSO, so the target asks for its own login as needed. Portal holder migration requires a fresh Portal login, and Portal logout/expiry does not revoke other daemons' main/dsh sessions.
+- Cookies are sent by **host, not port**. A malicious same-host service on another port can receive an `mw_*` lease and replay it to the original daemon; per-daemon names and purpose/audience prevent overwrites and cross-daemon authentication, not cross-port disclosure. Use separate hostnames or an equivalent deployment boundary when that residual risk matters.
+- Portal login accepts the current holder daemon's token and is independent of main/dsh sessions. Portal logout clears only its own Portal lease and legacy `mw_token`, not other daemons' main/dsh/Portal Cookies.
+
+### Upgrade, shutdown, and residual files
+
+Stop old daemons and old Portal holders before starting the new version; mixed old/new authentication domains are not guaranteed compatible. Legacy global `auth.json` is not imported, cleared or deleted automatically, and its token is no longer a client-token source; existing non-auth settings such as `log_buffer_bytes` still use that file. Per-process tokens do not isolate a malicious process running as the same OS user.
+
+Graceful shutdown stops new requests, joins token-loader consumers, waits at most 5 seconds for ordinary HTTP requests, and closes long connections without waiting for their natural end. Only a successful shutdown deletes the daemon's own token file. A timeout/error or crash leaves the 0600 file in place with a token-free warning on the graceful-error path; after confirming that the owning process has exited, the operator may clean up that residual file. Other daemons never delete it automatically. `--portal-port 0` disables Portal registration/listening only, not process-token lifecycle behavior.
 
 ### Portal Dashboard
 
 `mw start --listen 0.0.0.0:0` starts a **Portal Dashboard** on port `12345` (configurable via `--portal-port`). The dashboard:
 
-- Lists all running instances across repos with auto-discovery
-- Click an instance to jump to its Web UI (directly via instance port — Portal reverse proxy `/s/<repo-hash>/` is planned but not yet implemented)
-- Uses only the current holder's **HttpOnly lease Cookie** (`mw_portal_<instance_id>_lease`) for dashboard authentication; legacy `mw_token` is cleared and not accepted. `/api/*?token=` remains a stateless master-token API call and does not create a browser session; use the explicit dashboard login.
-- **CSRF protection** via double-submit cookie pattern on login/logout endpoints
-- The Portal lease has 24-hour **sliding expiration**, refreshed after successful Cookie-authenticated requests; Bearer/query master-token API calls do not refresh it.
+- Auto-discovers registered daemons across repos. The current holder's **self** row keeps its existing details; every other process is **external** and shows only its name, a fixed details-not-shared note, independent-login guidance and, when reachable, Open. External PID/path/hash/instance ID/start time/alive and other details are omitted by the server, not merely hidden by CSS.
+- The Portal and daemon login pages each show one English project hint — `This Portal belongs to <masked project>.` and `Currently signing in to project <masked project>.` — using only a masked project/worktree label (no full name, path, daemonID, token, copy button or get-auth command). The old `Enter your auth token to continue` subtitle is removed. The hint helps recognise a long-running daemon after a restart or remote login; it is not an authentication input.
+- Open uses the current page's protocol/hostname plus `open_port`, opens a fixed `/` URL in a new window with `noopener noreferrer` and no-referrer, and carries no query, fragment, token, lease, handoff or automatic SSO. The target daemon asks for its own login when needed. The `/s/<repo-hash>/` reverse proxy is still not implemented.
+- Uses only the current holder's **HttpOnly lease Cookie** (`mw_portal_<daemonID>_lease`) for dashboard authentication; legacy `mw_token` is cleared and not accepted. `/api/*?token=` remains a stateless master-token API call and does not create a browser session; use the explicit dashboard login.
+- After holder migration, the old holder's Portal lease is invalid at the new holder; log in with the new holder daemon's token so its unique self row can be computed.
+- **CSRF protection** via double-submit cookie pattern on login/logout endpoints. The Portal lease has 24-hour **sliding expiration**, refreshed after successful Cookie-authenticated requests; Bearer/query master-token API calls do not refresh it.
+- Logout clears only the current Portal lease and legacy `mw_token`, never another daemon's main/dsh/Portal Cookie.
 
-Set `--portal-port 0` to disable the Portal.
+Set `--portal-port 0` to disable Portal registration/listening only; the daemon does not appear in other Portal lists, and its own token lifecycle is unchanged.
 
 ### Tailscale HTTPS
 
@@ -359,11 +379,11 @@ Set `--portal-port 0` to disable the Portal.
 
 | Access Path | Protocol | Encryption Layer |
 |-------------|----------|-----------------|
-| Instance direct (local/LAN IP) | `http://192.168.1.18:PORT` → instance | None (LAN only) |
+| Instance direct (local/LAN IP) | `http://203.0.113.10:PORT` → instance (documentation example) | None (LAN only) |
 | Instance direct (Tailscale IP) | `http://100.x.x.x:PORT` → instance | WireGuard tunnel |
-| Dashboard + proxy (local/LAN) | `http://host:12345` → proxy `http://127.0.0.1:PORT` | None (LAN only) |
-| Dashboard + proxy (Tailscale IP) | `http://100.x.x.x:12345` → proxy `http://127.0.0.1:PORT` | WireGuard tunnel |
-| `tailscale serve` domain | `https://machine.ts.net` → proxy `http://127.0.0.1:PORT` | Let's Encrypt TLS + WireGuard |
+| Dashboard + direct instance (local/LAN) | `http://host:12345` → direct link to `http://host:PORT` | None (LAN only) |
+| Dashboard + direct instance (Tailscale IP) | `http://100.x.x.x:12345` → direct link to `http://100.x.x.x:PORT` | WireGuard tunnel |
+| `tailscale serve` domain (disabled) | Planned HTTPS domain access | Let's Encrypt TLS + WireGuard when enabled |
 
 > **Note**: Tailscale's WireGuard tunnel provides network-layer encryption. Application-layer HTTPS is only used when accessing via `tailscale serve` domain (Let's Encrypt certificate).
 

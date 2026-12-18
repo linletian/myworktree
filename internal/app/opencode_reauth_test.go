@@ -56,7 +56,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -72,7 +71,7 @@ import (
 )
 
 // t33UpstreamSecret is the opencode-web INSTANCE process credential carried in
-// Server.cfg.AuthToken and injected as the upstream Basic Auth password by
+// Server.cfg.OpencodeAuthToken and injected as the upstream Basic Auth password by
 // ProxyHandler. It is a different secret from the client token on purpose, so
 // the two credential planes cannot be confused by a passing test (§5.C.2 第 4 条).
 const (
@@ -164,6 +163,16 @@ func (u *t33Upstream) serve(c net.Conn) {
 	target := ""
 	if f := strings.Fields(line); len(f) > 1 {
 		target = f[1]
+	}
+	// issue159 (cc3a11b) drift alignment (T12a round, per lead): since
+	// cc3a11b the proxy carries the default directory for directory-less
+	// API GETs on the x-opencode-directory HEADER, not on the legacy plain
+	// ?directory= query. The mock folds that header value into the recorded
+	// target so the fixture's "upstream saw the configured worktree"
+	// assertion observes the channel the PROXY actually uses. Observation
+	// only — no product behaviour changes here.
+	if d := h.Get("X-Opencode-Directory"); d != "" {
+		target += "?x-opencode-directory=" + d
 	}
 	u.serves.Add(1)
 	u.mu.Lock()
@@ -498,7 +507,7 @@ func newT33Env(t *testing.T) *t33Env {
 			ID: t33InstanceID, Kind: "opencode-web", Status: "running", KindBlob: blob, Name: "t33",
 		}},
 	})
-	srv.cfg.AuthToken = t33UpstreamSecret
+	srv.opencodeAuthToken = t33UpstreamSecret
 	srv.ocScope = opencode_web.NewScopeTracker()
 	srv.daemonID = testDaemonInstanceID(t)
 	srv.authRev = authn.New()
@@ -645,11 +654,13 @@ func TestT33OpenCodeOriginalInstanceSurvivesReauth(t *testing.T) {
 	if !hasTarget(targetsBefore, t33FixturePath) || !hasTarget(targetsBefore, "/event") {
 		t.Fatalf("the pre-rotation round must have reached the fixture session and the event stream upstream")
 	}
-	// The worktree is not only a blob field: ProxyHandler injects it as
-	// ?directory= on the API call, so this is the UPSTREAM-VISIBLE proof that
-	// the configured worktree is the one being served. Re-checked after the
-	// re-authentication below against the same single upstream.
-	if !hasTargetWith(targetsBefore, t33FixturePath, "directory="+url.QueryEscape(before.worktree)) {
+	// The worktree is not only a blob field: since issue159 (cc3a11b)
+	// ProxyHandler injects it as the x-opencode-directory HEADER on
+	// directory-less API calls (the mock folds that header into the recorded
+	// target), so this is the UPSTREAM-VISIBLE proof that the configured
+	// worktree is the one being served. Re-checked after the re-authentication
+	// below against the same single upstream.
+	if !hasTargetWith(targetsBefore, t33FixturePath, "x-opencode-directory="+t26DirHeaderEsc(before.worktree)) {
 		t.Fatal("the upstream never saw the configured worktree on the pre-rotation fixture read")
 	}
 
@@ -749,7 +760,7 @@ func TestT33OpenCodeOriginalInstanceSurvivesReauth(t *testing.T) {
 			t.Fatalf("upstream request %d still carries an auth query parameter", k)
 		}
 	}
-	if !hasTargetWith(targetsAfter, t33FixturePath, "directory="+url.QueryEscape(after.worktree)) {
+	if !hasTargetWith(targetsAfter, t33FixturePath, "x-opencode-directory="+t26DirHeaderEsc(after.worktree)) {
 		t.Fatal("after the re-authentication the upstream stopped seeing the configured worktree")
 	}
 	// The same listener served both generations: its accept count only grew.

@@ -74,8 +74,9 @@ package app
 //
 // The PID reported is the test process itself — the dsh upstream is an
 // in-process mock (AGENTS §4: no extra processes) — annotated as such below.
-// Every token is synthetic; config.Load is pointed at a t.TempDir() path
-// through authTestConfigFile (AGENTS §8); no token value is ever printed
+// Every token is synthetic; the fixture's token source is its own injected
+// loader (no file at all), and the package-wide process-auth store is pinned
+// to TestMain's temp root (AGENTS §8); no token value is ever printed
 // (§2.2 第 8 条) — comparisons use crypto/subtle and report lengths.
 
 import (
@@ -465,7 +466,6 @@ func (l *t44AccListener) Accept() (net.Conn, error) {
 
 func newT44Env(t *testing.T) *t44Env {
 	t.Helper()
-	path := authTestConfigFile(t, authTokAlpha)
 
 	// The remote gate is only real over a NON-loopback peer (the loopback bypass
 	// answers 200 to everything), so every socket binds a bindable non-loopback
@@ -501,7 +501,7 @@ func newT44Env(t *testing.T) *t44Env {
 		}},
 	})
 
-	e := &t44Env{srv: srv, up: up, path: path}
+	e := &t44Env{srv: srv, up: up}
 	t44DaemonID = srv.DaemonInstanceID() // the audience every dsh cookie is named for
 	e.loader.Store(authTokAlpha)
 
@@ -512,7 +512,7 @@ func newT44Env(t *testing.T) *t44Env {
 	// BindHost before the capture is required because ProxyStarterFn snapshots
 	// cfg at capture time — this is also what makes M5 (starter before bridge)
 	// go red: a pre-bridge snapshot has no ClientToken → checkToken 503.
-	srv.cfg.AuthToken = t44UpstreamSecret // startup decoy — the gate must NOT read it
+	srv.cfg.OpencodeAuthToken = t44UpstreamSecret // startup decoy — the gate must NOT read it
 	srv.authLoader = func() (string, error) { return e.loader.Load().(string), nil }
 	rev := srv.AuthnCenter()
 	srv.dshDrv.Proxy.RequireToken = true
@@ -580,13 +580,16 @@ func newT44Env(t *testing.T) *t44Env {
 	return nil
 }
 
-// rotate is the `set-auth` button: write a new token to the synthetic auth.json
-// and refresh through the centre, bumping authGen and revoking the previous
-// generation. The production listener's checkToken honours the new token from
-// that instant because its cfg.ClientToken reads the centre's live snapshot.
+// rotate is the `set-auth` button: publish a new token through the fixture's
+// per-process loader stand-in and refresh the centre, bumping authGen and
+// revoking the previous generation. The production listener's checkToken
+// honours the new token from that instant because its cfg.ClientToken reads
+// the centre's live snapshot.
 func (e *t44Env) rotate(t *testing.T, tok, label string) {
 	t.Helper()
-	writeAuthToken(t, e.path, tok)
+	// T12a: this fixture's loader is the in-memory authority stand-in
+	// (e.loader), not a token file — the rotation is stored there; no
+	// legacy global auth.json is involved any more.
 	e.loader.Store(tok)
 	if res := e.srv.AuthnCenter().Refresh(e.srv.tokenLoader()); !res.Bumped {
 		t.Fatalf("%s: the rotation must bump authGen: ok=%v gen=%d", label, res.OK, res.Gen)

@@ -75,7 +75,7 @@ import (
 )
 
 const (
-	// t26UpstreamSecret is the opencode-web INSTANCE credential (Server.cfg.AuthToken)
+	// t26UpstreamSecret is the opencode-web INSTANCE credential (the Server's resolved opencodeAuthToken since T12a)
 	// that ProxyHandler injects as the upstream Basic Auth password. It is a
 	// different secret from the client master token, so the two credential planes
 	// cannot be confused by a passing test (§2.3 第 2 条).
@@ -184,6 +184,16 @@ func (u *t26Upstream) serve(c net.Conn) {
 	if f := strings.Fields(line); len(f) > 1 {
 		target = f[1]
 	}
+	// issue159 (cc3a11b) drift alignment (T12a round, per lead): since
+	// cc3a11b the proxy carries the default directory for directory-less
+	// API GETs on the x-opencode-directory HEADER, not on the legacy plain
+	// ?directory= query. The mock folds that header value into the recorded
+	// target so the fixture's "upstream saw the configured worktree"
+	// assertion observes the channel the PROXY actually uses. Observation
+	// only — no product behaviour changes here.
+	if d := h.Get("X-Opencode-Directory"); d != "" {
+		target += "?x-opencode-directory=" + d
+	}
 	u.mu.Lock()
 	u.auths = append(u.auths, h.Get("Authorization"))
 	u.cookies = append(u.cookies, h.Get("Cookie"))
@@ -258,6 +268,14 @@ func (u *t26Upstream) snapshot() (auths, cookies, targets, teardown []string) {
 	defer u.mu.Unlock()
 	return append([]string(nil), u.auths...), append([]string(nil), u.cookies...),
 		append([]string(nil), u.targets...), append([]string(nil), u.teardown...)
+}
+
+// t26DirHeaderEsc mirrors the proxy's SDK wire spelling for the
+// x-opencode-directory header value (QueryEscape + "%20" fix ==
+// encodeURIComponent; issue159/cc3a11b moved this off the plain ?directory=
+// query — the fixtures assert the header channel).
+func t26DirHeaderEsc(wt string) string {
+	return strings.ReplaceAll(url.QueryEscape(wt), "+", "%20")
 }
 
 func t26BasicFor(secret string) string {
@@ -558,7 +576,7 @@ func newT26Env(t *testing.T, loader func() (string, error)) *t26Env {
 			ID: t26InstanceID, Kind: "opencode-web", Status: "running", KindBlob: blob, Name: "t26",
 		}},
 	})
-	srv.cfg.AuthToken = t26UpstreamSecret
+	srv.opencodeAuthToken = t26UpstreamSecret
 	srv.ocScope = opencode_web.NewScopeTracker()
 	srv.daemonID = testDaemonInstanceID(t)
 	srv.authRev = authn.New()
@@ -827,7 +845,7 @@ func TestT26OpenCodeCookieExpiryEndsStreamsThenReloginRestoresOriginalFixture(t 
 	if !hasTarget(targets, t26FixturePath) || !hasTarget(targets, "/event") {
 		t.Fatal("the pre-expiry round must have reached the fixture session and the event stream upstream")
 	}
-	if !hasTargetWith(targets, t26FixturePath, "directory="+url.QueryEscape(before.worktree)) {
+	if !hasTargetWith(targets, t26FixturePath, "x-opencode-directory="+t26DirHeaderEsc(before.worktree)) {
 		t.Fatal("the upstream never saw the configured worktree on the fixture read")
 	}
 	if !strings.HasPrefix(cookie, e.leaseName+"=") {
@@ -972,7 +990,7 @@ func TestT26OpenCodeCookieExpiryEndsStreamsThenReloginRestoresOriginalFixture(t 
 			t.Fatalf("upstream request %d still carries an auth query parameter", k)
 		}
 	}
-	if !hasTargetWith(targetsAfter, t26FixturePath, "directory="+url.QueryEscape(after.worktree)) {
+	if !hasTargetWith(targetsAfter, t26FixturePath, "x-opencode-directory="+t26DirHeaderEsc(after.worktree)) {
 		t.Fatal("after the recovery the upstream stopped seeing the configured worktree")
 	}
 	if e.up.accepts.Load() < 3 {

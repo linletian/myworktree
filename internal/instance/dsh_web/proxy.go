@@ -76,15 +76,10 @@ type ProxyConfig struct {
 	BindHost string
 	// RequireToken: mandatory token gate (remote mode / TLS).
 	RequireToken bool
-	// AuthToken: the myworktree token captured at startup.
-	//
-	// T40 REMOVED the token gate's dependency on this value: checkToken no
-	// longer reads it, so neither the startup snapshot nor an explicit -auth
-	// can mask the shared auth.json state (PLAN §5.C.3 第 1 条, §2.2 第 1 条,
-	// §2.1 显式 -auth 新语义). It survives for its one remaining consumer —
-	// the remote iframe_src generation in internal/app — which T41 migrates
-	// to the same dynamic source; until then that line is the only reader.
-	AuthToken string
+	// T12a (§6.B 第 3 条): the former AuthToken startup-snapshot field is
+	// REMOVED. Its last reader disappeared with T41, and under the
+	// per-process token store a startup snapshot would be a stale second
+	// truth — the gate and iframe_src read the ClientToken bridge below.
 	// ClientToken is the gate's ONLY client-token source (T40, PLAN §5.C.3
 	// 第 1 条, §2.2 第 1/2/4 条): the narrow bridge to the daemon-wide authn
 	// centre installed by internal/app at the dsh injection point. It reports
@@ -94,17 +89,18 @@ type ProxyConfig struct {
 	// ceiling is that polling interval plus scheduling slack (§2.2 第 2/4 条).
 	//
 	// The two answers map onto the same error classification as the main site
-	// (§2.1 状态矩阵), with exactly one deliberate divergence:
+	// (§2.1 状态矩阵; the empty-token row was the T40 divergence and stopped
+	// being one when T13 retired the main site's pass-through):
 	//   - loadOK=false — the centre last saw a read/parse failure, so the
 	//     current token is UNKNOWN: a new non-loopback session answers 503 and
 	//     the last successfully loaded token is deliberately NOT reused to let
 	//     it through; connections already established are untouched, because
 	//     the gate runs at session entry only;
 	//   - loadOK=true + empty token — the remote gate stays CLOSED: 401 for a
-	//     non-loopback client, where the main site passes an empty token
-	//     through. This is the intentional asymmetry of T40 (an embedded
-	//     cross-origin surface must never go unauthenticated just because the
-	//     master file happens to be empty), pinned on its own by
+	//     non-loopback client, whatever is presented; since T13 (#139 §2.2)
+	//     the main site rejects the empty-token state too, so an embedded
+	//     cross-origin surface never runs unauthenticated just because the
+	//     process token state happens to be empty. Pinned on its own by
 	//     TestProxyTokenGateEmptyTokenKeepsRemoteClosed;
 	//   - loadOK=true + non-empty token — exact raw comparison against the
 	//     presented ?token= / mw_token cookie, so a rotation makes the new
@@ -121,9 +117,9 @@ type ProxyConfig struct {
 	//
 	// nil means "no authority wired" — a hand-assembled fixture, never
 	// production, where app.New always installs the bridge. Unknown is then
-	// reported as unknown (503) instead of silently falling back to the
-	// AuthToken snapshot this task removes. loopbackClient bypasses the gate
-	// in every one of these states.
+	// reported as unknown (503); there is no startup-snapshot fallback any
+	// more (the AuthToken field was removed with T12a). loopbackClient
+	// bypasses the gate in every one of these states.
 	ClientToken func() (token string, gen uint64, loadOK bool)
 	// RemoteBind is the T42 bridge into the daemon-wide auth centre's
 	// connection ledger (PLAN §5.C.3 第 1/3 条, §2.2 第 7 条; VALIDATION.md
@@ -365,8 +361,8 @@ func (p *proxyHandler) logf(format string, args ...any) {
 func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// revoked/unregister carry the T42 generation registration of THIS request
 	// (see ProxyConfig.RemoteBind). Both stay nil on every unbound path —
-	// loopback (the gate below is skipped), gate-off and an unwired bridge — and
-	// nil is inert everywhere downstream.
+	// loopback (the gate below is skipped), RequireToken=false and an unwired
+	// bridge — and nil is inert everywhere downstream.
 	var revoked <-chan struct{}
 	var unregister func()
 	// expiry is the T45 absolute deadline of the session the gate just
@@ -473,7 +469,7 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// deferred unregister above still runs when the hijacked downlink ends
 		// (serveDownlink blocks in pump for the life of the conn, which is what
 		// makes register/unregister symmetric here). nil on every unbound path
-		// (loopback, gate off, unwired bridge) keeps today's exact lifetime.
+		// (loopback, RequireToken=false, unwired bridge) keeps today's exact lifetime.
 		p.bridge.serveHTTP(w, r, revoked)
 		return
 	}
@@ -604,8 +600,8 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// T42 (T30 承接清单, PLAN §5.C.3 第 1/3 条): both ends of every proxied
 	// connection of a REMOTE authenticated request. The shape is T32's verbatim
 	// (opencode_web/proxy.go): an unbound request (revoked == nil — loopback,
-	// gate-off, unwired bridge) takes the untouched pre-T42 path with no
-	// wrapper and no goroutine.
+	// RequireToken=false, unwired bridge) takes the untouched pre-T42 path with
+	// no wrapper and no goroutine.
 	//
 	// Plain SSE / streaming: revoke → cancel → the ReverseProxy stops copying and
 	// the stdlib closes BOTH ends (T30 q1: same millisecond; q3/q8: upstream
@@ -852,9 +848,10 @@ func (b *sessionCreateBody) finish() {
 // audience — is 401. No Bearer header is consulted anywhere.
 //
 // The master token it verifies against is the shared authn centre's CURRENT
-// snapshot through cfg.ClientToken (T40, PLAN §5.C.3 第 1 条) — never
-// cfg.AuthToken, the startup snapshot / explicit -auth value the gate used to
-// hold. The bridge answers from memory, so this hot path adds no file I/O
+// snapshot through cfg.ClientToken (T40, PLAN §5.C.3 第 1 条) — never a
+// startup snapshot / explicit -auth copy, a field the T12a per-process token
+// store removed outright. The bridge answers from memory, so this hot path
+// adds no file I/O
 // (§2.2 第 4 条); it also publishes nothing and registers nothing, the
 // authority's own refresh loop and generation bump stay in internal/app. The
 // token and the lease never leave this function: they are not logged, not put
@@ -864,8 +861,9 @@ func (b *sessionCreateBody) finish() {
 // means "passed"), the centre generation to bind at, and the session's absolute
 // expiry — the verified lease's own, or the zero time for a master-token request,
 // which is exactly what selects Register versus RegisterExpiring at RemoteBind
-// (T19 shape, §5.F 第 3/4 条). The classification otherwise matches the main site
-// (§2.1 状态矩阵) except for the empty-token row (see ProxyConfig.ClientToken):
+// (T19 shape, §5.F 第 3/4 条). The classification otherwise matches the main
+// site, including the empty-token row, where both gates now fail closed (see
+// ProxyConfig.ClientToken):
 //
 //   - no bridge, or loadOK=false → 503: the current token is UNKNOWN, and
 //     "unknown" is never answered as "invalid" (401) nor bypassed with the
@@ -886,7 +884,8 @@ func (p *proxyHandler) checkToken(w http.ResponseWriter, r *http.Request) (int, 
 	}
 	// Emptiness is judged like the main site's (authn.IsTokenEmpty's TrimSpace
 	// rule), and an empty centre verifies nothing: the remote gate stays
-	// CLOSED (§2.1 状态矩阵, T40 divergence).
+	// CLOSED (§2.1 状态矩阵; the T40 divergence ended when T13 made the main
+	// site fail closed too).
 	if strings.TrimSpace(master) == "" {
 		return http.StatusUnauthorized, gen, time.Time{}
 	}

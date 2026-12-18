@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"myworktree/internal/config"
 )
 
 // The login page's failure UX (issue #137 follow-up): a bad token must keep the
@@ -25,16 +23,12 @@ import (
 // off (or the script failing) the native submit still works exactly as before.
 // That is also why nothing in this file asserts a new endpoint: there is none.
 
-// configWithToken points config.Load at a temp auth.json holding token.
-func configWithToken(t *testing.T, token string) {
-	t.Helper()
-	dir := t.TempDir()
-	path := filepath.Join(dir, "auth.json")
-	if err := os.WriteFile(path, []byte(`{"auth_token":"`+token+`"}`), 0o600); err != nil {
-		t.Fatalf("write auth.json: %v", err)
-	}
-	restore := config.SetPathForTest(func() (string, error) { return path, nil })
-	t.Cleanup(restore)
+// tokenLoaderFor hands a hand-assembled Server an explicit authority loader.
+// T12a: a bare Server has NO loader and its login answer is 503 (unknown),
+// never a guessed compare — the legacy global auth.json is no longer a token
+// source, so the login contract tests below pin their own loader instead.
+func tokenLoaderFor(token string) func() (string, error) {
+	return func() (string, error) { return token, nil }
 }
 
 func getLoginPage(t *testing.T, target string) string {
@@ -92,7 +86,6 @@ func TestLoginPageFailureUxMarkers(t *testing.T) {
 // future change starts returning HTML/JSON on failure, this test is the tripwire
 // for every non-browser client that parses the plain body.
 func TestLoginPostContractUnchanged(t *testing.T) {
-	configWithToken(t, "right-token")
 
 	postForm := func(target, body string) *http.Request {
 		req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
@@ -101,7 +94,8 @@ func TestLoginPostContractUnchanged(t *testing.T) {
 	}
 
 	bad := httptest.NewRecorder()
-	(&Server{}).handleLogin(bad, postForm("/login", url.Values{"token": {"wrong-token"}, "next": {"/"}}.Encode()))
+	badSrv := &Server{authLoader: tokenLoaderFor("right-token")}
+	badSrv.handleLogin(bad, postForm("/login", url.Values{"token": {"wrong-token"}, "next": {"/"}}.Encode()))
 	if bad.Code != http.StatusUnauthorized {
 		t.Fatalf("POST /login with a bad token = %d, want 401", bad.Code)
 	}
@@ -113,7 +107,7 @@ func TestLoginPostContractUnchanged(t *testing.T) {
 	}
 
 	good := httptest.NewRecorder()
-	goodSrv := &Server{daemonID: "loginfoo-aud"}
+	goodSrv := &Server{daemonID: "loginfoo-aud", authLoader: tokenLoaderFor("right-token")}
 	goodSrv.handleLogin(good, postForm("/login", url.Values{"token": {"right-token"}, "next": {"/worktrees"}}.Encode()))
 	if good.Code != http.StatusFound {
 		t.Fatalf("POST /login with a good token = %d, want 302", good.Code)
@@ -190,5 +184,50 @@ func TestLoginFailureUxParityWithPortalDashboard(t *testing.T) {
 	// textContent, which keeps this path free of an innerHTML sink.
 	if strings.Contains(portalPage, `error.innerHTML = '<svg`) {
 		t.Error("portal dashboard still injects the error as markup; both pages must use textContent")
+	}
+}
+
+// TestLoginPageProjectHint pins the daemon login page's one-line project hint
+// (issue #139 follow-up): the current daemon's own masked project label,
+// HTML-escaped, with no daemonID/copy command/token, no old explanatory
+// subtitle, and no-store.
+func TestLoginPageProjectHint(t *testing.T) {
+	cases := []struct {
+		root string
+		want string
+		full string
+	}{
+		{filepath.Join("tmp", "ABC-project-XYZ"), "Currently signing in to project ABC***XYZ.", "ABC-project-XYZ"},
+		{filepath.Join("tmp", "app"), "Currently signing in to project ***.", ""},
+		{filepath.Join("tmp", "AB<project>XYZ"), "Currently signing in to project AB&lt;***XYZ.", "AB<project>XYZ"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.root, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			srv := &Server{root: tc.root}
+			srv.handleLogin(rec, httptest.NewRequest(http.MethodGet, "/login", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /login status = %d, want 200", rec.Code)
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, tc.want) {
+				t.Errorf("login page missing hint %q", tc.want)
+			}
+			if strings.Contains(body, "{{PROJECT}}") {
+				t.Error("PROJECT placeholder is not substituted")
+			}
+			if strings.Contains(body, "Enter your auth token to continue") {
+				t.Error("the old explanatory subtitle must be removed")
+			}
+			if tc.full != "" && strings.Contains(body, tc.full) {
+				t.Errorf("login page exposes the full project name %q", tc.full)
+			}
+			if strings.Contains(body, "daemonID") || strings.Contains(body, "get-auth") {
+				t.Error("login hint must not include daemonID/get-auth instructions")
+			}
+			if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store", cc)
+			}
+		})
 	}
 }

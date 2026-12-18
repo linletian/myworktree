@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io/fs"
 	"log"
 	"math/rand"
@@ -25,6 +26,8 @@ import (
 	"time"
 
 	"myworktree/internal/authn"
+	"myworktree/internal/config"
+	"myworktree/internal/redact"
 )
 
 //go:generate go run gen.go
@@ -59,17 +62,10 @@ type Config struct {
 	PortalPort   int
 	InstancePort int
 	Host         string
-	// AuthToken is RETAINED FOR COMPATIBILITY ONLY (T50, PLAN §5.C.4 第 1 条,
-	// §2.1 显式 -auth 新语义): internal/app's portalConfig still assigns it
-	// and the field must keep compiling until that assignment is retired on
-	// the app side. NO auth path reads it any more — login (handleAuth),
-	// route checks (checkAuthStatus) and the cookie refresh
-	// (refreshAuthCookie) answer from the ClientToken bridge below, so
-	// neither the startup snapshot nor an explicit -auth can mask the shared
-	// auth.json state any more.
-	AuthToken string
 	// ClientToken is the portal's ONLY client-token source (T50, PLAN §5.C.4
-	// 第 1 条, §2.2 第 1/2/4 条): the SAME narrow bridge shape T40 installed
+	// 第 1 条, §2.2 第 1/2/4 条; T20b retired the last startup-snapshot field,
+	// so there is nothing else on this struct a -auth value or a boot-time
+	// copy could ever mask): the SAME narrow bridge shape T40 installed
 	// for the dsh gate (internal/app.dshClientTokenSource), so ONE app-side
 	// helper wires both surfaces to the daemon-wide authn centre's CURRENT
 	// in-memory snapshot. The gate performs no file I/O here — freshness comes
@@ -152,6 +148,13 @@ type Portal struct {
 	tailscaleServeOK bool
 
 	csrfState *csrfState
+	// shutdownTimeout is how long Stop waits for in-flight Portal requests
+	// before giving up (T12b). It is WRITTEN ONLY in New(), seeded from
+	// defaultPortalShutdownTimeout so production keeps the pre-T12b 5 s bound;
+	// a test may override it on its own instance before Start(). Stop reports
+	// the resulting error to its caller — the daemon needs it to decide whether
+	// its per-process token file may be removed (PLAN §2.1 第 6 条).
+	shutdownTimeout time.Duration
 	// startedAt is captured once at construction so heartbeat rewrites of the
 	// registration file keep reporting the true process start time instead of
 	// the last heartbeat time (issue #131).
@@ -192,6 +195,12 @@ const (
 	// cleanup self-heals within one interval because writeRegistration()
 	// recreates the file whole.
 	defaultHeartbeatInterval = 60 * time.Second
+	// defaultPortalShutdownTimeout is the PRODUCTION bound Stop gives in-flight
+	// Portal requests before it gives up (the pre-T12b literal, kept verbatim).
+	// T12b: the resulting error is no longer swallowed here — Stop returns it so
+	// the owning daemon can retain its per-process token file instead of
+	// manufacturing authentication 503s (PLAN §2.1 第 6 条).
+	defaultPortalShutdownTimeout = 5 * time.Second
 	// registrationLease is how long an external registration may go without a
 	// heartbeat before a failed TCP probe may delete it. Sized >= 2 *
 	// cleanupInterval and >= 10 heartbeat intervals, so GC pauses, clock
@@ -250,6 +259,9 @@ func New(cfg Config) (*Portal, error) {
 		// The ONLY write of heartbeatInterval outside a pre-Start test
 		// override: production always gets defaultHeartbeatInterval.
 		heartbeatInterval: defaultHeartbeatInterval,
+		// Same discipline for the shutdown bound (T12b): production always
+		// gets the pre-T12b 5 s, and Stop's error now reaches the caller.
+		shutdownTimeout: defaultPortalShutdownTimeout,
 	}
 	return p, nil
 }
@@ -281,15 +293,29 @@ func (p *Portal) Start() error {
 	return nil
 }
 
-func (p *Portal) Stop() {
+// Stop ends the Portal: its background loops, its listener and its in-flight
+// requests. It returns the shutdown error of the HTTP server it held — nil when
+// the Portal closed cleanly (T12b, PLAN §2.1 第 6 条): the owning daemon must
+// know that a Portal request outlived the bound, because deleting its own
+// per-process token file in that state would manufacture authentication 503s
+// for a request that is still running. The bound itself is unchanged (5 s), and
+// a second Stop is the same no-op it always was, reporting the clean nil it
+// already reported rather than repeating the warning.
+func (p *Portal) Stop() error {
+	var shutdownErr error
 	p.closeOnce.Do(func() {
 		close(p.done)
 		p.mu.Lock()
 		wasHolder := p.ln != nil
 		if p.srv != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			timeout := p.shutdownTimeout
+			if timeout <= 0 {
+				timeout = defaultPortalShutdownTimeout
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
 			if err := p.srv.Shutdown(ctx); err != nil {
+				shutdownErr = err
 				log.Printf("[portal] warning: srv.Shutdown failed: %v", err)
 			}
 			p.srv = nil
@@ -308,6 +334,7 @@ func (p *Portal) Stop() {
 		p.wg.Wait()
 		p.deleteRegistration(wasHolder)
 	})
+	return shutdownErr
 }
 
 func (p *Portal) isPortalHolder() bool {
@@ -395,13 +422,21 @@ func (p *Portal) claimerLoop() {
 // any fragment must never reach a log). A removal, not an equal-length
 // placeholder, is the deliberate choice here: a placeholder would still leak
 // the token LENGTH, and the whole point of the owner ruling is to drop the
-// "copy the token out of the banner" affordance entirely — the line now
-// points the operator at auth.json and carries zero token bytes. Banner
+// "copy the token out of the banner" affordance entirely — the line carries
+// zero token bytes and only ever points at a LOCAL query. Banner
 // structure is pinned by TestPortalStartupBannerCarriesNoToken, which scans
 // both this output and the whole source file for token-printf regressions.
+// T12a (§2.3 第 1/2 条): the pointer moved off the legacy auth.json — the
+// token now lives in this daemon's own per-process store and is queried by
+// instance, so the line names the daemonID (never a secret) and the local
+// query command; it still carries zero token bytes.
 func (p *Portal) logAccessBanner() {
 	log.Printf("[portal] Portal dashboard at: http://0.0.0.0:%d/", p.cfg.PortalPort)
-	log.Printf("[portal] remote access token: read it from auth.json (value not logged)")
+	if id := p.cfg.InstanceID; id != "" {
+		log.Printf("[portal] remote access token: value not logged; query this process only with: mw config get-auth --instance %s --reveal", id)
+		return
+	}
+	log.Printf("[portal] remote access token: value not logged; query this process's own token store by instance")
 }
 
 func (p *Portal) newServer() *http.Server {
@@ -409,7 +444,7 @@ func (p *Portal) newServer() *http.Server {
 	mux.HandleFunc("/", p.handleDashboard)
 	mux.HandleFunc("/api/csrf-token", p.handleCSRFToken)
 	mux.HandleFunc("/api/auth", p.handleAuth)
-	mux.HandleFunc("/api/list", p.withAuth(p.handleList))
+	mux.HandleFunc("/api/list", p.listHandler())
 	mux.HandleFunc("/api/portal-status", p.handlePortalStatus)
 	mux.HandleFunc("/api/logout", p.handleLogout)
 
@@ -938,6 +973,9 @@ func (p *Portal) handleDashboard(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// The login page carries the holder's masked project hint; never let a
+	// browser or intermediary reuse a cached page across a holder migration.
+	w.Header().Set("Cache-Control", "no-store")
 
 	var scriptHashes []string
 	var styleHashes []string
@@ -959,7 +997,9 @@ func (p *Portal) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Security-Policy", csp)
 
-	w.Write(DashboardHTML)
+	page := strings.ReplaceAll(string(DashboardHTML), "{{PORTAL_PROJECT}}",
+		html.EscapeString(redact.ProjectLabel(p.cfg.RepoName)))
+	w.Write([]byte(page))
 }
 
 func (p *Portal) handleCSRFToken(w http.ResponseWriter, r *http.Request) {
@@ -1058,7 +1098,9 @@ func (p *Portal) handleAuth(w http.ResponseWriter, r *http.Request) {
 	// Mismatch against the CURRENT centre token is 401 (T50 第 2 条) — the
 	// constant-time shape matches the dsh gate and the main site (完成证据);
 	// the pre-T50 comparison against the startup snapshot / explicit -auth
-	// value is gone, so a flag value can no longer mask auth.json (第 1 条).
+	// value is gone: no AuthToken snapshot field remains after T20b and the
+	// bridge is the only source, so no flag value can mask the live centre
+	// token (第 1 条).
 	if subtle.ConstantTimeCompare([]byte(req.Token), []byte(master)) != 1 {
 		http.Error(w, "Invalid token", http.StatusUnauthorized)
 		return
@@ -1077,51 +1119,308 @@ func (p *Portal) handleAuth(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
 
-func (p *Portal) handleList(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
+// === T20 (PLAN §2.4): the /api/list response is a typed, whitelisted DTO ===
+//
+// Exactly two row shapes exist, and the Go type IS the whitelist: an
+// external row cannot grow a PID, path, repo hash, instance_id, started_at
+// or alive field because there is no field to grow it on. Nothing here is a
+// map of interface{} that a future edit could widen by one key, and nothing
+// is a null / "" / masked stand-in for a withheld value — encoding/json
+// emits an external row with precisely scope, repo_name and open_port.
+//
+// The top level carries no `port` field any more: the entry port a row may
+// be clicked on is `open_port`, a server-side judgement (valid registered
+// port AND live PID AND a successful 1 s TCP probe), never the raw registry
+// value.
 
-	// Auth + cookie sync happen in p.withAuth (registered on the route).
+// listSelfRow is the holder's own process: every detail the Dashboard needs,
+// including for a stale (dead-PID) row.
+type listSelfRow struct {
+	Scope      string `json:"scope"`
+	RepoName   string `json:"repo_name"`
+	OpenPort   int    `json:"open_port"`
+	InstanceID string `json:"instance_id"`
+	PID        int    `json:"pid"`
+	RepoHash   string `json:"repo_hash"`
+	StartedAt  string `json:"started_at"`
+	Path       string `json:"path"`
+	Alive      bool   `json:"alive"`
+}
 
-	processes := []map[string]interface{}{}
-	if p.cfg.RegistryDir != "" {
-		entries, _ := os.ReadDir(p.cfg.RegistryDir)
-		for _, entry := range entries {
-			if entry.IsDir() || entry.Name() == "portal.json" {
-				continue
-			}
-			if filepath.Ext(entry.Name()) != ".json" {
-				continue
-			}
-			data, err := os.ReadFile(filepath.Join(p.cfg.RegistryDir, entry.Name()))
-			if err != nil {
-				continue
-			}
-			var reg registration
-			if json.Unmarshal(data, &reg) != nil {
-				continue
-			}
-			alive := isProcessAlive(reg.PID, reg.Port)
-			processes = append(processes, map[string]interface{}{
-				"instance_id": reg.InstanceID,
-				"pid":         reg.PID,
-				"port":        reg.Port,
-				"repo_name":   reg.RepoName,
-				"repo_hash":   reg.RepoHash,
-				"started_at":  reg.StartedAt,
-				"path":        reg.Path,
-				"alive":       alive,
-			})
+// listExternalRow is every OTHER process. Name, entry port and scope are the
+// ONLY fields shared (§2.4 table); everything else stays inside the registry
+// file on this machine.
+type listExternalRow struct {
+	Scope    string `json:"scope"`
+	RepoName string `json:"repo_name"`
+	OpenPort int    `json:"open_port"`
+}
+
+// listResponse is the typed envelope. Processes is []any only because the
+// two row types are different structs; it is always allocated, so an empty
+// registry encodes as [] and never as null.
+type listResponse struct {
+	IsPortal   bool  `json:"is_portal"`
+	PortalPort int   `json:"portal_port"`
+	Processes  []any `json:"processes"`
+}
+
+// scope values of PLAN §2.4. The page reads them as data and never decides
+// self-ness itself.
+const (
+	listScopeSelf     = "self"
+	listScopeExternal = "external"
+)
+
+// listRow is one registration file AFTER the strict parse of §2.4 — parse
+// every field first, judge afterwards, so a malformed value can never be
+// half-used. fileName is kept for the filename-vs-content cross-check, and
+// the liveness fields are filled by the single-pass probe loop.
+type listRow struct {
+	fileName   string
+	instanceID string
+	repoName   string
+	repoHash   string
+	startedAt  string
+	path       string
+	pid        int
+	port       int // already normalised: 0 means "no usable entry port"
+	alive      bool
+	openPort   int
+}
+
+// parseListRegistration applies the parse order of PLAN §2.4 to one file's
+// bytes and reports whether the row may participate in the list at all.
+// Every field is decoded as raw JSON first so a TYPE error can be told apart
+// from a missing key:
+//
+//   - JSON parse failure (including a non-object root or trailing garbage) → skip;
+//   - instance_id absent, not a string, or rejected by config.ValidateDaemonID
+//     (the same 64-lowercase-hex rule that mints real daemon IDs) → skip;
+//   - repo_name absent, not a string, or blank after TrimSpace → skip;
+//   - port PRESENT but not a JSON integer — null, string, float, bool,
+//     object, array — → skip the whole row; a MISSING port or an integer
+//     outside 1..65535 keeps the row with an unusable entry (open_port 0);
+//   - pid of a non-integer JSON type → skip the whole row; absent or null
+//     reads as pid 0, which pidAlive reports as dead.
+//
+// repo_hash/started_at/path are not part of the skip matrix (§2.4 names only
+// the fields above); a non-string there yields "" rather than dropping a
+// otherwise-valid row, and they are never sent for external rows anyway.
+func parseListRegistration(data []byte) (listRow, bool) {
+	var fields struct {
+		InstanceID json.RawMessage `json:"instance_id"`
+		PID        json.RawMessage `json:"pid"`
+		Port       json.RawMessage `json:"port"`
+		RepoName   json.RawMessage `json:"repo_name"`
+		RepoHash   json.RawMessage `json:"repo_hash"`
+		StartedAt  json.RawMessage `json:"started_at"`
+		Path       json.RawMessage `json:"path"`
+	}
+	if json.Unmarshal(data, &fields) != nil {
+		return listRow{}, false
+	}
+
+	id, ok := listJSONString(fields.InstanceID)
+	if !ok || config.ValidateDaemonID(id) != nil {
+		return listRow{}, false
+	}
+	name, ok := listJSONString(fields.RepoName)
+	if !ok || strings.TrimSpace(name) == "" {
+		return listRow{}, false
+	}
+
+	row := listRow{instanceID: id, repoName: name}
+
+	if len(fields.PID) > 0 && !listJSONNull(fields.PID) {
+		if json.Unmarshal(fields.PID, &row.pid) != nil {
+			return listRow{}, false
+		}
+	}
+	if len(fields.Port) > 0 {
+		if listJSONNull(fields.Port) || json.Unmarshal(fields.Port, &row.port) != nil {
+			return listRow{}, false
+		}
+		if row.port < 1 || row.port > 65535 {
+			row.port = 0
 		}
 	}
 
-	sort.Slice(processes, func(i, j int) bool {
-		return processes[i]["repo_name"].(string) < processes[j]["repo_name"].(string)
+	row.repoHash, _ = listJSONString(fields.RepoHash)
+	row.startedAt, _ = listJSONString(fields.StartedAt)
+	row.path, _ = listJSONString(fields.Path)
+	return row, true
+}
+
+// listJSONString decodes a raw value that must be a JSON string. An absent
+// key (nil RawMessage), a null and any other JSON type all answer !ok, so a
+// caller can tell "not a string" from "the empty string".
+func listJSONString(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 || listJSONNull(raw) {
+		return "", false
+	}
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return "", false
+	}
+	return s, true
+}
+
+// listJSONNull reports a literal JSON null (the one value encoding/json
+// decodes into an int or string without an error, which is exactly why the
+// parse above checks it before unmarshalling into a typed field).
+func listJSONNull(raw json.RawMessage) bool {
+	return strings.TrimSpace(string(raw)) == "null"
+}
+
+// readListRows reads the registry and applies the §2.4 judgement in its
+// pinned order: skip malformed rows, then count content instance_ids across
+// EVERY surviving row (including the ones whose file name disagrees), then
+// drop filename mismatches. holderDuplicate is true when the duplicated ID
+// is this Portal's own — the one state that refuses the whole list, because
+// answering it would either pick several self rows or hide one.
+//
+// The count is deliberately over the CONTENT id, not the file name: two
+// files naming the same process are the ambiguity, whichever way the names
+// lie. A malformed row never reaches the count, so a malformed twin cannot
+// turn an otherwise unique process into a duplicate.
+func (p *Portal) readListRows() (rows []listRow, holderDuplicate bool) {
+	if p.cfg.RegistryDir == "" {
+		return nil, false
+	}
+	entries, err := os.ReadDir(p.cfg.RegistryDir)
+	if err != nil {
+		return nil, false
+	}
+
+	var parsed []listRow
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || name == "portal.json" || filepath.Ext(name) != ".json" {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(p.cfg.RegistryDir, name))
+		if err != nil {
+			continue
+		}
+		row, ok := parseListRegistration(data)
+		if !ok {
+			continue
+		}
+		row.fileName = name
+		parsed = append(parsed, row)
+	}
+
+	count := make(map[string]int, len(parsed))
+	for _, row := range parsed {
+		count[row.instanceID]++
+	}
+
+	rows = make([]listRow, 0, len(parsed))
+	for _, row := range parsed {
+		if count[row.instanceID] > 1 {
+			if row.instanceID == p.instanceID {
+				return nil, true
+			}
+			continue
+		}
+		if row.fileName != row.instanceID+".json" {
+			continue
+		}
+		rows = append(rows, row)
+	}
+	return rows, false
+}
+
+// listHandler is the /api/list route entry. Cache-Control: no-store is set
+// BEFORE withAuth — before any authentication decision or early return — so
+// every answer this route can give (200, 401, the unknown-token 503, and the
+// duplicate-holder 503) is covered by one line, and a cached list can never
+// outlive the session or rotation that produced it (PLAN §2.4).
+func (p *Portal) listHandler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		p.withAuth(p.handleList)(w, r)
+	}
+}
+
+// handleList answers the typed list. It is reached only through listHandler
+// (which owns the no-store header) behind withAuth (which owns the 401/503
+// refusals); the bodies it writes on its own carry no registration name,
+// detail or credential — the duplicate-holder 503 is static text.
+func (p *Portal) handleList(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+
+	// Auth + cookie sync happen in listHandler → p.withAuth (registered on the route).
+
+	rows, holderDuplicate := p.readListRows()
+	if holderDuplicate {
+		// PLAN §2.4: never select more than one self row. The answer is the
+		// same static 503 the auth layer uses — no ID, no name, no count.
+		http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	// Liveness and entry reachability are SEPARATE judgements (§2.4), and
+	// each row costs at most one TCP probe: a dead PID, a missing port or an
+	// out-of-range port is answered with open_port 0 without dialling, and
+	// self and external share the single result instead of each dialling.
+	for i := range rows {
+		row := &rows[i]
+		row.alive = pidAlive(row.pid)
+		if row.alive && row.port >= 1 && row.port <= 65535 && tcpProbe(row.port, tcpProbeTimeout) == nil {
+			row.openPort = row.port
+		}
+	}
+
+	// Deterministic order: repo_name, then self before external, then the
+	// content instance_id (internal only — external rows never carry it).
+	sort.SliceStable(rows, func(i, j int) bool {
+		a, b := rows[i], rows[j]
+		if a.repoName != b.repoName {
+			return a.repoName < b.repoName
+		}
+		aSelf, bSelf := a.instanceID == p.instanceID, b.instanceID == p.instanceID
+		if aSelf != bSelf {
+			return aSelf
+		}
+		if a.instanceID != b.instanceID {
+			return a.instanceID < b.instanceID
+		}
+		return a.openPort > b.openPort
 	})
 
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"is_portal":   p.isPortalHolder(),
-		"portal_port": p.cfg.PortalPort,
-		"processes":   processes,
+	processes := make([]any, 0, len(rows))
+	for _, row := range rows {
+		if row.instanceID == p.instanceID {
+			// The unique self row, kept even when the process is stale.
+			processes = append(processes, listSelfRow{
+				Scope:      listScopeSelf,
+				RepoName:   row.repoName,
+				OpenPort:   row.openPort,
+				InstanceID: row.instanceID,
+				PID:        row.pid,
+				RepoHash:   row.repoHash,
+				StartedAt:  row.startedAt,
+				Path:       row.path,
+				Alive:      row.alive,
+			})
+			continue
+		}
+		// External: three fields, because this struct has no fourth. A dead
+		// external process still appears — its name is shared metadata, its
+		// PID, path and hash are not — with open_port 0.
+		processes = append(processes, listExternalRow{
+			Scope:    listScopeExternal,
+			RepoName: row.repoName,
+			OpenPort: row.openPort,
+		})
+	}
+
+	json.NewEncoder(w).Encode(listResponse{
+		IsPortal:   p.isPortalHolder(),
+		PortalPort: p.cfg.PortalPort,
+		Processes:  processes,
 	})
 }
 
@@ -1315,8 +1614,9 @@ type authOutcome struct {
 
 // checkAuthStatus classifies a presented credential against the SHARED
 // dynamic token (T50, PLAN §5.C.4 第 1 条): the authn centre's CURRENT
-// in-memory snapshot through cfg.ClientToken — never cfg.AuthToken, the
-// startup snapshot / explicit -auth value this task disconnects, and no
+// in-memory snapshot through cfg.ClientToken — the ONLY token source this
+// Config has, T20b having removed the retired startup-snapshot field so no
+// -auth value or boot-time copy can exist to mask the shared state — and no
 // file I/O on this hot path (§2.2 第 4 条). The classification is the same
 // as the main site's and the dsh gate's (§2.1 状态矩阵) except for the
 // empty-token row, which the T50 card pins for the portal:
@@ -1325,7 +1625,7 @@ type authOutcome struct {
 //     token is UNKNOWN — never answered as 401, never bypassed with the
 //     last successfully loaded token (§5.C.4 第 1 条);
 //   - loadOK=true + empty centre token → 401 for every protected route,
-//     whatever was presented: fail-closed, an empty auth.json never turns
+//     whatever was presented: fail-closed, an empty token state never turns
 //     the remote portal into an unauthenticated surface (T50 第 2/4 条);
 //   - an explicit Bearer/query master token → exact constant-time
 //     comparison against the centre, 200 STATELESS: no cookie is minted or
@@ -1428,6 +1728,13 @@ func getIP(r *http.Request) string {
 	return host
 }
 
+// isProcessAlive is the pre-T20 combined liveness answer (PID AND, when a
+// port is present, a TCP probe that may fail harmlessly). T20 moved the
+// /api/list side off it: the list now judges PID (pidAlive) and entry
+// reachability (open_port via tcpProbe) separately, so this function stays
+// for the existing matrix tests and any caller that wants the old combined
+// verdict — the list itself no longer calls it, and no probe here is shared
+// with the list's single probe per row.
 func isProcessAlive(pid int, port int) bool {
 	if !pidAlive(pid) {
 		return false

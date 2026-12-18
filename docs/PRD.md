@@ -1,6 +1,6 @@
 # myworktree — PRD (v0.1)
 
-> 定位：单人使用的 **git worktree + coding CLI instance** 管理框架；提供 Web UI 做管理与输出回放；Portal 仪表板全局入口，支持跨仓库运行实例自动发现；默认本机安全运行，可选远程访问（全局 Token、Portal 反向代理、Tailscale HTTPS）。
+> 定位：单人使用的 **git worktree + coding CLI instance** 管理框架；提供 Web UI 做管理与输出回放；Portal 仪表板全局入口，支持跨仓库运行实例自动发现；默认本机安全运行，可选远程访问（每 daemon 进程独立 Token 与 lease Cookie、可选内置 HTTPS；Portal `/s/` 反向代理与 Tailscale Serve 自动化仍未启用）。
 
 ## 1. 背景
 在同一项目中并行多个 AI coding 任务时，常见痛点：
@@ -14,8 +14,11 @@
 3. 前端 UI 可关闭/刷新/断网：后端 instance **持续运行**；重连可列出全部 worktree 与 instance，并支持输出回放。
 4. 支持 **Tag（启动模板）**：启动命令、preStart 脚本、env、cwd。
 5. 单用户远程访问：非 loopback 必须认证；可选内置 HTTPS。
-6. 预留扩展为 MCP server 的接口形态。
-7. **agent 实例与终端语义一致**：web 类 agent 实例的会话/历史按项目（worktree）组织，同一项目内与终端直接运行的 agent CLI/TUI **互通**（共享同一会话池，可互相切换）；myworktree 仅做工作区与实例管理，**不介入 agent 的会话/项目/分支产品逻辑**。
+6. 每个 daemon 进程拥有独立客户端 master token、token 文件和 lease audience；一个进程的启动、轮换、清空、损坏、重启或关闭不得改变其他进程的认证结果。
+7. 客户端 token 与 opencode/dsh 上游凭据分离，配置命令必须显式指定目标 daemon。
+8. `mw start <flags>` 与 `mw <flags>` 等价，多余位置参数明确报错。
+9. 预留扩展为 MCP server 的接口形态。
+10. **agent 实例与终端语义一致**：web 类 agent 实例的会话/历史按项目（worktree）组织，同一项目内与终端直接运行的 agent CLI/TUI **互通**（共享同一会话池，可互相切换）；myworktree 仅做工作区与实例管理，**不介入 agent 的会话/项目/分支产品逻辑**。
 
 ## 3. 非目标（Non-Goals）
 - **不解决**同一 worktree 内多 instance 并发写文件导致的冲突/竞态。
@@ -29,6 +32,13 @@
 - **Instance**：myworktree 托管启动的一个进程（通常运行 zsh + 某个命令）。
 - **Window**：前端对 instance 的渲染视图；Window 关闭不影响 instance。
 - **Tag**：启动模板（command/env/preStart/cwd）。
+- **daemonID**：每次 daemon 进程启动生成的 64 位小写 hex 随机身份（`^[0-9a-f]{64}$`），是本进程 token 文件名、Portal 自身归属及 main/dsh/Portal lease audience；不同于 repo 的稳定配置 ID 和受管 instance ID，进程重启即更换。
+- **客户端 master token**：主站、dsh 与当前进程 Portal 共用的进程生命周期凭据，存于 `<os.UserConfigDir()>/myworktree/auth/<daemonID>.json`；不是 opencode 上游密码。
+- **opencode 上游凭据**：仅用于 `opencode serve` 的 `OPENCODE_SERVER_PASSWORD` 与 Go 反代 Basic Auth；由 `--opencode-auth` 显式提供或独立内存随机生成，不写入客户端 token 文件，也不通过任何客户端 gate。
+- **lease Cookie**：以本进程当前 master token 签发的有期限浏览器会话，名称为 `mw_main_<daemonID>_lease`、`mw_dsh_<daemonID>_lease`、`mw_portal_<daemonID>_lease`；purpose、audience 或签名不符均不能认证。
+- **legacy 全局 `auth.json`**：升级前的全局配置文件。其中 token 不再是新 daemon 的客户端认证来源，也不会被自动导入、清空或删除；`log_buffer_bytes` 等既有非 auth 全局配置仍从该文件读取。
+- **self / external**：Portal `/api/list` 的进程作用域。内容 `instance_id` 等于当前 holder daemonID 的唯一行是 self，保留完整详情；其余进程（包括同 repo 的其他进程）均为 external，只共享名称、scope 与入口端口。
+- **open_port**：Portal 服务端计算的入口元数据，不是 registry 原样端口。只有端口在 `1..65535`、PID 存活且 TCP 探测成功时才等于目标端口，否则为 `0`；self 的 `alive` 与入口可达性独立判断。
 
 ## 5. 关键规则
 - 后端必须保持：worktree 与 instance 的生命周期独立于前端。
@@ -41,12 +51,22 @@
 - **agent 实例语义边界**：agent 实例的会话数据归属 agent 自身的状态根，myworktree **不设独立的 home 覆盖、不绑定固定会话文件**来改变 agent 语义；实例生命周期（启停/重启/删除）只作用于自己启动的子进程与其管理文件，**不改动共享会话池**。并行冲突由 agent 自身的会话机制处理（例如拒绝式 lease，不静默双写），myworktree 不额外加锁。历史上为专用 `kind=reasonix` 实例写下的 `REASONIX_HOME` / `REASONIX_STATE_HOME` 剥离与 tag `env` 自定义 home 规则，随该功能由 issue #160 移除一并失效——当前产品不再启动也不再代理 `reasonix serve`。
 
 ## 6. 安全
-- 默认监听 `0.0.0.0:0`，自动选择端口并持久化。
-- 启动时若未通过 `--auth` 显式提供 Token，则自动生成 32 位随机 Token 并持久化到 `auth.json`（0o600 权限），确保认证始终启用。
-- 可选内置 HTTPS：`--tls-cert/--tls-key`。
-- **Portal 端口绑定**：Portal 仪表板可绑定到 `0.0.0.0`，用户通过 LAN IP 或 Tailscale 域名访问。非 loopback 访问 Portal 时须通过 `mw_token` Cookie 认证。
-- **全局 Token（HttpOnly Cookie + CSRF）**：全局 Token 存储在 `~/.config/myworktree/auth.json`（0600 权限），通过 `mw config` 交互式配置。Portal 仪表板使用 HttpOnly Cookie（`mw_token`）传输 Token——JS 不可读取，防止 XSS 窃取。登录/登出端点采用 double-submit cookie 模式做 CSRF 防护。
+- 默认监听 `0.0.0.0:0`，自动选择端口并持久化；非 loopback 启动必须有成功加载的非空本进程 token，空 token 或读失败时 `validateSecurity` 拒绝监听。loopback 可启动，但不因此放开非 loopback 新会话。
+- **每进程 token 文件**：启动只初始化 `<os.UserConfigDir()>/myworktree/auth/<daemonID>.json`；未提供 `--auth` 时生成 32 字符 hex，显式 `--auth` 按原值初始化（包括显式空值）。`auth/` 初始化/写入目标为 0700、文件必须为 0600；运行期 Load 也接受不含 group/other 权限位的 owner-only 目录（如 0500），但拒绝任何过宽权限。目录与文件须为真实目录/普通文件，拒绝符号链接。启动初始化和显式写入会收紧过宽目录，Save 使用同目录唯一 0600 临时文件原子替换并清理失败残留。
+- **运行期只读与失败关闭**：loader 只读本进程文件；缺失、损坏、权限过宽、链接或非普通文件均报错，不自动生成、修复或回退到 legacy 文件。非 loopback 新会话统一 fail-closed：main API `401`、浏览器导航 `302` 到 `/login`；`POST /login` 在空 master token 下 `400`、非空下错误 token `401`、读失败 `503`。dsh `RequireToken=true` 时空 token `401`、读失败 `503`；Portal 受保护路由 `401`，`POST /api/auth` 空 token `400`、读失败 `503`。空 token 不签发 lease、不提供服务；保留既有 `401/429/403/400/503` 分流，不新增 `WWW-Authenticate`。
+- **凭据分离**：`--auth` 仅是本进程初始客户端 token；`--opencode-auth` 仅设置 opencode 上游凭据，缺省为独立内存随机值，不落盘。opencode 的 `OPENCODE_SERVER_PASSWORD` 与客户端 master token 不再相等；dsh 上游会话凭据与客户端 token 同样分离。dsh 远程 gate 与 Portal 只读取本进程 authn 中心的当前快照，不保留启动 token 快照。
+- **显式 token 操作**：`mw config get-auth --instance <daemonID> [--reveal]`、`set-auth --instance <daemonID>`、`regen --instance <daemonID>`、`clear-auth --instance <daemonID>` 只作用目标文件；缺少、重复或非法 `--instance` 是用法错误，不猜测当前 repo 或唯一进程。默认掩码，只有 `--reveal` 与 `regen` 输出完整 token；`set-auth` 保持隐藏输入和二次确认。`clear-auth` 原子写入合法 `{"auth_token":""}` 并保留文件，不以删除代替清空；legacy 全局文件不变。
+- **启动横幅与 argv**：横幅可显示 daemonID 和本地 `get-auth --instance <daemonID> --reveal` 查询提示（`get-auth` 默认掩码，完整 token 需显式 `--reveal`），绝不输出 token 或前后缀。显式 `--auth` / `--opencode-auth` 会把凭据暴露给同机可见的 argv，仅为兼容和自动化初始化保留；客户端 token 推荐自动初始化后通过隐藏输入的 `set-auth --instance` 设置，沙盒与证据禁止 token argv。
+- **lease 与撤销**：main/dsh lease 固定 24 小时，Portal 当前 holder lease 滑动 24 小时。成功轮换只增加目标进程代际并撤销其旧 token、lease 与远程连接，不停止实例或 listener，也不影响其他 daemon；重启换 daemonID，默认同时换 token，旧 lease 即使复用相同 master token 也因 audience 改变而失效。
+- **Portal 认证**：登录与受保护路由只接受当前 holder 所属 daemon 的 token/Portal lease，不使用全局 token 或 legacy `mw_token` 建立会话；登录/登出保留 double-submit CSRF。holder A→B 迁移后，A 的旧 Portal lease 因 audience 不符而失效，B 必须用自己的 token 重新登录，并重新计算唯一 self。登出只清当前 Portal lease 和 legacy `mw_token`，不清其他 daemon 的 main/dsh/Portal Cookie。legacy `mw_token` 仅清理、不迁移。
+- **Portal 最小元数据与缓存**：self 保留九个详情字段；external 在服务端只序列化 `scope/repo_name/open_port`，PID、路径、repo hash、instance ID、启动时间、alive、raw port/host 与认证状态整字段省略，不能靠 CSS 遮罩代替。`/api/list` 在任何认证或提前返回前设置 `Cache-Control: no-store`，覆盖 200/401/withAuth 503/重复 holder 503，错误 body 不含注册名称或详情。
+- **Portal Open 与目标授权**：Open 只用当前页面 protocol/hostname 和数值 open_port 构造固定 `/` URL，不带 query、fragment、token、lease、handoff 或自动 SSO，并使用 `noopener noreferrer` 与 no-referrer。目标 daemon 是最终授权者；没有目标自己的有效 main lease 时必须独立登录。`-portal-port 0` 不注册也不监听，因此该进程不会出现在其他 Portal 列表中。
+- **Cookie 残余风险**：Cookie 按 host 而非端口发送；同 host 其他端口的恶意 HTTP 服务仍可能收到 `mw_*` lease 并重放给原 daemon。per-daemon 名称与 purpose/audience 只防覆盖、误用和跨 daemon 认证，不提供跨端口保密；更强隔离需要独立 hostname 等部署边界。
 - **速率限制**：实例端认证失败限流 20 次/分钟/IP；Portal 端 CSRF token 生成限流 1 req/s/IP，认证尝试限流 20 次/分钟/IP。
+- **`mw start` 参数分派**：`mw start <flags>` 与裸 `mw <flags>` 等价；`start` 先单独剥离再解析 flags，多余位置参数明确报错，不得静默忽略。
+- **Shutdown 与残留文件**：graceful Shutdown 先停止 main/Portal/dsh 新请求并 join poller 等 loader 使用方；普通 HTTP 在途请求最多等待 5 秒，TTY/SSE/WebSocket 等长连接不等待自然结束。仅正常关闭成功且 loader 使用方全部退出后才删除本进程 token 文件；超时或任何错误保留 0600 文件并记录不含 token/本机路径的警告。异常退出残留不由其他 daemon 自动删除，操作员确认进程退出后再清理。`--portal-port 0` 只关闭 Portal 注册和监听，不改变本进程 token 初始化、读取与轮换语义。
+- **升级边界**：升级前停止旧 daemon 与旧 Portal，不承诺新旧版本混跑时认证域兼容；不自动迁移或删除 legacy token。每进程 token 不是同 OS 用户之间的安全沙箱，同用户恶意进程仍可能读取其拥有的文件。
+- 可选内置 HTTPS：`--tls-cert/--tls-key`；Portal 可绑定 `0.0.0.0`，远程登录使用当前 holder 的 Portal lease 与 CSRF，而非 legacy `mw_token`。
 - **Tailscale HTTPS**：~~当 Tailscale 可用时，Portal 持有者自动配置 `tailscale serve` 提供 `https://<machine>.ts.net` 域名访问（Let's Encrypt 证书）。~~ **（暂未启用）** 在 macOS 下测试发现 tailscale 1.98 CLI 的 `serve` 命令存在 bug：`tailscale serve --bg <port>` 返回成功但实际未配置代理、`tailscale serve status` 始终报告 No serve config。相关代码（`tailscaleServeLoop`、`ensureTailscaleServe` 等）已封存不调用，待 tailscale 修复后恢复。Tailscale WireGuard 隧道本身提供网络层加密，仍可通过 `http://100.x.x.x:PORT` 安全访问。
 - 涉及宿主机图形界面的快捷动作（例如从侧栏直接打开 Terminal / Finder）只在浏览器通过 `127.0.0.1` / `localhost` 访问时展示；远程访问时隐藏，避免误导用户在远端会话里触发本机 GUI 行为。
 - 对应后端接口也强制仅接受 loopback 客户端请求，不能只依赖前端隐藏来形成安全边界。
@@ -61,6 +81,8 @@
 - **专用 Reasonix Web 实例由 issue #160 移除（当前决策）**：`kind=reasonix` 的专用 web 聊天实例（`reasonix serve` 子进程、`/rx/<id>/` 反代、iframe renderer、创建页签、独立 loopback listener 与上游契约脚本 / CI 步骤）已退出当前产品。当前行为：创建对话框只有 Terminal / OpenCode-Web / DSH-Web；`POST /api/instances` 的 `kind=reasonix` 走既有 unknown-kind 拒绝路径返回 `400`，不生成记录、不启动进程；`GET /rx/<id>/…` 返回 `404`；实例响应不再带 reasonix 的 `web_url`；启动不再注册该 kind、不再探测 reasonix 版本。移除前持久化的 `kind=reasonix` 记录在下一次 daemon 启动时一次性退休（先做本机 `state.json.reasonix-removal.backup`，只对自身 pid+port 校验通过的存活 serve 有界停止，只删除已知管理文件），机制详见 `docs/ARCHITECTURE.md` §4.2。
   - 不受影响：`~/.reasonix`、自定义 Reasonix home、旧 `home/` 与其中的会话/配置/凭据、上游 reasonix CLI/Studio 的安装与卸载，以及 PTY / OpenCode Web / DSH Web 与通用 Tag 能力——自行安装的 Reasonix CLI/TUI 仍可作为普通终端实例运行，但产品不再提供专用 Web 集成。
   - 历史决策与当时的取证保留在 `docs/plans/reasonix-native-ui/` 与本 issue 的计划目录，本次移除不重写那些当时事实，也不回溯 Git 历史；移除记录见 `CHANGELOG.md`。
+- **每进程认证（issue #139，本批交付契约）**：token store/loader 与启动凭据分离按 §6 的独立进程边界接线；空 token fail-closed、实例化 config 命令和 Shutdown 收尾须由对应实现与验收全部落地后才算整批完成，不能仅凭先行接线宣称验收通过。运行时文件缺失/损坏只产生新会话 `503`，既有连接保持；`clear-auth` 则产生成功加载的空 token 并关闭新会话。
+- **`mw start` 参数分派（issue #139，独立 CLI 修复）**：两种启动形式的 flags 等价与多余位置参数报错须由独立解析测试验证，不与 token 认证行为混作同一完成项。
 - 已实现：worktree/instance 管理、Web UI、API、输出回放、脱敏、认证与可选 HTTPS、MCP tools 列表接口。
 - 已实现：侧栏主工作区/各 worktree 项提供两个快捷入口，可一键在宿主机打开对应目录的 Terminal（zsh）与 Finder 窗口，便于在 Web UI 与本机 GUI/CLI 间快速切换。
 - **已实现 Git Changes 面板暂存/未暂存分离**：侧栏底部 CHANGES 区域拆分为 Staged 和 Unstaged 两个互锁折叠 section。默认展开 Unstaged，点击任一标题栏展开当前 section 并自动折叠另一个。每个 section 独立显示暂存/未暂存的文件列表和行数汇总。
@@ -72,14 +94,18 @@
    - 超时降级：客户端若在 5 秒内未收到 WebSocket `ready` 握手消息，则自动关闭 WebSocket 并回退到 SSE 方案。
   - 运行中的实例在前端按实例维护各自的终端会话；切换标签时隐藏非活动终端，而不是强制断开其 PTY 连接。
   - 终端配置：Web TTY 的缓冲区（scrollback）、主题、字体等参数由前端灵活配置，以适应不同的调试和使用场景。
-- **opencode-web 实例类型**（已实现；设计详见 `docs/plans/opencode-native-ui/WORKTREE-ISOLATION.md`；威胁模型与评审检查表见 `docs/ARCHITECTURE.md` §8）—— 跳过 PTY/xterm.js，直接内嵌 opencode 官方 web UI。每个 opencode-web instance = 1 个独立的 `opencode serve` 进程（命令、`--hostname 127.0.0.1`、`--port 0` 由 myworktree 硬编码；`OPENCODE_SERVER_PASSWORD = cfg.AuthToken`——统一认证 token，全部实例共享，**不允许关闭**）。非安全 env 通过 `tag.Env` 合并。浏览器通过 `/__opencode/<id>/` iframe 加载 opencode **完整页**（HomeRoute；反向代理路径 `/__opencode/<id>/*`，myworktree bearer token 校验 → Go 端注入 Basic auth + `?directory=<worktree>`）。为防跨 worktree 误操作：proxy 层监测请求 directory 并记录越界状态（越界时 iframe 上方常驻警告），注入脚本隐藏跨 worktree 切换入口（项目/目录切换 + server 切换/添加，仅保留当前 worktree 入口），并以 `opencode --version` 版本门 + DOM 锚点检测兜底隐藏失效。前端按 instance kind 分支：PTY 仍显示 xterm.js，opencode-web 显示 iframe。多 session 切换复用 myworktree instance tab。
+- **opencode-web 实例类型**（已实现；设计详见 `docs/plans/opencode-native-ui/WORKTREE-ISOLATION.md`；威胁模型与评审检查表见 `docs/ARCHITECTURE.md` §8）—— 跳过 PTY/xterm.js，直接内嵌 opencode 官方 web UI。每个 opencode-web instance = 1 个独立的 `opencode serve` 进程（命令、`--hostname 127.0.0.1`、`--port 0` 由 myworktree 硬编码；`OPENCODE_SERVER_PASSWORD` 使用独立的 `OpencodeAuthToken`（`--opencode-auth` 或缺省独立内存随机值，不落盘），不再与客户端 master token 共用，全部实例共享该上游凭据且**不允许关闭**）。非安全 env 通过 `tag.Env` 合并。浏览器通过 `/__opencode/<id>/` iframe 加载 opencode **完整页**（HomeRoute；反向代理路径 `/__opencode/<id>/*`，myworktree bearer token 校验 → Go 端注入 Basic auth，并为无显式 directory 来源的 GET/HEAD API 请求设置 `x-opencode-directory=<worktree>` 请求头（保留显式来源））。为防跨 worktree 误操作：proxy 层监测请求 directory 并记录越界状态（越界时 iframe 上方常驻警告），注入脚本隐藏跨 worktree 切换入口（项目/目录切换 + server 切换/添加，仅保留当前 worktree 入口），并以 `opencode --version` 版本门 + DOM 锚点检测兜底隐藏失效。前端按 instance kind 分支：PTY 仍显示 xterm.js，opencode-web 显示 iframe。多 session 切换复用 myworktree instance tab。
 - **dsh-web 实例类型**（已实现；设计详见 `docs/plans/dsh-native-ui/FEASIBILITY.md`，实施计划见同目录 `PLAN.md`/`TASK.md`；威胁模型见 `docs/ARCHITECTURE.md` §9）—— 内嵌 DeepSeek Harness 官方 web UI（`dsh web` = 无头 HTTP server + 内嵌 SPA，形态与 `opencode serve` 同构）。每个 dsh-web instance = 1 个独立的 `dsh web --patch <restrict.yml> --host 127.0.0.1 --port 0 --no-open` 子进程（launcher 选项必须前置，见 PLAN.md §踩坑 11）（命令与 flags 由 myworktree 硬编码，**恒带 `--port 0`**——dsh 端口冲突无回退、fail-loud——**和 `--no-open`**：dsh 0.2.x 默认每次启动拉起宿主默认浏览器，而 SPA 是 iframe 内嵌的，每个 Start 都会多开一个游离标签页，issue #84）。**数据面**：共享 `DSH_HOME`（凭据/设置/profiles 免重配），restrict overlay 仅重述 `storage-json.root` → `<dataDir>/dsh/<worktree-hash>/storages`（工作区注册表按 worktree 隔离），sessions 保持共享（终端同 cwd 裸跑 dsh 与 web 实例会话**可见、可打开、可读快照**——实时刷新仅限写入者进程，跨进程打开活跃会话会损坏日志，属 dsh 上游问题，见 `docs/plans/dsh-native-ui/CROSS-PROCESS-SESSION.md`；跨 worktree 会话以「未分组」组可见不可点）。**嵌入形态**：每实例一个独立 loopback origin（SPA API base 硬编码 `location.origin + '/api'`，同源子路径挂载不可行），iframe src = `http://127.0.0.1:<proxyPort>/`；代理删 Origin、Host 设上游、透传 WS Upgrade（事件通道 `/api/remote.mux`；透传按路径通用，代理不特判该路径）。**工作区自举**：就绪后直连上游打 `POST /api/workspace/create`，body `payload:{args:{request:{path:<worktree>}}}`（幂等 adopt，失败仅告警）。**防误操作**：restrict overlay 停用 `directory-picker` 自动组合器并裸挂 `-browse` host 后端行（保留 api-gateway 依赖的 `directoryPicker` 服务、不挂 client 表面 → Add workspace 入口不渲染；实施修正见 PLAN.md §踩坑 12）；代理观察 `session/create`（`payload.args.request.{cwd|workspaceId}`）/ `workspace/create`（`payload.args.request.path`）body，越界只 Record 不拦截，iframe 外常驻警告条三态；`dsh --version` 版本硬门（< 0.2.0 fail-fast，**0.1.x 已停止支持**：0.2 起 RPC 换成 `<namespace>/<method>` 斜线端点 + `payload.args.request` 嵌套，0.1 wire 不可寻址）+ advisory 区间 `[0.2.0, 0.3.0)` + Spawn 时 `--dump-config` 校验 overlay 生效（`overlay_verified`）兜底行 id 漂移。**缺失依赖**：未装 dsh 时前端对话框三选（npx 启动 `@deepseek-ai/dsh@<pin>`（Setpgid 杀进程组）/ 立即安装 `npm install -g` 后绝对路径 Spawn / 取消）。**远程访问**：非 loopback 场景代理绑主监听同 host 并强制 myworktree token 门（dsh 0.2.x 自带浏览器会话认证：launch token → `dsh-auth-*` cookie，由每实例反代中继，浏览器全程不接触 dsh 凭据）。
-- 规划增强：**Portal Dashboard MVP**（已实现）：
-  - 全局 Token 配置（`mw config` 交互式引导，`~/.config/myworktree/auth.json`，`0o600` 权限）
-  - Portal 仪表板（共享入口端口，自动发现所有仓库的运行实例，HttpOnly Cookie 认证，CSRF 防护）
-  - ~~反向代理（通过 Portal 统一入口访问各实例，解决跨域 Cookie 问题，支持 WebSocket）~~ **（暂未实现）**：计划通过 `/s/<repo-hash>/` 路径代理到对应实例端口，当前仪表板链接直接指向实例端口
+- 规划增强：**Portal Dashboard MVP**（已实现当前版本）：
+  - 每进程 Token 配置（`mw config ... --instance <daemonID>`，文件 `<os.UserConfigDir()>/myworktree/auth/<daemonID>.json`，`0600` 权限）
+  - Portal 仪表板（共享入口端口，自动发现所有仓库的运行实例，当前 holder 的 HttpOnly lease Cookie 认证，CSRF 防护）
+  - `/api/list` 使用服务端 typed DTO：self 精确九键（`scope/repo_name/open_port/instance_id/pid/repo_hash/started_at/path/alive`），external 精确三键（`scope/repo_name/open_port`）；external 的详情不由后端下发，死行也保留为 `open_port=0`
+  - self 的 stale 行保留详情，`alive` 与 `open_port` 分离；每行至多一次 TCP 探测，沿用 1 秒串行超时，N 个有效注册行最坏 N×1 秒。畸形行先跳过，按内容 ID 去重后再核对文件名；重复 external 全跳，重复 holder 返回无名称详情的 503
+  - Portal 页面区分 self/external 两类行：self 显示既有详情，external 只显示名称、固定“详情未共享”占位、独立认证说明和可用时的 Open；这些行为是当前实现契约，不等同于已经完成真实浏览器验收
+  - Portal 登录页与 daemon 登录页各显示一行英文项目提示：Portal 为 `This Portal belongs to <masked project>.`，daemon 为 `Currently signing in to project <masked project>.`；原先的 `Enter your auth token to continue` 副标题已从两页移除。脱敏只展示当前 holder / 当前 daemon 自身项目目录名（≥9 字符前 3 + `***` + 后 3，5–8 前 1 + `***` + 后 1，≤4 或空值 `***`，Unicode 按字符，HTML 转义）；不显示完整项目名、路径、daemonID、复制按钮、取 token 命令、token 或其他 daemon。提示仅用于长期运行后识别项目，不是认证输入，不改变登录失败/错误响应语义；两页均 `Cache-Control: no-store`
+  - ~~反向代理（通过 Portal 统一入口访问各实例，解决跨域 Cookie 问题，支持 WebSocket）~~ **（暂未实现）**：`/s/<repo-hash>/` 路由未注册，当前仪表板链接直接指向实例端口
   - ~~Tailscale Serve 自动管理（自动配置 `tailscale serve` 提供 `https://<machine>.ts.net` 域名访问）~~ **（暂未启用，见 §6 安全说明）**
-  - 双层认证架构（Portal 层 Cookie + CSRF，实例层 loopback 绕过）
+  - 双层认证架构（Portal 层当前 holder lease + CSRF，实例层本进程 token/lease 与 loopback 既有信任模型）
 - 浏览器关闭保护：前端在 `beforeunload` 事件时，无论是否存在运行中实例，均触发浏览器原生确认对话框，防止误操作关闭页面。
 - **Main workspace 分支查询**：`GET /api/main` 返回 `{name, branch, github_url}`。branch 字段实时查询（`git rev-parse --abbrev-ref HEAD`），在 detached HEAD 场景（如 CI 浅克隆）下返回空字符串而非错误。github_url 字段基于 `git remote` 推算（优先 origin，回退到 `git remote` 列表），规范化 SCP / HTTPS / ssh:// 三种形式，仅识别 `github.com`，返回 `https://github.com/<owner>/<repo>`，其它情况返回空串。
 - **已实现侧栏主工作区 GitHub 链接**：侧栏主工作区项目名右侧条件渲染 GitHub 图标，链接到 `state.mainRepo.github_url`（来源：`/api/main` 的 github_url 字段，由 `gitx.GitHubURL` 计算）。点击在新窗口打开，使用 `<a target="_blank" rel="noopener noreferrer">` 并通过 `event.stopPropagation()` 避免触发 `selectWorktree`。非 GitHub remote、无 remote 或解析失败时不渲染图标。仅识别 `github.com`，不含 GitHub Enterprise。
@@ -108,11 +134,25 @@
 - 可启动/列出/停止 instance，且前端关闭后 instance 仍继续运行。
 - UI 重连可看到所有已管理对象，并能回放 instance 近期输出。
 - 本机访问 Web UI 时，可从侧栏一键打开所选主工作区/worktree 的 Terminal 与 Finder；远程访问时不展示这两个快捷入口。
+- **每进程认证与启动**：
+  - A/B 两个 daemon 使用不同 daemonID、token 文件与 lease audience；A 的启动、set/regen/clear、文件损坏/缺失、重启或 Shutdown 不改变 B 的 token、代际、Cookie、连接、实例或 listener。
+  - token 文件路径与权限符合 §6；运行期缺失/损坏/权限过宽/链接/非普通文件不自动修复，新会话 `503`；Save 原子且只作用目标，Delete 仅在自身成功 Shutdown 后执行。
+  - 空 token 下 main API `401`、浏览器 `302→/login`、`POST /login` `400`，dsh `401`，Portal 受保护路由 `401` 与 `/api/auth` `400`；读失败均按入口返回 `503`，loopback 信任模型不变，不新增 `WWW-Authenticate`。
+  - `mw config get-auth --instance <daemonID>` 默认掩码，`--reveal` 与 `regen --instance <daemonID>` 才显示完整 token；`set-auth` 隐藏输入并二次确认，`clear-auth` 保留合法空 token JSON；缺少/重复/非法 ID 均失败，B 与 legacy 全局文件不变。
+  - opencode 上游密码不通过 main/dsh/Portal 客户端 gate；dsh 与 Portal 不保留启动 token 快照。启动横幅无 token 值或片段，日志与证据无 token。
+  - 普通 Shutdown 5 秒有界等待、长连接不等待自然结束；成功且 loader 使用方退出后才删自身文件，超时/错误保留并警告。
+- **`mw start` 参数分派**：`mw start <flags>` 与 `mw <flags>` 的 listen/Portal/open/opencode 等 flags 解析结果相同，多余位置参数非零报错；不得静默忽略 `start` 后的 flags。
 - **Portal Dashboard MVP**：
-  - `mw config` 交互式引导可完成全局 Token 的配置、查看（掩码）、清除、重新生成
+  - `mw config` 的认证操作必须显式指定 `--instance <daemonID>`，可完成目标进程 Token 的设置、查看（默认掩码/显式 reveal）、清除与重新生成
   - `mw start --listen 0.0.0.0:0` 自动启动 Portal 仪表板，多实例中仅一个持有 Portal 端口
-  - Portal 仪表板可通过 LAN IP 和 Tailscale 域名访问，显示所有运行实例并可点击跳转
-  - Cookie 认证流程：获取 CSRF token → 提交 auth → 获得 HttpOnly Cookie → 访问实例列表
+  - Portal 仪表板可通过 LAN IP 和 Tailscale 域名访问：holder self 保留九键详情，external 仅含 `scope/repo_name/open_port`；原始响应不得含 external 的 PID、路径、hash、instance ID、启动时间、alive、raw port/host、token、lease 或认证状态
+  - Portal 登录页与 daemon 登录页各显示当前 holder / 当前 daemon 的脱敏项目提示（`This Portal belongs to <masked>.` / `Currently signing in to project <masked>.`），不含完整项目名、路径、daemonID、取 token 命令或 token；不再显示 `Enter your auth token to continue`；登录页 no-store，错误 body 仍不带名称详情
+  - `/api/list` 的成功 200、401、withAuth 503 与重复 holder 503 均为 no-store 且错误无名称详情；坏 JSON/非法 ID/空名称/类型错误、内容 ID 去重和文件名不符按 §7 矩阵处理
+  - `open_port` 只在端口合法、PID 存活且 TCP 成功时非零；self stale 详情保留且 alive/open_port 独立，external 死行保留 open_port=0；探测每行至多一次、1 秒串行上界为 N×1 秒
+  - Cookie 认证流程：获取 CSRF token → 提交当前 holder 所属 daemon 的 token → 获得该 holder 的 `mw_portal_<daemonID>_lease` HttpOnly Cookie → 访问实例列表；空 token/读失败按 §6 状态码拒绝，不签发 lease
+  - Open URL 固定 `/` 且无 query/fragment/token/lease/handoff，使用当前页 protocol/hostname、`noopener noreferrer` 和 no-referrer；目标 daemon 独立授权，A 的凭据不能登录 B
+  - holder A→B 后 A 旧 Portal lease 失效，B 重新登录且唯一 self 切换到 B；Portal logout 只清当前 Portal lease 与 legacy `mw_token`，不清其他 daemon 的 main/dsh/Portal Cookie，同 host Cookie 共存但不串用
+  - `-portal-port 0` 的进程不出现在其他 Portal 列表中；不得把 `/s/` 反代或 Tailscale Serve 自动化写成已实现
   - ~~实例通过 Portal 反向代理访问时，loopback 请求自动绕过实例端 auth 中间件~~ **（暂未实现）**
   - ~~反向代理支持 WebSocket 升级转发~~ **（暂未实现）**
   - ~~Tailscale 可用时自动配置 `tailscale serve`，提供 HTTPS 域名访问~~ **（暂未启用）**

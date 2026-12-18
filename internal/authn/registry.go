@@ -587,9 +587,11 @@ func (rc *registry) stats() RegistryStats {
 // returns the handle for its symmetric Unregister.
 //
 // Callers pass the generation from Snapshot taken after their authentication
-// (PLAN §5.B 第 2 条): an empty-token pass-through binds as well, so a later
-// set-auth revokes connections established while authentication was off; the
-// loopback early-return path simply does not call Register.
+// (PLAN §5.B 第 2 条): since T13 (#139 §2.2) every path that passes a gate
+// carries a real credential — the old empty-token pass-through is gone — so
+// only authenticated connections bind here, and a later set-auth revokes
+// exactly those; the loopback early-return path simply does not call
+// Register.
 //
 // A generation that is already revoked is refused with ErrStaleGeneration
 // inside the same critical section that would have inserted the entry, so the

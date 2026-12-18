@@ -362,8 +362,10 @@ func aliasDisplayJSONBody(resp *http.Response, path string, proof InstanceProof)
 //     revoked, and — since T19/T17 — when the lease expiry it bound with
 //     elapses. One channel therefore carries both terminal reasons, and it is
 //     deliberately NOT r.Context(), so an authority teardown stays
-//     distinguishable from the peer going away. nil means unbound (loopback
-//     bypass, gate-off) and stays inert everywhere below.
+//     distinguishable from the peer going away. nil means unbound — on this
+//     mount the loopback bypass is the only path that skips the remote gate,
+//     since T13 an empty token is rejected rather than passed through — and it
+//     stays inert everywhere below.
 //   - Purpose/Audience/Expiry mirror app.AuthRequestContext(r). T32 consumes
 //     none of them for a decision: the bind behind them was already made by
 //     the remote gate through Register (zero expiry) or RegisterExpiring
@@ -409,8 +411,9 @@ func SetAuthBridge(fn func(*http.Request) ProxyAuth) {
 
 // proxyAuthOf resolves the revocation view of r. ok=false means "nothing to
 // watch on this request" and takes the transparent path: no bridge installed,
-// or a bridge that handed back a nil channel — the unbound class (loopback,
-// gate-off), for which a revoked authority can never fire in a select anyway.
+// or a bridge that handed back a nil channel — the unbound class (loopback
+// bypass; since T13 the gate rejects an empty token instead of opening for
+// it), for which a revoked authority can never fire in a select anyway.
 func proxyAuthOf(r *http.Request) (ProxyAuth, bool) {
 	fn := authBridge.Load()
 	if fn == nil {
@@ -707,8 +710,8 @@ func ProxyHandler(m *framework.Manager, authToken string, tracker *ScopeTracker)
 		// already bound the request (T14; lease expiry included since T19 through
 		// RegisterExpiring), so the proxy only CONSUMES the notification — it
 		// registers nothing and polls nothing (T31 承接 ①). An unbound request
-		// (loopback, gate-off) takes the untouched path: nil channel, no wrapper,
-		// no goroutine.
+		// (loopback; a bridge reporting no channel) takes the untouched path:
+		// nil channel, no wrapper, no goroutine.
 		rw, serveReq := w, r
 		if auth, bound := proxyAuthOf(r); bound {
 			// Revoke → cancel → the ReverseProxy stops copying: T30 q1 proved a

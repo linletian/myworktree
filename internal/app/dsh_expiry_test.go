@@ -62,8 +62,9 @@ package app
 //
 // The PID reported is the test process itself — the dsh upstream is an
 // in-process mock (AGENTS §4: no extra processes). Every token and lease is
-// synthetic; config.Load is pointed at a t.TempDir() path through
-// authTestConfigFile (AGENTS §8); no token or lease value is ever printed —
+// synthetic; the fixture's token source is its own injected loader (no
+// file at all), and the package-wide process-auth store is pinned to
+// TestMain's temp root (AGENTS §8); no token or lease value is ever printed —
 // comparisons are done on parsed claims, lengths and booleans (§2.2 第 8 条).
 
 import (
@@ -455,7 +456,6 @@ type t46Env struct {
 	proxyAddr string
 	frontAddr string
 	front     *http.Server
-	path      string
 	loader    atomic.Value
 	frontAcc  atomic.Int32
 	closeFn   func()
@@ -463,7 +463,6 @@ type t46Env struct {
 
 func newT46Env(t *testing.T) *t46Env {
 	t.Helper()
-	path := authTestConfigFile(t, authTokAlpha)
 
 	// The remote gate is only real over a NON-loopback peer, so every socket
 	// binds a bindable non-loopback IPv4; the suite SKIPS (never silently
@@ -497,7 +496,7 @@ func newT46Env(t *testing.T) *t46Env {
 		}},
 	})
 
-	e := &t46Env{srv: srv, up: up, path: path}
+	e := &t46Env{srv: srv, up: up}
 	e.loader.Store(authTokAlpha)
 
 	// New()'s order verbatim (R2-F5): the bridges first, ProxyStarterFn
@@ -505,7 +504,7 @@ func newT46Env(t *testing.T) *t46Env {
 	// every per-instance listener. RequireToken + BindHost make the production
 	// listener a real remote gate; the lease clock stays NIL, so verification and
 	// the armed timer run on the real clock ("真 timer").
-	srv.cfg.AuthToken = t46DecoySecret
+	srv.cfg.OpencodeAuthToken = t46DecoySecret
 	srv.authLoader = func() (string, error) { return e.loader.Load().(string), nil }
 	rev := srv.AuthnCenter()
 	srv.dshDrv.Proxy.RequireToken = true
@@ -1130,7 +1129,9 @@ func TestT46ExpiredAndRevokedPhasesAreDistinguishable(t *testing.T) {
 // gate reads, bumping authGen and revoking the previous generation.
 func (e *t46Env) rotate(t *testing.T, tok string) {
 	t.Helper()
-	writeAuthToken(t, e.path, tok)
+	// T12a: this fixture's loader is the in-memory authority stand-in
+	// (e.loader), not a token file — the rotation is stored there; no
+	// legacy global auth.json is involved any more.
 	e.loader.Store(tok)
 	if res := e.srv.AuthnCenter().Refresh(e.srv.tokenLoader()); !res.Bumped {
 		t.Fatalf("the rotation must bump authGen: ok=%v gen=%d", res.OK, res.Gen)

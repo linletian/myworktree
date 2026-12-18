@@ -9,14 +9,15 @@ package app
 // in internal/instance/dsh_web (proxy.go checkToken), whose own tests drive a
 // stand-in bridge; what is pinned HERE is the production wiring only — that
 // New() installs a bridge, that the bridge reads the centre's CURRENT
-// in-memory snapshot (so a rotated / emptied / unreadable auth.json reaches the
-// gate without a restart), and that cfg.AuthToken — the startup snapshot and
-// the opencode upstream credential — never answers the gate.
+// in-memory snapshot (so a rotated / emptied / damaged per-process token file
+// reaches the gate without a restart), and that the opencode upstream
+// credential — the former cfg.AuthToken role, kept separate since T12a —
+// never answers the gate.
 //
-// Every token here is synthetic. The real ~/.config/myworktree/auth.json is
-// never read or written: config.Load is pointed at a t.TempDir() path through
-// authTestConfigFile (AGENTS.md §8). No token value is printed on a mismatch —
-// assertToken reports lengths only (§2.2 第 8 条).
+// Every token here is synthetic. The real ~/.config/myworktree/auth/ is
+// never read or written: the per-process store is pinned to a package-wide
+// temp root by TestMain (AGENTS.md §8). No token value is printed on a
+// mismatch — assertToken reports lengths only (§2.2 第 8 条).
 
 import (
 	"io"
@@ -33,14 +34,17 @@ import (
 // the -auth flag — and it tracks rotation, emptying and failure through the
 // centre's snapshot with no restart and no extra file read of its own.
 func TestDshProxyClientTokenBridgeFollowsAuthCentre(t *testing.T) {
-	path := authTestConfigFile(t, authTokAlpha)
+	// Non-loopback listen: remote mode, so the proxy config carries the gate.
+	// T12a: the explicit CLIENT token seeds the per-process file (alpha); the
+	// flag-shaped authTokFlag survives only as the opencode upstream decoy,
+	// which must never answer a client gate.
 	out := &lockedLogBuffer{}
 
-	// Non-loopback listen: remote mode, so the proxy config carries the gate.
-	srv, err := New(Config{ListenAddr: "192.168.1.5:0", AuthToken: authTokFlag}, log.New(out, "", 0))
+	srv, err := New(Config{ListenAddr: "192.168.1.5:0", ClientAuthToken: authTokAlpha, ClientAuthTokenSet: true, OpencodeAuthToken: authTokFlag}, log.New(out, "", 0))
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
+	path := processAuthPathOfTest(t, srv.DaemonInstanceID())
 	t.Cleanup(srv.Shutdown)
 
 	if !srv.dshDrv.Proxy.RequireToken {
@@ -55,7 +59,7 @@ func TestDshProxyClientTokenBridgeFollowsAuthCentre(t *testing.T) {
 	if !ok {
 		t.Fatal("a healthy authority must report loadOK=true to the dsh gate")
 	}
-	assertToken(t, tok, authTokAlpha, "the dsh gate's token is the auth.json value, not the -auth flag")
+	assertToken(t, tok, authTokAlpha, "the dsh gate's token is the per-process file value, not the opencode upstream credential")
 
 	// Rotation by another process (`mw config set-auth`), observed through the
 	// centre — the bridge is a live view, not a second snapshot.
@@ -65,7 +69,7 @@ func TestDshProxyClientTokenBridgeFollowsAuthCentre(t *testing.T) {
 	if !ok {
 		t.Fatal("loadOK must stay true after a successful reload")
 	}
-	assertToken(t, tok, authTokBravo, "a rotated auth.json reaches the dsh gate without a restart")
+	assertToken(t, tok, authTokBravo, "a rotated per-process file reaches the dsh gate without a restart")
 
 	// Empty token: the centre reports a successfully loaded EMPTY value; the
 	// dsh gate turns that into 401 for non-loopback clients (pinned in
@@ -113,11 +117,11 @@ func TestDshProxyClientTokenBridgeFollowsAuthCentre(t *testing.T) {
 // fails under -race the moment the centre's Snapshot read lock is removed.
 // No token value is ever reported (§2.2 第 8 条) — counts only.
 func TestDshProxyClientTokenBridgeSurvivesConcurrentRefreshAndReads(t *testing.T) {
-	path := authTestConfigFile(t, authTokAlpha)
-	srv, err := New(Config{ListenAddr: "192.168.1.5:0", AuthToken: authTokFlag}, log.New(io.Discard, "", 0))
+	srv, err := New(Config{ListenAddr: "192.168.1.5:0", ClientAuthToken: authTokAlpha, ClientAuthTokenSet: true, OpencodeAuthToken: authTokFlag}, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
+	path := processAuthPathOfTest(t, srv.DaemonInstanceID())
 	t.Cleanup(srv.Shutdown)
 	src := srv.dshDrv.Proxy.ClientToken
 	if src == nil {

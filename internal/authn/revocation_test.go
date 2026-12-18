@@ -3,14 +3,10 @@ package authn
 import (
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"myworktree/internal/config"
 )
 
 // All tokens in this file are fake literals used only as in-memory fixtures.
@@ -389,39 +385,6 @@ func TestApplyLoadResultIsPure(t *testing.T) {
 	}
 }
 
-// TestConfigLoaderProjectionStaysOffTheFilesystem checks the production seam
-// shape without performing any file I/O: config.Load semantics (missing file
-// is a successful empty load, other errors propagate) are preserved verbatim.
-func TestConfigLoaderProjectionStaysOffTheFilesystem(t *testing.T) {
-	if ConfigLoader() == nil {
-		t.Fatal("ConfigLoader must return a usable loader")
-	}
-
-	cases := []struct {
-		name    string
-		cfg     *config.GlobalConfig
-		inErr   error
-		wantTok string
-		wantErr error
-	}{
-		{name: "missing file is success with empty token", cfg: &config.GlobalConfig{}, wantTok: ""},
-		{name: "token preserved raw", cfg: &config.GlobalConfig{AuthToken: " tok-raw "}, wantTok: " tok-raw "},
-		{name: "nil config is empty", cfg: nil, wantTok: ""},
-		{name: "read error propagates", cfg: &config.GlobalConfig{}, inErr: errRead, wantTok: "", wantErr: errRead},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			tok, err := authTokenFromConfig(tc.cfg, tc.inErr)
-			if tok != tc.wantTok {
-				t.Errorf("token length %d, want %d", len(tok), len(tc.wantTok))
-			}
-			if !errors.Is(err, tc.wantErr) {
-				t.Errorf("err = %v, want %v", err, tc.wantErr)
-			}
-		})
-	}
-}
-
 // TestNothingButSnapshotCarriesTokenValue supports §2.2 第 8 条: only the
 // snapshot is allowed to hold the credential; results and errors must stay
 // free of it.
@@ -448,101 +411,10 @@ func carriesToken(res ApplyResult, secret string) bool {
 	return strings.Contains(fmt.Sprintf("%+v", res), secret)
 }
 
-// TestConfigLoaderProductionWiringOnTempDir exercises the production seam
-// ConfigLoader end to end. config.SetPathForTest redirects the config path
-// that config.Load reads to a fresh t.TempDir(), so the real user
-// configuration file is never touched, and the redirect is restored via
-// t.Cleanup. The subtests run sequentially on purpose because the redirect is
-// package level state, so this test must not call t.Parallel.
-func TestConfigLoaderProductionWiringOnTempDir(t *testing.T) {
-	const rawToken = "  tok-edge-raw\t"
-
-	cases := []struct {
-		name        string
-		fileContent *string
-		wantToken   *string
-		wantErr     bool
-	}{
-		{
-			name:        "missing file loads an empty token successfully",
-			fileContent: nil,
-			wantToken:   nil,
-		},
-		{
-			name:        "corrupt json is a load error, not an empty token",
-			fileContent: strPtr("{not json"),
-			wantErr:     true,
-		},
-		{
-			name:        "valid file yields the raw token without trimming",
-			fileContent: strPtr(`{"auth_token":"  tok-edge-raw\t"}`),
-			wantToken:   strPtr(rawToken),
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			path := filepath.Join(dir, "auth.json")
-			if tc.fileContent != nil {
-				if err := os.WriteFile(path, []byte(*tc.fileContent), 0o600); err != nil {
-					t.Fatalf("setup: write failed: %v", err)
-				}
-			}
-			t.Cleanup(config.SetPathForTest(func() (string, error) { return path, nil }))
-
-			tok, err := ConfigLoader()()
-
-			switch {
-			case tc.wantErr:
-				if err == nil {
-					t.Fatal("corrupt config must surface an error")
-				}
-				if tok != "" {
-					t.Errorf("a failed load must yield no token (len %d)", len(tok))
-				}
-				if strings.Contains(err.Error(), "tok-edge-raw") {
-					t.Error("load error must not echo the token value")
-				}
-			case tc.wantToken == nil:
-				if err != nil {
-					t.Fatalf("a missing config file is a successful empty load: %v", err)
-				}
-				if tok != "" || !IsTokenEmpty(tok) {
-					t.Error("missing file must load the empty token")
-				}
-			default:
-				if err != nil {
-					t.Fatalf("valid config must load: %v", err)
-				}
-				if tok != *tc.wantToken {
-					t.Errorf("raw token must arrive untrimmed: len %d, want len %d", len(tok), len(*tc.wantToken))
-				}
-				if IsTokenEmpty(tok) {
-					t.Error("fixture token is non-empty after TrimSpace")
-				}
-			}
-
-			// Same loader, wired through the state machine: a missing file is a
-			// successful empty baseline, a parse error stays "unknown".
-			res := New().Refresh(ConfigLoader())
-			if res.OK == tc.wantErr {
-				t.Errorf("Refresh OK = %v, want %v", res.OK, !tc.wantErr)
-			}
-			if res.Gen != 0 || res.Bumped || res.PrevGen != 0 {
-				t.Errorf("gen = %d->%d bumped=%v, want 0->0 bumped=false", res.PrevGen, res.Gen, res.Bumped)
-			}
-			if res.OK && !res.Initialized {
-				t.Error("a first successful Refresh must initialize the baseline")
-			}
-			if !res.OK && res.Initialized {
-				t.Error("a failed load must not initialize the baseline")
-			}
-		})
-	}
-}
-
-func strPtr(s string) *string { return &s }
+// The production seam's end-to-end wiring moved with T11 to
+// process_loader_test.go: the production loader is now the per-process
+// ProcessConfigLoader, exercised there against config.SetProcessAuthConfigDirForTest
+// temp dirs with the same raw/missing/corrupt projection coverage.
 
 // --- PR #166 review fix (arbitration VALID): Refresh load+apply serialisation ---
 

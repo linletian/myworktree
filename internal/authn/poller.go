@@ -322,7 +322,7 @@ type Poller struct {
 
 // NewPoller builds a poller with the production default period
 // DefaultPollInterval (1 second, PLAN §2.2 第 2 条). The Loader is the same
-// narrow seam Refresh takes: production passes ConfigLoader, tests pass a fake,
+// narrow seam Refresh takes: production passes ProcessConfigLoader, tests pass a fake,
 // so no test ever reaches the real user configuration file.
 func NewPoller(rev *Revocation, load Loader) *Poller {
 	return NewPollerWithInterval(rev, load, DefaultPollInterval)

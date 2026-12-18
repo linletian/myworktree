@@ -151,9 +151,11 @@ func TestT19CookieRequestCarriesExpiryAndArmsOneTimer(t *testing.T) {
 }
 
 // TestT19MasterTokenRequestHasNoExpiryAndArmsNoTimer pins the other half of
-// §5.F 第 3 条: an explicit master-token API request — and the empty-token
-// pass-through — binds with the ZERO context and no timer. No API token is
-// given a 24 h lifetime it never had (T19 禁止项).
+// §5.F 第 3 条: an explicit master-token API request binds with the ZERO
+// context and no timer. No API token is given a 24 h lifetime it never had
+// (T19 禁止项). The EMPTY-token branch follows #139 §2.2 (T13): with no
+// credential admitted there is no context, no ledger entry and no timer at
+// all — the request is refused outright.
 func TestT19MasterTokenRequestHasNoExpiryAndArmsNoTimer(t *testing.T) {
 	t.Parallel()
 
@@ -182,17 +184,20 @@ func TestT19MasterTokenRequestHasNoExpiryAndArmsNoTimer(t *testing.T) {
 		}
 	})
 
-	t.Run("empty token pass-through", func(t *testing.T) {
+	t.Run("empty token admits no context and no timer", func(t *testing.T) {
 		srv := t19Server(t, "")
 		rec, ac, bound := t19ServeAuthed(srv, remoteRequest(http.MethodGet, "/api/instances", ""))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("empty-token gate-off request = %d, want 200", rec.Code)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("empty-token remote request = %d, want 401 (§2.2 fail-closed, no pass-through context)", rec.Code)
 		}
-		if !bound || !ac.Expiry.IsZero() || ac.CookieSession {
-			t.Fatalf("empty-token context = %+v bound:%v, want bound with no expiry and no cookie session", ac, bound)
+		if bound || !ac.Expiry.IsZero() || ac.CookieSession {
+			t.Fatalf("empty-token context = %+v bound:%v, want unbound with no expiry and no cookie session", ac, bound)
 		}
 		if got := srv.AuthnCenter().RegistryStats().TimersPending; got != 0 {
 			t.Fatalf("pending timers = %d, want 0", got)
+		}
+		if got := srv.AuthnCenter().RegistryStats().Registered; got != 0 {
+			t.Fatalf("ledger registrations = %d, want 0 (a refused request never binds)", got)
 		}
 	})
 }

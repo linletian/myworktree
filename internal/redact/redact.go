@@ -56,3 +56,20 @@ func EnvKey(key, value string) string {
 	}
 	return value
 }
+
+// ProjectLabel returns a short, human-recognizable masked project label for
+// login pages. It is a hint, never a credential or a security boundary: labels
+// of 9+ runes keep their first/last three runes, 5-8 keep one on each side, and
+// short/empty labels become "***". Unicode is counted in runes so multi-byte
+// names never split mid-character.
+func ProjectLabel(name string) string {
+	r := []rune(strings.TrimSpace(name))
+	switch {
+	case len(r) >= 9:
+		return string(r[:3]) + "***" + string(r[len(r)-3:])
+	case len(r) >= 5:
+		return string(r[:1]) + "***" + string(r[len(r)-1:])
+	default:
+		return "***"
+	}
+}

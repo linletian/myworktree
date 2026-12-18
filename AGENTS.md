@@ -83,15 +83,22 @@
 - **诊断改动不出沙盒**：默认打开的调试开关、埋点、capture 路由等临时改动只存在于沙盒 worktree，不提交主工作区。
 - **归档先于删除，只动自己创建的**：结束后停掉自己启动的进程树、`git worktree remove` 注销、确认端口已释放；生产进程与其他任务的沙盒目录一律不碰。
 
-### 沙盒不得修改或轮换认证 token
+### 沙盒认证隔离与 token 禁令
 
-没有用户专门的授权/需求，任何沙盒程序都不得改动认证 token：
+沙盒不得读取、生成、轮换、清空或删除真实用户认证 token，也不得触碰真实 `<os.UserConfigDir()>/myworktree/auth/` 下的进程 token 文件：
 
-- 默认**复用**既有 token：启动沙盒 daemon 时不传 `-auth`，由 `resolveGlobalAuthToken` 读取 `~/.config/myworktree/auth.json`（见 `internal/cli/cli.go`）。
-- 不执行 `mw config set-auth` / `mw config clear-auth`，不改写、不删除、不重新生成 `auth.json`，不为沙盒另生成新 token。
-- **注意隐式生成**：`auth.json` 为空时 daemon 启动会自动生成并持久化新 token。取不到既有 token 时先停止并报告，不得为了“先跑起来”触发这次写入。
-- token 不进 argv（`ps` 对同机用户可见）、不进日志、不进截图、不进提交与证据文件；发现泄漏只记录现象与影响并等待指令，不自行轮换。
-- 沙盒前后各记一次 `auth.json` 基线（mtime/长度/哈希），交付时据此说明 token 未被改动。
+- 使用**独立配置根**、独立 worktree/二进制、固定非生产端口和独立日志目录。沙盒 daemon 只初始化自己的临时 `<daemonID>.json`；不得复用生产 token 作为“方便默认值”，不得回退到 legacy 全局 `auth.json` 作为客户端 token 来源。
+- 不对生产配置执行 `mw config set-auth` / `clear-auth` / `regen`；这些命令必须带明确 `--instance <daemonID>`，且只允许作用本任务临时配置根里的假 daemon。`get-auth --reveal` 不得用于真实实例。
+- 固定假 token 只能由沙盒专用测试驱动或隐藏输入写入临时配置根。**token 不进 argv**（包括 `--auth` / `--opencode-auth`，`ps` 对同机用户可见）、不进日志、截图、测试失败输出、提交与证据文件；发现真实泄漏只记录现象与影响并等待指令，不自行轮换。
+- 沙盒前后分别记录真实 legacy `auth.json` 与真实 `auth/` 的元数据基线（存在的文件名、mtime/长度/哈希，不读取或输出 token 值），交付时据此说明真实认证文件未被改动。取不到隔离配置根或端口与生产冲突时先停止，不得为了“先跑起来”改用生产配置。
+- 默认同时只起 1 个沙盒 daemon。确需双 daemon 的专项认证矩阵必须在执行前登记例外：所有者、两个 worktree/二进制、两个独立配置根、两个固定非生产端口、日志路径和清理命令；浏览器并发仍为 1。
+- 清理时先确认自己启动的进程树已停止、端口已释放，再删除自己的临时配置根和假 token；只清理本任务创建的资源。graceful Shutdown 超时/错误留下的文件不得借清理名义删除其他实例或真实用户文件。
+
+### Portal 最小元数据与 Open 边界
+
+Portal external 行只能共享 `scope/repo_name/open_port`，其他进程详情不得由服务端下发；Open 只是当前页 protocol/hostname + `open_port` 的普通固定 `/` 链接，不得携带 token、lease、handoff 或 SSO，目标 daemon 最终授权。同 host Cookie 以名称、purpose 和 audience 隔离，不得跨 daemon 认证；logout 不得清其他 daemon 的 main/dsh/Portal Cookie。
+
+登录页项目提示仅限当前 holder / 当前 daemon 自己的项目名脱敏值（Portal：`This Portal belongs to <masked>.`；daemon：`Currently signing in to project <masked>.`；≥9 字符前 3 + `***` + 后 3、5–8 前 1 + `***` + 后 1、≤4 或空值 `***`、Unicode 按字符、HTML 转义）；不得出现完整项目名、路径、daemonID、复制按钮、取 token 命令、token 或其他 daemon；登录页 `Cache-Control: no-store`，错误响应体不变。
 
 ## 9. 提交前必须做隐私检查，历史提交不回溯
 

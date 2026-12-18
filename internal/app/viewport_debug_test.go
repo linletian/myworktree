@@ -438,7 +438,7 @@ func TestViewportDebugEndpointUsesExistingAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := &Server{
-		cfg:       Config{AuthToken: "test-token"},
+		cfg:       Config{OpencodeAuthToken: "test-token"},
 		logger:    log.New(io.Discard, "", 0),
 		mux:       http.NewServeMux(),
 		authFails: map[string]authFail{},

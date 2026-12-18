@@ -157,3 +157,29 @@ func TestSecret(t *testing.T) {
 		t.Fatalf("empty secret should be a no-op, got %q", got)
 	}
 }
+
+func TestProjectLabel(t *testing.T) {
+	cases := []struct{ name, want string }{
+		{"", "***"},
+		{"   ", "***"},
+		{"a", "***"},
+		{"abcd", "***"},
+		{"abcde", "a***e"},
+		{"abcdefgh", "a***h"},
+		{"abcdefghi", "abc***ghi"},
+		{"ABC-project-XYZ", "ABC***XYZ"},
+		{"  ABC-project-XYZ  ", "ABC***XYZ"},
+		{"项目名称测试", "项***试"},
+		{"日本語プロジェクト名", "日本語***クト名"},
+	}
+	for _, tc := range cases {
+		got := ProjectLabel(tc.name)
+		if got != tc.want {
+			t.Errorf("ProjectLabel(%q) = %q, want %q", tc.name, got, tc.want)
+		}
+		trimmed := strings.TrimSpace(tc.name)
+		if len([]rune(trimmed)) > 1 && strings.Contains(got, trimmed) {
+			t.Errorf("ProjectLabel(%q) exposed the full label: %q", tc.name, got)
+		}
+	}
+}

@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"encoding/json"
 	"go/ast"
 	"go/format"
 	"go/parser"
@@ -15,7 +14,6 @@ import (
 	"strings"
 	"testing"
 
-	"myworktree/internal/config"
 	"myworktree/internal/store"
 	"myworktree/internal/version"
 )
@@ -83,246 +81,37 @@ func captureStdout(t *testing.T) func() string {
 	}
 }
 
-func testConfigPath(tmpDir string) func() (string, error) {
-	return func() (string, error) {
-		return filepath.Join(tmpDir, "myworktree", "auth.json"), nil
-	}
-}
-
-func TestResolveGlobalAuthToken_NormalFileInheritsToken(t *testing.T) {
-	tmpDir := t.TempDir()
-	reset := config.SetPathForTest(testConfigPath(tmpDir))
-	defer reset()
-
-	token := "test-token-inherit"
-	path := filepath.Join(tmpDir, "myworktree", "auth.json")
-	os.MkdirAll(filepath.Dir(path), 0o755)
-	cfg := config.GlobalConfig{AuthToken: token}
-	data, _ := json.Marshal(cfg)
-	os.WriteFile(path, data, 0o600)
-
-	var buf bytes.Buffer
-	logger := log.New(&buf, "", 0)
-
-	result := resolveGlobalAuthToken("", logger)
-	if result != token {
-		t.Fatalf("expected token %q, got %q", token, result)
-	}
-	if buf.Len() > 0 {
-		t.Fatalf("expected no warning, got: %s", buf.String())
-	}
-}
-
-func TestResolveGlobalAuthToken_FileNotExistsAutoGeneratesToken(t *testing.T) {
-	tmpDir := t.TempDir()
-	reset := config.SetPathForTest(testConfigPath(tmpDir))
-	defer reset()
-
-	var buf bytes.Buffer
-	logger := log.New(&buf, "", 0)
-
-	result := resolveGlobalAuthToken("", logger)
-	if result == "" {
-		t.Fatal("expected auto-generated auth token, got empty string")
-	}
-	if len(result) != 32 {
-		t.Fatalf("expected 32-char hex token, got %d chars: %q", len(result), result)
-	}
-	if buf.Len() > 0 {
-		t.Fatalf("expected no warning, got: %s", buf.String())
-	}
-
-	cfg, err := config.Load()
-	if err != nil {
-		t.Fatalf("failed to load config after auto-generation: %v", err)
-	}
-	if cfg.AuthToken != result {
-		t.Fatalf("saved token %q does not match returned token %q", cfg.AuthToken, result)
-	}
-}
-
-func TestResolveGlobalAuthToken_CorruptedFileWarnsAndAutoGenerates(t *testing.T) {
-	tmpDir := t.TempDir()
-	reset := config.SetPathForTest(testConfigPath(tmpDir))
-	defer reset()
-
-	path := filepath.Join(tmpDir, "myworktree", "auth.json")
-	os.MkdirAll(filepath.Dir(path), 0o755)
-	os.WriteFile(path, []byte("{invalid-json"), 0o600)
-
-	var buf bytes.Buffer
-	logger := log.New(&buf, "", 0)
-
-	result := resolveGlobalAuthToken("", logger)
-	if result == "" {
-		t.Fatal("expected auto-generated token for corrupted config, got empty")
-	}
-	if !bytes.Contains(buf.Bytes(), []byte("[config] failed to load auth config:")) {
-		t.Fatalf("expected Warn log containing '[config] failed to load auth config:', got: %s", buf.String())
-	}
-
-	cfg, err := config.Load()
-	if err != nil {
-		t.Fatalf("failed to load fixed config: %v", err)
-	}
-	if cfg.AuthToken != result {
-		t.Fatalf("saved token %q does not match returned token %q", cfg.AuthToken, result)
-	}
-}
-
-func TestResolveGlobalAuthToken_AuthAlreadySet(t *testing.T) {
-	tmpDir := t.TempDir()
-	reset := config.SetPathForTest(testConfigPath(tmpDir))
-	defer reset()
-
-	var buf bytes.Buffer
-	logger := log.New(&buf, "", 0)
-
-	result := resolveGlobalAuthToken("explicit-token", logger)
-	if result != "explicit-token" {
-		t.Fatalf("expected auth to remain %q, got %q", "explicit-token", result)
-	}
-	if buf.Len() > 0 {
-		t.Fatalf("expected no warning/log when --auth is explicitly set, got: %s", buf.String())
-	}
-}
-
-func TestConfigRegenAuth_EmptyConfigGeneratesNewToken(t *testing.T) {
-	tmpDir := t.TempDir()
-	reset := config.SetPathForTest(testConfigPath(tmpDir))
-	defer reset()
-
-	path := filepath.Join(tmpDir, "myworktree", "auth.json")
-	os.MkdirAll(filepath.Dir(path), 0o755)
-	os.WriteFile(path, []byte(`{}`), 0o600)
-
-	err := configRegenAuth(nil)
-	if err != nil {
-		t.Fatalf("configRegenAuth failed: %v", err)
-	}
-
-	cfg, err := config.Load()
-	if err != nil {
-		t.Fatalf("Load after regen failed: %v", err)
-	}
-	if cfg.AuthToken == "" {
-		t.Fatal("expected non-empty token after regen")
-	}
-	if len(cfg.AuthToken) != 32 {
-		t.Fatalf("expected 32-char hex token, got %d chars: %q", len(cfg.AuthToken), cfg.AuthToken)
-	}
-}
-
-func TestConfigRegenAuth_NoExistingTokenSkipsConfirmation(t *testing.T) {
-	tmpDir := t.TempDir()
-	reset := config.SetPathForTest(testConfigPath(tmpDir))
-	defer reset()
-
-	path := filepath.Join(tmpDir, "myworktree", "auth.json")
-	os.MkdirAll(filepath.Dir(path), 0o755)
-	os.WriteFile(path, []byte(`{}`), 0o600)
-
-	restore := captureStdin(t, "y\n")
-	err := configRegenAuth(nil)
-	restore()
-	if err != nil {
-		t.Fatalf("configRegenAuth failed: %v", err)
-	}
-
-	cfg, err := config.Load()
-	if err != nil {
-		t.Fatalf("Load after regen failed: %v", err)
-	}
-	if cfg.AuthToken == "" {
-		t.Fatal("expected non-empty token after regen")
-	}
-}
-
-func TestConfigRegenAuth_ExistingTokenRequiresConfirmation(t *testing.T) {
-	tmpDir := t.TempDir()
-	reset := config.SetPathForTest(testConfigPath(tmpDir))
-	defer reset()
-
-	path := filepath.Join(tmpDir, "myworktree", "auth.json")
-	os.MkdirAll(filepath.Dir(path), 0o755)
-	os.WriteFile(path, []byte(`{"auth_token":"old-token-value"}`), 0o600)
-
-	restore := captureStdin(t, "n\n")
-	err := configRegenAuth(nil)
-	restore()
-	if err != nil {
-		t.Fatalf("configRegenAuth failed: %v", err)
-	}
-
-	cfg, err := config.Load()
-	if err != nil {
-		t.Fatalf("Load after aborted regen failed: %v", err)
-	}
-	if cfg.AuthToken != "old-token-value" {
-		t.Fatalf("expected old token to remain unchanged after abort, got %q", cfg.AuthToken)
-	}
-}
-
-func TestConfigRegenAuth_YesConfirmationProceeds(t *testing.T) {
-	tmpDir := t.TempDir()
-	reset := config.SetPathForTest(testConfigPath(tmpDir))
-	defer reset()
-
-	path := filepath.Join(tmpDir, "myworktree", "auth.json")
-	os.MkdirAll(filepath.Dir(path), 0o755)
-	os.WriteFile(path, []byte(`{"auth_token":"old-token-value"}`), 0o600)
-
-	restore := captureStdin(t, "y\n")
-	err := configRegenAuth(nil)
-	restore()
-	if err != nil {
-		t.Fatalf("configRegenAuth failed: %v", err)
-	}
-
-	cfg, err := config.Load()
-	if err != nil {
-		t.Fatalf("Load after regen failed: %v", err)
-	}
-	if cfg.AuthToken == "old-token-value" {
-		t.Fatal("expected token to be regenerated, but old token remains")
-	}
-	if len(cfg.AuthToken) != 32 {
-		t.Fatalf("expected 32-char hex token, got %d chars: %q", len(cfg.AuthToken), cfg.AuthToken)
-	}
-}
-
-// TestStartupAuthTokenBanner_RedactsToken pins T82/arb item 3: the daemon
-// startup banner must announce that a remote-access token is in effect
-// without printing the token value or any recognizable fragment of it.
-// Fragments are checked exhaustively: every contiguous window of length
-// 4..len(token), plus a delimiter-stripped copy of the whole token, so a
-// partial echo (e.g. first/last 4, or broken by inserted separators) fails.
-func TestStartupAuthTokenBanner_RedactsToken(t *testing.T) {
-	token := "authjson9f3c1e7b2a4d6c8e0b1a3d5f"
-	// Guard the counterexample-domain: a token fragment that happens to equal
-	// the placeholder would be unavoidable, so the synthetic token must not
-	// share any 4-char window with "<redacted>".
-	for _, marker := range []string{"<redacted>", "redacted"} {
-		for i := 0; i+4 <= len(marker); i++ {
-			if w := marker[i : i+4]; strings.Contains(token, w) {
-				t.Fatalf("test token collides with marker window %q; pick another token", w)
-			}
-		}
-	}
-	const minFrag = 4
-	line := startupAuthTokenBanner(token)
+// TestStartupAuthTokenBanner_NamesInstanceCarriesNoToken pins T12a/PLAN §2.3
+// 第 1 条 on the daemon startup banner: it names the per-process daemonID (an
+// opaque random audience, never a credential) and the LOCAL query command,
+// while the banner must never contain a client or opencode token value —
+// checked as exhaustive contiguous windows of a synthetic secret, so a
+// partial echo (first/last chars, separator-broken copy) also fails. The
+// AST guard below additionally proves no fmt print in cli.go can receive the
+// auth value at all.
+func TestStartupAuthTokenBanner_NamesInstanceCarriesNoToken(t *testing.T) {
+	// Synthetic secret standing in for ANY token value. Every 4-char window
+	// contains a letter outside [a-f0-9], so it can never accidentally
+	// collide with the hex daemonID printed by the banner.
+	token := "Zk9qT7wP2xL5nB8mR3vC6yH1jF4sD0gU"
+	daemonID := "0b1a3d5f9f3c1e7b2a4d6c8e0f1e2d3c4b5a69780706050403020100ffeeddcc"
+	line := startupAuthTokenBanner(daemonID)
 	if line == "" {
-		t.Fatal("expected a banner line for a non-empty token, got empty")
+		t.Fatal("expected a banner line for a non-empty daemonID, got empty")
 	}
-	if !strings.Contains(line, "<redacted>") {
-		t.Fatalf("expected <redacted> marker in banner, got %q", line)
+	if !strings.Contains(line, daemonID) || !strings.Contains(line, "--instance") {
+		t.Fatalf("banner lost the instance locator, got %q", line)
 	}
-	if !strings.Contains(line, "Remote access token") {
-		t.Fatalf("expected banner to keep its prompt semantics, got %q", line)
+	// PR #170 review P2: get-auth masks by default, so a banner command without
+	// --reveal yields a masked value that cannot be used for first login. The
+	// banner must name the directly usable full-token query (still without
+	// printing any token value itself).
+	if want := "mw config get-auth --instance " + daemonID + " --reveal"; !strings.Contains(line, want) {
+		t.Fatalf("banner query is not directly usable (want %q), got %q", want, line)
 	}
 
 	windows := 0
-	for l := minFrag; l <= len(token); l++ {
+	for l := 4; l <= len(token); l++ {
 		for i := 0; i+l <= len(token); i++ {
 			windows++
 			if frag := token[i : i+l]; strings.Contains(line, frag) {
@@ -435,9 +224,11 @@ func exprString(n ast.Node) string {
 	return b.String()
 }
 
-func TestStartupAuthTokenBanner_EmptyTokenOmitsLine(t *testing.T) {
+// TestStartupAuthTokenBanner_EmptyDaemonIDOmitsLine: a Server without a
+// minted audience (never New()) prints no auth banner line at all.
+func TestStartupAuthTokenBanner_EmptyDaemonIDOmitsLine(t *testing.T) {
 	if line := startupAuthTokenBanner(""); line != "" {
-		t.Fatalf("expected no banner line for empty token, got %q", line)
+		t.Fatalf("expected no banner line for empty daemonID, got %q", line)
 	}
 }
 
