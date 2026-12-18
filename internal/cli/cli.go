@@ -824,13 +824,17 @@ func readPassword() (string, error) {
 // value, not even a prefix/suffix fragment: the banner goes to stdout, which
 // easily ends up in scrollback, terminal capture or logs. The daemonID is
 // printed (it is an opaque random audience, not a credential) together with
-// the LOCAL query command for the operator. An empty daemonID (a Server not
-// built by New()) yields an empty string so the line is omitted.
+// the LOCAL query command for the operator, including --reveal: get-auth
+// masks by default and a masked value cannot be used for the first browser
+// login, so the banner names the directly usable full-token query (the
+// operator still chooses to run it; the banner itself never prints the
+// token). An empty daemonID (a Server not built by New()) yields an empty
+// string so the line is omitted.
 func startupAuthTokenBanner(daemonID string) string {
 	if daemonID == "" {
 		return ""
 	}
-	return "\nPer-process client auth token in effect (value never printed). Query it locally: mw config get-auth --instance " + daemonID + "\n"
+	return "\nPer-process client auth token in effect (value never printed). Query it locally: mw config get-auth --instance " + daemonID + " --reveal\n"
 }
 
 // generateAuthToken returns a 32-char hex token from crypto/rand. It is the

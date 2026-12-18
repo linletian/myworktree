@@ -102,6 +102,13 @@ func TestStartupAuthTokenBanner_NamesInstanceCarriesNoToken(t *testing.T) {
 	if !strings.Contains(line, daemonID) || !strings.Contains(line, "--instance") {
 		t.Fatalf("banner lost the instance locator, got %q", line)
 	}
+	// PR #170 review P2: get-auth masks by default, so a banner command without
+	// --reveal yields a masked value that cannot be used for first login. The
+	// banner must name the directly usable full-token query (still without
+	// printing any token value itself).
+	if want := "mw config get-auth --instance " + daemonID + " --reveal"; !strings.Contains(line, want) {
+		t.Fatalf("banner query is not directly usable (want %q), got %q", want, line)
+	}
 
 	windows := 0
 	for l := 4; l <= len(token); l++ {

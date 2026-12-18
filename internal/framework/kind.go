@@ -38,7 +38,7 @@ type SpawnParams struct {
 	TagID        string
 	Name         string // user-chosen display name; "" means "auto"
 	KindEnv      map[string]string
-	AuthToken    string            // myworktree bearer; reused as upstream password by opencode-web
+	AuthToken    string            // opencode upstream credential (never the client bearer token)
 	ExtraEnv     map[string]string // from tag.Env
 
 	// Command is the tag command (or the ad-hoc command) resolved by the

@@ -84,8 +84,9 @@ func TestDriverRealSmoke_OpencodeV244(t *testing.T) {
 		t.Fatal(err)
 	}
 	mgr := framework.NewManager(reg, fs, nil)
-	// framework.Manager reuses its AuthToken as the upstream Basic password;
-	// the real ProxyHandler below is given the same value.
+	// framework.Manager's AuthToken is the opencode upstream credential (not a
+	// client token) and becomes the Basic-auth password; the real ProxyHandler
+	// below is given the same upstream value.
 	mgr.AuthToken = tok
 
 	lookupPID = pidFromManager(mgr)

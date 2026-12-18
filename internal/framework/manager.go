@@ -60,9 +60,13 @@ type Manager struct {
 	Root    string // git repo root for MainWorktreeID resolution
 	DataDir string
 
-	// AuthToken is the myworktree bearer token, reused by kinds that
-	// need an upstream credential (opencode-web). Empty means no
-	// token is injected; kinds that require one will surface that.
+	// AuthToken is the opencode UPSTREAM credential only (the resolved
+	// --opencode-auth value or its independent in-memory default). It is
+	// handed to SpawnParams so opencode-web can set
+	// OPENCODE_SERVER_PASSWORD and its Go-side Basic Auth. It is NOT the
+	// myworktree client master token and must never be used as a
+	// main/dsh/Portal gateway credential. Empty means no upstream
+	// credential is injected; kinds that require one will surface that.
 	AuthToken string
 
 	// Tags resolves tag.Env / tag.preStart / tag.Command / tag.Cwd at
