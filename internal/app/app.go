@@ -1523,6 +1523,9 @@ func (s *Server) handleMain(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		// The login page carries this daemon's masked project hint; never let a
+		// browser or intermediary reuse a cached page across a daemon restart.
+		w.Header().Set("Cache-Control", "no-store")
 		// T16 §5.F 第 2 条: the "already logged in" auto-redirect of GET /login
 		// validates the main LEASE — a carried master token (query, Authorization
 		// or the legacy mw_token cookie) no longer implies an existing browser
@@ -1581,7 +1584,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
         body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji"; background: var(--bg-color); color: var(--text-primary); display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
         .login-box { background: var(--card-bg); border: 1px solid var(--card-border); border-radius: var(--card-radius); padding: 40px; width: 100%; max-width: 400px; box-shadow: var(--card-shadow); box-sizing: border-box; margin: 20px; }
         h2 { font-size: 20px; font-weight: 600; margin: 0 0 8px 0; text-align: center; }
-        .subtitle { font-size: 13px; color: var(--text-secondary); margin: 0 0 24px 0; text-align: center; }
+        .project-hint { font-size: 13px; color: var(--text-primary); margin: 0 0 24px 0; text-align: center; }
         label { display: block; margin-bottom: 6px; font-size: 13px; font-weight: 500; color: var(--text-primary); }
         input[type="password"] { width: 100%; padding: 10px 12px; font-size: 14px; background: var(--input-bg); border: 1px solid var(--input-border); color: var(--text-primary); border-radius: var(--input-radius); box-sizing: border-box; margin-bottom: 16px; outline: none; transition: border-color 0.2s, box-shadow 0.2s; }
         input[type="password"]:focus { border-color: var(--input-focus-border); box-shadow: 0 0 0 3px var(--input-focus-shadow); }
@@ -1603,7 +1606,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 <body>
     <div class="login-box">
         <h2>myworktree</h2>
-        <p class="subtitle">Enter your auth token to continue</p>
+        <p class="project-hint">Currently signing in to project {{PROJECT}}.</p>
         <form id="login-form" method="post" action="/login">
             <input type="hidden" name="next" value="{{NEXT}}">
             <label for="token">Auth Token</label>
@@ -1671,6 +1674,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			nextURL = "/"
 		}
 		loginHTML = strings.ReplaceAll(loginHTML, "{{NEXT}}", html.EscapeString(nextURL))
+		loginHTML = strings.ReplaceAll(loginHTML, "{{PROJECT}}",
+			html.EscapeString(redact.ProjectLabel(filepath.Base(filepath.Clean(s.root)))))
 		w.Write([]byte(loginHTML))
 		return
 	}

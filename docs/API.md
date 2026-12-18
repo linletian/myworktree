@@ -1560,9 +1560,10 @@ Base URL: `http://<host>:<portal-port>/` (default portal port: 12345).
 ### Dashboard page
 `GET /`
 
-Returns the embedded Portal dashboard HTML page (no authentication required).
+Returns the embedded Portal dashboard HTML page (no authentication required). The login card shows one English hint, `This Portal belongs to <masked repo_name>.`, derived from the current holder's own project/worktree label via `redact.ProjectLabel` (≥9 runes: first/last 3; 5–8: first/last 1; ≤4 or empty: `***`; Unicode counted in runes) and HTML-escaped. It never shows the full project name, daemonID, path, token, copy button, `get-auth` command or another daemon's details; `Enter your auth token to continue` is no longer rendered. The hint is for human recognition only and is not an authentication input.
 
 Response headers:
+- `Cache-Control: no-store` (the login page carries the current holder's masked project hint and must not be cached across a holder migration)
 - `Content-Security-Policy: default-src 'self'; script-src 'sha256-<hash>' ...; style-src 'self' 'sha256-<hash>' ...`
 - `X-Content-Type-Options: nosniff`
 
@@ -1709,7 +1710,7 @@ Errors:
 
 The instance server serves an HTML login form at `/login` for browser-based authentication (separate from the Portal JSON API). Non-loopback browser requests that lack valid auth are redirected to this page.
 
-- `GET /login` — Returns an HTML login page with password input and form. If the user already has a valid current-daemon `mw_main_<daemonID>_lease`, they are redirected to `/` immediately; a legacy `mw_token`, an expired lease, or a lease for another purpose/audience does not count as logged in.
+- `GET /login` — Returns an HTML login page with password input and form. The card shows one English hint, `Currently signing in to project <masked project>.`, derived from this daemon's own project/worktree basename via `redact.ProjectLabel` (≥9 runes: first/last 3; 5–8: first/last 1; ≤4 or empty: `***`; Unicode counted in runes) and HTML-escaped; it never shows the full project name, path, daemonID, token, copy button, `get-auth` command or another daemon's details, and `Enter your auth token to continue` is no longer rendered. The response sets `Cache-Control: no-store` so a daemon restart cannot leave a cached identity. If the user already has a valid current-daemon `mw_main_<daemonID>_lease`, they are redirected to `/` immediately; a legacy `mw_token`, an expired lease, or a lease for another purpose/audience does not count as logged in.
 - `POST /login` — Accepts `token` and optional `next` form fields. On successful auth, sets only `mw_main_<daemonID>_lease` (fixed 24-hour expiry, Max-Age=86400, SameSite=Lax, Secure on HTTPS), best-effort clears legacy `mw_token`, and redirects to the `next` path (or `/` if not provided). Ordinary subsequent requests do not renew the main lease. **Note**: `/login` is explicitly exempt from `withAuth` middleware rate limiting; no per-IP rate limits apply to this endpoint.
 
 Errors:

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io/fs"
 	"log"
 	"math/rand"
@@ -26,6 +27,7 @@ import (
 
 	"myworktree/internal/authn"
 	"myworktree/internal/config"
+	"myworktree/internal/redact"
 )
 
 //go:generate go run gen.go
@@ -971,6 +973,9 @@ func (p *Portal) handleDashboard(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// The login page carries the holder's masked project hint; never let a
+	// browser or intermediary reuse a cached page across a holder migration.
+	w.Header().Set("Cache-Control", "no-store")
 
 	var scriptHashes []string
 	var styleHashes []string
@@ -992,7 +997,9 @@ func (p *Portal) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Security-Policy", csp)
 
-	w.Write(DashboardHTML)
+	page := strings.ReplaceAll(string(DashboardHTML), "{{PORTAL_PROJECT}}",
+		html.EscapeString(redact.ProjectLabel(p.cfg.RepoName)))
+	w.Write([]byte(page))
 }
 
 func (p *Portal) handleCSRFToken(w http.ResponseWriter, r *http.Request) {

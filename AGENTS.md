@@ -98,6 +98,8 @@
 
 Portal external 行只能共享 `scope/repo_name/open_port`，其他进程详情不得由服务端下发；Open 只是当前页 protocol/hostname + `open_port` 的普通固定 `/` 链接，不得携带 token、lease、handoff 或 SSO，目标 daemon 最终授权。同 host Cookie 以名称、purpose 和 audience 隔离，不得跨 daemon 认证；logout 不得清其他 daemon 的 main/dsh/Portal Cookie。
 
+登录页项目提示仅限当前 holder / 当前 daemon 自己的项目名脱敏值（Portal：`This Portal belongs to <masked>.`；daemon：`Currently signing in to project <masked>.`；≥9 字符前 3 + `***` + 后 3、5–8 前 1 + `***` + 后 1、≤4 或空值 `***`、Unicode 按字符、HTML 转义）；不得出现完整项目名、路径、daemonID、复制按钮、取 token 命令、token 或其他 daemon；登录页 `Cache-Control: no-store`，错误响应体不变。
+
 ## 9. 提交前必须做隐私检查，历史提交不回溯
 
 提交前对**本次要提交的内容**（staged diff + 新增文件 + commit message）逐项隐私核对；这比 §6 的“检查敏感信息”给出具体口径：

@@ -102,6 +102,7 @@
   - `/api/list` 使用服务端 typed DTO：self 精确九键（`scope/repo_name/open_port/instance_id/pid/repo_hash/started_at/path/alive`），external 精确三键（`scope/repo_name/open_port`）；external 的详情不由后端下发，死行也保留为 `open_port=0`
   - self 的 stale 行保留详情，`alive` 与 `open_port` 分离；每行至多一次 TCP 探测，沿用 1 秒串行超时，N 个有效注册行最坏 N×1 秒。畸形行先跳过，按内容 ID 去重后再核对文件名；重复 external 全跳，重复 holder 返回无名称详情的 503
   - Portal 页面区分 self/external 两类行：self 显示既有详情，external 只显示名称、固定“详情未共享”占位、独立认证说明和可用时的 Open；这些行为是当前实现契约，不等同于已经完成真实浏览器验收
+  - Portal 登录页与 daemon 登录页各显示一行英文项目提示：Portal 为 `This Portal belongs to <masked project>.`，daemon 为 `Currently signing in to project <masked project>.`；原先的 `Enter your auth token to continue` 副标题已从两页移除。脱敏只展示当前 holder / 当前 daemon 自身项目目录名（≥9 字符前 3 + `***` + 后 3，5–8 前 1 + `***` + 后 1，≤4 或空值 `***`，Unicode 按字符，HTML 转义）；不显示完整项目名、路径、daemonID、复制按钮、取 token 命令、token 或其他 daemon。提示仅用于长期运行后识别项目，不是认证输入，不改变登录失败/错误响应语义；两页均 `Cache-Control: no-store`
   - ~~反向代理（通过 Portal 统一入口访问各实例，解决跨域 Cookie 问题，支持 WebSocket）~~ **（暂未实现）**：`/s/<repo-hash>/` 路由未注册，当前仪表板链接直接指向实例端口
   - ~~Tailscale Serve 自动管理（自动配置 `tailscale serve` 提供 `https://<machine>.ts.net` 域名访问）~~ **（暂未启用，见 §6 安全说明）**
   - 双层认证架构（Portal 层当前 holder lease + CSRF，实例层本进程 token/lease 与 loopback 既有信任模型）
@@ -145,6 +146,7 @@
   - `mw config` 的认证操作必须显式指定 `--instance <daemonID>`，可完成目标进程 Token 的设置、查看（默认掩码/显式 reveal）、清除与重新生成
   - `mw start --listen 0.0.0.0:0` 自动启动 Portal 仪表板，多实例中仅一个持有 Portal 端口
   - Portal 仪表板可通过 LAN IP 和 Tailscale 域名访问：holder self 保留九键详情，external 仅含 `scope/repo_name/open_port`；原始响应不得含 external 的 PID、路径、hash、instance ID、启动时间、alive、raw port/host、token、lease 或认证状态
+  - Portal 登录页与 daemon 登录页各显示当前 holder / 当前 daemon 的脱敏项目提示（`This Portal belongs to <masked>.` / `Currently signing in to project <masked>.`），不含完整项目名、路径、daemonID、取 token 命令或 token；不再显示 `Enter your auth token to continue`；登录页 no-store，错误 body 仍不带名称详情
   - `/api/list` 的成功 200、401、withAuth 503 与重复 holder 503 均为 no-store 且错误无名称详情；坏 JSON/非法 ID/空名称/类型错误、内容 ID 去重和文件名不符按 §7 矩阵处理
   - `open_port` 只在端口合法、PID 存活且 TCP 成功时非零；self stale 详情保留且 alive/open_port 独立，external 死行保留 open_port=0；探测每行至多一次、1 秒串行上界为 N×1 秒
   - Cookie 认证流程：获取 CSRF token → 提交当前 holder 所属 daemon 的 token → 获得该 holder 的 `mw_portal_<daemonID>_lease` HttpOnly Cookie → 访问实例列表；空 token/读失败按 §6 状态码拒绝，不签发 lease

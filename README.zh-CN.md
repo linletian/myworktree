@@ -355,6 +355,7 @@ graceful Shutdown 停止新请求、join Token loader 使用方，普通 HTTP �
 `mw start --listen 0.0.0.0:0` 会在端口 `12345` 启动 **Portal 仪表板**（可通过 `--portal-port` 自定义）。仪表板功能：
 
 - 自动发现跨仓库注册的 daemon。当前 holder 的 **self** 行保留既有详情；其他进程均为 **external**，只显示名称、固定“详情未共享”说明、独立登录提示和可达时的 Open。external 的 PID、路径、hash、instance ID、启动时间、alive 与其他详情由服务端省略，不是仅用 CSS 遮罩。
+- Portal 与 daemon 登录页各显示一行英文项目提示——`This Portal belongs to <脱敏项目>.` 与 `Currently signing in to project <脱敏项目>.`——只展示当前 holder/daemon 自身项目目录名的脱敏形式（不含完整项目名、路径、daemonID、token、复制按钮或取 token 命令）；原 `Enter your auth token to continue` 副标题已移除。该提示用于长期运行后识别项目，不是认证输入。
 - Open 使用当前页面 protocol/hostname 与 `open_port`，在新窗口打开固定 `/` URL，带 `noopener noreferrer` 和 no-referrer，不带 query、fragment、token、lease、handoff 或自动 SSO；目标 daemon 按需弹出自己的登录。`/s/<repo-hash>/` 反向代理仍未实现。
 - 仅使用当前 holder 的 **HttpOnly lease Cookie**（`mw_portal_<daemonID>_lease`）认证仪表板；旧版 `mw_token` 会被清除且不再接受。`/api/*?token=` 仍是无状态 master-token API 调用，不建立浏览器会话；请通过显式仪表板登录建立会话。
 - holder 迁移后，旧 holder 的 Portal lease 在新 holder 处失效；必须使用新 holder 所属 daemon 的 Token 重新登录，以计算新的唯一 self 行。

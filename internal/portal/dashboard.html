@@ -233,10 +233,10 @@
 			color: var(--text-primary);
 			text-align: center;
 		}
-		.login-card .subtitle {
+		.login-card .project-hint {
 			margin: 0 0 24px 0;
 			font-size: var(--fs-meta);
-			color: var(--text-secondary);
+			color: var(--text-primary);
 			text-align: center;
 		}
 		.login-card label {
@@ -642,7 +642,7 @@
 	<div id="token-form">
 		<div class="login-card">
 			<h2>myworktree Portal Dashboard</h2>
-			<p class="subtitle">Enter your auth token to continue</p>
+			<p class="project-hint">This Portal belongs to {{PORTAL_PROJECT}}.</p>
 			<div id="error-msg" class="error-msg" role="alert" aria-live="polite"></div>
 			<label for="token-input">Auth Token</label>
 			<input type="password" id="token-input" placeholder="Enter auth token" autocomplete="current-password">
