@@ -248,3 +248,11 @@
 - **文档同步**：`docs/PRD.md`（当前实现 + 验收条目）、`docs/ARCHITECTURE.md` §6.4（登录页提示边界/no-store/不泄露项）、`docs/API.md`（Portal Dashboard 页头与 `GET /login`）、`README.md`/`README.zh-CN.md`（Portal Dashboard 小节）、`AGENTS.md` §8 Portal 边界、`.github/copilot-instructions.md`、`CHANGELOG.md`（Unreleased 顶部 `feat(portal)`）。
 - **未验证/边界**：未在 390px 窄屏重截新增提示（登录页既有响应式/字号变量未改；两页由完整单测/CSP 保护）；未改老版运行中 daemon/生产进程，升级重启后生效；其余 §8 残余边界不变。
 - **提交**：`cae483a`（产品/测试/文档）+ 本台账提交；无 push/MR；工作区干净。
+
+## 10. 推送与 PR（2026-12-18，用户明确要求）
+
+- **授权变更**：此前仅授权本地原子提交（§0：不 push、不建 MR），§7/§8/§9 中“无 push/MR”为当时状态；2026-12-18 用户明确要求“推送并创建 PR 到 develop”，据此执行。
+- **推送**：`git push -u origin fix/fix-issue139` → 新远端分支 `origin/fix/fix-issue139`（HEAD `cae483a` 起，含后续台账提交）。
+- **PR**：**#170** — https://github.com/linletian/myworktree/pull/170；base `develop`（`0923a3c`），head `fix/fix-issue139`，状态 OPEN；标题 `feat: per-process auth, Portal metadata minimization, and login project hints (issue #139)`。PR 正文汇总每进程认证/CLI/Portal/登录提示、验证（全仓 154s 全绿、Portal/app/登录 hint 测试、真实 Chrome 截图）与残余未验证项；使用 `Refs #139`，不自动关闭 issue（T62 owner 验收待确认）。
+- **最终预览沙盒清理**：登录页实时预览 daemon 停止、48131/48132 释放、`/tmp/ABC-project-XYZ` worktree 注销、`/tmp/i139-hint-live` 删除；生产认证基线与启动前相等；登记见 `.task-issue139-evidence/login-hint-live/LIVE.md`。
+- **此后状态**：工作区干净；`T62` 保持未勾选（owner 验收/合并/issue 收口待用户）；无其它未推送改动。
