@@ -1,7 +1,7 @@
 # Issue #154 相关开发计划：fullscreen TUI 退出洪峰的有界合批消费
 
 **日期**：2026-12-18
-**状态**：DRAFT v4，第三轮文字订正完成；文档评审收敛，A0 待启动
+**状态**：ACTIVE v5；Phase A0 与 Phase A 已完成，Phase B 待启动（Track B 不在本计划交付内）。
 **Issue**：`Refs` [linletian/myworktree#154](https://github.com/linletian/myworktree/issues/154)（不是 `Fixes #154`）
 **基线**：`17ff7c6`
 
