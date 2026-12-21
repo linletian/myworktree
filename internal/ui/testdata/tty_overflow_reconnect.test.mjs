@@ -427,14 +427,13 @@ async function advanceQuiet(h, times = 1, settleRounds = 2) {
 // backlog leaves the ledger only at that callback). Bounded - a stuck pump
 // fails the test that calls this, not the helper. For the shipped pump the
 // burst scenario's scheduling point is the injected quiet timer, so this
-// drain advances it (and the 4ms sustained backstop when one is armed)
-// explicitly each round.
+// drain advances it explicitly each round (there is no fallback timer any
+// more: stall quiet, the 64KiB cap and the batch-age ceiling cut batches).
 async function drainPainted(h, target, maxRounds = 4000) {
   const paintedLen = () => h.writes.reduce((n, t) => n + new TextEncoder().encode(t).length, 0);
   for (let i = 0; i < maxRounds && paintedLen() < target && h.session.ttySocket !== null; i++) {
     await settle(1);
     h.fireTimers(0); // the pump's quiet macrotask, explicitly
-    if (paintedLen() < target) h.fireTimers(4); // the 4ms sustained backstop, when armed
   }
   await settle(4);
   h.fireTimers(0);
@@ -1469,7 +1468,64 @@ test("issue #154 A0 probe: r.done flushes the pending tail before the pump exits
   assert.equal(h.counters.readerCancels, 0, "the product itself never cancelled the reader");
 });
 
-test("issue #154 A0 probe NEGATIVE CONTROL: advancing ONLY the 4ms backstop never flushes an isolated tail", async () => {
+test("issue #154 A0 probe: r.done with a flush in flight and a pending tail batch chains B after A and exits only after the whole chain", async () => {
+  // Multi-batch r.done: A is already in its held term.write callback and B
+  // is a pending tail batch when the SAME parked read returns done. The
+  // done path must flush B onto the serial chain after A (never issue B
+  // before A's callback, never account a batch before its own callback),
+  // and pipe.pumpExited must stay unset until the LAST callback completes.
+  const h = consumeHarness();
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(100);
+  h.closingSync(100);
+  h.term._hold = true;
+  ws.onmessage({ data: h.enc.encode("A").buffer });
+  await settle();
+  await advanceQuiet(h, 2); // stall flush: A handed to xterm, callback held
+  assert.deepEqual(h.writes, ["A"], "A is in its held write callback");
+  assert.equal(h.term._held.length, 1);
+  assert.equal(h.session.ttyOffset, 100, "A not accounted before its callback");
+  assert.equal(h.session.ttyBacklogBytes, 1, "A pending-write until its callback");
+  ws.onmessage({ data: h.enc.encode("B").buffer }); // pending tail batch behind A
+  await settle(2);
+  assert.deepEqual(h.writes, ["A"], "B stays in the batch while A's callback is held");
+  assert.equal(h.session.ttyBacklogBytes, 2, "A plus B, both pending-write");
+  const pipe = h.session.ttyDecompressor;
+  assert.ok(pipe, "the pipe is live before the done handling");
+  assert.notEqual(pipe.pumpExited, true, "the pump has not exited before done");
+  const readsBeforeDone = h.counters.readStarts;
+  // Test-side stream end (NOT the product cancelling): the parked read
+  // resolves done, and the done path must chain B after A.
+  h.dsList[h.dsList.length - 1].readable.cancel();
+  await settle(3);
+  assert.deepEqual(h.writes, ["A"], "B must not be issued before A's callback");
+  assert.equal(h.term._held.length, 1, "only A's callback is pending");
+  assert.equal(h.session.ttyOffset, 100, "neither batch accounts before its callback");
+  assert.equal(h.session.ttyBacklogBytes, 2, "both batches still pending-write");
+  assert.notEqual(pipe.pumpExited, true, "the done path awaits the chain: no exit while A is held");
+  assert.equal(h.counters.readStarts, readsBeforeDone, "done consumed the parked read; no new read issued");
+  // Release A: B's write is issued only now, still held, still no exit.
+  h.term._held.splice(0).forEach((cb) => cb());
+  await settle(3);
+  assert.deepEqual(h.writes, ["A", "B"], "B issued only after A's callback completed");
+  assert.equal(h.term._held.length, 1, "B's callback is held");
+  assert.equal(h.session.ttyOffset, 101, "only A accounted; B waits for its own callback");
+  assert.equal(h.session.ttyBacklogBytes, 1, "only B remains pending-write");
+  assert.notEqual(pipe.pumpExited, true, "no exit before the last callback");
+  // Release B: the full chain completes, then the pump may exit.
+  h.term._held.splice(0).forEach((cb) => cb());
+  await settle(3);
+  assert.deepEqual(h.writes, ["A", "B"], "all text arrived in order");
+  assert.equal(h.session.ttyOffset, 102, "both batches accounted exactly once");
+  assert.equal(h.session.ttyBacklogBytes, 0, "backlog fully drained");
+  assert.equal(pipe.pumpExited, true, "the pump exits only after the whole chain");
+  assert.equal(h.counters.readStarts, readsBeforeDone, "no second read after done");
+  assert.equal(h.counters.maxReadInFlight, 1, "never more than ONE read in flight");
+  assert.equal(h.counters.readerCancels, 0, "the product itself never cancelled the reader");
+});
+
+test("issue #154 A0 probe NEGATIVE CONTROL: no timer ever flushes an isolated tail - only the stall quiet point does", async () => {
   const h = consumeHarness();
   h.connect();
   const ws = h.toReady({ compress: true });
@@ -1477,18 +1533,19 @@ test("issue #154 A0 probe NEGATIVE CONTROL: advancing ONLY the 4ms backstop neve
   h.closingSync(100);
   ws.onmessage({ data: h.enc.encode("isolated").buffer });
   await settle();
-  // The 4ms backstop is armed for SUSTAINED output only - an isolated tail
-  // never arms it (the shape that hid the prototype's fixed 4ms wait).
+  // The flowing path arms NO timer at all (the 4ms fallback is gone): the
+  // only pending timer is the stall quiet probe (setTimeout 0).
   assert.equal(h.timers.filter((t) => t.ms === 4).length, 0,
-    "no fixed 4ms timer is armed for an isolated tail");
-  h.fireTimers(4);
+    "no 4ms timer is armed for an isolated tail");
+  assert.ok(h.timers.filter((t) => t.ms === 0).length >= 1, "the quiet probe is pending");
+  h.fireTimers(4); // nothing is registered for this slot
   await settle();
   assert.deepEqual(h.writes, [],
-    "quiet point NOT advanced: the tail must NOT be judged flushed via any 4ms path");
+    "quiet point NOT advanced: the tail must NOT be judged flushed via any timer path");
   h.fireTimers(0); // the scenario's ACTUAL quiet point
   await settle();
   assert.deepEqual(h.writes, ["isolated"], "the quiet point flushes it");
-  assert.equal(h.session.ttyBacklogBytes, 0);
+  assert.equal(h.session.ttyBacklogBytes, 0, "isolated flush leaves backlog 0");
 });
 
 test("issue #154 A0 probe: a fenced generation drops the batched tail - no paint and no accounting after the fence", async () => {
@@ -1635,48 +1692,105 @@ test("issue #154 A0 r2 T-A0-2 write fatal: the feed write-catch joins the pump s
     "only the FIRST inflate error routes - the fenced remainder never adds a second reset");
 });
 
-test("issue #154 A0 r2 T-A0-3: sustained 4ms backstop works normally, and flush/fence cancel+invalidate it so a stale callback never re-fires", async () => {
+test("issue #154 A0 r2 T-A0-3 (replaced): sustained output arms NO timer and accumulates; a fence discards the unflushed batch", async () => {
   const h = consumeHarness();
   h.connect();
   const ws = h.toReady({ compress: true });
   h.startSync(100);
   h.closingSync(100);
-  // sustained shape: the next chunk arrives WHILE the probe is parked, so
-  // the probe observes the read settled and arms the backstop.
+  // Pipelined (round 6): each chunk appends as soon as its read settles -
+  // no macrotask probe is awaited - and the stall timer only cuts when a
+  // read stays pending at its checkpoint. With no stall timer fired, the
+  // whole sustained burst accumulates into ONE batch.
   ws.onmessage({ data: h.enc.encode("sus-1").buffer });
   await settle();
   ws.onmessage({ data: h.enc.encode("sus-2").buffer }); // wakes the parked read
   await settle(1);
-  await advanceQuiet(h, 1); // probe sees settled -> 4ms backstop armed
-  assert.equal(h.timers.filter((t) => t.ms === 4).length, 1, "sustained burst armed the 4ms backstop");
   ws.onmessage({ data: h.enc.encode("sus-3").buffer }); // wakes the next parked read
   await settle(1);
-  assert.deepEqual(h.writes, [], "no flush before the backstop or a quiet point");
-  h.fireTimers(4); // the backstop lands mid-burst
-  h.fireTimers(0); // the probe wake sees settled + fired backstop -> chain flush
-  await settle(2);
-  assert.equal(h.writes.length, 1, "the 4ms backstop cut the sustained batch");
-  assert.equal(h.writes[0], "sus-1sus-2", "the backstop flush carries exactly the pre-arrival records");
-  await advanceQuiet(h, 1); // sus-3's tail drains at its quiet point
-  assert.deepEqual(h.writes[1], "sus-3");
+  assert.deepEqual(h.writes, [], "no flush before a stall checkpoint, cap or age ceiling");
+  assert.equal(h.timers.filter((t) => t.ms === 4).length, 0, "sustained burst armed NO 4ms timer");
+  await advanceQuiet(h, 1); // the stall checkpoint flushes the accumulated batch
+  assert.equal(h.writes.length, 1, "the whole sustained burst rides ONE write");
+  assert.equal(h.writes[0], "sus-1sus-2sus-3", "accumulated records, in order");
   assert.equal(h.session.ttyOffset, 115, "cursor follows the ORIGINAL record totals");
-  assert.equal(h.timers.filter((t) => t.ms === 4).length, 0, "the quiet flush CANCELLED the armed backstop timer");
-  // Stale-callback control: arm again, fence, fire the (already-cleared) 4ms
-  // slot - nothing paints and nothing accounts; the batch is DISCARDED.
+  assert.equal(h.timers.filter((t) => t.ms === 4).length, 0, "still no 4ms timer after the flush");
+  // Fence control: accumulate again, fence, then drive the stall checkpoint -
+  // nothing paints and nothing accounts; the batch is DISCARDED.
   ws.onmessage({ data: h.enc.encode("sus-4").buffer });
   await settle();
   ws.onmessage({ data: h.enc.encode("sus-5").buffer });
   await settle(1);
-  await advanceQuiet(h, 1); // backstop armed again
-  assert.equal(h.timers.filter((t) => t.ms === 4).length, 1);
+  assert.deepEqual(h.writes, ["sus-1sus-2sus-3"], "the fenced leg is still held before the stall checkpoint");
   h.api.bumpTTYGeneration(h.session); // fence
   h.fireTimers(0);
   await settle(1);
-  assert.equal(h.timers.filter((t) => t.ms === 4).length, 0, "the fence exit cancelled the armed backstop");
-  h.fireTimers(4);
+  h.fireTimers(4); // nothing registered for this slot
   await settle(2);
-  assert.equal(h.writes.length, 2, "a stale/fired-after-fence 4ms callback painted nothing new");
+  assert.equal(h.writes.length, 1, "the fenced batch painted nothing new");
   assert.equal(h.session.ttyOffset, 115, "sus-4/sus-5 were discarded, never repainted or accounted");
+});
+
+test("issue #154 stall-batch: sustained burst accumulates to the 64KiB cap - no cut inside a 4ms window, cap cuts at 66000", async () => {
+  const h = consumeHarness();
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(100);
+  h.closingSync(100);
+  const frame = "x".repeat(1000);
+  // 65 frames = 65000B, under the cap: settle with no quiet advance - the
+  // batch is HELD (no timer cuts it, however long the fake clock sits).
+  for (let i = 0; i < 65; i++) ws.onmessage({ data: h.enc.encode(frame).buffer });
+  await settle();
+  assert.deepEqual(h.writes, [], "65 frames held: under the cap and no quiet point advanced");
+  assert.equal(h.timers.filter((t) => t.ms === 4).length, 0, "no 4ms timer exists on the flowing path");
+  // Pipelined (round 6): the 66th frame crosses the cap and the cut fires
+  // on the NEXT loop pass after its append - settle alone (no stall timer
+  // fired) already flushes.
+  ws.onmessage({ data: h.enc.encode(frame).buffer });
+  await settle(1);
+  assert.equal(h.writes.length, 1, "cap cut evaluated on settlement, no stall timer needed");
+  assert.equal(h.writes[0].length, 66000, "cap flush carries 66 x 1000B");
+  await advanceQuiet(h, 70); // stall checkpoints for the parked read: no-ops on an empty batch
+  assert.equal(h.writes.length, 1, "the cap cut exactly one batch");
+  assert.equal(h.writes[0].length, 66000, "cap flush carries 66 x 1000B");
+  // A further 10 frames form a fresh batch and drain at the stall quiet point.
+  for (let i = 0; i < 10; i++) ws.onmessage({ data: h.enc.encode(frame).buffer });
+  await advanceQuiet(h, 12);
+  assert.equal(h.writes.length, 2, "the post-cap batch drained at its quiet point");
+  assert.equal(h.writes[1].length, 10000, "second batch carries the remaining 10 frames");
+  assert.equal(h.session.ttyOffset, 100 + 76000, "cursor follows every record exactly once");
+  assert.equal(h.session.ttyBacklogBytes, 0, "backlog drained after the quiet flush");
+});
+
+test("issue #154 stall-batch: batch-age ceiling (50ms) cuts a held batch - only as a ceiling, never a latency path", async () => {
+  const h = consumeHarness();
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(100);
+  h.closingSync(100);
+  // Control leg, no clock advance: two frames coalesce into ONE write.
+  ws.onmessage({ data: h.enc.encode("age-a").buffer });
+  await settle();
+  ws.onmessage({ data: h.enc.encode("age-b").buffer });
+  await settle(1);
+  await advanceQuiet(h, 2);
+  assert.deepEqual(h.writes, ["age-aage-b"], "control: without an age expiry the batch coalesces");
+  // Age leg: the first frame's batch is 60ms old when the second frame's
+  // read is taken - the settled-branch cut fires BEFORE the append, so the
+  // two frames paint as SEPARATE writes (the ceiling, not the stall).
+  ws.onmessage({ data: h.enc.encode("old-1").buffer });
+  await settle();
+  h.advance(60);
+  ws.onmessage({ data: h.enc.encode("old-2").buffer });
+  await settle(1);
+  // Pipelined: the age ceiling is evaluated on read settlement, so old-1
+  // flushes before old-2 appends - no stall checkpoint is needed for the cut.
+  assert.deepEqual(h.writes.slice(1), ["old-1"], "age ceiling flushed the held batch before the new chunk appended");
+  await advanceQuiet(h, 1); // stall checkpoint flushes old-2
+  assert.deepEqual(h.writes.slice(1), ["old-1", "old-2"], "the post-ceiling chunk paints on its own");
+  assert.equal(h.session.ttyOffset, 100 + 5 + 5 + 5 + 5, "cursor follows every record exactly once");
+  assert.equal(h.session.ttyBacklogBytes, 0, "backlog drained");
 });
 
 test("issue #154 A0 r2 T-A0-4 control: disconnect with the write callback PENDING resumes at BASE; after the callback COMPLETES, since = BASE + painted", async () => {
@@ -1881,50 +1995,46 @@ test("issue #154 A0 r4 F2c: sanitize-empty chunk mid-frame still gets its record
 // undelivered in _out) is never required to paint.
 // ---------------------------------------------------------------------------
 
-test("issue #154 A0 r5 T4R4-1: fatal waits for the pump's own drain handshake - delivered alpha 5B painted+accounted, undelivered beta not required", async () => {
+test("issue #154 A0 r5 T4R4-1: fatal waits for the pump's own drain handshake - every delivered health byte painted+accounted before reset", async () => {
   const h = consumeHarness({ split: 2 }); // every frame surfaces as TWO read chunks: "alpha" -> 3B + 2B
   h.connect();
   const ws = h.toReady({ compress: true });
   h.startSync(0);
   h.closingSync(0);
-  ws.onmessage({ data: h.enc.encode("alpha").buffer }); // chunk1 (3B) read, chunk2 (2B) settled+unappended
-  ws.onmessage({ data: h.enc.encode("beta").buffer });  // stays in the stream (_out): 2 chunks undelivered
+  ws.onmessage({ data: h.enc.encode("alpha").buffer }); // 2 read chunks
+  ws.onmessage({ data: h.enc.encode("beta").buffer });  // 2 read chunks
   await settle(6);
-  // The pump is parked on its quiet macrotask holding a SETTLED read
-  // (alpha chunk2) that it has not appended yet; alpha chunk1 is batched.
-  assert.equal(h.counters.readStarts, 2, "single-read discipline: one read in flight, chunk2 settled");
+  // Pipelined (round 6): every delivered chunk appends as soon as its read
+  // settles, so all four chunks (alpha 3+2, beta 2+2) are batched and the
+  // pump parks on the fifth read. No delivered health is left unappended.
+  assert.equal(h.counters.readStarts, 5, "four chunks consumed, one read parked: single-read discipline");
   assert.equal(h.counters.maxReadInFlight, 1, "never a second concurrent read");
   assert.equal(h.session.ttyDecompressor.frameLedger.length, 2, "both fed frames still ledgered");
   h.registry.writeReject = true; // the first fatal in this connection is a FEED-side write
   ws.onmessage({ data: h.enc.encode("Z").buffer });
-  // No reset may happen while the pump still owns a healthy read it has not
-  // drained: the pump's drain request is consumed at its OWN quiet
-  // checkpoint, which must be reached before the visible reset.
-  await settle(3);
-  assert.equal(h.statusLines.filter((s) => s.startsWith("stream reset")).length, 0,
-    "no visible reset while the pump still holds settled health that its own drain has not drained");
-  // Reaching the pump's own quiet checkpoint drains alpha's second record;
+  // The drain request is consumed at the pump's OWN checkpoint and the
+  // healthy batch flushes on the serial chain before the visible reset;
   // release each serial xterm callback as the chain issues it.
   for (let i = 0; i < 8; i++) {
-    h.fireTimers(0); // the pump's quiet macrotask: consumes the drain request
+    h.fireTimers(0);
     h.term._held.splice(0).forEach((cb) => cb());
     await settle(3);
     if (h.getResetEntry()) break;
   }
   const snap = h.getResetEntry();
   const painted = h.writes.join("");
-  const deliveredHealthy = 5; // alpha: both chunks were delivered by read() before the fatal
+  const deliveredHealthy = 9; // alpha (5B) + beta (4B): every chunk was delivered by read() before the fatal
   console.log("[T4R4-1] writes=" + JSON.stringify(h.writes) + " painted=" + painted.length +
     " deliveredHealthy=" + deliveredHealthy + " resetEntry=" + JSON.stringify(snap) +
     " resets=" + h.statusLines.filter((s) => s.startsWith("stream reset")).length);
-  assert.equal(painted, "alpha", "every DELIVERED health byte drawn before reset (alpha 5B = 3+2)");
+  assert.equal(painted, "alphabeta", "every DELIVERED health byte drawn before reset (alpha 5B + beta 4B)");
   assert.ok(painted.length >= deliveredHealthy,
-    "no delivered health byte is stranded by an external quiescence guess (R4 painted only 3)");
+    "no delivered health byte is stranded by an external quiescence guess");
   assert.ok(snap, "the first fatal eventually resets after the pump-confirmed drain");
   assert.equal(snap.offset, painted.length, "painted health bytes fully accounted at reset entry");
   assert.equal(h.statusLines.filter((s) => s.startsWith("stream reset")).length, 1, "first-error rule");
   await settle(10);
-  assert.equal(h.writes.join(""), "alpha", "no stale-generation re-paint after the reset (undelivered beta stays in the stream)");
+  assert.equal(h.writes.join(""), "alphabeta", "no stale-generation re-paint after the reset");
 });
 
 // ---------------------------------------------------------------------------
@@ -1945,9 +2055,9 @@ test("issue #154 A0 r6 R1-A0-R5-01: a second write fatal JOINS the first drain c
   h.startSync(0);
   h.closingSync(0);
   h.term._hold = true;
-  ws.onmessage({ data: h.enc.encode("alpha").buffer }); // 3B appended + 2B settled/unappended
+  ws.onmessage({ data: h.enc.encode("alpha").buffer }); // 3B + 2B: both chunks append as soon as their reads settle (pipelined)
   await settle(6);
-  assert.equal(h.counters.readStarts, 2, "single-read discipline: chunk2 settled");
+  assert.equal(h.counters.readStarts, 3, "single-read discipline: both chunks consumed, one read parked");
   h.registry.writeReject = true;
   ws.onmessage({ data: h.enc.encode("X").buffer }); // FIRST fatal (write)
   await settle(2);
@@ -2048,4 +2158,439 @@ test("issue #154 A0 r6 R1-A0-R5-01: first READ fatal then a WRITE fatal - the wr
     "one visible reset only: the later write fatal stays silent");
   await settle(4);
   assert.deepEqual(h.writes, ["ok"], "no stale-generation re-paint after the reset");
+});
+
+test("issue #154 A0 r6 joined-read-fatal: write fatal with a flush in flight and a pending batch, then a read fatal - the joined drain chains after flushing and resets once", async () => {
+  // Reviewer 1 finding 1: the first (write) fatal registers a drain waiter
+  // while a healthy batch is still in its term.write callback (flushing
+  // non-null) and a second healthy batch is still pending in the batch
+  // array. The read fatal then reaches handleReadError with drainOwner set,
+  // the waiter unconfirmed and flushing non-null. The old joined branch
+  // gated confirmation on !flushing, so it awaited drainOwner forever: the
+  // waiter was never confirmed, drainFirstFatal never settled the owner,
+  // and releasing the held callback alone could not reset (clear() only
+  // wakes chainIdleWaiters). This test arranges the read error to settle
+  // BEFORE the write fatal's drain registration is processed - abort first,
+  // then feed the write fatal in the same synchronous block - so the pump
+  // enters handleReadError in exactly that state, without first advancing
+  // any post-append confirmation (unlike the round-6 write-then-read test).
+  const h = consumeHarness({ abortRejectsReads: true });
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(0);
+  h.closingSync(0);
+  h.term._hold = true;
+  ws.onmessage({ data: h.enc.encode("alpha").buffer }); // 5B healthy prefix
+  await settle();
+  await advanceQuiet(h, 2); // stall flush: alpha handed to xterm, callback held
+  assert.deepEqual(h.writes, ["alpha"], "healthy batch pA is in its held write callback");
+  assert.equal(h.term._held.length, 1, "pA callback is pending, so flushing is in flight");
+  assert.equal(h.session.ttyOffset, 0, "no accounting before the pA callback");
+  assert.equal(h.session.ttyBacklogBytes, 5, "pA bytes pending-write until its callback");
+  ws.onmessage({ data: h.enc.encode("beta").buffer }); // 4B: appends as a pending tail batch behind pA
+  await settle(2);
+  assert.deepEqual(h.writes, ["alpha"], "beta stays in the batch while pA's callback is held");
+  assert.equal(h.session.ttyBacklogBytes, 9, "pA plus the pending beta batch, both pending-write");
+  assert.equal(h.session.ttyOffset, 0, "neither batch accounts before its callback");
+  // Dual fatal, in one synchronous block: abort settles the parked read
+  // with an error first; the write fatal's writer.write then rejects and
+  // drainFirstFatal registers its waiter before the pump takes the read.
+  h.session.ttyDecompressor.writer.abort(new Error("inflate corrupt after write fatal"));
+  h.registry.writeReject = true;
+  ws.onmessage({ data: h.enc.encode("X").buffer }); // 1B wire frame: the write fatal
+  await settle(3);
+  assert.equal(h.getResetEntry(), null,
+    "no reset while the healthy callbacks are held, however the fatals interleaved");
+  assert.deepEqual(h.writes, ["alpha"], "beta must not be issued before pA's callback");
+  assert.equal(h.session.ttyOffset, 0, "still no accounting before the callbacks");
+  assert.equal(h.session.ttyBacklogBytes, 10, "pA + beta pending-write plus the rejected X wire byte");
+  // Release each serial chain callback as it appears, bounded: the joined
+  // drain must chain beta after pA, account both, then reset exactly once.
+  // On the unfixed product this loop exhausts with no reset entry at all.
+  for (let i = 0; i < 6 && !h.getResetEntry(); i++) {
+    h.term._held.splice(0).forEach((cb) => cb());
+    await settle(3);
+  }
+  const entry = h.getResetEntry();
+  console.log("[R6-JOINED-READ-FATAL-FLUSHING] entry=" + JSON.stringify(entry) +
+    " writes=" + JSON.stringify(h.writes) +
+    " resets=" + h.statusLines.filter((s) => s.startsWith("stream reset")).length);
+  assert.ok(entry, "the joined drain completes and the first fatal resets once");
+  assert.deepEqual(h.writes, ["alpha", "beta"], "healthy prefix painted in order before the reset");
+  assert.equal(entry.writes, 2, "both healthy writes painted at reset entry");
+  assert.equal(entry.offset, 9, "alpha (5B) + beta (4B) fully accounted at reset entry");
+  assert.equal(entry.backlog, 1,
+    "healthy records fully subtracted; only the rejected X frame's 1B wire stays counted (status quo)");
+  assert.equal(h.statusLines.filter((s) => s.startsWith("stream reset")).length, 1,
+    "exactly one visible reset: the read fatal joins and stays silent");
+  assert.ok(h.consoleErrors.some((e) => e.includes("inflate stream error (write)")),
+    "the first (write) fatal owns the reset log");
+  assert.equal(h.counters.maxReadInFlight, 1, "never a second concurrent read");
+  assert.equal(h.counters.readerCancels, 0, "the product never cancelled the reader");
+});
+
+// ---------------------------------------------------------------------------
+// issue #154 round 5 (decoupled steady flush): steady-state cuts (stall
+// quiet, 64KiB cap, age ceiling) only ENQUEUE onto the serial write chain -
+// the read loop does not wait for the term.write callback. Hard boundaries
+// (start/closing sync, r.done, first-fatal drains) still await the chain.
+// These tests pin the new semantics with held callbacks: reads keep flowing
+// while a callback is pending, but sync/r.done/drain/fence behavior is
+// unchanged.
+// ---------------------------------------------------------------------------
+
+test("issue #154 round 5 (a): a held write callback does not stall the read loop - reads accumulate to the 64KiB cap", async () => {
+  const h = consumeHarness();
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(100);
+  h.closingSync(100);
+  h.term._hold = true;
+  ws.onmessage({ data: h.enc.encode("first").buffer });
+  await settle();
+  await advanceQuiet(h, 2); // stall flush enqueues the first batch, callback held
+  assert.deepEqual(h.writes, ["first"], "first batch handed to xterm, callback held");
+  assert.equal(h.term._held.length, 1, "one callback pending");
+  const readsBeforeBurst = h.counters.readStarts; // includes the parked next read
+  const frame = "x".repeat(1000);
+  for (let i = 0; i < 66; i++) ws.onmessage({ data: h.enc.encode(frame).buffer });
+  await settle(1);
+  await advanceQuiet(h, 80); // one quiet checkpoint per queued chunk, plus margin
+  // The old implementation awaited the held callback at the first flush, so
+  // no further read would ever start. The decoupled pump kept reading and
+  // accumulated a second batch to the 64KiB cap while the callback held.
+  // Round 7 gate: reads keep flowing while the callback is held, but once
+  // the batch reaches the 64KiB cap reading PAUSES - the parked read that
+  // consumed the 66th chunk is not followed by a 67th read until the chain
+  // drains, so exactly 65 new reads start (the 66th chunk rides the parked
+  // read counted in the baseline).
+  assert.equal(h.counters.readStarts, readsBeforeBurst + 65,
+    "read loop continued while the callback was held, then paused at the cap (readStarts=" + h.counters.readStarts +
+    " baseline=" + readsBeforeBurst + ")");
+  assert.equal(h.writes.length, 1, "second batch queued behind the held chain, not yet issued");
+  assert.equal(h.session.ttyBacklogBytes, 5 + 66000,
+    "both batches pending-write: backlog is not deducted before a callback");
+  assert.equal(h.session.ttyOffset, 100, "no accounting before any callback");
+  for (let i = 0; i < 4 && h.session.ttyBacklogBytes !== 0; i++) {
+    h.term._held.splice(0).forEach((cb) => cb());
+    await settle(3);
+  }
+  assert.deepEqual(h.writes, ["first", frame.repeat(66)], "cap batch paints once the held callback releases");
+  assert.equal(h.session.ttyOffset, 100 + 5 + 66000, "every record accounted exactly once");
+  assert.equal(h.session.ttyBacklogBytes, 0, "backlog drains only at the callbacks");
+});
+
+test("issue #154 round 5 (b): closing sync during a held callback - post-sync records do not paint until the pre-sync chain drains", async () => {
+  const h = consumeHarness();
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(0);
+  h.term._hold = true;
+  ws.onmessage({ data: h.enc.encode("replay-1").buffer }); // head LIVE=false at feed
+  h.closingSync(9000);
+  ws.onmessage({ data: h.enc.encode("live-1").buffer }); // head LIVE=true at feed
+  await settle(4);
+  h.fireTimers(0); // first quiet checkpoint: replay appends, boundary flush issues its write
+  await settle(2);
+  assert.deepEqual(h.writes, ["replay-1"], "only the pre-sync batch was issued");
+  assert.equal(h.term._held.length, 1, "the pre-sync callback is held");
+  assert.equal(h.session.ttyOffset, 9000, "closing sync pinned the cursor; replay records stay closed");
+  // The sync boundary is a hard boundary: the live record is still behind
+  // the held chain and must not paint (nor mix into the replay batch).
+  assert.equal(h.writes.length, 1, "live record must not paint while the pre-sync callback is held");
+  h.term._held.splice(0).forEach((cb) => cb());
+  await settle(2);
+  await advanceQuiet(h, 4, 3); // live record now appends as its OWN batch and flushes
+  assert.deepEqual(h.writes, ["replay-1", "live-1"], "post-sync record paints as a separate batch after the chain drains");
+  assert.equal(h.session.ttyOffset, 9000, "live callback still held: no advance yet");
+  h.term._held.splice(0).forEach((cb) => cb());
+  await settle(3);
+  assert.equal(h.session.ttyOffset, 9006, "the live record advances from sync.offset after its callback");
+});
+
+test("issue #154 round 5 (c): fence while a callback is held discards the deferred batch - zero additional paint, zero accounting", async () => {
+  // Current (round 7) semantics: a steady flush is enqueued ONLY while the
+  // write chain is idle. While the first callback is held, the second
+  // batch is DEFERRED - it stays accumulated in the batch array and is
+  // never flushed/queued behind the chain. This test pins the fence
+  // outcome for that deferred batch; by itself it does not distinguish a
+  // deferred batch from one queued behind the chain.
+  const h = consumeHarness();
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(100);
+  h.closingSync(100);
+  h.term._hold = true;
+  ws.onmessage({ data: h.enc.encode("first").buffer });
+  await settle();
+  await advanceQuiet(h, 2); // first batch flushed, callback held
+  assert.deepEqual(h.writes, ["first"]);
+  ws.onmessage({ data: h.enc.encode("second").buffer });
+  await settle();
+  await advanceQuiet(h, 2); // second batch deferred: the in-flight gate holds its flush back
+  assert.equal(h.writes.length, 1, "second write not issued while the first callback is held");
+  assert.equal(h.session.ttyBacklogBytes, 11, "both batches pending-write");
+  h.api.bumpTTYGeneration(h.session); // fence
+  h.term._held.splice(0).forEach((cb) => cb()); // release the held callback into the fence
+  await settle(3);
+  assert.equal(h.writes.length, 1, "the fenced chain issued no further write");
+  assert.equal(h.session.ttyOffset, 100, "fenced batches account nothing");
+  assert.equal(h.session.ttyBacklogBytes, 11,
+    "fenced records stay counted: only the reset paths zero the ledger");
+});
+
+test("issue #154 round 5 (d): r.done with a pending batch awaits the whole chain - accounting only after the callback", async () => {
+  const h = consumeHarness();
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(100);
+  h.closingSync(100);
+  h.term._hold = true;
+  ws.onmessage({ data: h.enc.encode("tail-me").buffer });
+  await settle();
+  assert.deepEqual(h.writes, [], "batch not flushed yet");
+  // Test-side stream end: the parked read resolves done with a batch pending.
+  h.dsList[h.dsList.length - 1].readable.cancel();
+  await settle();
+  await advanceQuiet(h, 1); // done path flushes the tail and awaits its callback
+  assert.deepEqual(h.writes, ["tail-me"], "r.done flushed the tail");
+  assert.equal(h.session.ttyOffset, 100, "no accounting before the callback");
+  assert.equal(h.session.ttyBacklogBytes, 7, "tail bytes pending-write until the callback");
+  h.term._held.splice(0).forEach((cb) => cb());
+  await settle(3);
+  assert.equal(h.session.ttyOffset, 107, "the tail accounted once the chain drained");
+  assert.equal(h.session.ttyBacklogBytes, 0, "backlog drained at the callback");
+});
+
+test("issue #154 round 5 (e): backlog counts pending-write bytes before the callback (B1.6 pending-write, not regressed)", async () => {
+  const h = consumeHarness();
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(100);
+  h.closingSync(100);
+  h.term._hold = true;
+  ws.onmessage({ data: h.enc.encode("pend-1").buffer });
+  await settle();
+  await advanceQuiet(h, 2); // stall flush enqueues, callback held
+  assert.deepEqual(h.writes, ["pend-1"]);
+  assert.equal(h.session.ttyBacklogBytes, 6, "inflated bytes stay counted until the write callback");
+  assert.equal(h.session.ttyOffset, 100, "no cursor advance before the callback");
+  h.term._held.splice(0).forEach((cb) => cb());
+  await settle(3);
+  assert.equal(h.session.ttyBacklogBytes, 0, "backlog leaves the ledger at the callback");
+  assert.equal(h.session.ttyOffset, 106, "cursor advances at the callback");
+});
+
+// ---------------------------------------------------------------------------
+// issue #154 round 6 (pipelined stall): the read loop NEVER awaits a
+// macrotask probe before the next read. A stall timer armed at read
+// initiation decides the batch cut independently: a read that settles first
+// cancels the judgement and its chunk appends immediately; a timer that
+// fires first flushes the current batch and the pending read is KEPT - its
+// chunk enters a NEW batch. These tests pin (a) settlement-driven cap
+// accumulation with NO probe/timer advance at all, (b) timer-first flush
+// with batch ownership of the late chunk, and (c) settle-first: no false
+// stall cut.
+// ---------------------------------------------------------------------------
+
+test("issue #154 round 6 (a): sustained burst accumulates to the 64KiB cap by read settlement alone - no stall timer fired", async () => {
+  const h = consumeHarness();
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(100);
+  h.closingSync(100);
+  const frame = "x".repeat(1000);
+  for (let i = 0; i < 66; i++) ws.onmessage({ data: h.enc.encode(frame).buffer });
+  await settle(); // NO h.fireTimers call anywhere in this test
+  // The old probe structure needed one macrotask checkpoint per chunk to
+  // append; the pipelined loop appends on settlement, so the 66th chunk's
+  // cap cut fires during settle() alone.
+  assert.equal(h.writes.length, 1, "cap batch flushed with zero stall-timer advances");
+  assert.equal(h.writes[0].length, 66000, "cap flush carries 66 x 1000B");
+  assert.equal(h.counters.maxReadInFlight, 1, "single read in flight throughout");
+  assert.equal(h.session.ttyOffset, 100 + 66000, "every record accounted exactly once");
+  assert.equal(h.session.ttyBacklogBytes, 0, "backlog drained at the callback");
+});
+
+test("issue #154 round 6 (b): stall timer fires first - current batch flushes, the pending read is kept, its chunk enters a NEW batch", async () => {
+  const h = consumeHarness();
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(100);
+  h.closingSync(100);
+  ws.onmessage({ data: h.enc.encode("first-1").buffer });
+  await settle();
+  assert.deepEqual(h.writes, [], "batch held until the stall checkpoint");
+  assert.equal(h.counters.readStarts, 2, "first chunk consumed, next read parked");
+  h.fireTimers(0); // stall timer fires while the parked read is still pending
+  await settle(2);
+  assert.deepEqual(h.writes, ["first-1"], "timer-first: the current batch flushed on the stall");
+  // The pending read was NOT discarded or re-issued: feeding the next frame
+  // wakes the SAME parked read, and its chunk lands in a NEW batch.
+  ws.onmessage({ data: h.enc.encode("second-2").buffer });
+  await settle(2);
+  assert.deepEqual(h.writes, ["first-1"], "second chunk appended to the new batch, not yet flushed");
+  assert.equal(h.counters.readStarts, 3, "exactly one new read after the kept read settled");
+  h.fireTimers(0);
+  await settle(2);
+  assert.deepEqual(h.writes, ["first-1", "second-2"], "the late chunk painted on its own batch");
+  assert.equal(h.session.ttyOffset, 100 + 7 + 8, "both batches accounted exactly once");
+  assert.equal(h.session.ttyBacklogBytes, 0, "backlog drained");
+  assert.equal(h.counters.maxReadInFlight, 1, "never a second concurrent read");
+  assert.equal(h.counters.readerCancels, 0, "the pending read was never cancelled");
+});
+
+test("issue #154 round 6 (c): read settles first - no false stall cut, sustained reads coalesce into ONE batch", async () => {
+  const h = consumeHarness();
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(100);
+  h.closingSync(100);
+  // Feed one frame at a time, letting each read settle before feeding the
+  // next, and NEVER fire a stall timer: settlement must not be mistaken
+  // for a stall - nothing flushes and everything coalesces.
+  ws.onmessage({ data: h.enc.encode("settle-a").buffer });
+  await settle();
+  ws.onmessage({ data: h.enc.encode("settle-b").buffer });
+  await settle();
+  ws.onmessage({ data: h.enc.encode("settle-c").buffer });
+  await settle();
+  assert.deepEqual(h.writes, [], "settled reads cut nothing: no stall judgement without a timer fire");
+  h.fireTimers(0); // one stall checkpoint for the parked read
+  await settle(2);
+  assert.equal(h.writes.length, 1, "the three settled reads coalesced into ONE write");
+  assert.equal(h.writes[0], "settle-asettle-bsettle-c", "records in stream order");
+  assert.equal(h.session.ttyOffset, 100 + 8 + 8 + 8, "cursor follows every record exactly once");
+  assert.equal(h.session.ttyBacklogBytes, 0, "backlog drained");
+});
+
+// ---------------------------------------------------------------------------
+// issue #154 round 7 (in-flight flush gate): a steady flush is enqueued
+// ONLY while the write chain is idle. While a callback is pending, reads
+// keep accumulating into the current batch; once the batch reaches the
+// 64KiB cap with the chain still busy, reading pauses until the chain
+// drains. Pending-write therefore stays bounded to the in-flight batch
+// plus one capped batch, instead of growing without bound behind a slow
+// callback (the Phase B exit-burst backlog reset).
+// ---------------------------------------------------------------------------
+
+test("issue #154 round 7 (a): chain busy - reads keep accumulating, flush is deferred until the callback completes", async () => {
+  const h = consumeHarness();
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(100);
+  h.closingSync(100);
+  h.term._hold = true;
+  ws.onmessage({ data: h.enc.encode("first").buffer });
+  await settle();
+  await advanceQuiet(h, 2); // stall flush enqueues the first batch, callback held
+  assert.deepEqual(h.writes, ["first"], "first batch handed to xterm, callback held");
+  assert.equal(h.term._held.length, 1, "one callback pending");
+  const reads0 = h.counters.readStarts;
+  // Feed more frames, each with a stall checkpoint while the chain is busy:
+  // the stall judgement must defer, not enqueue a second flush.
+  for (const s of ["aa", "bb", "cc"]) {
+    ws.onmessage({ data: h.enc.encode(s).buffer });
+    await settle(1);
+    h.fireTimers(0);
+    await settle(2);
+    assert.deepEqual(h.writes, ["first"], "no second write issued while the callback is held");
+  }
+  assert.ok(h.counters.readStarts > reads0, "read loop continued while the callback was held");
+  assert.equal(h.session.ttyBacklogBytes, 5 + 2 + 2 + 2,
+    "in-flight batch plus the accumulating batch, both pending-write");
+  assert.equal(h.session.ttyOffset, 100, "no accounting before any callback");
+  // Release the held callback: the deferred flush now enqueues the
+  // accumulated batch as ONE write.
+  h.term._held.splice(0).forEach((cb) => cb());
+  await settle(3);
+  assert.deepEqual(h.writes, ["first", "aabbcc"], "accumulated batch flushed as one write after the chain drained");
+  assert.equal(h.term._held.length, 1, "the second write's callback is held");
+  h.term._held.splice(0).forEach((cb) => cb());
+  await settle(3);
+  assert.equal(h.session.ttyBacklogBytes, 0, "backlog drains only at the callbacks");
+  assert.equal(h.session.ttyOffset, 100 + 5 + 6, "every record accounted exactly once");
+});
+
+test("issue #154 round 7 (b): batch at the cap with the chain busy pauses reading; chain drain resumes and flushes", async () => {
+  const h = consumeHarness();
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(100);
+  h.closingSync(100);
+  h.term._hold = true;
+  ws.onmessage({ data: h.enc.encode("first").buffer });
+  await settle();
+  await advanceQuiet(h, 2); // first batch flushed, callback held
+  assert.deepEqual(h.writes, ["first"]);
+  const readsBeforeBurst = h.counters.readStarts;
+  const frame = "x".repeat(1000);
+  for (let i = 0; i < 66; i++) ws.onmessage({ data: h.enc.encode(frame).buffer });
+  await settle(1);
+  await advanceQuiet(h, 80);
+  // The 66th chunk reaches the 64KiB cap with the chain still busy: reading
+  // pauses instead of issuing the next read, and the capped batch is held
+  // (not enqueued behind the chain).
+  assert.equal(h.counters.readStarts, readsBeforeBurst + 65,
+    "readStarts froze at the cap while the chain was busy");
+  assert.deepEqual(h.writes, ["first"], "capped batch not issued while the chain was busy");
+  assert.equal(h.session.ttyBacklogBytes, 5 + 66000, "in-flight batch plus the capped batch");
+  // Feeding more while paused queues frames in the DS without any new read.
+  for (let i = 0; i < 5; i++) ws.onmessage({ data: h.enc.encode(frame).buffer });
+  await settle(2);
+  assert.equal(h.counters.readStarts, readsBeforeBurst + 65, "still paused: extra frames sit unread in the DS queue");
+  // Release the chain: the capped batch flushes, reading resumes, and the
+  // queued frames paint as a following batch.
+  h.term._held.splice(0).forEach((cb) => cb());
+  h.term._hold = false;
+  await settle(3);
+  const painted = await drainPainted(h, 5 + 66000 + 5000);
+  assert.equal(painted, 5 + 66000 + 5000, "all delivered bytes painted");
+  assert.equal(h.writes.length, 3, "first batch, capped batch, then the resumed tail");
+  assert.equal(h.writes[1].length, 66000, "cap batch flushed on chain drain");
+  assert.equal(h.writes[2].length, 5000, "resumed reads painted after the flush");
+  assert.equal(h.session.ttyOffset, 100 + 5 + 66000 + 5000, "every record accounted exactly once");
+  assert.equal(h.session.ttyBacklogBytes, 0, "backlog fully drained");
+  assert.equal(h.counters.maxReadInFlight, 1, "single read in flight throughout");
+});
+
+test("issue #154 round 7 (c): burst faster than chain drain keeps the backlog peak bounded (in-flight + one capped batch)", async () => {
+  const h = consumeHarness();
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(100);
+  h.closingSync(100);
+  h.term._hold = true; // the write chain drains only when the test releases it
+  ws.onmessage({ data: h.enc.encode("first").buffer });
+  await settle();
+  await advanceQuiet(h, 2);
+  assert.deepEqual(h.writes, ["first"]);
+  const frame = "x".repeat(1000);
+  const totalFrames = 300;
+  let peakBacklog = h.session.ttyBacklogBytes;
+  for (let i = 0; i < totalFrames; i++) {
+    ws.onmessage({ data: h.enc.encode(frame).buffer });
+    await settle(1);
+    if (h.session.ttyBacklogBytes > peakBacklog) peakBacklog = h.session.ttyBacklogBytes;
+  }
+  // 300KiB delivered while the chain is stuck: without the gate every
+  // batch would enqueue behind the held callback and the backlog would
+  // grow toward the full 300KiB (and, at production scale, past the 2MB
+  // guard). The gate bounds it to the in-flight batch (here the 5-byte
+  // first batch, held) plus one capped accumulated batch (66000): at
+  // most two 64KiB batches plus one chunk of overshoot, far below the
+  // delivered total.
+  assert.ok(peakBacklog >= 66000 && peakBacklog <= 140000,
+    "backlog peak bounded to in-flight + one capped batch (peak=" + peakBacklog + ")");
+  assert.ok(!h.statusLines.some((m) => m.startsWith("stream reset")), "no backlog reset tripped");
+  assert.deepEqual(h.writes, ["first"], "no further write issued while the chain was busy");
+  // Release and drain: everything delivered still paints, exactly once.
+  h.term._held.splice(0).forEach((cb) => cb());
+  h.term._hold = false;
+  const painted = await drainPainted(h, 5 + totalFrames * 1000);
+  assert.equal(painted, 5 + totalFrames * 1000, "the whole burst paints after the chain drains");
+  assert.equal(h.session.ttyBacklogBytes, 0, "backlog fully drained");
+  assert.equal(h.session.ttyOffset, 100 + 5 + totalFrames * 1000, "every record accounted exactly once");
+  assert.equal(h.counters.maxReadInFlight, 1, "single read in flight throughout");
+  assert.equal(h.counters.readerCancels, 0, "the reader was never cancelled");
 });

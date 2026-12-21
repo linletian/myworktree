@@ -446,6 +446,76 @@ If issues arise with the current filtering approach:
 - `docs/TERMINAL_IO_ANALYSIS.md` - Terminal I/O architecture and filtering
 - `docs/TERMINAL_TEST_CASES.md` - Test cases for terminal behavior
 
+### 5.10 Browser Output Consumption and Bounded Batching
+
+The output path is a byte stream, not a sequence of terminal-screen frames:
+
+```text
+PTY → redaction → in-memory ring → live subscriber / cursor replay
+    → one persistent per-connection deflate-raw stream → WS BINARY frames
+    → browser feed ledger + backlog accounting
+    → one DecompressionStream reader → quiet/bounded batcher
+    → one serial awaited term.write chain → xterm.js parser and renderer
+```
+
+Replay reads the same ring and then joins the same compressed delivery and
+browser-consumption path; it does not become a second terminal-state snapshot.
+`pumpTTYDecompressor` batches only inside the browser. The server's ring,
+subscriber, replay window, frame schema, deflate format, sync offsets and
+logical dropped-byte accounting are unchanged.
+
+**Why fullscreen exit creates a flood.** A fullscreen TUI commonly owns an
+alternate screen. On exit it leaves that screen, returns to the main screen and
+writes back a transcript so the user retains the history. That operation can
+emit tens of thousands of lines in a short burst, while PTY reads, live queue
+entries, deflate flush segments and inflate reads all preserve their own much
+smaller chunk boundaries. Before issue #154 Track A, every inflate-read chunk
+waited for its own xterm write callback. Network delivery could therefore be
+complete while thousands of small JavaScript/xterm parse-and-render turns were
+still serialized in front of the shell marker. A native terminal usually parses
+the incoming byte stream through its own buffered native loop and batches visual
+updates; the Web path additionally pays per-write JavaScript scheduling and
+xterm parser/scrollback work, so the same bytes can have a much longer visible
+tail even though the PTY and network are already done.
+
+The browser pump preserves these invariants:
+
+- **One ordered reader.** At most one `reader.read()` is in flight on the
+  persistent inflate stream. Quiet detection observes that same promise; it
+  never starts a second read, cancels the read or reorders its result.
+- **Original-chunk records survive merging.** Decode with
+  `TextDecoder(stream:true)` and `sanitizeTerminalOutput()` remain chunk-local.
+  A batch concatenates only sanitized text and keeps ordered original records
+  for inflated byte length plus feed-time replay/live/sync identity. After the
+  xterm callback and a generation check, cursor, `frameLedger`, closing-sync
+  and backlog accounting run once per original record, not once per merged
+  write. Empty-after-sanitize records are accounted without an xterm write.
+- **Bounded cuts, without a fixed small-message delay.** A zero-delay macrotask
+  stall checkpoint quiet-flushes only if the current read is still pending.
+  Sustained reads instead accumulate until 65,536 inflated bytes or a 50 ms
+  batch-age ceiling measured from the first chunk. The byte threshold is
+  checked between reads, so the final appended chunk may cross it; it is not a
+  character-count limit on `term.write`.
+- **Serial backpressure plus an in-flight gate.** There is only one xterm write
+  chain. Ordinary quiet/size/age cuts enqueue while that chain is idle and do
+  not make the read loop await the callback. While the chain is busy, reads can
+  fill the current batch, but a batch at a cut threshold stops further reads
+  until the chain drains; steady-state batches therefore cannot accumulate
+  without bound behind a callback. Sync boundaries, end-of-stream and fatal
+  drains remain hard boundaries that await the chain.
+- **Explicit flush versus discard.** Start/closing sync first flushes the
+  pre-sync batch and starts a separate post-sync batch without changing sync's
+  absolute-offset event order. `r.done` flushes the tail and awaits the chain.
+  The first inflate read/write failure drains and accounts the healthy prefix
+  of the current generation on that chain before the visible reset; later
+  failures join the same drain. Overflow, reset, reconnect and teardown instead
+  bump the generation fence first and discard old pending text. Late timers and
+  callbacks from a fenced generation can neither paint nor advance accounting.
+- **The memory bound includes every pending batch.** `ttyBacklogBytes` still
+  covers pending-decode wire bytes plus all not-yet-accounted pending-write
+  inflated bytes, whether a batch is awaiting submission or an xterm callback.
+  The 2,000,000-byte guard and its reset/tail-reconnect behavior are unchanged.
+
 ## 6. Security model (single-user, dual-layer)
 
 myworktree implements a **dual-layer authentication architecture** backed by one dynamic token authority **per daemon process**. `app.New` mints a random 64-lowercase-hex `daemonID`, initializes only `<os.UserConfigDir()>/myworktree/auth/<daemonID>.json`, and binds `authn.ProcessConfigLoader(daemonID)` to `Server.authRev`. Main, dsh and the current process's Portal consume that same authority; the legacy global `auth.json` is never a client-token fallback. `--auth` supplies only this process's initial client token, while `--opencode-auth` is a separate upstream-only credential.
