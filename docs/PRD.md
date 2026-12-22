@@ -136,8 +136,8 @@
 - UI 重连可看到所有已管理对象，并能回放 instance 近期输出。
 - **Fullscreen TUI 退出洪峰（issue #154 Track A）**：
   - 产品验收要求：fullscreen TUI 退出写回整段历史时，输出内容和顺序保持完整，终端模式、reconnect/cursor 与 scrollback 语义不因合批改变；不得用几十秒的全量串行绘制阻塞 shell 返回，也不得以丢弃历史换取耗时达标。
-  - 同一独立沙盒的 24,000 行 fullscreen pi 用例（24 条 bash 各 1000 行）要求 Ctrl+D→外层 shell 标记 **≤3s**、xterm write **≤300 次**、24/24 bash 标记和 shell 标记完整且无 reset。最终带埋点运行的候选实测 **1,749.5ms / 202 writes**，基线为 **27,232.8ms / 3,963 writes**；候选 reset=0、WS=1，24/24 bash 与 shell 标记均到达。
-  - regular 小对照要求退出标记 **≤250ms** 且不新增 transcript 洪峰；同口径候选 **90.1ms**、基线 **92.6ms**。该对照不覆盖也不关闭 regular backlog/reset/tail replay（Track B）。
+  - 同一独立沙盒的 24,000 行 fullscreen pi 用例（24 条 bash 各 1000 行）要求 Ctrl+D→外层 shell 标记 **≤3s**、xterm write **≤300 次**、24/24 bash 标记和 shell 标记完整且无 reset。最终 HEAD `3284c02` 带埋点运行的候选实测 **1,775.6ms / 235 writes**，基线为 **26,862.9ms / 3,979 writes**；候选 reset=0、WS=1，24/24 bash 与 shell 标记均到达。
+  - regular 小对照要求退出标记 **≤250ms** 且不新增 transcript 洪峰；同口径候选 **94.8ms**、基线 **91.9ms**。该对照不覆盖也不关闭 regular backlog/reset/tail replay（Track B）。
   - 聚合证据、纯调度埋点口径和未验证项见 `docs/plans/fix-issue154/VALIDATION.md`；Track A 结果不得用于关闭 issue #154。
 - 本机访问 Web UI 时，可从侧栏一键打开所选主工作区/worktree 的 Terminal 与 Finder；远程访问时不展示这两个快捷入口。
 - **每进程认证与启动**：
