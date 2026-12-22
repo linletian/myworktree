@@ -9535,6 +9535,17 @@
                 // shifted here).
                 if (owner && !owner.inflating && ownedToks.length - ownedFront > 1) {
                     ownedFront++;
+                    // Bound the shadow's physical retention: once the
+                    // consumed prefix is both large (>=32) and at least half
+                    // the array, drop it. Only the consumed prefix is
+                    // dropped - the current owner and every unconsumed
+                    // suffix token stay - and ownedSeen is NOT reset, so
+                    // later feeds still key on the absolute seq. The real
+                    // pipe.frameLedger is untouched (paint-time shift).
+                    if (ownedFront >= 32 && ownedFront * 2 >= ownedToks.length) {
+                        ownedToks = ownedToks.slice(ownedFront);
+                        ownedFront = 0;
+                    }
                 }
                 return true;
             };
@@ -9585,19 +9596,15 @@
                     continue;
                 }
                 ensureRead();
-                // A drain request at a checkpoint where the pump holds
-                // nothing to append (no batch, no flush in flight, and no
-                // settled read behind the stall timer) has nothing healthy
-                // left: confirm the empty chain right away. This is the F1
-                // control shape - a fatal while the healthy read is genuinely
-                // still parked, so no timer is fired from the drain and no
-                // healthy record waits behind it.
-                if (drainWaiters.length && !batch.length && !flushing &&
-                    !(inflight && inflight.settled) && !inflight.error &&
-                    !(inflight.value && inflight.value.done)) {
-                    const waiters = drainWaiters.splice(0);
-                    waiters.forEach((res) => res(true));
-                }
+                // No synchronous empty-chain confirmation here: a read that
+                // already dequeued synchronously still has rec.settled false
+                // until its .then microtask runs, so a sync peek would
+                // confirm over delivered-but-unappended health. The drain
+                // instead goes through the wake below: await flushBatch(),
+                // re-check inflight.settled, and only then confirm (empty)
+                // - a genuinely parked read still confirms without waiting
+                // on it, and a settled read falls through to takeRead /
+                // appendChunk and the post-append confirmation.
                 if (!inflight.settled) {
                     // PIPELINED WAIT (round 6): wait on the ONE read promise
                     // only. The stall timer (armed at read initiation) decides
@@ -9694,8 +9701,15 @@
                 // the visible reset.
                 if (drainWaiters.length && !drainClosed) {
                     drainClosed = true;
-                    const chain = flushing ? flushing
-                        : (batch.length ? flushBatch() : Promise.resolve(true));
+                    // Batch priority: a record appended just now lives in
+                    // `batch`, not in the in-flight `flushing` chain, so
+                    // returning `flushing` alone would reset before it
+                    // paints. flushBatch() chains the new batch onto the
+                    // in-flight chain (runFlush awaits prev, re-fences and
+                    // accounts at paint time) and returns the chain that
+                    // carries both.
+                    const chain = batch.length ? flushBatch()
+                        : (flushing || Promise.resolve(true));
                     const waiters = drainWaiters.splice(0);
                     waiters.forEach((res) => res(chain));
                 }

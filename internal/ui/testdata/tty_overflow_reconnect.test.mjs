@@ -227,29 +227,21 @@ test("issue #114 B3: the ONLY reset anchor is a closing sync survived >= 60s on 
 // paths call - notice handling, the inflate pump and feed, the fence
 // bumps, the stream reset and the backoff scheduler - so each assertion
 // runs against shipped code, never a stub of the behavior under test.
-const consumeFactory = new Function("deps", `
-  const {
-    state, updateStatus, token, window, location, WebSocket, terminalSessions,
-    resetTTYOutputDecoder, applyTTYSize, sendResize,
-    syncTerminalToAppliedSize, focusTerminalIfPossible,
-    writeSanitizedTerminalOutput, decodeTTYOutputChunk, startSSE,
-    setTimeout, clearTimeout, setInterval, clearInterval, console,
-    Math, Date, DecompressionStream,
-  } = deps;
-  ${[
-    "const INSTANCE_LIVE_STATUSES",
-    "const INSTANCE_PENDING_STATUSES",
-    "const TTY_LIVENESS_CHECK_MS",
-    "const TTY_LIVENESS_STALE_MS",
-    "const TTY_RECONNECT_BASE_MS",
-    "const TTY_RECONNECT_CAP_MS",
-    "const TTY_RECONNECT_CAP_MS_HIDDEN",
-    "const TTY_BACKOFF_RESET_ALIVE_MS",
-    "const TTY_CLIENT_BACKLOG_MAX_BYTES",
-    "const CURSOR_UNKNOWN",
-    "const CURSOR_FOLLOW_LIVE_END",
-  ].map(h => sliceStatement(inlineScript(indexSource), h)).join("\n")}
-  ${[
+// The pump is sliced once, then a TEST-ONLY observation hook is spliced
+// into the test copy of appendChunk (at its entry, before the current
+// chunk's token is pushed): it reports the physical ownedToks.length and
+// ownedFront left by the previous append. The shipped index.html carries
+// no diagnostic field on session/pipe - the hook exists only in the
+// harness-evaluated copy, guarded by __ownedProbe (undefined by default).
+function buildConsumeFactory() {
+  const script = inlineScript(indexSource);
+  const pumpSource = sliceBlockQuoted(script, "async function pumpTTYDecompressor");
+  const probeAnchor = "const appendChunk = async (chunk) => {\n                if (!chunk || !chunk.byteLength) return true;";
+  assert.ok(pumpSource.includes(probeAnchor),
+    "pump appendChunk entry anchor missing - test-only owned probe cannot be spliced");
+  const probedPump = pumpSource.replace(probeAnchor,
+    probeAnchor + "\n                if (__ownedProbe) __ownedProbe({ length: ownedToks.length, front: ownedFront, suffix: ownedToks.length - ownedFront });");
+  const funcHeaders = [
     "function isInstanceLiveStatus",
     "function isInstancePendingStatus",
     "function parseTTYControlMessage",
@@ -271,7 +263,32 @@ const consumeFactory = new Function("deps", `
     "function hasTerminalTransportInFlight",
     "function ensureTerminalLiveTransport",
     "function connectTTY",
-  ].map(h => sliceBlockQuoted(inlineScript(indexSource), h)).join("\n\n")}
+  ];
+  const funcs = funcHeaders.map((h) => h === "async function pumpTTYDecompressor"
+    ? probedPump : sliceBlockQuoted(script, h));
+  return new Function("deps", `
+  const {
+    state, updateStatus, token, window, location, WebSocket, terminalSessions,
+    resetTTYOutputDecoder, applyTTYSize, sendResize,
+    syncTerminalToAppliedSize, focusTerminalIfPossible,
+    writeSanitizedTerminalOutput, decodeTTYOutputChunk, startSSE,
+    setTimeout, clearTimeout, setInterval, clearInterval, console,
+    Math, Date, DecompressionStream, __ownedProbe,
+  } = deps;
+  ${[
+    "const INSTANCE_LIVE_STATUSES",
+    "const INSTANCE_PENDING_STATUSES",
+    "const TTY_LIVENESS_CHECK_MS",
+    "const TTY_LIVENESS_STALE_MS",
+    "const TTY_RECONNECT_BASE_MS",
+    "const TTY_RECONNECT_CAP_MS",
+    "const TTY_RECONNECT_CAP_MS_HIDDEN",
+    "const TTY_BACKOFF_RESET_ALIVE_MS",
+    "const TTY_CLIENT_BACKLOG_MAX_BYTES",
+    "const CURSOR_UNKNOWN",
+    "const CURSOR_FOLLOW_LIVE_END",
+  ].map(h => sliceStatement(inlineScript(indexSource), h)).join("\n")}
+  ${funcs.join("\n\n")}
   return {
     connectTTY,
     disconnectTTY,
@@ -290,6 +307,8 @@ const consumeFactory = new Function("deps", `
     CURSOR_FOLLOW_LIVE_END,
   };
 `);
+}
+const consumeFactory = buildConsumeFactory();
 
 // A controllable stand-in for DecompressionStream('deflate-raw'):
 // writer.write(u8) "inflates" by asking the harness how big the output of
@@ -455,6 +474,8 @@ function consumeHarness({
   abortRejectsReads = false, // v8 P2: parked reader.read() rejects on abort
   failPipeConstruct = false, // v8 P2: the PIPE's construction throws (the
                              // caps probe - construction #1 - still succeeds)
+  ownedProbe = null, // test-only: called with the pump closure's physical
+                     // ownedToks.length / ownedFront at each appendChunk entry
 } = {}) {
   const sockets = [];
   const writes = [];
@@ -634,6 +655,7 @@ function consumeHarness({
     DecompressionStream: realDS
       ? InstrumentedRealDS
       : (compressCapable ? FakeDecompressionStream : undefined),
+    __ownedProbe: ownedProbe,
   });
 
   const fireTimers = (ms) => {
@@ -2593,4 +2615,219 @@ test("issue #154 round 7 (c): burst faster than chain drain keeps the backlog pe
   assert.equal(h.session.ttyOffset, 100 + 5 + totalFrames * 1000, "every record accounted exactly once");
   assert.equal(h.counters.maxReadInFlight, 1, "single read in flight throughout");
   assert.equal(h.counters.readerCancels, 0, "the reader was never cancelled");
+});
+
+// ---------------------------------------------------------------------------
+// PR #173 review fixes (8f0977c): three drain / ownership-shadow defects.
+// A: post-append confirmation returned the old `flushing` chain, ignoring
+//    the batch the just-appended record joined.
+// B: the synchronous empty-chain confirmation fired before rec.settled's
+//    .then microtask, confirming over a synchronously-dequeued read.
+// C: ownedToks only pushed and ownedFront only advanced - history was
+//    strongly retained forever.
+// ---------------------------------------------------------------------------
+
+test("issue #154 review fix A: same-task healthy B then write fatal - B chains after held A and reset waits for B's callback", async () => {
+  const h = consumeHarness();
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(0);
+  h.closingSync(0);
+  h.term._hold = true;
+  ws.onmessage({ data: h.enc.encode("A").buffer });
+  await settle();
+  h.fireTimers(0); // stall flush: A handed to xterm, callback held
+  await settle(2);
+  assert.deepEqual(h.writes, ["A"], "A is in its held write callback");
+  assert.equal(h.term._held.length, 1);
+  // One synchronous task: healthy B first, then a write-rejecting frame.
+  // No settle() between the two feeds.
+  ws.onmessage({ data: h.enc.encode("B").buffer });
+  h.registry.writeReject = true;
+  ws.onmessage({ data: h.enc.encode("X").buffer });
+  await settle(3); // pump appends B and registers the drain; A still held
+  assert.equal(h.getResetEntry(), null, "no reset while A's callback is held");
+  // Release each serial-chain callback as it appears (A, then B): the
+  // reset must stay gated until B's own callback completes.
+  for (let i = 0; i < 4 && !h.getResetEntry(); i++) {
+    h.term._held.splice(0).forEach((cb) => cb());
+    await settle(3);
+  }
+  const entry = h.getResetEntry();
+  assert.ok(entry, "the reset lands after the whole A+B chain");
+  assert.deepEqual(h.writes, ["A", "B"],
+    "B - appended after A's flush - paints as the next serial write before reset");
+  assert.equal(entry.writes, 2, "reset entry sees both healthy writes");
+  assert.equal(entry.offset, 2, "A and B both accounted at reset entry");
+  assert.equal(entry.backlog, 1, "only the rejected X frame's wire byte stays counted");
+  assert.equal(h.statusLines.filter((s) => s.startsWith("stream reset")).length, 1,
+    "exactly one visible reset");
+  assert.equal(h.counters.maxReadInFlight, 1, "never a second concurrent read");
+  assert.equal(h.counters.readerCancels, 0, "the reader was never cancelled");
+});
+
+test("issue #154 review fix B: a synchronously-dequeued but unsettled read appends + flushes before reset", async () => {
+  const h = consumeHarness();
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(0);
+  h.closingSync(0);
+  h.term._hold = true;
+  ws.onmessage({ data: h.enc.encode("A").buffer });
+  await settle();
+  h.fireTimers(0);
+  await settle(2);
+  assert.deepEqual(h.writes, ["A"], "A handed to xterm, callback held");
+  // B appends into a batch while A's chain is busy; the batch then ages
+  // past the 50ms ceiling, so the loop-top gate pauses reading on the
+  // busy chain and the next frame (C) joins the same held batch.
+  ws.onmessage({ data: h.enc.encode("B").buffer });
+  await settle(2);
+  h.advance(60); // age gate: B's batch is now 60ms old
+  ws.onmessage({ data: h.enc.encode("C").buffer });
+  await settle(3);
+  assert.deepEqual(h.writes, ["A"], "BC stays in the batch behind A's held chain");
+  // D is fed while reading is paused: its chunk sits in the DS queue,
+  // unread. The next frame's write rejects (the first fatal).
+  const readsBeforeD = h.counters.readStarts;
+  ws.onmessage({ data: h.enc.encode("D").buffer });
+  h.registry.writeReject = true;
+  ws.onmessage({ data: h.enc.encode("X").buffer });
+  await settle(2);
+  assert.equal(h.counters.readStarts, readsBeforeD,
+    "reading paused by the age gate: D is still only in the DS queue");
+  assert.equal(h.getResetEntry(), null, "no reset while A's callback is held");
+  // Release A: the drain flushes BC onto the serial chain (held callback).
+  h.term._held.splice(0).forEach((cb) => cb());
+  await settle(3);
+  assert.deepEqual(h.writes, ["A", "BC"], "BC paints as one batch after A");
+  assert.equal(h.term._held.length, 1, "BC's callback is held");
+  assert.equal(h.getResetEntry(), null, "no reset while BC's callback is held");
+  // Release BC: reading resumes, D is taken from the DS queue, appended
+  // and flushed (held callback) before any reset can fire.
+  h.term._held.splice(0).forEach((cb) => cb());
+  await settle(4);
+  assert.deepEqual(h.writes, ["A", "BC", "D"], "D appended and flushed after BC");
+  assert.equal(h.writes.join(""), "ABCD", "all four healthy bytes painted");
+  assert.equal(h.term._held.length, 1, "D's callback is held");
+  assert.equal(h.session.ttyOffset, 3, "D not accounted before its callback");
+  assert.equal(h.getResetEntry(), null, "no reset while D's callback is held");
+  // Release D: only now does the reset run, with D accounted.
+  h.term._held.splice(0).forEach((cb) => cb());
+  await settle(3);
+  const entry = h.getResetEntry();
+  assert.ok(entry, "reset lands after D's callback");
+  assert.equal(entry.writes, 3, "reset entry sees A, BC and D");
+  assert.equal(entry.offset, 4, "D accounted at reset entry (old code reset at 3)");
+  assert.equal(entry.backlog, 1, "only the rejected X frame's wire byte stays counted");
+  assert.equal(h.statusLines.filter((s) => s.startsWith("stream reset")).length, 1,
+    "exactly one visible reset");
+  assert.equal(h.counters.maxReadInFlight, 1, "never a second concurrent read");
+  assert.equal(h.counters.readerCancels, 0, "the reader was never cancelled");
+});
+
+test("issue #154 review fix B control: a genuinely parked read with no healthy batch confirms the empty chain without a quiet timer", async () => {
+  const h = consumeHarness();
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(0);
+  h.closingSync(0);
+  ws.onmessage({ data: h.enc.encode("ok").buffer });
+  await settle();
+  h.fireTimers(0); // flush the healthy frame; the pump then parks on a read
+  await settle(3);
+  assert.deepEqual(h.writes, ["ok"]);
+  assert.equal(h.session.ttyOffset, 2);
+  h.registry.writeReject = true;
+  ws.onmessage({ data: h.enc.encode("X").buffer }); // write fatal, parked read
+  // No fireTimers(0) after the fatal: the drain must wake the parked
+  // read's wait and confirm the empty chain directly - no deadlock and
+  // no reliance on a quiet timer.
+  await settle(4);
+  const entry = h.getResetEntry();
+  assert.ok(entry, "empty-chain drain confirmed promptly (no timer fired)");
+  assert.equal(entry.writes, 1, "only the healthy prefix painted");
+  assert.equal(entry.offset, 2, "healthy prefix accounted at reset entry");
+  assert.equal(entry.backlog, 1, "only the rejected X frame's wire byte stays counted");
+  assert.equal(h.statusLines.filter((s) => s.startsWith("stream reset")).length, 1,
+    "exactly one visible reset");
+  assert.equal(h.counters.maxReadInFlight, 1);
+  assert.equal(h.counters.readerCancels, 0);
+});
+
+test("issue #154 review fix C: owned shadow physical retention stays bounded across many frames and a replay->live boundary", async () => {
+  const ownedSnapshots = [];
+  const h = consumeHarness({ ownedProbe: (s) => ownedSnapshots.push({ ...s }) });
+  h.connect();
+  const ws = h.toReady({ compress: true });
+  h.startSync(0); // replay: no closing sync yet
+  // 80 isolated one-byte replay frames, each drained at its quiet point.
+  for (let i = 0; i < 80; i++) {
+    ws.onmessage({ data: h.enc.encode("r").buffer });
+    await settle();
+    h.fireTimers(0);
+    await settle();
+    assert.equal(h.writes.length, i + 1, "replay frame " + i + " painted");
+  }
+  assert.equal(h.session.ttyOffset, 80, "replay bytes advanced from the start-sync base");
+  assert.equal(h.session.ttyBacklogBytes, 0);
+  const dropsBefore = ownedSnapshots.some((s, i) => i > 0 && s.front < ownedSnapshots[i - 1].front);
+  assert.ok(dropsBefore, "owned shadow compacted at least once before the sync boundary");
+  // Hard boundary after a compaction: the replay frame appends first
+  // (its token is captured live=false at feed), then the closing sync
+  // lands, then live frames feed (captured live=true). The ownership
+  // head walks to the live token as appends land (the documented
+  // one-frame head lag), so the boundary cut fires as soon as a live
+  // head is seen: the boundary frames must NOT all coalesce into one
+  // write, and paint-time accounting must still close the replay
+  // record and advance only the live records.
+  const writesBeforeBoundary = h.writes.length;
+  ws.onmessage({ data: h.enc.encode("replay-1").buffer });
+  await settle(2);
+  h.closingSync(9000);
+  for (const s of ["live-1", "live-2", "live-3", "live-4"]) {
+    ws.onmessage({ data: h.enc.encode(s).buffer });
+    await settle();
+  }
+  await advanceQuiet(h, 3);
+  assert.ok(h.writes.length - writesBeforeBoundary >= 2,
+    "hard flush across the closing sync, even after compaction (writes=" +
+      JSON.stringify(h.writes.slice(writesBeforeBoundary)) + ")");
+  assert.ok(h.writes.join("").includes("replay-1"), "replay frame still painted");
+  // Paint-time head lag (documented W9 residual) can attribute at most
+  // one live frame's tail to a replay head, so the cursor may run at
+  // most one live frame (6B) SHORT - it must never OVERSHOOT the live
+  // total, and the replay frame must never advance it.
+  const boundaryOffset = h.session.ttyOffset;
+  assert.ok(boundaryOffset >= 9000 + 18 && boundaryOffset <= 9000 + 24,
+    "boundary cursor within the one-frame head-lag bound (offset=" + boundaryOffset + ")");
+  assert.equal(h.session.ttyBacklogBytes, 0);
+  // 80 more isolated one-byte live frames.
+  const writesBeforeLive = h.writes.length;
+  for (let i = 0; i < 80; i++) {
+    ws.onmessage({ data: h.enc.encode("l").buffer });
+    await settle();
+    h.fireTimers(0);
+    await settle();
+    assert.equal(h.writes.length, writesBeforeLive + i + 1, "live frame " + i + " painted");
+  }
+  assert.equal(h.session.ttyOffset, boundaryOffset + 80,
+    "once the head has caught up, every live record accounted exactly once");
+  assert.equal(h.session.ttyBacklogBytes, 0);
+  assert.equal(h.session.ttyDecompressor.frameLedger.length, 1,
+    "the real ledger still consumes at paint time (last token remains)");
+  // Physical retention - not just the active suffix: the probe reports
+  // ownedToks.length itself at each append entry. On the uncompacted
+  // shadow it would reach the total frame count (162); bounded here.
+  const maxLen = Math.max(...ownedSnapshots.map((s) => s.length));
+  assert.ok(maxLen <= 64,
+    "physical ownedToks length bounded (max=" + maxLen + ") despite 162 frames");
+  assert.ok(maxLen < 162, "physical retention does not grow with total history");
+  let drops = 0;
+  for (let i = 1; i < ownedSnapshots.length; i++) {
+    if (ownedSnapshots[i].front < ownedSnapshots[i - 1].front) drops++;
+  }
+  assert.ok(drops >= 2, "multiple compaction cycles observed (drops=" + drops + ")");
+  assert.equal(h.counters.maxReadInFlight, 1);
+  assert.equal(h.counters.readerCancels, 0);
 });
