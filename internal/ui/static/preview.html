@@ -239,6 +239,13 @@
             background: var(--header-bg); color: var(--text-secondary);
             font-size: 12px; line-height: 1.5;
         }
+        #content .preview-image-wrap {
+            display: flex; align-items: center; justify-content: center;
+            height: 100%; padding: 16px;
+        }
+        #content .preview-image {
+            display: block; max-width: 100%; max-height: 100%;
+        }
     </style>
 </head>
 <body>
@@ -279,6 +286,8 @@
     var cachedDiff = null;
     var cachedContent = null;
     var cachedContentBytes = 0;
+    var cachedImageBlob = null;
+    var activeImageObjectURL = null;
     var contentFileType = 'text/plain';
     var activeLoadSeq = 0;
     var activeFormattedJob = null;
@@ -332,6 +341,7 @@
 
     // Tab switching
     function switchTab(tab) {
+        if (isRasterImageFile(filePath || fileName) && tab === 'diff') tab = 'formatted';
         activeTab = tab;
         document.querySelectorAll('#tabs button').forEach(function(b) { b.classList.remove('active'); });
         document.getElementById('tab-' + tab).classList.add('active');
@@ -412,6 +422,51 @@
         var dot = String(path || '').lastIndexOf('.');
         var ext = dot > slash ? String(path).substring(dot) : '';
         return extToLang(ext);
+    }
+
+    // Raster images get a single-tab (formatted-only) preview. SVG is
+    // intentionally excluded: it keeps the diff tab and only changes how
+    // the formatted view renders (as an image blob, never inlined markup).
+    function isRasterImageFile(path) {
+        var slash = String(path || '').lastIndexOf('/');
+        var dot = String(path || '').lastIndexOf('.');
+        if (dot <= slash) return false;
+        var ext = String(path).substring(dot).toLowerCase();
+        return ext === '.png' || ext === '.jpg' || ext === '.jpeg' ||
+            ext === '.gif' || ext === '.webp' || ext === '.bmp' ||
+            ext === '.avif' || ext === '.ico';
+    }
+
+    function isImageFileType(fileType) {
+        return String(fileType || '').indexOf('image/') === 0;
+    }
+
+    function revokeActiveImageURL() {
+        if (!activeImageObjectURL) return;
+        var url = activeImageObjectURL;
+        activeImageObjectURL = null;
+        if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+            try { URL.revokeObjectURL(url); } catch (err) {}
+        }
+    }
+
+    function showImagePreview(blob) {
+        if (!blob) return;
+        cancelActiveFormattedRender('replace');
+        formattedRenderCache = null;
+        revokeActiveImageURL();
+        var content = document.getElementById('content');
+        content.innerHTML = '';
+        var wrap = document.createElement('div');
+        wrap.className = 'preview-image-wrap';
+        var img = document.createElement('img');
+        img.className = 'preview-image';
+        img.alt = fileName;
+        img.src = URL.createObjectURL(blob);
+        activeImageObjectURL = img.src;
+        wrap.appendChild(img);
+        content.appendChild(wrap);
+        content.setAttribute('data-render-state', 'complete');
     }
 
     // Formatting/measurement helpers are deliberately independent of the DOM
@@ -535,6 +590,7 @@
     function loadTab(tab) {
         var content = document.getElementById('content');
         var loadSeq = ++activeLoadSeq;
+        revokeActiveImageURL();
         // Any tab change supersedes an in-flight adaptive render. Its loop
         // checks job.cancelled after every yield and stops before the next
         // chunk, so a late response cannot append into the new tab.
@@ -565,6 +621,13 @@
             return;
         }
 
+        if (cachedImageBlob !== null) {
+            endContentRequest(requestController);
+            if (loadSeq === activeLoadSeq && activeTab === 'formatted') {
+                showImagePreview(cachedImageBlob);
+            }
+            return;
+        }
         if (cachedContent !== null) {
             endContentRequest(requestController);
             if (loadSeq === activeLoadSeq && activeTab === 'formatted') {
@@ -588,17 +651,32 @@
             var ft = resp.headers.get('X-File-Type') || 'text/plain';
             var sizeHeader = parseInt(resp.headers.get('X-File-Size') || '', 10);
             var size = isFinite(sizeHeader) && sizeHeader >= 0 ? sizeHeader : 0;
+            if (isImageFileType(ft)) {
+                return resp.blob().then(function(blob) {
+                    return { blob: blob, fileType: ft, bytes: size || (blob && blob.size) || 0 };
+                });
+            }
             return resp.text().then(function(t) {
                 return { text: t, fileType: ft, bytes: size || t.length };
             });
         }).then(function(data) {
             endContentRequest(requestController);
-            cachedContent = data.text;
             contentFileType = data.fileType;
             cachedContentBytes = data.bytes;
             formattedRenderCache = null;
+            if (data.blob) {
+                cachedImageBlob = data.blob;
+                cachedContent = null;
+            } else {
+                cachedContent = data.text;
+                cachedImageBlob = null;
+            }
             if (loadSeq !== activeLoadSeq || activeTab !== 'formatted') return;
-            showFormatted(data.text, data.fileType, data.bytes);
+            if (data.blob) {
+                showImagePreview(data.blob);
+            } else {
+                showFormatted(data.text, data.fileType, data.bytes);
+            }
         }).catch(function(err) {
             endContentRequest(requestController);
             if (loadSeq !== activeLoadSeq || activeTab !== 'formatted') return;
@@ -1104,6 +1182,8 @@
 
     function showContentLoadError(err) {
         cancelActiveFormattedRender('error');
+        revokeActiveImageURL();
+        cachedImageBlob = null;
         formattedRenderCache = null;
         var content = document.getElementById('content');
         content.innerHTML = '';
@@ -1268,9 +1348,17 @@
     document.getElementById('tab-diff').addEventListener('click', function() { switchTab('diff'); });
     document.getElementById('tab-formatted').addEventListener('click', function() { switchTab('formatted'); });
 
-    // Init
+    window.addEventListener('pagehide', function() { revokeActiveImageURL(); });
+
+    // Init: raster images are decided from the extension before the first
+    // load, so ?tab=diff never issues a diff request for them.
     renderHeader();
-    if (activeTab === 'formatted') {
+    if (isRasterImageFile(filePath || fileName)) {
+        document.getElementById('tab-diff').style.display = 'none';
+        document.getElementById('tab-diff').classList.remove('active');
+        document.getElementById('tab-formatted').classList.add('active');
+        activeTab = 'formatted';
+    } else if (activeTab === 'formatted') {
         document.getElementById('tab-diff').classList.remove('active');
         document.getElementById('tab-formatted').classList.add('active');
     }

@@ -2232,7 +2232,11 @@ func (s *Server) handleWorktreeFileContent(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	fileType := detectFileType(filePath)
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if strings.HasPrefix(fileType, "image/") {
+		w.Header().Set("Content-Type", fileType)
+	} else {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
 	if fileType == "" {
 		w.Header().Set("X-File-Type", "unsupported")
 	} else {
@@ -2253,15 +2257,20 @@ func (s *Server) handleWorktreeFileContent(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "failed to read file", http.StatusInternalServerError)
 		return
 	}
-	if bytes.IndexByte(data, 0) >= 0 {
-		w.Header().Set("X-File-Type", "binary")
-		http.Error(w, "binary file not supported", http.StatusUnsupportedMediaType)
-		return
-	}
-	if !utf8.Valid(data) {
-		w.Header().Set("X-File-Type", "non-utf8")
-		http.Error(w, "file is not valid UTF-8 text", http.StatusUnsupportedMediaType)
-		return
+	// Raster images are opaque binary data; only they skip the text checks.
+	// SVG and all text types remain subject to the NUL and UTF-8 checks.
+	isRasterImage := strings.HasPrefix(fileType, "image/") && fileType != "image/svg+xml"
+	if !isRasterImage {
+		if bytes.IndexByte(data, 0) >= 0 {
+			w.Header().Set("X-File-Type", "binary")
+			http.Error(w, "binary file not supported", http.StatusUnsupportedMediaType)
+			return
+		}
+		if !utf8.Valid(data) {
+			w.Header().Set("X-File-Type", "non-utf8")
+			http.Error(w, "file is not valid UTF-8 text", http.StatusUnsupportedMediaType)
+			return
+		}
 	}
 	_, _ = w.Write(data)
 }
@@ -6592,10 +6601,10 @@ func isSensitiveFile(path string) bool {
 	return false
 }
 
-// detectFileType returns the preview type for a supported text file, or the
-// empty string when the file has no registered formatter. An empty result is a
-// hard block: the content handler must not send bytes for it and the frontend
-// must not guess a renderer or parse it as plain text.
+// detectFileType returns the preview type for a supported text or image
+// file, or the empty string when the file has no registered formatter. An
+// empty result is a hard block: the content handler must not send bytes for
+// it and the frontend must not guess a renderer or parse it as plain text.
 func detectFileType(path string) string {
 	ext := strings.ToLower(filepath.Ext(path))
 	switch ext {
@@ -6606,11 +6615,27 @@ func detectFileType(path string) string {
 		".rb", ".php", ".lua", ".dart", ".cs", ".r", ".pl", ".pm", ".ex", ".exs",
 		".hs", ".clj", ".cljs", ".html", ".htm", ".css", ".scss", ".sass", ".less",
 		".json", ".yaml", ".yml", ".toml", ".sh", ".bash", ".zsh", ".fish", ".vue",
-		".svelte", ".xml", ".svg", ".sql", ".graphql", ".gql", ".proto", ".tf",
+		".svelte", ".xml", ".sql", ".graphql", ".gql", ".proto", ".tf",
 		".tfvars", ".mk", ".diff", ".patch", ".ini", ".cfg", ".conf", ".dockerfile":
 		return "text/x-code"
 	case ".txt", ".log", ".csv", ".tsv", ".text", ".textproto":
 		return "text/plain"
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".bmp":
+		return "image/bmp"
+	case ".avif":
+		return "image/avif"
+	case ".ico":
+		return "image/vnd.microsoft.icon"
+	case ".svg":
+		return "image/svg+xml"
 	}
 	switch strings.ToLower(filepath.Base(path)) {
 	case "dockerfile", "containerfile", "makefile", "gnumakefile", "rakefile",
