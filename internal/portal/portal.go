@@ -25,6 +25,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/shirou/gopsutil/v4/process"
+
 	"myworktree/internal/authn"
 	"myworktree/internal/config"
 	"myworktree/internal/redact"
@@ -217,6 +219,10 @@ const (
 	cleanupInterval = 5 * time.Minute
 	// tcpProbeTimeout matches the list-side dial timeout in isProcessAlive.
 	tcpProbeTimeout = 1 * time.Second
+	// pidReuseStartTolerance absorbs RFC3339 second truncation (<1 s) and OS
+	// process-start rounding (~1 s on Linux btime+jiffies, ms on Darwin) when
+	// comparing a process start time against a written heartbeat stamp.
+	pidReuseStartTolerance = 10 * time.Second
 )
 
 // tcpProbe is injectable for tests, mirroring the tsStatus seam above.
@@ -226,6 +232,30 @@ var tcpProbe = func(port int, timeout time.Duration) error {
 		return err
 	}
 	return conn.Close()
+}
+
+var errProcessStartTimeUnavailable = errors.New("portal: process start time unavailable")
+
+// processStartTime is injectable for tests, mirroring tcpProbe. Production
+// opens a FRESH gopsutil handle per lookup because Process caches CreateTime
+// on the struct — reusing a handle across sweeps would answer a dead owner's
+// cached start time after its PID was recycled.
+var processStartTime = func(pid int) (time.Time, error) {
+	if pid <= 0 || int64(int32(pid)) != int64(pid) {
+		return time.Time{}, errProcessStartTimeUnavailable
+	}
+	p, err := process.NewProcess(int32(pid))
+	if err != nil {
+		return time.Time{}, err
+	}
+	ms, err := p.CreateTime()
+	if err != nil {
+		return time.Time{}, err
+	}
+	if ms <= 0 {
+		return time.Time{}, errProcessStartTimeUnavailable
+	}
+	return time.UnixMilli(ms), nil
 }
 
 type portalStatus struct {
@@ -807,10 +837,10 @@ func removeStaleRegistration(path string, reg registration, reason string) {
 		reg.InstanceID, filepath.Base(path), reg.PID, reg.Port, reg.RepoName, reason, err)
 }
 
-// decideRegistrationCleanup is the pure decision matrix cleanupStaleRegistrations
-// applies to an EXTERNAL registration file (issue #131). The owner daemon
-// rewrites its file with a fresh HeartbeatAt every heartbeat interval
-// (defaultHeartbeatInterval = 60 s in production), so:
+// decideRegistrationCleanup is the decision matrix cleanupStaleRegistrations
+// applies to an EXTERNAL registration file (issue #131, extended for PID reuse
+// by issue #171). The owner daemon rewrites its file with a fresh HeartbeatAt
+// every heartbeat interval (defaultHeartbeatInterval = 60 s in production), so:
 //
 //  1. PID not alive                        → remove, reason "pid-exited"
 //  2. PID alive, legacy/missing heartbeat → keep (no TCP-based deletion
@@ -823,25 +853,34 @@ func removeStaleRegistration(path string, reg registration, reason string) {
 //  5. PID alive, lease expired, TCP fails → remove, reason
 //     "lease-expired-tcp-unreachable"
 //
+// Inside the expired-lease branch, BEFORE the Port/TCP checks of cells 4/5, a
+// PID-reuse gate runs: if processStartTime(reg.PID) is strictly after
+// heartbeat + pidReuseStartTolerance AND not after now, the process now holding
+// reg.PID started after HeartbeatAt was written, so it cannot be the process
+// that wrote that heartbeat (the original PID exited and was recycled). That
+// verdict removes with reason "pid-reused" without a TCP dial, because
+// reg.Port may now be listened by a DIFFERENT daemon on a persisted repo port
+// — previously cell 4 kept such files forever (issue #171). A lookup error, a
+// start within tolerance, or a start after now (backward clock-step guard)
+// falls through to cells 4/5 unchanged.
+//
 // THIS MATRIX IS THE ONLY AUTHORITY on the cleanup side: nothing else in the
 // cleanup path may re-judge liveness, and cleanup never deletes on a verdict
 // it does not return here.
 //
-// Cell 5 is the ONE INTENTIONAL EXCEPTION to the semantics the /api/list side
-// reports. The list side (isProcessAlive) still says alive=true for a live PID
-// whose TCP probe fails, while cleanup may delete the same registration at
-// cell 5 and log reason=lease-expired-tcp-unreachable. That asymmetry is
-// deliberate and bounded: the list is a display judgement, the matrix is an
-// irreversible one, and a still-live owner's next successful heartbeat rebuilds
-// the file within one heartbeat interval.
+// Cell 5 (and a false-positive "pid-reused" verdict) is bounded by the same
+// self-heal: the list is a display judgement, cleanup is a file removal, and a
+// still-live owner's next successful heartbeat rebuilds the file whole within
+// one heartbeat interval. "pid-reused" can also differ from the list's PID-only
+// alive display, for the same reason as cell 5.
 //
-// A port-less registration (Port <= 0) cannot be TCP-probed, so it can never
-// be disproved and is kept (same precedence the list side gives it).
+// A port-less registration (Port <= 0) of a PID that is NOT proven reused
+// cannot be TCP-probed, so it is kept.
 // Residual risk (accepted, see plan): a daemon SIGSTOPped for longer than
 // registrationLease with a full listen backlog could be deleted — and even
 // then the owner's next heartbeat rewrite self-heals it within one heartbeat
-// interval after it resumes. tcpProbe is read as a package var so tests can
-// inject results; now is a parameter so tests stay fast.
+// interval after it resumes. tcpProbe and processStartTime are package vars so
+// tests can inject results; now is a parameter so tests stay fast.
 func decideRegistrationCleanup(reg registration, now time.Time) (remove bool, reason string) {
 	if !pidAlive(reg.PID) {
 		return true, "pid-exited"
@@ -857,6 +896,9 @@ func decideRegistrationCleanup(reg registration, now time.Time) (remove bool, re
 	if now.Sub(heartbeat) <= registrationLease {
 		return false, ""
 	}
+	if processStartedAfterHeartbeat(reg.PID, heartbeat, now) {
+		return true, "pid-reused"
+	}
 	if reg.Port <= 0 {
 		return false, ""
 	}
@@ -864,6 +906,20 @@ func decideRegistrationCleanup(reg registration, now time.Time) (remove bool, re
 		return false, ""
 	}
 	return true, "lease-expired-tcp-unreachable"
+}
+
+// processStartedAfterHeartbeat proves PID reuse for an expired heartbeat: a
+// live owner that wrote HeartbeatAt itself started no later than that write
+// (allowing pidReuseStartTolerance for RFC3339 second truncation and OS start
+// rounding). A strictly later start — not dated after now — belongs to a
+// different, newer process holding the recycled PID. Lookup failures fail safe
+// to false (the existing TCP/lease cells decide).
+func processStartedAfterHeartbeat(pid int, heartbeat, now time.Time) bool {
+	start, err := processStartTime(pid)
+	if err != nil {
+		return false
+	}
+	return start.After(heartbeat.Add(pidReuseStartTolerance)) && !start.After(now)
 }
 
 // pidAlive is the single PID-existence check shared by both sides (cleanup's

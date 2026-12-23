@@ -2121,8 +2121,9 @@ func TestDecideRegistrationCleanup_FreshHeartbeatSurvivesTcpFailure(t *testing.T
 	}
 }
 
-// Matrix cell 4: PID alive + lease expired + TCP reachable → keep.
+// Matrix cell 4: PID alive (not reused) + lease expired + TCP reachable → keep.
 func TestDecideRegistrationCleanup_LeaseExpiredTcpReachableKept(t *testing.T) {
+	installProcessStartTimeStub(t, genuineOwnerProcessStart)
 	remove, reason := decideRegistrationCleanup(registration{
 		InstanceID:  "expired-reachable",
 		PID:         os.Getpid(),
@@ -2138,6 +2139,7 @@ func TestDecideRegistrationCleanup_LeaseExpiredTcpReachableKept(t *testing.T) {
 // Safe because the owner's heartbeat rewrites the file whole within one
 // heartbeatInterval if the verdict was wrong.
 func TestDecideRegistrationCleanup_LeaseExpiredTcpUnreachableRemoved(t *testing.T) {
+	installProcessStartTimeStub(t, genuineOwnerProcessStart)
 	remove, reason := decideRegistrationCleanup(registration{
 		InstanceID:  "expired-unreachable",
 		PID:         os.Getpid(),
@@ -2149,9 +2151,10 @@ func TestDecideRegistrationCleanup_LeaseExpiredTcpUnreachableRemoved(t *testing.
 	}
 }
 
-// A port-less registration cannot be TCP-probed, so it can never be
-// disproved — kept even with an expired lease.
+// A port-less registration of a non-reused PID cannot be TCP-probed, so it
+// cannot be disproved — kept even with an expired lease.
 func TestDecideRegistrationCleanup_NoPortNeverRemoved(t *testing.T) {
+	installProcessStartTimeStub(t, genuineOwnerProcessStart)
 	remove, reason := decideRegistrationCleanup(registration{
 		InstanceID:  "no-port",
 		PID:         os.Getpid(),
@@ -2164,6 +2167,7 @@ func TestDecideRegistrationCleanup_NoPortNeverRemoved(t *testing.T) {
 }
 
 func TestCleanupStaleRegistrations_MatrixAndRemovalLogs(t *testing.T) {
+	installProcessStartTimeStub(t, genuineOwnerProcessStart)
 	tmpDir := t.TempDir()
 	p := newTestPortal(Config{
 		PortalPort:  12352,
@@ -2964,6 +2968,7 @@ func TestStartLogsInitialRegistrationWriteFailure(t *testing.T) {
 // for the wiring — a hand-called writeRegistration would prove neither the tick
 // nor the sweep (issue #131).
 func TestCell5DeletionThenHeartbeatRestores(t *testing.T) {
+	installProcessStartTimeStub(t, genuineOwnerProcessStart)
 	tmpDir := t.TempDir()
 
 	// PortalPort is held by a live listener so claimerLoop USUALLY cannot bind
