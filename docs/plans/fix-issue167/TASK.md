@@ -3,7 +3,7 @@
 > **配套计划**：[PLAN.md](PLAN.md)（APPROVED v4）<br>
 > **日期**：2026-12-23<br>
 > **基线**：`25fcc53`（`develop`）<br>
-> **状态**：T01、T02 已完成（Phase 0 设计交付与 owner 评审通过）；T03、T04 已完成（Phase A0 后端生命周期与 Restart/Store/API 预期 RED 合同测试）；T05–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
+> **状态**：T01–T05 已完成（Phase 0 设计交付/owner 评审与 Phase A0 确定性竞争夹具/合同测试交付；A0 合同在旧实现上为预期 RED）；T06–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
 > **目标**：把 PLAN 的设计、状态机、进程回收、Restart alias、前端接续、真实验收、文档、隐私与清理要求拆成可独立派发、可验证、可返工的任务
 
 ## 0. 执行规则
@@ -62,7 +62,7 @@
 | T02 | owner 设计评审并解除视觉实现门禁 | Phase 0 | T01 | 已完成 |
 | T03 | 建立启动/停止/失败回收的确定性后端夹具与合同测试 | Phase A0 | 无 | 已完成 |
 | T04 | 建立 Restart、Store、单快照和 API 的合同测试 | Phase A0 | T03 | 已完成 |
-| T05 | 建立真实前端源码 harness、Node 合同测试与 Go wrapper | Phase A0 | 无 | 未开始 |
+| T05 | 建立真实前端源码 harness、Node 合同测试与 Go wrapper | Phase A0 | 无 | 已完成 |
 | T06 | 定义持久化生命周期字段与七态迁移纯规则 | Phase A | T03 | 未开始 |
 | T07 | 实现代际绑定的单一迁移仲裁器与短锁边界 | Phase A | T06 | 未开始 |
 | T08 | 实现普通 Start 的 startOperation 与完整取消窗口 | Phase A | T07 | 未开始 |
@@ -239,16 +239,16 @@ go test -count=1 ./internal/framework ./internal/store ./internal/app -run '^Tes
 
 **执行步骤**：
 
-- [ ] 复用现有 `web_status_sync`/`web_ghost_select` 的 source-slice 与 fake DOM 风格，建立可控 deferred fetch、refresh 序号、timer、iframe identity、load/error 事件和 renderer 调用日志。
-- [ ] 添加七态文案、class、图形/文本、ARIA、按钮、iframe 可见性和完整重绘用例；包含 exited 0、恢复未确认诊断、非颜色提示。
-- [ ] 添加 pending 的 id/action/generation、迟到响应、状态驱动释放、有界确认超时；普通新建在首个 await 前建立 createPending，deferred 响应双击仅一次 POST。
-- [ ] 添加 createPending 响应后映射服务器 ID、错误/网络不确定/超时释放且不自动重发；模拟两个浏览器页的独立 create 不得被误合并。
-- [ ] 添加 created_at 计时在 reload/切 tab 后不归零，frame loading 不另造进程启动失败。
-- [ ] 添加 replacements 在自动选择前接续、last-known kind 停用/销毁旧 frame、唯一/多实例、连续替换、迟到 410 与用户已切换的保护。
-- [ ] 添加 alias 目标首份缺失时下一份恢复、复核在 finally 后调度一次、无 `await refresh()` 自等待、无重叠 refresh、手动 Retry 和取消 replacementRetry。
-- [ ] 添加同 ID 连续导航、旧 load/error、初始空文档、Reload/Retry 导航代际；后台终态清理、unknown/not-found/replaced 文案与 PTY 分类不变。
-- [ ] 添加 dsh 缺失依赖恢复也走统一 operation helper、active-only info/scope 请求预算不扩大、lastKnownByID 在替换/not-found/delete 后回收。
-- [ ] 新建 Go wrapper 直接执行该 Node 文件；Node 不存在可 Skip，但交付门禁必须直接运行 Node 并证明 0 Skip。
+- [x] 复用现有 `web_status_sync`/`web_ghost_select` 的 source-slice 与 fake DOM 风格，建立可控 deferred fetch、refresh 序号、timer、iframe identity、load/error 事件和 renderer 调用日志。
+- [x] 添加七态文案、class、图形/文本、ARIA、按钮、iframe 可见性和完整重绘用例；包含 exited 0、恢复未确认诊断、非颜色提示。
+- [x] 添加 pending 的 id/action/generation、迟到响应、状态驱动释放、有界确认超时；普通新建在首个 await 前建立 createPending，deferred 响应双击仅一次 POST。
+- [x] 添加 createPending 响应后映射服务器 ID、错误/网络不确定/超时释放且不自动重发；模拟两个浏览器页的独立 create 不得被误合并。
+- [x] 添加 created_at 计时在 reload/切 tab 后不归零，frame loading 不另造进程启动失败。
+- [x] 添加 replacements 在自动选择前接续、last-known kind 停用/销毁旧 frame、唯一/多实例、连续替换、迟到 410 与用户已切换的保护。
+- [x] 添加 alias 目标首份缺失时下一份恢复、复核在 finally 后调度一次、无 `await refresh()` 自等待、无重叠 refresh、手动 Retry 和取消 replacementRetry。
+- [x] 添加同 ID 连续导航、旧 load/error、初始空文档、Reload/Retry 导航代际；后台终态清理、unknown/not-found/replaced 文案与 PTY 分类不变。
+- [x] 添加 dsh 缺失依赖恢复也走统一 operation helper、active-only info/scope 请求预算不扩大、lastKnownByID 在替换/not-found/delete 后回收。
+- [x] 新建 Go wrapper 直接执行该 Node 文件；Node 不存在可 Skip，但交付门禁必须直接运行 Node 并证明 0 Skip。
 
 **最小验证 / 预算**：
 
@@ -260,6 +260,14 @@ go test -count=1 ./internal/ui -run '^TestWebLifecycleHandling$'
 各一轮；A0 只要求 harness 自检绿、旧行为合同红。无浏览器预算。
 
 **完成证据**：被测源码确为 shipped 文件；PLAN §8.1 前端十条均有对应用例；Go wrapper 指向同一文件，后续不会只跑 wrapper 却遗漏 Node 直接证据。
+
+**完成记录（2026-12-24）**：仅新增 `internal/ui/testdata/web_lifecycle.test.mjs` 与 `internal/ui/web_lifecycle_test.go`，产品文件与既有测试零改动（冻结 iPadOS 机制未触碰）。harness 在同一 `vm` context 按生产 `<script>` 顺序整载 shipped `framework.js`、`kinds/renderer.js`、真实 `opencode_web.js`、`dsh_web.js` 和 `index.html` 完整 inline `<script>`（PTY 用契约 spy 替代以避免加载 xterm，不影响被测 Web/框架代码原文），从 shipped 静态 `<body>` 解析真实 DOM 树；self-check 用字符串全等 + SHA-256 证明被测脚本与磁盘原文完全一致。共 **6 个 self-check + 20 个 contract**（全部顶层扁平 `test()`，无 `t.test`/`describe` 子测试，0 Skip、0 todo）；`ISSUE167_LIFECYCLE_SELF_CHECK=1` 时只注册 self-check，使其单独运行即为 0 skipped / 0 todo 全绿。
+
+独立验证结果（Node v24.19.0，go 命令用任务自有隔离 `GOCACHE`/`TMPDIR`/`HOME`/`XDG_CONFIG_HOME`）：
+- `ISSUE167_LIFECYCLE_SELF_CHECK=1 node --test internal/ui/testdata/web_lifecycle.test.mjs` → exit **0**（6 pass / 0 fail / 0 skipped / 0 todo）。
+- `ISSUE167_LIFECYCLE_SELF_CHECK=1 go test -count=1 -v ./internal/ui -run '^TestWebLifecycleHandling$'` → exit **0**，`--- PASS` 非 SKIP，日志内嵌 Node `6 pass / 0 fail / 0 skipped`。
+- `node --test internal/ui/testdata/web_lifecycle.test.mjs`（T05 卡原文命令）→ exit **1（A0 预期 RED）**：`tests 26 / pass 6 / fail 20 / skipped 0 / todo 0 / cancelled 0`；`--test-reporter=tap` 下 20 个 `not ok` 块 **20/20** 均为 `code: 'ERR_ASSERTION'` / `name: 'AssertionError'`，`TypeError`/`ReferenceError`/`ERR_TEST_FAILURE`/`uncaughtException`/`unhandledRejection` 命中 **0**，`precondition` 失败 **0**，最大单合同 `duration_ms` 在主集成者两轮独立运行中分别约 **644.8ms** 与 **656.4ms**（14 个独立 harness 的 iframe 矩阵；这是实测值而非上限，其余合同均 <200ms）。
+- `go test -count=1 ./internal/ui -run '^TestWebLifecycleHandling$'`（T05 卡原文 Go wrapper 命令）→ A0 退出码 **1**（wrapper 直接执行同一 Node 文件含 20 个预期 RED 合同，未放宽断言凑绿；`-v` 日志内嵌同一 `pass 6 / fail 20 / skipped 0 / todo 0` 汇总），self-check 模式下同一 wrapper `--- PASS` 且 exit 0。详见 §9 T05 执行记录。
 
 ---
 
@@ -1213,3 +1221,51 @@ git diff --check
   - 后续 fixture 适配提醒（非本任务改动）：T16 给 `store.State` 增加 `Replacements map[string]string` 字段时，`internal/framework/issue167_lifecycle_fixture_test.go` 中的 `issue167CloneState` 需同步深拷贝该 map，避免 fake store `Load`/`SaveWithVersion` 共享 map 别名导致提交前原地污染。T04 按边界未修改 T03 测试文件。
 - **隐私与敏感信息检查**：对 3 个新文件、`TASK.md` diff 与 commit message 逐文件扫描 token 及前后缀、`sk-`/`Bearer `、API key、密码、私钥、私网/VPN/Tailscale IP、本机主机名/账户名及 `/home/<user>` 绝对路径、邮箱/手机号、真实 PTY/会话/浏览器 URL，均为 0 命中，并以本机已知敏感串做 `grep -F` 固定串复核 0 命中。测试只用合成 ID、`/synthetic/wt`、loopback `127.0.0.1` 与合成端口字符串，`AuthToken` 为空。
 - **进程、端口、缓存与临时资源清理**：全程仅用进程内 `httptest.NewRecorder` + `ServeHTTP` 与内存/临时文件 store，未开 socket/listener、未启动 daemon/浏览器/npm/子进程；验证结束后无残留 `*.test` 进程。T04 临时缓存目录、原始 `.json`/`.log` 证据文件与 `/tmp` 下扫描临时文件均在提交前删除。
+
+### T05 执行记录（2026-12-24）
+
+- **任务 ID / 基线 / worktree**：T05；基线 `3b4a250`（T04 原子提交后的分支 `plan/issue167-web-ui-lifecycle`）；在当前专用 worktree `issue167-web-ui-lifecycle` 串行实现与验证。
+- **实际修改文件**：仅新增 `internal/ui/testdata/web_lifecycle.test.mjs` 与 `internal/ui/web_lifecycle_test.go` 并更新本文件（顶部状态行、T05 看板/勾选/完成记录、§9 追加）。产品 HTML/CSS/JS、冻结 iPadOS 资产、既有测试、`PLAN.md` 全部零改动。
+- **harness 设计摘要**：
+  - 同一 `vm.createContext(sandbox)`（`window`/`self` 指向 sandbox 自身）按生产 script 顺序整载 `framework.js` → `kinds/renderer.js` → PTY 契约 spy（避免加载 xterm）→ 真实 `opencode_web.js` → 真实 `dsh_web.js` → `index.html` inline `<script>` 原文；T21–T24 在 `index.html` 新增顶层 helper/常量自动同域可见，不漏切。self-check 对全部脚本原文做字符串全等与 SHA-256 校验，证明被测源码确为 shipped 文件。
+  - 从 shipped 静态 `<body>` 解析真实 DOM（栈式 HTML 解析，文本/元素节点、属性/class/dataset/hidden/disabled 双向同步、`isConnected`、dialog `HTMLDialogElement.prototype` 包装、`innerHTML` 解析、`onclick` 字符串沙盒内执行、`addEventListener` 与 `onload`/`onerror` 双支持）；选择器引擎支持 tag/`.class`/`#id`/`[attr]`/`[attr="val"]`/后代/子代/逗号；`buttonVisible` 沿祖先链检查 `hidden`/`display:none`（且主操作按钮排除 dialog 内按钮）。
+  - 假时钟接管 timer/interval 与 `Date.now`（boot 排空后 `clock.clearAll()` 清除 `init()` 注册的周期轮询，再进入测试场景），测试侧 `settle()` 仅用微任务与真实 `setImmediate`（无真实 `setTimeout` 睡眠、无 `Promise.race` 超时）；fake `fetch` 提供 `holdNext`/`respondOnce`/默认按路径快照响应与深拷贝隔离、请求日志与并发统计，全部 promise 预挂旁路 catch 并监控 `unhandledRejection`；renderer 方法原地包装记录有序调用日志并执行原方法；iframe 记录 `src`/`contentWindow.location.reload()`/`location.href` 导航动作计数以验证真实 Reload 触发导航；`currentFrame` 每次导航后重新解析当前 iframe 元素。
+  - 直接读取 PLAN/TASK 用反引号明确命名的合同状态字段（`pendingAction` 的 `{id, action, generation}` 与 `{createPending:true, worktreeID, action:"create", generation}`、`lastKnownByID={id:{kind,worktree_id}}`），在 `vm` 内用 `typeof` 安全读取词法绑定/`window`/`state` 并在宿主投影为纯标量（未定义时返回 `present:false`/`null`，基线不抛 `ReferenceError` 而走值断言失败；self-check 只校验读取器类型安全与纯投影函数对普通对象/Map-like 的映射，不断言基线空值）。
+- **self-check（6 个，基线与目标实现均全绿）**：shipped 原文/hash 与静态 body/dialog/glyph 选择器解析；deferred fetch `holdNext`/`respondOnce`/默认快照与并发统计；假时钟与 `Date.now` 确定性；iframe 身份/`load`/`error` 事件/renderer 日志与旧回调捕获；核心入口 happy path 零 console error、零 alert；纯检查 helper（含按钮矩阵、`buttonVisible` 隐藏祖先、glyph 选择器、pending/lastKnown 投影普通对象与 Map-like）负向自检。
+- **20 个合同用例全名 → Contract owner 与覆盖映射**（全部名称前缀 `contract:`，后缀如下）：
+  1. `seven-state tab presentation matrix shared across dsh and opencode`（T21）：七态 × 两 kind tab 可见英文标签、`title`/`aria-label`、状态 class、glyph `aria-hidden="true"` 与非颜色提示；Restart 来源标签；两 kind 共用标签。
+  2. `seven-state action button matrix and Retry Stop state`（T21）：七态 Start/Stop/Delete/Restart 按钮可见与 enabled/disabled 矩阵；`stopping` 禁 Start/Delete 且无 Restart，`Retry Stop` attempt 中 disabled、失败后 enabled（祖先可见性过滤）。
+  3. `seven-state web iframe visibility and interaction matrix`（T21+T24）：七态 × 两 kind iframe 可见性/保留与交互门（running ready 可见、unhealthy 保留 iframe 且显示 `last_error`、starting 不就绪/不可交互、stopping 旧 iframe 不可交互、终态不作可交互主视图）。
+  4. `complete repaint clears stale title reason elapsed aria and buttons`（T21）：同实例连续状态切换完整覆盖标题/原因/计时/ARIA（`title`/`aria-label` 自身含当前状态词且不含上一状态词，不由可见文本兜底）/按钮，不残留旧值；计时按 `created_at` 校验精确秒数。
+  5. `exited exit code zero and nonzero and recovery unconfirmed diagnostics`（T21）：`Exited` 与 `Stopped` 区分、`exit_code` 0 与非 0 显示、`recovery_unconfirmed` 英文诊断且不冒充进程已回收，普通 stopped 不误显示。
+  6. `pending Stop and Restart synchronously disable submit and merge duplicate calls`（T23）：直接读 `pendingAction` 断言 `{id,action,generation}`（含正确 `id`/`action`/非空 `generation` 且无 `createPending`）、动作自身提交按钮同步 disabled、重复调用合并 1 POST、响应后 pending 释放。
+  7. `late operation response does not overwrite manual switch or newer pending generation`（T23）：手动切换后迟到响应不强制切回；同 ID 操作 1 超时释放后建立操作 2 pending，迟到操作 1 完成不得清除/替换操作 2 的 `{id,action,generation}` 或改变选择、不自动重发第 3 个 POST。
+  8. `pending releases on status confirmation and bounded timeout shows unconfirmed only`（T23）：POST 仍挂起时轮询到明确 `stopped` 即直接断言 `pendingAction` 释放；有界确认超时窗（60s 假时钟分段观察）显示 unconfirmed 文案且不推断成功/失败、不重发 POST。
+  9. `createPending before first await blocks double click during dsh capability check and maps server id`（T23）：首个 dsh capability await 前直接断言 `{createPending:true,worktreeID,action:"create",generation}` 且无服务器 `id`、Start 按钮 disabled；双击仅 1 创建 POST；响应后映射服务器 ID 并释放 pending。
+  10. `createPending network ambiguity and explicit error never auto resend and release pending`（T23）：网络 reject 后确认刷新、不自动重发 POST、不弹误导确定失败 alert、释放 pending；网络不确定与显式 400 均断言 `pendingAction` 记录本身释放；显式错误后可由用户再次显式创建。
+  11. `two browser pages have independent createPending and do not merge creates`（T23）：两个独立 `vm` 页各自同步建立 `createPending` 与禁用、各发 1 次 POST（总 2 不被误合并）、各自映射服务器 ID（注释与记录明确 realm-local 验证边界：两个隔离 `vm` 不共享 `localStorage`/跨页通道，跨页共享机制不在本 harness 观察面，且 PLAN 本就不设跨标签幂等键）。
+  12. `starting elapsed from created_at survives switch and slow start never fabricates failure`（T21+T24）：基于 `created_at` 的经过时间切 tab 与模拟 reload 后不归零；>60s 仍 `Starting` 且无独立 60s 失败或伪百分比。
+  13. `frame loading tracks iframe document load with navigation generation`（T24）：running 文档 `load` 前 loading 保持、初始空文档 load 不提前 ready、当前 `load` 后 ready；长 loading 出现 enabled `Reload` 后**真实点击 `Reload`**（断言导航动作计数实际增加、重新进入 loading、每次重取当前 iframe），旧导航捕获的 `load`/`error` 回调不完成新代际、当前 `load` 完成且进程保持 `Running`。
+  14. `refresh resolves replacement before auto select using last known kind teardown`（T22）：唯一实例、异常残留旧行、旧行已消失三场景先于普通 auto-select 接续到 `newID`，先 `deactivate` 旧 renderer 与 `destroyFrame` 旧 frame 再 `activate` successor（日志顺序严格 `destroy/deactivate < activate`）。
+  15. `replacement single hop consecutive and last known metadata reclaimed after notfound and delete`（T22）：连续替换单跳直达；直接断言 `lastKnownByID` 存在且含跟踪实例 `{kind:"dsh-web"}` 条目，随后在替换完成、当前目标删除（含 alias 回收）与确认 not-found 后对应键已被删除且后续不复活。
+  16. `late 410 follows replacement only when generation and selection still current`（T22+T23）：当前选择下 410 接续到 `new_id` 且无 `alert`；用户手动切换后迟到 410 不切回且无 `alert`。
+  17. `missing replacement target preserves placeholder schedules one retry after finally without overlap`（T22）：目标缺失保留本地占位不跳无关实例、首 `refresh` 无自等待完成且 `refreshInFlight` 清空、`maxActiveRefresh<=1` 与 `maxInFlightInstances<=1` 无重叠；`fireReplacementCheck` 按 100ms 步进假时钟（最多 30s）直到首个新列表 GET 即停（不以固定 N 批其他 timer 计数限制）；断言恰一次自动复核、60s 无自动重试风暴、手动 Retry 后接续、下一份一致快照恢复、手动切换取消 retry。
+  18. `refresh cleans all tracked web terminal frames and keeps active-only request budget`（T24）：后台非 active stopped/failed Web iframe 同时从 DOM 断开且从 renderer `_frames` 移除、后续假时钟无其 info/scope 请求，cleanup 当次后台 info/scope 增量 0，active-only 预算不扩大，active 正例保留，网络失败保留最后已知状态。
+  19. `web unknown not-found replaced branches distinct and PTY classification unchanged`（T24）：真实协议输入（中性 ID 避免实例名自含状态词）：Web `status:"unknown"` 显示 unknown 指示而非 Stopped/PTY；alias 回收且行消失的确认 not-found 经 renderer `destroyFrame` 清理、做普通选择修正且不复活旧元数据；`replacements` replaced 分支选 successor 且不画旧 Stopped；PTY `isInstanceTerminalStatus` 对 running/stopped/unknown 分类不变。
+  20. `dsh missing dependency recovery uses unified operation pending and selects new server id`（T23）：真实 `_chooseMissingAction` 的 npx 与 install 两步路径，npx/install 后续 restart leg 直接断言统一 `{id,action,generation}` `pendingAction`（非仅私有 `setBusy`），restart 挂起时重复 `restartInstance` 合入使 restart POST 仍为 1，完成后选择响应 new ID 并激活 new ID、无 `alert`。
+- **PLAN §8.1 前端 bullets 核对**：当前 `PLAN.md` §8.1 前端原文为 **10 条**（与 T05 卡“前端十条”一致），上述 20 个合同覆盖全部 10 条（第 10 条的 `auth-latch/scope/delete/ghost-select` 既有测试不回归由“既有测试文件零改动且当前全绿”直接佐证，T21–T24 后仍由 T25 门禁复核）。T05 卡 9 步亦逐步覆盖（步骤 1 由 6 个 self-check 与 harness 机制覆盖，步骤 2 由 1–5 号合同覆盖，步骤 3–4 由 6–11、20 号覆盖，步骤 5 由 12–13 号覆盖，步骤 6 由 14–16 号覆盖，步骤 7 由 17 号覆盖，步骤 8 由 13、18、19 号覆盖，步骤 9 由 15、18、20 号覆盖，Go wrapper 步骤由 `TestWebLifecycleHandling` 与下述运行证据覆盖）。
+- **执行的命令、退出码与关键结果**（`go` 命令使用任务自有 `/var/tmp` 隔离 `GOCACHE`/`TMPDIR`/`HOME`/`XDG_CONFIG_HOME`；Node v24.19.0 在 PATH 上）：
+  1. `ISSUE167_LIFECYCLE_SELF_CHECK=1 node --test internal/ui/testdata/web_lifecycle.test.mjs` → exit **0**（`tests 6 / pass 6 / fail 0 / cancelled 0 / skipped 0 / todo 0`）；加 `--test-reporter=tap` 复核同为 `# pass 6 / # fail 0 / # skipped 0 / # todo 0`。
+  2. `ISSUE167_LIFECYCLE_SELF_CHECK=1 go test -count=1 -v ./internal/ui -run '^TestWebLifecycleHandling$'` → exit **0**：`--- PASS: TestWebLifecycleHandling`（非 SKIP），日志内嵌 Node `ℹ tests 6 / ℹ pass 6 / ℹ fail 0 / ℹ skipped 0 / ℹ todo 0`；不带 `-v` 自检 wrapper 亦 exit 0。
+  3. `node --test internal/ui/testdata/web_lifecycle.test.mjs`（T05 卡原文命令）→ exit **1**（A0 预期 RED）：`tests 26 / pass 6 / fail 20 / skipped 0 / todo 0 / cancelled 0`。另跑 `node --test --test-reporter=tap internal/ui/testdata/web_lifecycle.test.mjs` → exit 1，`# tests 26 / # pass 6 / # fail 20 / # skipped 0 / # todo 0`；Python 逐块解析确认 20 个 `not ok` 块 **20/20** 含 `code: 'ERR_ASSERTION'` 与 `name: 'AssertionError'`，`TypeError`/`ReferenceError`/`ERR_TEST_FAILURE`/`uncaughtException`/`unhandledRejection` 命中 **0**，`error` 块内 `precondition` 失败 **0**，最大单合同 `duration_ms` 在主集成者两轮独立运行中分别约 **644.8ms** 与 **656.4ms**（14 个独立 harness 的七态 iframe 矩阵；实测值而非上限，其余合同均 <200ms，整组 TAP 约 3s）。
+  4. `go test -count=1 ./internal/ui -run '^TestWebLifecycleHandling$'`（T05 卡原文 Go wrapper 命令）→ exit **1**（A0 预期 RED，非编译错误、非 SKIP）：`--- FAIL: TestWebLifecycleHandling`；`-v` 日志确认内嵌同一 Node 文件的 `ℹ tests 26 / ℹ pass 6 / ℹ fail 20 / ℹ skipped 0 / ℹ todo 0`——直接 Node 与 wrapper 运行同一文件均有直接证据，且 self-check 模式同一 wrapper 退出码 0 证明 harness 自身在 wrapper 下全绿。
+  5. 既有回归：`node --test internal/ui/testdata/web_status_sync.test.mjs internal/ui/testdata/web_delete_autoselect.test.mjs internal/ui/testdata/web_ghost_select.test.mjs internal/ui/testdata/web_renderer_auth_latch.test.mjs` → exit 0（`pass 60 / fail 0 / skipped 0 / todo 0`）；`go test -count=1 ./internal/ui -run '^(TestWebStatusSyncHandling|TestWebDeleteAutoSelectHandling|TestWebGhostSelectHandling|TestWebRendererAuthLatch|TestUICopyIsEnglishOnly)$'` → exit 0（5 个既有 Go 测试全 PASS）。
+- **返工归因记录**：
+  - 主集成者准备与首轮后小修：先用 `/var/tmp` 一次性探针验证整脚本同域 `vm` 启动与 `<body>` 解析（探针已删除不进仓库）；sub-agent 首轮实现后，主集成者把 unknown/not-found/replaced 合同从不存在的 `status:"not-found"`/`"replaced"` 输入改为真实协议输入与中性 ID，再经一轮独立自审直接修 C18 使其三项都败于协议差异；之后送独立评审。
+  - 提交前独立评审第 1 轮（新评审实例，`subagent_type=explore`，`model=kimi-code/k3.1-pro`，运行时 `profile.bind` 核实 `thinkingEffort=max`）结论 **REJECT**，提出 6 项阻断：(1) 完整重绘合同的 elapsed 把 3s 偏移 + 47s 算成 47 秒（应为 50s）且缺 ARIA 覆盖断言；(2) 导航代际合同把同 src 再 `activate` 当新导航、未点真实 Reload 或未重取新 iframe；(3) `fireReplacementCheck` 最多 5 批任意 timer 限制过窄；(4) 缺 `pendingAction`/`createPending` 的 `{id,action,generation}` 直接身份断言、同 ID 新代际迟到保护、POST 未返回前状态确认释放证据，missing-dsh 合同 install 旧 `setBusy` 可冒充统一 pending；(5) `lastKnownByID` 只测“不复活”未直接断言键回收（泄漏全保留可假绿）；(6) `stopping` 可见 Restart 未禁、`buttonVisible` 忽略隐藏祖先、七态 iframe 可见性/stopping 交互矩阵缺失、tab 矩阵未强制 glyph `aria-hidden`、重绘缺 ARIA 断言。另指出记录准确性细节（如 `127.0.0.1:9` 未实际出现在测试中、双页合同跨 realm 边界未写明）。
+  - 完成 R1 针对性返工：全部按上述对应设计修正（完整重绘合同按 `created_at` 显式算 50s 并补逐步 ARIA 校验；导航代际合同用长 loading 真 `Reload` 点击 + 导航动作计数 + `currentFrame` 重取 + 旧回调快照；`fireReplacementCheck` 改 100ms×≤300 步至首个列表 GET；新增 `readPending`/`readLastKnown` 安全读取与投影断言覆盖 pending/createPending/代际/lastKnown/missing-dsh 各合同；新增第 20 个七态 iframe 矩阵合同；修 `buttonVisible` 祖先链、按钮矩阵 stopping 禁 Restart、tab 矩阵 glyph `aria-hidden`；双页合同注释与记录写清 realm 边界；后台清理合同改双条件与当次请求预算；删除记录中的 `127.0.0.1:9` 误述改为实际的相对路径与 `harness.invalid`）。R1 后已由主集成者独立重跑上述全部命令确认结果。
+  - 提交前独立评审第 2 轮（resume 原评审实例，保持 `k3.1-pro`/`max`）结论 **REJECT**：确认其余 18 个合同及上轮 6 项主体修复核销，仅剩 2 项小阻断——完整重绘当前标签检查用 `title + aria-label + visibleText` 拼接，静态 `title`/`aria-label` 可靠可见文本兜底；install restart leg 只查了 `pending.id` 和 `generation` 未查 `action`（残留 `action:"install"` 的旧 pending 可冒充）。另有非阻断建议（耗时区间写法改为精确各轮实测值、网络/显式错误释放补 `readPending().present === false`）。
+  - 完成 R2 小修：完整重绘当前状态词改为只匹配 `title + " " + aria-label` 本身（可见文本仍由 tab 矩阵独立检查）；install restart pending 补 `action` ∈ {`"restart"`, `"start"`} 与 `!createPending` 断言（与 npx 对齐）；网络不确定与显式 400 释放断言各补 `readPending().present === false`；耗时记录改为写明两轮独立实测值（644.8ms、656.4ms）非上限。R2 后已由主集成者独立重跑上述命令确认 6 绿、20/20 纯 `ERR_ASSERTION` RED。
+- **未验证事项 / 范围外发现**：T21–T24 实现后 20 个合同转绿未验证（属 Phase C）；未运行真实浏览器/真实 daemon/真实子进程验收（属 Phase D）。C10 验证两个隔离 `vm` realm 的 `createPending` 独立与不合并，不声称覆盖 `localStorage`/`BroadcastChannel` 跨标签共享通道。恢复子场景在一次性 timer 未产生 fetch 时允许直接触发一次 `refresh()` 提供下一份一致快照（PLAN §3.4 恢复面向下一份一致快照），而一次性自动复核的存在与计数已由场景 A 严格断言。
+- **隐私与敏感信息检查**：两个新文件与 `TASK.md` diff、commit message 扫描 token 及前后缀、`sk-`/`Bearer `、API key、密码、私钥、私网/VPN/Tailscale IP、本机主机名/账户名、`/home/<user>` 绝对路径、邮箱/手机号、真实会话/PTY/URL，均 0 命中并以本机敏感串 `grep -F` 复核 0 命中（原始失败栈中的本机测试文件路径只存在于本地临时运行输出，提取不含路径的断言消息后临时日志全部删除，不进提交）。测试只用相对合成路径（`/synthetic/...`、`/api/...`）与 `harness.invalid`。
+- **进程、端口、缓存与临时资源清理**：未启动浏览器、daemon、HTTP listener 或真实子进程；Node `--test` 测试子进程在数秒内自然退出（假时钟无真实句柄，dispose 释放全部挂起 deferred 与定时器）。验证后无残留 node/`*.test` 进程；本任务自建 `GOCACHE`/`TMPDIR`/隔离 `HOME`/`XDG_CONFIG_HOME` 与临时 TAP/日志均在提交前删除。
