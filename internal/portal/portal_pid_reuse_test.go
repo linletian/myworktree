@@ -331,7 +331,7 @@ func TestCleanupStaleRegistrations_PIDReusedRealFilesListAndLog(t *testing.T) {
 	writeRegFile(t, dir, "portal.json", "{}")
 	writeRegFile(t, dir, "notes.txt", "keep me")
 
-	countRepoRows := func(rows []map[string]json.RawMessage, repo string) (self, ext, extOpen int) {
+	countRepoRows := func(rows []map[string]json.RawMessage, repo string) (self, ext, extOpen, selfOpen int) {
 		t.Helper()
 		for _, row := range rows {
 			if strings.Trim(string(row["repo_name"]), `"`) != repo {
@@ -340,6 +340,13 @@ func TestCleanupStaleRegistrations_PIDReusedRealFilesListAndLog(t *testing.T) {
 			switch scopeOf(row) {
 			case listScopeSelf:
 				self++
+				var op int
+				if err := json.Unmarshal(row["open_port"], &op); err != nil {
+					t.Fatalf("decode self open_port: %v", err)
+				}
+				if op == port {
+					selfOpen++
+				}
 			case listScopeExternal:
 				ext++
 				var op int
@@ -351,14 +358,14 @@ func TestCleanupStaleRegistrations_PIDReusedRealFilesListAndLog(t *testing.T) {
 				}
 			}
 		}
-		return self, ext, extOpen
+		return self, ext, extOpen, selfOpen
 	}
 
 	pre := decodeListRaw(t, listGet(t, p, listFixtureToken))
-	selfN, extN, extOpenN := countRepoRows(pre.procs, "shared-repo")
-	if selfN != 1 || extN != 1 || extOpenN != 1 {
-		t.Fatalf("pre-sweep fixture must have 1 self + 1 openable duplicate external row, got self=%d ext=%d extOpen=%d (%v)",
-			selfN, extN, extOpenN, pre.procs)
+	selfN, extN, extOpenN, selfOpenN := countRepoRows(pre.procs, "shared-repo")
+	if selfN != 1 || extN != 1 || extOpenN != 1 || selfOpenN != 1 {
+		t.Fatalf("pre-sweep fixture must have 1 openable self + 1 openable duplicate external row, got self=%d ext=%d extOpen=%d selfOpen=%d (%v)",
+			selfN, extN, extOpenN, selfOpenN, pre.procs)
 	}
 
 	var logBuf bytes.Buffer
@@ -408,11 +415,11 @@ func TestCleanupStaleRegistrations_PIDReusedRealFilesListAndLog(t *testing.T) {
 	}
 
 	post := decodeListRaw(t, listGet(t, p, listFixtureToken))
-	selfN, extN, _ = countRepoRows(post.procs, "shared-repo")
-	if selfN != 1 || extN != 0 {
-		t.Fatalf("post-sweep shared-repo rows must be self=1 ext=0, got self=%d ext=%d (%v)", selfN, extN, post.procs)
+	selfN, extN, _, selfOpenN = countRepoRows(post.procs, "shared-repo")
+	if selfN != 1 || extN != 0 || selfOpenN != 1 {
+		t.Fatalf("post-sweep shared-repo rows must be self=1 (open_port=%d) ext=0, got self=%d selfOpen=%d ext=%d (%v)", port, selfN, selfOpenN, extN, post.procs)
 	}
-	_, otherExt, _ := countRepoRows(post.procs, "other-live-repo")
+	_, otherExt, _, _ := countRepoRows(post.procs, "other-live-repo")
 	if otherExt != 1 {
 		t.Fatalf("fresh-heartbeat external control row must still be listed, got %d", otherExt)
 	}

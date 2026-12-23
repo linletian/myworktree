@@ -856,13 +856,16 @@ func removeStaleRegistration(path string, reg registration, reason string) {
 // Inside the expired-lease branch, BEFORE the Port/TCP checks of cells 4/5, a
 // PID-reuse gate runs: if processStartTime(reg.PID) is strictly after
 // heartbeat + pidReuseStartTolerance AND not after now, the process now holding
-// reg.PID started after HeartbeatAt was written, so it cannot be the process
-// that wrote that heartbeat (the original PID exited and was recycled). That
-// verdict removes with reason "pid-reused" without a TCP dial, because
-// reg.Port may now be listened by a DIFFERENT daemon on a persisted repo port
-// — previously cell 4 kept such files forever (issue #171). A lookup error, a
-// start within tolerance, or a start after now (backward clock-step guard)
-// falls through to cells 4/5 unchanged.
+// reg.PID started after HeartbeatAt was written, so on an unstepped wall clock
+// it cannot be the process that wrote that heartbeat (the original PID exited
+// and was recycled). That verdict removes with reason "pid-reused" without a
+// TCP dial, because reg.Port may now be listened by a DIFFERENT daemon on a
+// persisted repo port — previously cell 4 kept such files forever (issue #171).
+// A large forward wall-clock step can also shift a Linux btime-derived start
+// time past this threshold and trip a false positive; as in cell 5, recovery
+// is then the owner's NEXT SUCCESSFUL heartbeat within one interval, not an
+// unconditional guarantee. A lookup error, a start within tolerance, or a
+// start after now (backward clock-step guard) falls through to cells 4/5.
 //
 // THIS MATRIX IS THE ONLY AUTHORITY on the cleanup side: nothing else in the
 // cleanup path may re-judge liveness, and cleanup never deletes on a verdict
@@ -908,12 +911,14 @@ func decideRegistrationCleanup(reg registration, now time.Time) (remove bool, re
 	return true, "lease-expired-tcp-unreachable"
 }
 
-// processStartedAfterHeartbeat proves PID reuse for an expired heartbeat: a
-// live owner that wrote HeartbeatAt itself started no later than that write
-// (allowing pidReuseStartTolerance for RFC3339 second truncation and OS start
-// rounding). A strictly later start — not dated after now — belongs to a
-// different, newer process holding the recycled PID. Lookup failures fail safe
-// to false (the existing TCP/lease cells decide).
+// processStartedAfterHeartbeat reports PID reuse for an expired heartbeat: on
+// an unstepped wall clock a live owner that wrote HeartbeatAt itself started
+// no later than that write (allowing pidReuseStartTolerance for RFC3339 second
+// truncation and OS start rounding), so a strictly later start — not dated
+// after now — belongs to a different, newer process holding the recycled PID.
+// A large forward clock step that also shifts the OS start-time base can trip
+// this gate falsely (self-healed by the next successful heartbeat). Lookup
+// failures fail safe to false (the existing TCP/lease cells decide).
 func processStartedAfterHeartbeat(pid int, heartbeat, now time.Time) bool {
 	start, err := processStartTime(pid)
 	if err != nil {
