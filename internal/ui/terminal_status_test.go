@@ -1036,3 +1036,23 @@ func TestIosImeBridgeMatchesVendoredBundle(t *testing.T) {
 		t.Fatalf("terminal_status_test.go lost TestIosImeDirectInputHandling while the vendored bundle lacks the upstream fix per %s", checklist)
 	}
 }
+
+// TestInstanceActionStateHandling runs the Node unit tests for the issue #176
+// instance-action state handling (testdata/instance_actions.test.mjs): the
+// Restart / Stop / Delete buttons follow the polled instance status, handlers
+// re-verify the captured id before any request, a per-id in-flight lock
+// de-duplicates same-instance clicks, and hidden focused buttons fall back to
+// the pending state text, then the active tab, then blur. Same arrangement as
+// TestTerminalStatusHandling: the file lives in testdata/ because static/* is
+// embedded and served to every browser. Skips when node is absent.
+func TestInstanceActionStateHandling(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not on PATH; skipping instance action JS tests")
+	}
+	out, err := exec.Command(node, "--test", "testdata/instance_actions.test.mjs").CombinedOutput()
+	if err != nil {
+		t.Fatalf("node --test testdata/instance_actions.test.mjs: %v\n%s", err, out)
+	}
+	t.Logf("%s", out)
+}

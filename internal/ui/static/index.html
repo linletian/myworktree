@@ -2566,9 +2566,10 @@
                 <div id="tabs-container"></div>
 
                 <div id="instance-actions">
-                    <button onclick="restartInstance()" title="Restart">Restart</button>
-                    <button onclick="stopInstance()" title="Stop">Stop</button>
-                    <button class="danger" onclick="deleteInstance()" title="Delete">Delete</button>
+                    <button id="restart-btn" onclick="restartInstance()" title="Restart" hidden>Restart</button>
+                    <button id="stop-btn" onclick="stopInstance()" title="Stop" hidden>Stop</button>
+                    <button id="delete-btn" class="danger" onclick="deleteInstance()" title="Delete" hidden>Delete</button>
+                    <span id="instance-state-text" hidden></span>
                 </div>
             </div>
 
@@ -3661,6 +3662,45 @@
             if (isInstanceLiveStatus(inst.status)) return liveLabel;
             if (isInstancePendingStatus(inst.status)) return inst.status + "...";
             return "stopped";
+        }
+
+        // Instance-action visibility model (issue #176): the instance status
+        // is the single source of truth for which of Restart / Stop / Delete
+        // is shown; the per-id in-flight set only disables visible buttons.
+        // Terminal actions use an explicit stopped/failed/exited whitelist —
+        // isInstanceTerminalStatus() is the complement of live+pending, so
+        // unknown/absent statuses would otherwise wrongly open Restart+Delete.
+        const INSTANCE_TERMINAL_ACTION_STATUSES = new Set(['stopped', 'failed', 'exited']);
+        const instanceActionInFlight = new Set();
+
+        function getInstanceActionModel(inst, flight) {
+            const model = { Stop: false, Restart: false, Delete: false, disabled: false, stateText: "" };
+            if (!inst) return model;
+            model.disabled = !!(flight && flight.has(inst.id));
+            if (isInstanceLiveStatus(inst.status)) {
+                model.Stop = true;
+            } else if (isInstancePendingStatus(inst.status)) {
+                if (inst.status === 'starting') model.Stop = true;
+                // Pending only: reuse the existing "starting..."/"stopping..."
+                // wording instead of instanceStatusLabel's "stopped" default
+                // for unknown/absent statuses.
+                model.stateText = instanceStatusLabel(inst, "");
+            } else if (INSTANCE_TERMINAL_ACTION_STATUSES.has(inst.status)) {
+                model.Restart = true;
+                model.Delete = true;
+            }
+            return model;
+        }
+
+        // Re-check a captured id against the latest state before any request:
+        // the active selection may have moved and the polled status may have
+        // changed since the click. Returns false for unknown/absent records,
+        // disallowed actions, and ids already in flight (fail closed).
+        function instanceActionAllowedForId(action, id) {
+            if (!id || instanceActionInFlight.has(id)) return false;
+            const inst = state.instances.find(i => i.id === id);
+            if (!inst) return false;
+            return getInstanceActionModel(inst, instanceActionInFlight)[action] === true;
         }
 
         // ---- connection overlay (issue #137) ------------------------------
@@ -7369,6 +7409,45 @@
             if (dshPanel) dshPanel.hidden = true;
         }
 
+        // Project the action model onto #instance-actions. Captures focus on
+        // an action button before hiding it and, only when that button is
+        // hidden by this projection, falls back to the pending state text,
+        // then the active tab, then blur — never stealing focus from other
+        // controls on ordinary re-renders.
+        function projectInstanceActions(inst) {
+            const restartBtn = document.getElementById("restart-btn");
+            const stopBtn = document.getElementById("stop-btn");
+            const deleteBtn = document.getElementById("delete-btn");
+            const stateText = document.getElementById("instance-state-text");
+            if (!restartBtn || !stopBtn || !deleteBtn || !stateText) return;
+            const focusedAction = [restartBtn, stopBtn, deleteBtn].find(b => document.activeElement === b) || null;
+            const model = getInstanceActionModel(inst, instanceActionInFlight);
+            const projection = [
+                [restartBtn, model.Restart],
+                [stopBtn, model.Stop],
+                [deleteBtn, model.Delete],
+            ];
+            for (const [btn, visible] of projection) {
+                btn.hidden = !visible;
+                btn.disabled = model.disabled && visible;
+                btn.setAttribute("aria-busy", String(model.disabled && visible));
+            }
+            stateText.hidden = !model.stateText;
+            stateText.textContent = model.stateText;
+            if (focusedAction && focusedAction.hidden) {
+                const tabsContainer = document.getElementById("tabs-container");
+                const target = model.stateText ? stateText
+                    : (tabsContainer && typeof tabsContainer.querySelector === "function"
+                        ? tabsContainer.querySelector(".tab.active") : null);
+                if (target) {
+                    target.tabIndex = -1;
+                    if (typeof target.focus === "function") target.focus({ preventScroll: true });
+                } else if (typeof focusedAction.blur === "function") {
+                    focusedAction.blur();
+                }
+            }
+        }
+
         function renderWorkspace() {
             const empty = document.getElementById("empty-state");
             const termContainer = document.getElementById("terminal-container");
@@ -7400,6 +7479,7 @@
                     hideWebPanels();
                 }
                 actions.classList.add("visible");
+                projectInstanceActions(inst);
 
                 // Styling for a terminal-bucket instance (terminal kinds only).
                 // A pending instance is greyed out by no means: it is a live
@@ -7426,6 +7506,7 @@
                 hideWebPanels();
                 if (controls) controls.classList.toggle("oc-hidden", true);
                 actions.classList.remove("visible");
+                projectInstanceActions(null);
             }
             renderTerminalSessions();
             // R19: derived panel visibility follows every render (instance
@@ -8167,11 +8248,16 @@
         }
 
         async function stopInstance() {
-            if (!state.activeInst) return;
             const stoppedId = state.activeInst;
+            if (!instanceActionAllowedForId("Stop", stoppedId)) return;
+            // Re-verify the captured id (not the current selection) before
+            // the request: the active instance may have switched meanwhile.
+            if (state.activeInst !== stoppedId || !instanceActionAllowedForId("Stop", stoppedId)) return;
             const stoppedInst = state.instances.find(i => i.id === stoppedId);
-            try { 
-                await api("/api/instances/stop", { method: "POST", body: JSON.stringify({ id: stoppedId }) }); 
+            try {
+                instanceActionInFlight.add(stoppedId);
+                renderWorkspace();
+                await api("/api/instances/stop", { method: "POST", body: JSON.stringify({ id: stoppedId }) });
                 // Release a stopped web-ui instance's cached iframe
                 // immediately (its backend is gone); otherwise it lingers in
                 // the DOM until the next tab switch.
@@ -8185,23 +8271,35 @@
                     const session = getTerminalSession(stoppedId);
                     if (session && session.term) session.term.write("\r\n\r\n\x1b[41;37m[Process Stopped]\x1b[0m\r\n");
                 }
-                await refresh(); 
-                // Refresh will trigger re-render, which might re-load logs. 
+                await refresh();
+                // Refresh will trigger re-render, which might re-load logs.
                 // Ideally loadLog() handles the banner too, so it persists on reload.
             } catch (e) { alert(e); }
+            finally { instanceActionInFlight.delete(stoppedId); renderWorkspace(); }
         }
         async function restartInstance() {
-            if (!state.activeInst) return;
+            const restartedId = state.activeInst;
+            if (!instanceActionAllowedForId("Restart", restartedId)) return;
+            if (state.activeInst !== restartedId || !instanceActionAllowedForId("Restart", restartedId)) return;
             try {
-                const res = await api("/api/instances/restart", { method: "POST", body: JSON.stringify({ id: state.activeInst }) });
+                instanceActionInFlight.add(restartedId);
+                renderWorkspace();
+                const res = await api("/api/instances/restart", { method: "POST", body: JSON.stringify({ id: restartedId }) });
                 await refresh();
                 selectInstance(res.id); // Switch to new instance
             } catch (e) { alert(e); }
+            finally { instanceActionInFlight.delete(restartedId); renderWorkspace(); }
         }
         async function deleteInstance() {
-            if (!state.activeInst || !confirm("Delete instance?")) return;
             const deletedId = state.activeInst;
+            if (!instanceActionAllowedForId("Delete", deletedId)) return;
+            if (!confirm("Delete instance?")) return; // Cancel: no lock, no request.
+            // Re-verify after confirm: the polled status may have changed
+            // while the dialog was open.
+            if (state.activeInst !== deletedId || !instanceActionAllowedForId("Delete", deletedId)) return;
             try {
+                instanceActionInFlight.add(deletedId);
+                renderWorkspace();
                 await api("/api/instances/delete", { method: "POST", body: JSON.stringify({ id: deletedId }) });
                 // Release the deleted web-ui instance's cached iframe so it
                 // doesn't linger in the DOM / keep the page loaded.
@@ -8211,6 +8309,7 @@
                 }
                 refresh();
             } catch (e) { alert(e); }
+            finally { instanceActionInFlight.delete(deletedId); renderWorkspace(); }
         }
         // Terminal Logic (Per Instance)
         let windowHasFocus = true;

@@ -595,8 +595,18 @@ test("maybeDestroyInactiveStoppedSession keeps a starting instance alive", () =>
 const STOPPED_BANNER = "\r\n\r\n\x1b[41;37m[Process Stopped]\x1b[0m\r\n";
 
 const stopInstanceFactory = new Function("deps", `
-  const { state, terminalSessions, window, api, refresh, alert } = deps;
+  const { state, terminalSessions, window, api, refresh, alert, renderWorkspace } = deps;
   ${sliceStatement(inlineScript(indexSource), "const WEB_UI_KINDS")}
+  ${sliceStatement(inlineScript(indexSource), "const INSTANCE_LIVE_STATUSES")}
+  ${sliceStatement(inlineScript(indexSource), "const INSTANCE_PENDING_STATUSES")}
+  ${sliceBlock(inlineScript(indexSource), "function isInstanceLiveStatus")}
+  ${sliceBlock(inlineScript(indexSource), "function isInstancePendingStatus")}
+  ${sliceBlock(inlineScript(indexSource), "function isInstanceTerminalStatus")}
+  ${sliceBlock(inlineScript(indexSource), "function instanceStatusLabel")}
+  ${sliceStatement(inlineScript(indexSource), "const INSTANCE_TERMINAL_ACTION_STATUSES")}
+  ${sliceStatement(inlineScript(indexSource), "const instanceActionInFlight")}
+  ${sliceBlock(inlineScript(indexSource), "function getInstanceActionModel")}
+  ${sliceBlock(inlineScript(indexSource), "function instanceActionAllowedForId")}
   ${sliceBlock(inlineScript(indexSource), "function getTerminalSession")}
   ${sliceBlock(inlineScript(indexSource), "function getActiveTerminalSession")}
   ${sliceBlock(inlineScript(indexSource), "async function stopInstance")}
@@ -634,6 +644,9 @@ function stopInstanceHarness(kind = "pty") {
     api: () => stopResponse,
     refresh: async () => { calls.refreshes++; },
     alert: e => calls.alerts.push(String(e)),
+    // Issue #176: stopInstance re-projects actions around the request; the
+    // projection itself is covered by instance_actions.test.mjs.
+    renderWorkspace: () => {},
   });
   return {
     api, state, writes, destroyedFrames, calls,
