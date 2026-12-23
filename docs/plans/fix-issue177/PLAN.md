@@ -173,3 +173,13 @@ go test -count=1 ./internal/ui/
 - **XOFF 结论（条件性，不可提升为产品效果已验证）**：受控 Python pty 夹具证明——IXON 开启时写 `\x13` 后输出暂停（窗口新增标记 0）、写 `\x11` 后恢复；IXON 关闭时写 `\x13` 不暂停输出。产品 PTY（`creack/pty.Start` 启动交互式 zsh）运行时的有效 IXON 状态未测定，面板无 Ctrl+Q（XON）恢复键；浏览器→daemon→PTY 的 Ctrl+S 端到端字节到达未验证。`pty_xoff.json` 中 `stty_a_raw`/`stty_ixon_line` 为改前快照，改后状态以 `stty_after_ixon_change.log` 及 JSON 的 `ixon_effective` 为准。
 - **沙盒登记（T3 实际，证据保留于 `/tmp/issue177-t3-sandbox/evidence/`）**：所有者 agent-3/T3；固定非生产端口 `127.0.0.1:39017`；独立配置根 `/tmp/issue177-t3-sandbox/{config,home}`（`XDG_CONFIG_HOME`/`HOME` 隔离）；独立二进制由冻结源码 `go build` 至沙盒 `bin/mw`；启动参数 `-listen 127.0.0.1:39017 -portal-port 0`，无 `--auth`/`--opencode-auth`；日志 `/tmp/issue177-t3-sandbox/logs/daemon.log`。沙盒 daemon 已停、端口已释放；真实 legacy `auth.json` 与 `auth/` 的 stat 元数据前后对照一致（仅文件名/mtime/长度/哈希，未读取 token 值）。注：沙盒启动日志本身未留存（仲裁 R2-03），登记以 tester 原始交接为准，不宣称该证据门已完整留存。
 - **本轮实际验证**：T2 自测、T3 独立回归与沙盒验证、双评审各自复跑；真机验证未执行。
+
+## 9. T7 跟进：Copy 反馈独立提示
+
+2026-12-24 用户反馈指出，Copy 的 `Copied selection` / `Copied viewport` 与 Transport 状态无关，放在 Transport 状态栏不合适。T7 仅跟进 Copy 的反馈通道：与上文 `updateStatus` 表述不一致处，Copy 提示以本节为准。
+
+- **Transport 边界**：Transport 状态栏仅承载传输状态，不再显示 Copy 成功、失败或跳过反馈。
+- **独立提示**：在底部 `#status-bar` 内新增独立 hint 元素 `#status-bar-hint`，由 `showQuickKeysHint(msg)` 显示 Copy 反馈；建议 2500ms 超时后隐藏并清空，新提示替换旧计时器。
+- **行为不变量**：Copy 文案、选区/视口来源判定、视口提取、复制文本、字节表与发送链均不变；`Copied selection` / `Copied viewport` / `Copy failed` / `Copy skipped: nothing to copy` / `Copy failed: no active terminal` 逐字保留。
+- **范围边界**：Paste 反馈通道不在本批范围，仍走 `updateStatus`，仅登记为后续项；本批为纯前端反馈通道改动，无需 PTY 沙盒验证。
+- **实施与门禁**：允许文件、路由、步骤、Node/Go 最小验证及 §0.5 全字段交接要求见 [TASK.md](TASK.md) 的 T7；达到该节完成证据后停止扩面。

@@ -738,9 +738,10 @@ test("shipped index.html keeps the #111 P2 wiring whole", () => {
   // The old disclaimer is GONE (replaced by the measured footnote).
   assert.ok(!indexSource.includes("Child processes spawned by instances are not counted"),
     "the pre-#111 'children not counted' disclaimer must not resurface");
-  // Status bar: transport + badge spans (no dead status-alert-badge class
-  // attr — styling lives on #status-bar-alerts, ARB-F11).
-  assert.match(indexSource, /<div id="status-bar"><span id="status-bar-alerts" hidden><\/span><span id="status-bar-transport">Transport: idle<\/span><\/div>/);
+  // Status bar: transport + badge + hint spans (issue #177 T7 adds the
+  // independent Copy hint span; no dead status-alert-badge class attr —
+  // styling lives on #status-bar-alerts, ARB-F11).
+  assert.match(indexSource, /<div id="status-bar"><span id="status-bar-alerts" hidden><\/span><span id="status-bar-transport">Transport: idle<\/span><span id="status-bar-hint" hidden><\/span><\/div>/);
   // Click wiring UNCHANGED (still opens the Resource Monitor).
   assert.match(indexSource, /document\.getElementById\("status-bar"\)\.addEventListener\("click", openModalMonitor\)/);
   // F-N1: the modal's 'close' event — the only door ESC and the button

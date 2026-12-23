@@ -2352,6 +2352,7 @@ func TestQuickKeysAnchors(t *testing.T) {
 	}
 	for _, check := range []string{
 		`onpointerdown="quickKeyCopy(event)"`,
+		`id="status-bar-hint"`,
 		`onpointerdown="quickKeyPaste(event)"`,
 		// Path B wiring on the PR1 shell.
 		`onpaste="quickKeysPasteCaptured(event)"`,
@@ -2373,6 +2374,7 @@ func TestQuickKeysAnchors(t *testing.T) {
 		"function enterQuickKeysPasteFallback(session)",
 		"function quickKeysPasteCaptured(event)",
 		"function cancelQuickKeysPaste(event)",
+		"function showQuickKeysHint(msg)",
 		"function quickKeyCopy(event)",
 		"function writeQuickKeysClipboard(text, successMessage)",
 		"function fallbackExecCommandCopy(text, successMessage)",
@@ -2482,15 +2484,34 @@ func TestQuickKeysAnchors(t *testing.T) {
 	}
 	writeFn := sliceJSFunction(t, bodyText, "writeQuickKeysClipboard")
 	if !strings.Contains(writeFn, "navigator.clipboard.writeText") || !strings.Contains(writeFn, "fallbackExecCommandCopy(text, successMessage)") ||
-		!strings.Contains(writeFn, "updateStatus(successMessage)") {
-		t.Fatal("GET / writeQuickKeysClipboard must write via writeText with the execCommand fallback, keeping the passed successMessage (issue #100 R22 / issue #177)")
+		!strings.Contains(writeFn, "showQuickKeysHint(successMessage)") {
+		t.Fatal("GET / writeQuickKeysClipboard must write via writeText with the execCommand fallback, keeping the passed successMessage in the Copy hint (issue #100 R22 / issue #177 T7)")
 	}
 	fallbackFn := sliceJSFunction(t, bodyText, "fallbackExecCommandCopy")
 	if !strings.Contains(fallbackFn, `document.execCommand("copy")`) {
 		t.Fatal("GET / fallbackExecCommandCopy must drive execCommand('copy') (issue #100 R22)")
 	}
-	if !strings.Contains(fallbackFn, `updateStatus(ok ? successMessage : "Copy failed")`) {
-		t.Fatal("GET / fallbackExecCommandCopy must report the passed successMessage on success and keep 'Copy failed' (issue #177)")
+	if !strings.Contains(fallbackFn, `showQuickKeysHint(ok ? successMessage : "Copy failed")`) {
+		t.Fatal("GET / fallbackExecCommandCopy must report the passed successMessage on success and keep 'Copy failed' in the Copy hint (issue #177 T7)")
+	}
+	// Issue #177 T7: Copy feedback lives in the independent #status-bar-hint,
+	// never the Transport status — quickKeyCopy's no-terminal / skip paths
+	// and both write paths route through showQuickKeysHint, and none of
+	// them still calls updateStatus.
+	if !strings.Contains(copyFn, `showQuickKeysHint("Copy failed: no active terminal")`) ||
+		!strings.Contains(copyFn, `showQuickKeysHint("Copy skipped: nothing to copy")`) {
+		t.Fatal("GET / quickKeyCopy must report no-active-terminal and skip through showQuickKeysHint (issue #177 T7)")
+	}
+	for _, fn := range []string{copyFn, writeFn, fallbackFn} {
+		if strings.Contains(fn, "updateStatus") {
+			t.Fatal("GET / Copy feedback must not call updateStatus — Transport carries no Copy feedback (issue #177 T7)")
+		}
+	}
+	hintFn := sliceJSFunction(t, bodyText, "showQuickKeysHint")
+	if !strings.Contains(hintFn, `document.getElementById("status-bar-hint")`) ||
+		!strings.Contains(hintFn, "clearTimeout") || !strings.Contains(hintFn, "setTimeout") ||
+		!strings.Contains(hintFn, "2500") {
+		t.Fatal("GET / showQuickKeysHint must paint #status-bar-hint, clear the previous timer and auto-hide after 2500ms (issue #177 T7)")
 	}
 	// The viewport extractor reads buffer.active — the pty/TUI split is
 	// automatic, never special-cased.

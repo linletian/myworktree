@@ -257,3 +257,55 @@ git status --short
 ### 交接格式
 
 按 §0.5 全字段交接，最终简报另附本地 commit、实际文件清单、各角色实际 provider/model 与 chain/escalation 使用、测试和评审证据、保留/清理路径、剩余未验证项及下一步真机建议。
+
+## T7 — Copy 反馈独立提示（Transport 状态解耦）
+
+- **背景**：2026-12-24 用户反馈指出，Copy 的 `Copied selection` / `Copied viewport` 提示与 Transport 状态无关，不应放在 Transport 状态栏；改为底部状态栏中的独立状态提示，并超时隐去。
+- **执行者与普通路由**：builder/tester 均为 `studio2207-splash/meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K`。
+- **升级路由**：builder/tester 均为 `deepseek/deepseek-flash`，仅满足 §0.3 的五轮方向检查条件后可用，不是普通 fallback chain 节点。
+- **评审 1**：`kimi-cn/k3.1-pro`。
+- **评审 2 普通 chain**：`minimax-cn/MiniMax-M3.1-Flash`, `opencode-go-openai/minimax-m3.1-flash`。
+- **仲裁**：`kimi-cn/k3.1-pro`。
+- **允许文件**：`internal/ui/static/index.html`、`internal/ui/testdata/quick_keys.test.mjs`、`internal/ui/ui_test.go`；`docs/plans/fix-issue177/PLAN.md` 与本 `TASK.md` 仅主线程登记，builder/tester 不得修改。
+
+### 不做
+
+- 不改 Paste 反馈通道，仍走 `updateStatus`；Paste 反馈通道解耦仅登记为后续项，不在本批实施。
+- 不改 Ctrl+S、字节表、`quickKeyBytes`、发送链、视口提取、Copy 选区判定与来源文案。
+- 以下 Copy 反馈文案逐字不变：`Copied selection`、`Copied viewport`、`Copy failed`、`Copy skipped: nothing to copy`、`Copy failed: no active terminal`。
+- 不改提交 `5268869` 冻结的 iPadOS UI 兼容性基线及其产品实现、样式、诊断、测试、设计稿或验收口径。
+- 不启动沙盒/daemon；本批为纯前端反馈通道改动，无需 PTY 沙盒验证。
+- builder/tester 阶段不提交，不执行 `git add/commit/push`。
+
+### 步骤
+
+1. 在 `#status-bar` 内新增独立 hint 元素（如 `<span id="status-bar-hint" hidden></span>`）及对应 CSS，不复用 Transport 状态文本元素。
+2. 新增 `showQuickKeysHint(msg)`：写入 hint 元素文本并显示，重置模块级计时器，超时（建议 2500ms）后隐藏并清空；新 hint 必须替换旧计时器，避免旧回调提前清除新提示。
+3. 将 `quickKeyCopy` 的全部反馈（无活动终端、跳过、成功、失败）改走 `showQuickKeysHint`；`writeQuickKeysClipboard` / `fallbackExecCommandCopy` 的成功/失败反馈同步改走 hint，保持各分支文案与来源判定不变。
+4. Node 测试 harness 切片 `showQuickKeysHint` 并捕获 hint 元素状态；断言 Copy 反馈不再走 `updateStatus`、hint 超时回调隐藏并清空，以及新 hint 替换旧计时器。
+5. 更新 Go `TestQuickKeysAnchors`：把 `updateStatus(successMessage)` / `updateStatus(ok ? successMessage : "Copy failed")` 锚点分别改为 `showQuickKeysHint(successMessage)` / `showQuickKeysHint(ok ? successMessage : "Copy failed")`，并钉住 hint 元素与 `function showQuickKeysHint`。
+
+### 最小验证
+
+```sh
+node --test internal/ui/testdata/quick_keys.test.mjs
+go test -count=1 ./internal/ui/ -run '^(TestQuickKeysAnchors|TestQuickKeysHandling|TestResponsiveLayerChangelogCounts)$'
+```
+
+最终运行：
+
+```sh
+go test -count=1 ./internal/ui/
+```
+
+记录各命令退出码、Node 实际用例计数和关键断言；测试未执行或被 skip 不得写成通过，本批不声称完成真机或 PTY 沙盒验证。
+
+### 完成证据
+
+- diff 仅含授权文件；Copy 全部分支均使用独立 hint，Transport 的 `updateStatus` 不再承载 Copy 反馈，Paste 仍走原通道。
+- Node 直接证明 hint 显示、超时隐藏并清空、计时器替换和 Copy/`updateStatus` 解耦；Go 锚点钉住新 DOM、函数与调用结构。
+- 五条 Copy 文案、来源判定、复制文本、字节表和发送链保持不变；最小验证及最终 Go 包测试均实际通过。
+
+### 交接格式
+
+按 §0.5 全字段交接，另附实际路由与升级/chain 使用情况、逐文件目的、Copy 分支反馈通道对照、计时器测试证据、测试退出码与关键计数、未验证事项及资源清理确认；builder/tester 返回时仍运行的自有进程应为 0。

@@ -1654,6 +1654,7 @@
         }
         #status-bar > span[hidden] { display: none !important; }
         #status-bar-alerts { flex: none; }
+        #status-bar-hint { flex: none; }
         #status-bar-transport {
             overflow: hidden;
             text-overflow: ellipsis;
@@ -2654,7 +2655,7 @@
                     <div class="tty-blocker-title">Terminal connection unavailable</div>
                     <div class="tty-blocker-sub">Input is disabled until the connection is restored.</div>
                 </div>
-                <div id="status-bar"><span id="status-bar-alerts" hidden></span><span id="status-bar-transport">Transport: idle</span></div>
+                <div id="status-bar"><span id="status-bar-alerts" hidden></span><span id="status-bar-transport">Transport: idle</span><span id="status-bar-hint" hidden></span></div>
             </div>
         </div>
         </div>
@@ -5462,6 +5463,10 @@
         // mid-fallback keeps the state bound to this session until a sync
         // sees a different active session — which resets the content.
         let quickKeysPasteSession = null;
+        // R22 copy hint: the pending auto-hide timer for #status-bar-hint
+        // (issue #177 T7). A new hint clears the previous timer so a stale
+        // callback cannot hide a newer hint early.
+        let quickKeysHintTimer = null;
 
         // Paste pipeline, stage 1 (§3.4): newline normalization mirroring
         // the vendored xterm's own paste handler — /\r?\n/ -> \r, a LONE
@@ -5687,6 +5692,26 @@
             if (panel) panel.classList.remove("paste-mode");
         }
 
+        // Copy feedback (issue #177 T7): an independent hint in the
+        // bottom #status-bar, decoupled from the Transport status. Shown
+        // for 2500ms, then hidden and cleared; a new hint replaces the
+        // pending timer so a stale callback cannot hide it early.
+        function showQuickKeysHint(msg) {
+            if (typeof document === "undefined") return;
+            const el = document.getElementById("status-bar-hint");
+            if (!el) return;
+            if (quickKeysHintTimer !== null) {
+                clearTimeout(quickKeysHintTimer);
+            }
+            el.textContent = msg;
+            el.hidden = false;
+            quickKeysHintTimer = setTimeout(() => {
+                el.hidden = true;
+                el.textContent = "";
+                quickKeysHintTimer = null;
+            }, 2500);
+        }
+
         // R22 copy (§3.5): selection first (desktop mouse path; TUI mouse-
         // reporting keeps the Shift+drag convention, an xterm matter), the
         // viewport fallback otherwise — one code path, pty/TUI split
@@ -5696,7 +5721,7 @@
             if (event) event.preventDefault();
             const session = getActiveTerminalSession();
             if (!session || !session.term) {
-                updateStatus("Copy failed: no active terminal");
+                showQuickKeysHint("Copy failed: no active terminal");
                 return;
             }
             const term = session.term;
@@ -5710,7 +5735,7 @@
                 text = extractViewportText(term);
             }
             if (!text) {
-                updateStatus("Copy skipped: nothing to copy");
+                showQuickKeysHint("Copy skipped: nothing to copy");
                 return;
             }
             // The source is fixed here, synchronously, from this copy's
@@ -5739,7 +5764,7 @@
                     return;
                 }
                 Promise.resolve(result).then(() => {
-                    updateStatus(successMessage);
+                    showQuickKeysHint(successMessage);
                 }).catch(() => {
                     fallbackExecCommandCopy(text, successMessage);
                 });
@@ -5770,7 +5795,7 @@
                 ok = false;
             }
             document.body.removeChild(textarea);
-            updateStatus(ok ? successMessage : "Copy failed");
+            showQuickKeysHint(ok ? successMessage : "Copy failed");
         }
 
         // ==== ios-ime bridge (issue #115) BEGIN - removable block ====

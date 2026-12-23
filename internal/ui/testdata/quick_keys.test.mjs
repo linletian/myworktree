@@ -65,6 +65,7 @@ const factory = new Function("deps", `
   const { state, document, navigator, updateStatus, getActiveTerminalSession, WebSocket, EventSource } = deps;
   ${sliceStatement(inlineScript(indexSource), "const QUICK_KEYS_PASTE_MAX_CHARS")}
   ${sliceStatement(inlineScript(indexSource), "let quickKeysPasteSession = null;")}
+  ${sliceStatement(inlineScript(indexSource), "let quickKeysHintTimer = null;")}
   ${[
     // issue #150 T03: sendQuickKeyBytes consults the SHARED availability
     // predicate before the composition queue (PLAN §2.3), so the predicate and
@@ -97,6 +98,7 @@ const factory = new Function("deps", `
     "function enterQuickKeysPasteFallback(session)",
     "function quickKeysPasteCaptured(event)",
     "function cancelQuickKeysPaste(event)",
+    "function showQuickKeysHint(msg)",
     "function quickKeyCopy(event)",
     "function writeQuickKeysClipboard",
     "function fallbackExecCommandCopy",
@@ -120,6 +122,7 @@ const factory = new Function("deps", `
     enterQuickKeysPasteFallback,
     quickKeysPasteCaptured,
     cancelQuickKeysPaste,
+    showQuickKeysHint,
     quickKeyCopy,
     writeQuickKeysClipboard,
     fallbackExecCommandCopy,
@@ -175,6 +178,9 @@ function makeSession(id) {
 function quickKeysHarness({ navigatorStub = {} } = {}) {
   const panel = makePanel();
   const pasteTextarea = { value: "stale", focused: 0, focus() { this.focused++; } };
+  // issue #177 T7: the independent Copy hint element — captured so the R22
+  // cases assert hint state instead of updateStatus (Transport) calls.
+  const hintEl = { textContent: "", hidden: true };
   const statusCalls = [];
   const execCalls = [];
   const created = [];
@@ -184,6 +190,7 @@ function quickKeysHarness({ navigatorStub = {} } = {}) {
     getElementById: (id) => {
       if (id === "quick-keys-panel") return panel;
       if (id === "quick-keys-paste-textarea") return pasteTextarea;
+      if (id === "status-bar-hint") return hintEl;
       return null;
     },
     createElement: () => {
@@ -212,10 +219,33 @@ function quickKeysHarness({ navigatorStub = {} } = {}) {
     EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
   });
   return {
-    api, panel, pasteTextarea, statusCalls, execCalls, created,
+    api, panel, pasteTextarea, hintEl, statusCalls, execCalls, created,
     setExecOk: (v) => { execOk = v; },
     setActive: (s) => { active = s; }, getActive: () => active,
   };
+}
+
+// issue #177 T7: capture showQuickKeysHint's auto-hide timers without
+// waiting 2500ms — the sliced function resolves bare setTimeout /
+// clearTimeout, so patching the globals around a call records the timer
+// and proves a newer hint clears the previous one. Callers MUST restore()
+// before any real setTimeout await.
+function fakeHintTimers() {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const timers = [];
+  const cleared = [];
+  let nextId = 1;
+  globalThis.setTimeout = (cb, ms) => { const id = nextId++; timers.push({ id, cb, ms }); return id; };
+  globalThis.clearTimeout = (id) => { cleared.push(id); };
+  return {
+    timers, cleared,
+    restore() { globalThis.setTimeout = realSetTimeout; globalThis.clearTimeout = realClearTimeout; },
+  };
+}
+
+async function flushMicrotasks() {
+  for (let i = 0; i < 5; i++) await Promise.resolve();
 }
 
 // --- R20: byte table ----------------------------------------------------------
@@ -565,21 +595,32 @@ test("quick keys R22: quickKeyCopy prefers a live selection, falls back to the v
   const s = makeSession("a");
   h.setActive(s);
 
-  // Selection present and non-empty -> selection wins.
+  // Selection present and non-empty -> selection wins. Issue #177 T7: the
+  // success feedback goes to the independent hint, never updateStatus.
   s.term.hasSelection = () => true;
   s.term.getSelection = () => "sel\ntext";
+  const fakeSel = fakeHintTimers();
   h.api.quickKeyCopy({ preventDefault() {} });
-  await new Promise((r) => setTimeout(r, 0));
+  await flushMicrotasks();
+  fakeSel.restore();
   assert.deepEqual(h.writeCalls, ["sel\ntext"], "writeText receives the selection");
-  assert.deepEqual(h.statusCalls, ["Copied selection"], "selection writeText success reports the selection source");
+  assert.equal(h.hintEl.textContent, "Copied selection", "selection writeText success reports the selection source in the hint");
+  assert.equal(h.hintEl.hidden, false, "the hint is shown");
+  assert.equal(fakeSel.timers.length, 1, "the hint schedules an auto-hide");
+  assert.equal(fakeSel.timers[0].ms, 2500, "the hint auto-hides after 2500ms");
+  assert.deepEqual(h.statusCalls, [], "Copy feedback must not reach updateStatus (Transport)");
 
   // Empty selection string counts as NO selection -> viewport fallback.
   s.term.getSelection = () => "";
   s.term.buffer = { active: { viewportY: 0, length: 1, getLine: () => ({ translateToString: () => "viewport line" }) } };
+  const fakeVp = fakeHintTimers();
   h.api.quickKeyCopy({ preventDefault() {} });
-  await new Promise((r) => setTimeout(r, 0));
+  await flushMicrotasks();
+  fakeVp.restore();
   assert.deepEqual(h.writeCalls.slice(-1), ["viewport line"], "an empty selection falls back to the viewport text");
-  assert.deepEqual(h.statusCalls.slice(-1), ["Copied viewport"], "empty-selection viewport writeText success reports the viewport source");
+  assert.equal(h.hintEl.textContent, "Copied viewport", "empty-selection viewport writeText success reports the viewport source in the hint");
+  assert.equal(h.hintEl.hidden, false, "the hint is shown");
+  assert.deepEqual(h.statusCalls, [], "Copy feedback must not reach updateStatus (Transport)");
 
   // No clipboard at all -> execCommand('copy') with a selected temp textarea.
   const insecure = quickKeysHarness({ navigatorStub: {} });
@@ -587,22 +628,26 @@ test("quick keys R22: quickKeyCopy prefers a live selection, falls back to the v
   insecure.setActive(s2);
   s2.term.hasSelection = () => true;
   s2.term.getSelection = () => "exec text";
+  const fakeExec = fakeHintTimers();
   insecure.api.quickKeyCopy({ preventDefault() {} });
-  await new Promise((r) => setTimeout(r, 0));
+  fakeExec.restore();
   assert.deepEqual(insecure.execCalls, ["copy"], "execCommand('copy') is the insecure-context path");
   assert.equal(insecure.created.length, 1, "a temporary textarea is created");
   assert.equal(insecure.created[0].value, "exec text", "the temp textarea carries the text");
   assert.equal(insecure.created[0].selected, true, "the temp textarea is selected");
   assert.ok(insecure.created[0].attrs.readonly !== undefined, "the temp textarea is readonly-guarded");
-  assert.deepEqual(insecure.statusCalls, ["Copied selection"], "the fallback reports the selection source");
+  assert.equal(insecure.hintEl.textContent, "Copied selection", "the fallback reports the selection source in the hint");
+  assert.deepEqual(insecure.statusCalls, [], "Copy feedback must not reach updateStatus (Transport)");
 
   // Viewport via execCommand (no selection, no Clipboard API).
   s2.term.hasSelection = () => false;
   s2.term.buffer = { active: { viewportY: 0, length: 1, getLine: () => ({ translateToString: () => "exec viewport" }) } };
+  const fakeExecVp = fakeHintTimers();
   insecure.api.quickKeyCopy({ preventDefault() {} });
-  await new Promise((r) => setTimeout(r, 0));
+  fakeExecVp.restore();
   assert.deepEqual(insecure.execCalls.slice(-1), ["copy"], "viewport copy also uses execCommand without a Clipboard API");
-  assert.deepEqual(insecure.statusCalls.slice(-1), ["Copied viewport"], "viewport execCommand success reports the viewport source");
+  assert.equal(insecure.hintEl.textContent, "Copied viewport", "viewport execCommand success reports the viewport source in the hint");
+  assert.deepEqual(insecure.statusCalls, [], "Copy feedback must not reach updateStatus (Transport)");
 
   // Synchronous writeText throw -> execCommand rescue keeps the source.
   const syncThrow = quickKeysHarness({ navigatorStub: { clipboard: { writeText: () => { throw new Error("sync denied"); } } } });
@@ -610,30 +655,75 @@ test("quick keys R22: quickKeyCopy prefers a live selection, falls back to the v
   syncThrow.setActive(s3);
   s3.term.hasSelection = () => true;
   s3.term.getSelection = () => "sync-throw text";
+  const fakeSync = fakeHintTimers();
   syncThrow.api.quickKeyCopy({ preventDefault() {} });
-  await new Promise((r) => setTimeout(r, 0));
+  fakeSync.restore();
   assert.deepEqual(syncThrow.execCalls, ["copy"], "a synchronous writeText throw falls through to execCommand");
-  assert.deepEqual(syncThrow.statusCalls, ["Copied selection"], "sync-throw rescue keeps the selection source");
+  assert.equal(syncThrow.hintEl.textContent, "Copied selection", "sync-throw rescue keeps the selection source in the hint");
+  assert.deepEqual(syncThrow.statusCalls, [], "Copy feedback must not reach updateStatus (Transport)");
 
   // execCommand refusing -> fed-back failure.
   insecure.setExecOk(false);
+  const fakeRefused = fakeHintTimers();
   insecure.api.quickKeyCopy({ preventDefault() {} });
-  await new Promise((r) => setTimeout(r, 0));
-  assert.deepEqual(insecure.statusCalls.slice(-1), ["Copy failed"], "a refused execCommand feeds back");
+  fakeRefused.restore();
+  assert.equal(insecure.hintEl.textContent, "Copy failed", "a refused execCommand feeds back in the hint");
+  assert.deepEqual(insecure.statusCalls, [], "Copy failure must not reach updateStatus (Transport)");
 
   // No active terminal -> fed-back failure; empty final text -> skipped.
   const noTerm = quickKeysHarness({ navigatorStub: {} });
   noTerm.setActive(null);
+  const fakeNoTerm = fakeHintTimers();
   noTerm.api.quickKeyCopy({ preventDefault() {} });
-  assert.deepEqual(noTerm.statusCalls, ["Copy failed: no active terminal"], "no active terminal feeds back");
+  fakeNoTerm.restore();
+  assert.equal(noTerm.hintEl.textContent, "Copy failed: no active terminal", "no active terminal feeds back in the hint");
+  assert.equal(noTerm.hintEl.hidden, false, "the hint is shown");
+  assert.deepEqual(noTerm.statusCalls, [], "Copy failure must not reach updateStatus (Transport)");
 
   const empty = quickKeysHarness({ navigatorStub: {} });
   const s4 = makeSession("d");
   empty.setActive(s4);
   s4.term.hasSelection = () => false;
   s4.term.buffer = { active: { viewportY: 0, length: 1, getLine: () => ({ translateToString: () => "" }) } };
+  const fakeEmpty = fakeHintTimers();
   empty.api.quickKeyCopy({ preventDefault() {} });
-  assert.deepEqual(empty.statusCalls, ["Copy skipped: nothing to copy"], "empty final text is skipped");
+  fakeEmpty.restore();
+  assert.equal(empty.hintEl.textContent, "Copy skipped: nothing to copy", "empty final text is skipped in the hint");
+  assert.deepEqual(empty.statusCalls, [], "Copy skip must not reach updateStatus (Transport)");
+
+  // Issue #177 T7 (b): the auto-hide callback hides the hint and clears it.
+  const timeoutHarness = quickKeysHarness({ navigatorStub: {} });
+  const ts = makeSession("t");
+  timeoutHarness.setActive(ts);
+  ts.term.hasSelection = () => true;
+  ts.term.getSelection = () => "timeout text";
+  const fakeTimeout = fakeHintTimers();
+  timeoutHarness.api.quickKeyCopy({ preventDefault() {} });
+  fakeTimeout.restore();
+  assert.equal(timeoutHarness.hintEl.textContent, "Copied selection", "the hint shows before the timeout");
+  assert.equal(timeoutHarness.hintEl.hidden, false, "the hint is visible before the timeout");
+  assert.equal(fakeTimeout.timers.length, 1, "one auto-hide timer is pending");
+  fakeTimeout.timers[0].cb();
+  assert.equal(timeoutHarness.hintEl.hidden, true, "the timeout callback hides the hint");
+  assert.equal(timeoutHarness.hintEl.textContent, "", "the timeout callback clears the hint text");
+  assert.deepEqual(timeoutHarness.statusCalls, [], "Copy feedback must not reach updateStatus (Transport)");
+
+  // Issue #177 T7 (c): a newer hint replaces the previous timer.
+  const replaceHarness = quickKeysHarness({ navigatorStub: {} });
+  const rs = makeSession("r");
+  replaceHarness.setActive(rs);
+  rs.term.hasSelection = () => true;
+  rs.term.getSelection = () => "first";
+  const fakeReplace = fakeHintTimers();
+  replaceHarness.api.quickKeyCopy({ preventDefault() {} });
+  rs.term.getSelection = () => "second";
+  replaceHarness.api.quickKeyCopy({ preventDefault() {} });
+  fakeReplace.restore();
+  assert.equal(fakeReplace.timers.length, 2, "each hint schedules its own auto-hide");
+  assert.deepEqual(fakeReplace.cleared, [fakeReplace.timers[0].id], "the new hint clears the previous timer");
+  assert.equal(replaceHarness.hintEl.textContent, "Copied selection", "the newer hint is the visible one");
+  assert.equal(replaceHarness.hintEl.hidden, false, "the newer hint is not hidden by the replaced timer");
+  assert.deepEqual(replaceHarness.statusCalls, [], "Copy feedback must not reach updateStatus (Transport)");
 });
 
 test("quick keys R21: the readText promise delivers to the session captured at pointerdown — an instance switch inside the window cannot misdeliver", async () => {
@@ -755,23 +845,27 @@ test("quick keys R22: a writeText rejection still attempts the execCommand fallb
   h.setActive(s);
   s.term.hasSelection = () => true;
   s.term.getSelection = () => "rescued text";
+  const fakeRescue = fakeHintTimers();
   h.api.quickKeyCopy({ preventDefault() {} });
-  await new Promise((r) => setTimeout(r, 0));
-  await new Promise((r) => setTimeout(r, 0)); // rejection callback → fallback
+  await flushMicrotasks(); // rejection callback → fallback
+  fakeRescue.restore();
   assert.deepEqual(h.execCalls, ["copy"], "execCommand('copy') is attempted after the writeText rejection");
   assert.equal(h.created.length, 1, "the temporary textarea is created for the fallback");
   assert.equal(h.created[0].value, "rescued text", "the fallback carries the same text");
-  assert.deepEqual(h.statusCalls, ["Copied selection"], "writeText-rejection rescue keeps the selection source");
+  assert.equal(h.hintEl.textContent, "Copied selection", "writeText-rejection rescue keeps the selection source in the hint");
+  assert.deepEqual(h.statusCalls, [], "Copy feedback must not reach updateStatus (Transport)");
 
   // Same rejection rescue from a viewport source keeps the viewport source.
   s.term.hasSelection = () => false;
   s.term.buffer = { active: { viewportY: 0, length: 1, getLine: () => ({ translateToString: () => "rescued viewport" }) } };
+  const fakeRescueVp = fakeHintTimers();
   h.api.quickKeyCopy({ preventDefault() {} });
-  await new Promise((r) => setTimeout(r, 0));
-  await new Promise((r) => setTimeout(r, 0)); // rejection callback -> fallback
+  await flushMicrotasks(); // rejection callback -> fallback
+  fakeRescueVp.restore();
   assert.equal(h.created.length, 2, "the viewport rescue creates its own temporary textarea");
   assert.equal(h.created[1].value, "rescued viewport", "the viewport rescue carries the viewport text");
-  assert.deepEqual(h.statusCalls.slice(-1), ["Copied viewport"], "writeText-rejection rescue keeps the viewport source");
+  assert.equal(h.hintEl.textContent, "Copied viewport", "writeText-rejection rescue keeps the viewport source in the hint");
+  assert.deepEqual(h.statusCalls, [], "Copy feedback must not reach updateStatus (Transport)");
 });
 
 test("quick keys R21: capture WITHOUT clipboardData lets the default insert happen and harvests it on the next task tick", async () => {
