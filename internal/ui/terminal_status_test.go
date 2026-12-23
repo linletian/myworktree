@@ -197,8 +197,9 @@ func TestSidebarWTRenameJS(t *testing.T) {
 // a cold load with no activeWT selects the pinned main workspace once
 // /api/main settles, falls back to the first child worktree only when main
 // is absent or its fetch fails, never overrides an existing selection or an
-// early user click, and persists nothing. Same sliced-source arrangement as
-// TestSidebarWTRenameJS; skips when node is absent.
+// early user click, never overlaps /api/main polls across refresh() calls so
+// stale A failures/nulls cannot race a newer pending B, and persists nothing.
+// Same sliced-source arrangement as TestSidebarWTRenameJS; skips when node is absent.
 func TestSidebarDefaultWorktreeJS(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {

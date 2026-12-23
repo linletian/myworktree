@@ -126,7 +126,7 @@ function makeHarness({ worktrees = DEFAULT_WORKTREES, instances = [], mainHandle
     },
   };
   const storageSpy = storage || makeStorageSpy();
-  const calls = { api: [], fetchDiverge: 0, fetchDivergeSingle: [] };
+  const calls = { api: [], fetchDiverge: 0, fetchDivergeSingle: [], refreshGitChanges: 0 };
   const failures = [];
   const fetchMain = mainHandler || (() => Promise.resolve(MAIN_REPO));
 
@@ -161,7 +161,7 @@ function makeHarness({ worktrees = DEFAULT_WORKTREES, instances = [], mainHandle
     renderModals: () => {},
     deactivateInstanceRenderer: () => {},
     maybeDestroyInactiveStoppedSession: () => {},
-    refreshGitChanges: () => {},
+    refreshGitChanges: () => { calls.refreshGitChanges += 1; },
     setInterval: () => 1,
     clearInterval: () => {},
   });
@@ -319,4 +319,121 @@ test("issue #172 non-goal: no persistence — storage is never read or written a
   await flush();
   assert.equal(load2.state.activeWT, "__main__", "reopening the page defaults to main again rather than last session's wt-2");
   assert.deepEqual(storage.ops, [], "no localStorage read or write happened for worktree selection");
+});
+
+// --- cross-refresh() /api/main overlap races (PR #174 review P2) ----------------
+// refreshInFlight clears before the independently started /api/main settles, so
+// back-to-back refresh() calls used to stack overlapping /api/main requests: an
+// older A failing/returning null unlocked child fallback while a newer B was still
+// pending, and B's later main result could not move selection off that child.
+
+function makeMainSequenceHarness() {
+  const gates = [deferred(), deferred(), deferred()];
+  let idx = 0;
+  let started = 0;
+  const h = makeHarness({
+    mainHandler: () => {
+      const g = gates[idx];
+      idx += 1;
+      started += 1;
+      return g ? g.promise : Promise.resolve({ ...MAIN_REPO });
+    },
+  });
+  return { h, gates, mainStarted: () => started };
+}
+
+test("issue #172 review P2: overlapping refresh() polls never overlap /api/main; main settles on main and later polls still update branch", async () => {
+  const { h, gates, mainStarted } = makeMainSequenceHarness();
+
+  await h.api.refresh(); // poll #1 starts main A (gates[0]), still pending
+  assert.equal(mainStarted(), 1);
+  assert.equal(h.state.activeWT, null);
+
+  await h.api.refresh(); // polls #2 and #3 run while main A is still pending
+  await h.api.refresh();
+  assert.equal(mainStarted(), 1, "refresh() while an earlier /api/main is pending must not start an overlapping main request");
+  assert.equal(h.state.activeWT, null, "initial selection stays deferred while the single in-flight main lookup is pending");
+  assert.deepEqual(renderedSelection(h.listEl.innerHTML), []);
+
+  gates[0].resolve({ ...MAIN_REPO }); // A resolves with main repo
+  await flush();
+  assert.equal(h.state.activeWT, "__main__", "main lookup settling selects main workspace");
+  assert.deepEqual(renderedSelection(h.listEl.innerHTML), ["__main__"]);
+  assert.deepEqual(h.failures, []);
+
+  // After A settles, later polls still fetch /api/main (flag reset on success).
+  const rgcBefore = h.calls.refreshGitChanges;
+  await h.api.refresh();
+  assert.equal(mainStarted(), 2, "after main A settled, a later poll starts a fresh /api/main request");
+  assert.equal(h.state.activeWT, "__main__", "pending branch-refresh poll does not disturb main selection");
+
+  gates[1].resolve({ name: "myrepo", branch: "develop" });
+  await flush();
+  assert.equal(h.state.mainRepo.branch, "develop", "later main lookup updates state.mainRepo branch");
+  assert.equal(h.state.activeWT, "__main__", "branch update keeps main workspace selected");
+  assert.ok(h.calls.refreshGitChanges > rgcBefore, "branch change on selected main still triggers refreshGitChanges()");
+  assert.deepEqual(h.failures, []);
+});
+
+test("issue #172 review P2: A returning null while refresh() polls overlap never races a concurrent B; fallback settles once and flag resets", async () => {
+  const { h, gates, mainStarted } = makeMainSequenceHarness();
+
+  await h.api.refresh(); // A (gates[0]) started, pending
+  await h.api.refresh(); // overlapping poll while A is pending
+
+  assert.equal(mainStarted(), 1, "no concurrent /api/main B is started while A is still pending");
+  assert.equal(h.state.activeWT, null, "no child fallback while the only in-flight main lookup is still pending");
+
+  gates[0].resolve(null); // A settles with mainRepo === null
+  await flush();
+  assert.equal(h.state.activeWT, "wt-1", "with no newer main request pending, A=null falls back to first child worktree");
+  assert.deepEqual(renderedSelection(h.listEl.innerHTML), ["wt-1"]);
+  assert.deepEqual(h.failures, []);
+
+  // Ensure one fresh post-settle poll B (gates[1]) is running (selectWorktree's follow-up refresh may already have started it).
+  if (mainStarted() === 1) {
+    await h.api.refresh();
+  }
+  assert.equal(mainStarted(), 2, "after A=null settled and flag reset, a subsequent refresh starts a fresh main lookup");
+
+  gates[1].resolve({ ...MAIN_REPO });
+  await flush();
+  assert.equal(h.state.mainRepo && h.state.mainRepo.name, "myrepo", "later main lookup still updates state.mainRepo");
+  assert.equal(h.state.activeWT, "wt-1", "fallback selection already made is not overridden by a later poll");
+  assert.deepEqual(renderedSelection(h.listEl.innerHTML), ["wt-1"]);
+  assert.deepEqual(h.failures, []);
+
+  await flush();
+  assert.equal(mainStarted(), 2, "settled state is quiescent — no extra main request storm");
+});
+
+test("issue #172 review P2: A rejecting while refresh() polls overlap never races a concurrent B; fallback settles once and flag resets on catch", async () => {
+  const { h, gates, mainStarted } = makeMainSequenceHarness();
+
+  await h.api.refresh(); // A (gates[0]) started, pending
+  await h.api.refresh(); // overlapping poll while A is pending
+
+  assert.equal(mainStarted(), 1, "no concurrent /api/main B is started while A is still pending");
+  assert.equal(h.state.activeWT, null, "no premature child fallback while the only main request is pending");
+
+  gates[0].reject(new Error("synthetic A timeout")); // A rejects before any hypothetical newer lookup
+  await flush();
+  assert.equal(h.state.activeWT, "wt-1", "A rejection with nothing newer pending unblocks child fallback");
+  assert.deepEqual(renderedSelection(h.listEl.innerHTML), ["wt-1"]);
+  assert.deepEqual(h.failures, [], "/api/main rejection remains non-blocking (no showConnectionFailure)");
+
+  if (mainStarted() === 1) {
+    await h.api.refresh();
+  }
+  assert.equal(mainStarted(), 2, "in-flight flag is reset on the reject/catch path so later polls retry main");
+
+  gates[1].resolve({ ...MAIN_REPO });
+  await flush();
+  assert.equal(h.state.mainRepo && h.state.mainRepo.name, "myrepo");
+  assert.equal(h.state.activeWT, "wt-1", "later successful poll updates mainRepo without overriding existing selection");
+  assert.deepEqual(renderedSelection(h.listEl.innerHTML), ["wt-1"]);
+  assert.deepEqual(h.failures, []);
+
+  await flush();
+  assert.equal(mainStarted(), 2, "settled state is quiescent after catch recovery — no main request loop");
 });
