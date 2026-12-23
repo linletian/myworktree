@@ -192,6 +192,25 @@ func TestSidebarWTRenameJS(t *testing.T) {
 	t.Logf("%s", out)
 }
 
+// TestSidebarDefaultWorktreeJS runs the Node unit tests for issue #172's
+// initial sidebar worktree selection (testdata/sidebar_default_worktree.test.mjs):
+// a cold load with no activeWT selects the pinned main workspace once
+// /api/main settles, falls back to the first child worktree only when main
+// is absent or its fetch fails, never overrides an existing selection or an
+// early user click, and persists nothing. Same sliced-source arrangement as
+// TestSidebarWTRenameJS; skips when node is absent.
+func TestSidebarDefaultWorktreeJS(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not on PATH; skipping sidebar default worktree JS tests")
+	}
+	out, err := exec.Command(node, "--test", "testdata/sidebar_default_worktree.test.mjs").CombinedOutput()
+	if err != nil {
+		t.Fatalf("node --test testdata/sidebar_default_worktree.test.mjs: %v\n%s", err, out)
+	}
+	t.Logf("%s", out)
+}
+
 // TestViewportHeightHandling runs the Node unit tests for the issue #100 L1
 // viewport & height layer (testdata/viewport_height.test.mjs): the iOS soft
 // keyboard is compensated by pinning #app's inline height to
