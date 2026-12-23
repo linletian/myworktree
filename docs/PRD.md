@@ -88,6 +88,7 @@
 - **已实现 Git Changes 面板暂存/未暂存分离**：侧栏底部 CHANGES 区域拆分为 Staged 和 Unstaged 两个互锁折叠 section。默认展开 Unstaged，点击任一标题栏展开当前 section 并自动折叠另一个。每个 section 独立显示暂存/未暂存的文件列表和行数汇总。
   - 后端 `/api/worktree/status` 并发执行 `git diff --cached --numstat`（暂存）和 `git diff --numstat`（未暂存），复用同一解析器，响应中分别返回 `staged` 和 `unstaged` 两个字段。
 - **已实现 PTY + Web TTY**：instance 通过 PTY 启动，支持真正的交互式终端（vim/htop/less 等 TUI 程序）。
+  - Fullscreen TUI 退出体验：TUI 从 alternate screen 返回主屏并写回整段 transcript 时，Web UI 必须在可接受时间内重新返回 shell，不得把已经到达浏览器的历史输出变成几十秒的小 chunk 串行回放阻塞。浏览器在 awaited `term.write` 之前进行有界合批，但不得因此丢弃或重排用户历史、改变终端模式，或牺牲既有 reconnect、cursor 与 scrollback 语义；该能力只覆盖 fullscreen transcript 洪峰，不代表 regular backlog/reset/tail replay 已解决。
   - WebSocket 握手协议：服务端发送 `{"type":"ready"}`，客户端等待后发送 resize 开始数据流。
   - 窗口尺寸传递：前端监听窗口 resize 并通知后端 PTY，确保 TUI 程序正确重绘。
   - 智能重绘：前端在收到第一条数据后延迟 50ms 再次发送 resize，确保 TUI 完整刷新。
@@ -133,6 +134,11 @@
 - 可创建/列出/删除 worktree（dirty 删除被拒绝）。
 - 可启动/列出/停止 instance，且前端关闭后 instance 仍继续运行。
 - UI 重连可看到所有已管理对象，并能回放 instance 近期输出。
+- **Fullscreen TUI 退出洪峰（issue #154 Track A）**：
+  - 产品验收要求：fullscreen TUI 退出写回整段历史时，输出内容和顺序保持完整，终端模式、reconnect/cursor 与 scrollback 语义不因合批改变；不得用几十秒的全量串行绘制阻塞 shell 返回，也不得以丢弃历史换取耗时达标。
+  - 同一独立沙盒的 24,000 行 fullscreen pi 用例（24 条 bash 各 1000 行）要求 Ctrl+D→外层 shell 标记 **≤3s**、xterm write **≤300 次**、24/24 bash 标记和 shell 标记完整且无 reset。最终 HEAD `3284c02` 带埋点运行的候选实测 **1,775.6ms / 235 writes**，基线为 **26,862.9ms / 3,979 writes**；候选 reset=0、WS=1，24/24 bash 与 shell 标记均到达。
+  - regular 小对照要求退出标记 **≤250ms** 且不新增 transcript 洪峰；同口径候选 **94.8ms**、基线 **91.9ms**。该对照不覆盖也不关闭 regular backlog/reset/tail replay（Track B）。
+  - 聚合证据、纯调度埋点口径和未验证项见 `docs/plans/fix-issue154/VALIDATION.md`；Track A 结果不得用于关闭 issue #154。
 - 本机访问 Web UI 时，可从侧栏一键打开所选主工作区/worktree 的 Terminal 与 Finder；远程访问时不展示这两个快捷入口。
 - **每进程认证与启动**：
   - A/B 两个 daemon 使用不同 daemonID、token 文件与 lease audience；A 的启动、set/regen/clear、文件损坏/缺失、重启或 Shutdown 不改变 B 的 token、代际、Cookie、连接、实例或 listener。

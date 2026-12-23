@@ -766,7 +766,9 @@ default window and heartbeat cadence.
 - **Ready-frame gate.** The client wires its inflate path on the ready echo:
   `{"type":"ready","compress":true}` switches it to the compressed state
   (one persistent `DecompressionStream('deflate-raw')`, one sequential
-  reader, `term.write` awaited per output chunk for parse backpressure); an
+  reader; original inflated chunks are decoded and sanitized individually,
+  then bounded batches feed one serial, awaited `term.write` chain for parse
+  backpressure); an
   absent or false field — every server before Phase A-3, and every connection
   that did not declare the cap — keeps the plaintext consumption path
   byte-for-byte (the R16 rollback). The cursor advances by the **inflated**
@@ -796,6 +798,53 @@ default window and heartbeat cadence.
   (`cursor > head` -> first-connect tail replay, app.go:3577) clamps even a
   rare overshoot back to the tail (rework W8/W9). In the plaintext state the
   cursor advances by wire length only after the `sync` latch, unchanged.
+- **Bounded output batching (issue #154 Track A).** Batching happens BEFORE
+  the awaited `term.write`, never as an await around an already-issued write.
+  The single reader has at most one `reader.read()` in flight: the pump neither
+  starts a parallel read nor cancels the pending one. Each batch retains an
+  ordered record for every original inflate-read chunk, including its inflated
+  byte length and feed-time replay/live/sync-boundary identity. UTF-8 decoding
+  with `TextDecoder(stream:true)` and `sanitizeTerminalOutput()` still run PER
+  ORIGINAL CHUNK; only the resulting non-empty text is concatenated. After the
+  batch's write callback and a generation re-check, backlog, `frameLedger`,
+  `syncBaseKnown`, replay/live handling and `ttyClosingSyncAt` are applied
+  record by record in the original order. Thus any cursor advance permitted by
+  the replay/live rules above still uses each original logical chunk's inflated
+  byte length, NOT one aggregate increment per merged write or a write count. A
+  chunk sanitized to empty text issues no xterm write but still completes the
+  same record accounting.
+
+  A zero-delay macrotask stall checkpoint is armed with each read. It quiet-
+  flushes a non-empty batch only when that same read is still unsettled; a read
+  that settles first appends immediately and the next read starts without a
+  fixed per-chunk wait. Sustained output is also cut at 65,536 inflated bytes
+  or when the batch age reaches 50 ms from its first chunk. The size threshold
+  is checked between reads, so the last appended chunk can carry a batch above
+  the threshold; it is not a promise that every xterm write is at most 65,536
+  characters. These steady-state cuts enqueue only while the serial write chain
+  is idle and do not make the read loop await the xterm callback. While a
+  callback is pending, reads keep accumulating into the current batch; once
+  that batch reaches a cut threshold with the chain still busy, further reads
+  pause until the chain drains, then the batch flushes and reading resumes.
+  This gate avoids piling unbounded steady-state batches behind one callback.
+
+  Start/closing sync remains a HARD batch boundary: a not-yet-submitted
+  pre-sync batch is flushed at the identity boundary. A pre-sync chain that
+  has already been submitted but still has a callback in flight does not
+  prevent post-sync records from forming a separate batch. The two batches
+  never merge, and the actual post-sync write remains strictly ordered after
+  the pre-sync chain on the serial write chain; no additional sync wait for
+  the in-flight callback is introduced. The sync frame's absolute-offset
+  event ordering is unchanged. `r.done` flushes
+  the tail and awaits the whole write chain. On the first inflate read/write
+  failure, the healthy current-generation prefix is flushed and accounted on
+  that same chain before the visible reset; a later failure joins the same
+  drain instead of resetting early. Overflow, explicit reset, reconnect and
+  teardown instead FENCE FIRST: pending old-generation batches are discarded,
+  and late timers or callbacks can neither paint nor move the cursor. This is
+  browser-only consumption batching: the network frame schema, raw-deflate
+  format, replay window, sync semantics and LOGICAL dropped-byte units are all
+  unchanged.
 - **Overflow notice.** A `{"type":"overflow",...}` frame (whitelisted in
   `parseTTYControlMessage`) drives the consumption-degradation shape: log
   the dropped counters, show ONE visible status line, bump the session
@@ -830,8 +879,10 @@ default window and heartbeat cadence.
   one frame inflates past the trailing window, fail-closing on healthy
   streams. Painting legit high-inflation output is the correct behavior.
   What remains: the **2 MB backlog** of pending-decode (wire bytes queued
-  into the inflate stream) plus pending-write (inflated bytes awaiting the
-  `term.write` callback) bounds resident memory - over the line it resets
+  into the inflate stream) plus pending-write (inflated bytes in EVERY
+  not-yet-accounted batch, whether awaiting submission to `term.write` or its
+  callback) bounds resident memory - the merged batches do not escape the
+  ledger. Over the line it resets
   the screen, abandons the socket and tail-reconnects with its OWN VISIBLE
   status line (`"stream reset: backlog exceeded, data dropped"`) at BOTH
   its trip points (pump-side and feed-side). Corruption is not counted, it

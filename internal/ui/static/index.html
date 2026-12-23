@@ -9051,72 +9051,667 @@
         async function pumpTTYDecompressor(session, ws) {
             const pipe = session.ttyDecompressor;
             if (!pipe) return;
-            for (;;) {
-                if (session.ttySocket !== ws || session.ttyGeneration !== pipe.gen) return;
-                let r = null;
+            // === issue #154 Phase A: bounded BATCHING with a PIPELINED stall
+            // timer (round 6). Invariants kept: batching happens BEFORE
+            // the term.write; ONE reader.read() in flight at a time
+            // with the completion flag on the SAME promise (no race, no
+            // cancel, no second read); per-ORIGINAL-chunk decode/sanitize and
+            // backlog/cursor/ledger records; serial write chain; start/closing
+            // sync identity is a hard batch boundary; fenced generations drop
+            // the batch; on a read or write fatal the healthy prefix is
+            // settled BEFORE the visible reset through the first-fatal drain
+            // on the SAME serial write chain; r.done flushes the tail.
+            // DECOUPLED STEADY FLUSH (round 5): the steady-state cuts (stall
+            // timer, 64KiB cap, age ceiling) only ENQUEUE onto the serial
+            // write chain - the read loop does not wait for the term.write
+            // callback, so reads keep feeding batches while a callback is
+            // pending. runFlush still awaits the previous chain, re-fences,
+            // awaits the callback and only then applies per-record
+            // accounting (backlog is deducted there, so pending-write bytes
+            // stay counted until the callback). Only hard boundaries await
+            // the chain: the start/closing-sync boundary in appendChunk,
+            // r.done, and the first-fatal drains (handleReadError /
+            // drainFirstFatal, which hand the chain back to the feed).
+            // IN-FLIGHT FLUSH GATE (round 7): a steady flush is enqueued
+            // ONLY while the write chain is idle. While a callback is
+            // pending, reads keep accumulating into the current batch
+            // (still capped at 64KiB / 50ms age); once the batch reaches
+            // the cap with the chain still busy, reading PAUSES (no new
+            // reader.read()) until the chain drains, then the batch
+            // flushes and reading resumes - so pending-write stays
+            // bounded to the in-flight batch plus one capped batch.
+            // PIPELINED STALL (round 6): the read loop NEVER awaits a
+            // macrotask probe before the next read. A stall timer is armed
+            // when a read is issued and fires one macrotask later
+            // (BATCH_QUIET_MS); it flushes the current batch ONLY if the read
+            // is still pending at the checkpoint - a read that settles first
+            // cancels the judgement, and its chunk (appended immediately, no
+            // macrotask round-trip) enters the batch as usual, with the next
+            // read issued at once. When the timer wins, the current batch
+            // flushes and the pending read is kept (never dropped, never
+            // re-issued); its chunk, on settlement, enters a NEW batch.
+            // Sustained output therefore accumulates across settling reads
+            // until the stall timer, the 64KiB size cap, or the batch-age
+            // ceiling below, at a hard boundary (sync / r.done / error /
+            // fence). The age ceiling (BATCH_MAX_AGE_MS, from the batch's
+            // first chunk) is only a safety bound on how long a batch may
+            // live while reads keep settling - it never cuts a batch sooner
+            // than the stall or cap would, and an isolated message still
+            // flushes at its stall checkpoint, not at the ceiling.
+            const BATCH_MAX_BYTES = 65536;
+            const BATCH_QUIET_MS = 0;
+            const BATCH_MAX_AGE_MS = 50;
+            let batch = [];
+            let batchText = "";
+            let batchBytes = 0;
+            let batchStartedAt = 0; // Date.now() of the batch's first chunk; 0 when empty
+            let inflight = null; // { promise, settled, value, error } - flag on the SAME read
+            // F2 boundary-only ownership shadow (token refs in feed order;
+            // the REAL ledger is consumed only at paint time in
+            // applyRecords).
+            let ownedToks = [];
+            let ownedFront = 0;
+            let ownedSeen = 0;
+            // F1 (R1-A0-01) / T4R4-1: the FIRST-FATAL drain request, owned by
+            // the pump. The pump cannot be observed from outside (a settled
+            // read may be parked on its read promise with its record still
+            // unappended), so the feed only REGISTERS a request and awaits the
+            // pump's confirmation. Each entry is the resolve of one handshake:
+            // the pump resolves it with the serial write chain carrying the
+            // batches it queued at its checkpoint (or the empty chain when the
+            // checkpoint had none), and only AFTER that chain has completed
+            // (callback + fence + paint-time per-record accounting) does the
+            // feed run the visible reset. No consoleErrors filter, no private
+            // state peek, no fixed wait: one request, one confirmation.
+            let drainWaiters = [];
+            // ROUND 6 (reviewer1 R1-A0-R5-01): ONE first-error drain owner per
+            // generation. The FIRST fatal (read or write) creates the single
+            // drain-completion promise; later fatals only JOIN that same
+            // promise - they never register an independent waiter and never
+            // run their own empty confirmation, so a second fatal can never
+            // reset early while the first fatal's healthy write callback is
+            // pending. Exactly one completion point, one reset owner.
+            let drainOwner = null; // the shared completion promise (chain|true) or null before the first fatal
+            // One-shot latch: the FIRST-FATAL drain confirmation has already
+            // been published for this generation, so a later fatal never
+            // registers its own waiter and never gets its own (possibly
+            // empty) confirmation - it only joins drainOwner. No second read,
+            // no timer.
+            let drainClosed = false;
+            // A drain request that arrives while the pump is parked on a read
+            // that has NOT settled (and has no batch): the pump has nothing
+            // healthy to append, so it must CONFIRM the empty chain instead
+            // of deadlocking on a promise that will not settle before the
+            // visible reset. The wait below races the SAME read promise with
+            // this one-shot wake: no timer, no second read, no cancel.
+            let drainParkedWake = null;
+            // Batch-age ceiling: a safety bound measured from the batch's
+            // first chunk. Checked at the same two cut points the size cap
+            // uses (unsettled-branch pre-probe and settled-branch pre-take);
+            // it is a ceiling, not a latency path - the stall quiet flush
+            // and the cap cut batches first in normal flow.
+            const batchAgeExpired = () => batch.length > 0 && batchStartedAt > 0
+                && Date.now() - batchStartedAt >= BATCH_MAX_AGE_MS;
+
+            // Stall timer (round 6, pipelined): armed when a read is issued,
+            // fires one macrotask (BATCH_QUIET_MS) later, and flushes the
+            // current batch ONLY if that read is still pending - a read that
+            // settles first cancels the judgement (the callback sees
+            // rec.settled and ignores it), so sustained output accumulates
+            // without a macrotask round-trip per chunk. The timer never
+            // creates a read, never cancels, and never awaits a write
+            // callback: the steady flush only enqueues on the serial chain.
+            // The read loop itself waits on the read promise only; the timer
+            // runs independently of the loop's awaits.
+            let stallTimerId = null;
+            const armStallTimer = (rec) => {
+                stallTimerId = setTimeout(() => {
+                    stallTimerId = null;
+                    if (inflight !== rec || rec.settled) return;
+                    if (session.ttySocket !== ws || session.ttyGeneration !== pipe.gen) return;
+                    if (!batch.length || drainWaiters.length) return;
+                    flushBatchWhenIdle();
+                }, BATCH_QUIET_MS);
+            };
+
+            const ensureRead = () => {
+                if (inflight) return;
+                const p = pipe.reader.read();
+                const rec = { promise: p, settled: false };
+                inflight = rec;
+                // Completion flag rides the SAME promise (no race, no second
+                // read); captured locally so it stays writable even after the
+                // pump has moved on from this record.
+                p.then(
+                    (v) => { rec.settled = true; rec.value = v; },
+                    (e) => { rec.settled = true; rec.error = e; }
+                );
+                armStallTimer(rec);
+            };
+
+            const takeRead = async () => {
+                if (stallTimerId !== null) { clearTimeout(stallTimerId); stallTimerId = null; }
+                const p = inflight.promise;
+                inflight = null;
                 try {
-                    r = await pipe.reader.read();
+                    return { r: await p };
                 } catch (e) {
-                    // v8 P2: THIS is where a corrupt or out-of-sync deflate
-                    // stream surfaces (the inflate transform throws) - the
-                    // NORMAL failure path, not a rare one. If this pipe is
-                    // still the session's current connection and generation
-                    // the stream is done for: VISIBLE status line + reset +
-                    // tail reconnect (isomorphic to the notice path), never
-                    // a silent freeze with a live socket. A teardown abort
-                    // (bumpTTYGeneration before writer.abort) lands here
-                    // too with the fence already moved - that rejection is
-                    // expected and stays silent.
-                    if (session.ttySocket === ws && session.ttyGeneration === pipe.gen) {
-                        if (state.activeInst === session.id) {
-                            updateStatus("stream reset: stream error, data dropped");
-                        }
-                        resetTTYStreamAndReconnect(session, "inflate stream error (read): " + ((e && e.message) || "unknown"));
+                    return { error: e };
+                }
+            };
+
+            // Serial write chain (invariant: one flush in flight at a time).
+            // A FEED-side write fatal must JOIN this same chain via
+            // pipe.drainFirstFatal (T-A0-2, pump section 3.3 event table) - it
+            // never bypasses the healthy-prefix flush to reset directly.
+            let flushing = null;
+            // ROUND 7 in-flight flush gate: waiters notified when the serial
+            // write chain drains (flushing -> null in flushBatch's clear).
+            // A steady flush is only enqueued while the chain is idle; when
+            // the chain is busy the batch keeps accumulating instead of
+            // piling unbounded pending-write batches behind the callback.
+            let chainIdleWaiters = [];
+            const waitChainIdle = () => {
+                if (!flushing) return Promise.resolve();
+                return new Promise((res) => chainIdleWaiters.push(res));
+            };
+
+            const applyRecords = (records) => {
+                // T-A0-1 (round 2): the ttyClosingSyncAt snapshot is read
+                // EXACTLY ONCE per batch, at the moment this function runs -
+                // AFTER the awaited term.write callback resolved and the
+                // fence was re-checked (text batches), or immediately before
+                // same-generation accounting (empty-text batches).
+                // F2 (R1-A0-02, PLAN section 2.6): ledger consumption stays
+                // at PAINT time per ORIGINAL record, in the EXACT baseline
+                // order - read the CURRENT head, subtract this record's
+                // backlog, advance the cursor from the CURRENT pipe.syncBaseKnown
+                // and this head's FEED-TIME live property (the token was
+                // stamped live at feed; that property is not recomputed at
+                // paint), then apply the baseline head-shift rule. append
+                // never shifts early and never accounts from staged record
+                // fields - record.live/baseKnown exist ONLY to cut batches at
+                // the start/closing-sync hard boundary.
+                const closingSnapshot = session.ttyClosingSyncAt || 0;
+                for (let i = 0; i < records.length; i++) {
+                    const rec = records[i];
+                    const head = pipe.frameLedger[0];
+                    session.ttyBacklogBytes -= rec.byteLength;
+                    if (pipe.syncBaseKnown && head && (head.live || closingSnapshot === 0)) {
+                        session.ttyOffset += rec.byteLength;
                     }
+                    if (head && !head.inflating && pipe.frameLedger.length > 1) {
+                        pipe.frameLedger.shift();
+                    }
+                }
+            };
+
+            const runFlush = async (records, text, prev) => {
+                if (text && session.term) {
+                    // R3-BACKPRESSURE (PLAN section 2.5): the write chain is
+                    // STRICTLY serial at the xterm boundary - a follow-up
+                    // batch first awaits the whole prev chain (previous
+                    // callback, fence and per-record accounting), re-checks
+                    // the generation, and only THEN issues its own
+                    // term.write and awaits its callback. Serial accounting
+                    // order is NOT a substitute for this backpressure.
+                    if (prev) { await prev; }
+                    if (session.ttySocket !== ws || session.ttyGeneration !== pipe.gen) return false;
+                    await new Promise((res) => session.term.write(text, res));
+                    // Fence AFTER the callback: a batch fenced mid-write is
+                    // dropped, never accounted (invariant 10).
+                    if (session.ttySocket !== ws || session.ttyGeneration !== pipe.gen) return false;
+                    applyRecords(records);
+                    return true;
+                }
+                // Empty-text batch: no callback exists; await the chain,
+                // fence, then snapshot + account against the still-current
+                // generation.
+                if (prev) { await prev; }
+                if (session.ttySocket !== ws || session.ttyGeneration !== pipe.gen) return false;
+                applyRecords(records);
+                return true;
+            };
+
+            const flushBatch = () => {
+                if (!batch.length) return flushing || Promise.resolve(true);
+                if (session.ttySocket !== ws || session.ttyGeneration !== pipe.gen) return Promise.resolve(false);
+                const records = batch;
+                const text = batchText;
+                batch = [];
+                batchText = "";
+                batchBytes = 0;
+                batchStartedAt = 0;
+                // F1: records appended while a flush is in flight JOIN the
+                // chain as the NEXT strictly-serial flush (prev awaited
+                // before their write is even issued, R3-BACKPRESSURE) - a
+                // write-fatal drain never leaves a healthy batch stranded
+                // in the array, and no two xterm writes are ever in flight.
+                const prev = flushing;
+                const p = runFlush(records, text, prev);
+                flushing = p;
+                const clear = () => {
+                    if (flushing === p) {
+                        flushing = null;
+                        if (chainIdleWaiters.length) {
+                            const waiters = chainIdleWaiters.splice(0);
+                            waiters.forEach((res) => res());
+                        }
+                    }
+                };
+                p.then(clear, clear);
+                return p;
+            };
+            // ROUND 7 steady-flush gate: enqueue only when the write chain
+            // is idle. When a flush is in flight the batch is KEPT and the
+            // flush is deferred until the chain drains (one deferred waiter
+            // at a time); hard boundaries keep calling flushBatch directly
+            // and awaiting the chain, exactly as before.
+            let idleFlushDeferred = false;
+            const flushBatchWhenIdle = () => {
+                if (!batch.length || drainWaiters.length) return;
+                if (!flushing) { flushBatch(); return; }
+                if (idleFlushDeferred) return;
+                idleFlushDeferred = true;
+                waitChainIdle().then(() => {
+                    idleFlushDeferred = false;
+                    if (batch.length && !drainWaiters.length
+                        && session.ttySocket === ws && session.ttyGeneration === pipe.gen) {
+                        flushBatch();
+                    }
+                });
+            };
+            // F1 (R1-A0-01 / R2-01 / T4R4-1): a feed-side write fatal must
+            // drain the healthy prefix on the SAME serial write chain, and the
+            // PUMP owns that drain. Joining the in-flight flush alone is NOT
+            // sufficient (the joined flush may be the sync-boundary flush and
+            // a settled read's append continuation queues the next healthy
+            // batch behind it), and an external quiescence guess is not
+            // sufficient either: a settled-but-unappended read parked on the
+            // quiet macrotask looks idle to any outside peek (round 4 lost
+            // 2B of delivered health that way). So the feed only REGISTERS
+            // the first-fatal drain request and awaits the pump's own
+            // confirmation at its next state-machine checkpoint; the pump
+            // then queues + flushes every settled health record (or confirms
+            // immediately when it has none) and hands back the serial chain
+            // that carries them - callback, fence and paint-time accounting
+            // included. Only then does the feed run the visible reset. The
+            // generation checks keep the first-error rule and the fence-first
+            // paths intact: a request on a generation that already moved
+            // never resets anything.
+            // ROUND 6 (reviewer1 R1-A0-R5-01): this is the entry point the
+            // FEED-side write fatal uses. A pump-side read fatal goes through
+            // handleReadError instead, which shares THIS SAME drainOwner and
+            // first-error reset ownership: when an owner is already published
+            // it joins that completion (and, if a confirmation waiter is still
+            // pending, the pump settles the healthy prefix and confirms once
+            // so the owner cannot deadlock); when no owner exists the pump
+            // flushes the healthy prefix itself and owns the one visible
+            // reset.
+            // The FIRST fatal creates the single drain-completion promise and
+            // asks the pump ONCE for its checkpoint confirmation; every later
+            // fatal JOINS that same promise and returns its outcome. A later
+            // fatal therefore never gets an independent empty confirmation and
+            // never runs its own reset: while the first fatal's healthy write
+            // callback is still pending, the second fatal waits on the SAME
+            // completion (the serial chain, including callback, fence and
+            // paint-time accounting). The boolean returned tells the caller
+            // whether THIS call is the reset owner: the first fatal (the one
+            // that created the promise) returns true exactly once on a
+            // same-generation, non-fenced completion; every joiner, and any
+            // fenced/discarded completion, returns false - the caller stays
+            // silent. One owner, one completion, one reset.
+            pipe.drainFirstFatal = async () => {
+                if (drainOwner) {
+                    // Later fatal: JOIN the first fatal's drain. Await the same
+                    // completion promise; never reset, never re-confirm.
+                    await drainOwner;
+                    return false;
+                }
+                // First fatal in this generation: become the sole owner and
+                // publish the completion promise before awaiting, so a fatal
+                // that arrives while this one is still draining joins it.
+                let settleOwner;
+                drainOwner = new Promise((res) => { settleOwner = res; });
+                // The request rides the pump's own read-wait checkpoint: no
+                // timer is fired from here, no private state is read, and the
+                // pump's confirmation is the only completion signal. A
+                // request superseded by a fence exits through exitPump
+                // (confirmed, empty chain) so the caller re-checks the
+                // generation and stays silent.
+                const confirmed = await new Promise((res) => {
+                    drainWaiters.push(res);
+                    // Wake the pump only when the read it parks on is NOT
+                    // settled (bare park or quiet-wait on an undelivered
+                    // read): a SETTLED read is appended by the pump's normal
+                    // state-machine path, which reaches the post-append
+                    // confirmation on its own. Waking over a settled read
+                    // would let the confirmation fire before the append.
+                    if (drainParkedWake && !(inflight && inflight.settled)) {
+                        const w = drainParkedWake;
+                        drainParkedWake = null;
+                        w();
+                    }
+                });
+                // The pump hands back the serial chain that carries every
+                // batch it queued at the confirmation checkpoint (or true
+                // when that checkpoint had none). Await it so each
+                // term.write callback, fence and paint-time per-record
+                // accounting completes before the visible reset; a chain
+                // that reports false was fenced mid-flight -> stay silent.
+                let ok = true;
+                if (confirmed && typeof confirmed.then === "function") {
+                    confirmed.then((v) => { ok = v !== false; }, () => { ok = false; });
+                    await confirmed;
+                }
+                // Resolve the shared completion for every joiner: the chain
+                // outcome, never a premature reset.
+                settleOwner(ok === true);
+                if (!ok) return false;
+                return session.ttySocket === ws && session.ttyGeneration === pipe.gen;
+            };
+
+            // ROUND 6 (R1-A0-R5-01): the read fatal goes through the SAME
+            // single-ownership drain as the write fatal. The FIRST fatal (in
+            // any order: read-then-write, write-then-read) owns the drain and
+            // the one visible reset; a later fatal joins the shared completion
+            // and joins that same completion instead of taking ownership, so
+            // it stays silent (only the feed-side write fatal gets the boolean
+            // from drainFirstFatal). A
+            // fenced generation (teardown abort) stays silent as before.
+            const handleReadError = async (e) => {
+                if (session.ttySocket !== ws || session.ttyGeneration !== pipe.gen) return;
+                // ROUND 6 single-ownership: a read fatal that arrives AFTER a
+                // write fatal already owns the drain JOINS that shared
+                // completion (it must not reset early, and must not run its own
+                // flush). It is then silent - the first fatal already set the
+                // visible reset (or is about to, once its chain completes).
+                // BUT the joined owner is still waiting for the pump's
+                // confirmation (the pump is the only actor that can confirm
+                // it), so if a confirmation waiter is pending the pump must
+                // flush the healthy prefix and hand the serial chain back -
+                // otherwise the owner deadlocks on a confirmation that will
+                // never come. This is NOT a second reset: it settles the same
+                // shared completion.
+                if (drainOwner) {
+                    // A flush already in flight (flushing non-null) must NOT
+                    // suppress the confirmation: flushBatch() chains a new
+                    // batch after the in-flight prev (runFlush awaits prev,
+                    // then writes, fences and accounts) and returns the
+                    // actual serial chain - or the in-flight chain itself
+                    // when no batch is pending, or true when idle. Handing
+                    // that chain to the waiter lets drainFirstFatal await
+                    // the callback, fence and paint-time accounting before
+                    // the visible reset; reporting an empty true while the
+                    // chain is still pending would reset early. Awaiting
+                    // drainOwner below then waits for that same completion.
+                    if (drainWaiters.length && !drainClosed) {
+                        drainClosed = true;
+                        const chain = flushBatch();
+                        const waiters = drainWaiters.splice(0);
+                        waiters.forEach((res) => res(chain));
+                    }
+                    await drainOwner;
                     return;
                 }
-                if (r.done) return;
+                // This read fatal is the FIRST fatal of the generation: the pump
+                // itself becomes the owner (it is the only place that can append
+                // the healthy prefix and start the serial chain). Flush every
+                // queued healthy record first (strictly serial: runFlush awaits
+                // prev, then issues its write and awaits the callback, then
+                // paint-time accounting), then own the visible reset.
+                if (session.ttySocket === ws && session.ttyGeneration === pipe.gen) {
+                    await flushBatch();
+                }
                 if (session.ttySocket !== ws || session.ttyGeneration !== pipe.gen) return;
-                const chunk = r.value;
-                if (!chunk || !chunk.byteLength) continue;
+                // Publish a resolved owner so a fatal that lands during this
+                // reset (or just after) joins and stays silent; the shared
+                // completion already happened (the flush above).
+                let settleOwner;
+                drainOwner = new Promise((res) => { settleOwner = res; });
+                settleOwner(true);
+                if (state.activeInst === session.id) {
+                    updateStatus("stream reset: stream error, data dropped");
+                }
+                resetTTYStreamAndReconnect(session, "inflate stream error (read): " + ((e && e.message) || "unknown"));
+            };
+
+            const appendChunk = async (chunk) => {
+                if (!chunk || !chunk.byteLength) return true;
                 session.ttyBacklogBytes = (session.ttyBacklogBytes || 0) + chunk.byteLength;
                 if (session.ttyBacklogBytes > TTY_CLIENT_BACKLOG_MAX_BYTES) {
-                    // Backlog guard, notice-isomorphic (rework W16/N5): a
-                    // VISIBLE status line, not just console. The reset REASON
-                    // carries the trip site "(pump)" (v8 review B N-3) — the
-                    // two backlog trip points share the user-facing line, so
-                    // the log alone must say which side tripped.
                     if (state.activeInst === session.id) {
                         updateStatus("stream reset: backlog exceeded, data dropped");
                     }
                     resetTTYStreamAndReconnect(session, "client backlog exceeded " + TTY_CLIENT_BACKLOG_MAX_BYTES + " bytes (pump)");
-                    return;
+                    return false;
                 }
+                // decode + sanitize stay PER ORIGINAL CHUNK (#163 chunk-local
+                // behavior); only the painted text is concatenated.
                 const text = sanitizeTerminalOutput(decodeTTYOutputChunk(session, chunk));
-                if (text && session.term) {
-                    await new Promise((res) => session.term.write(text, res));
-                    if (session.ttySocket !== ws || session.ttyGeneration !== pipe.gen) return;
+                // F2 (R1-A0-02): the start/closing-sync hard boundary uses a
+                // NON-CONSUMING ownership shadow of the ledger - token
+                // REFERENCES collected in feed order (keyed by the token's
+                // feed-time seq), with the pump advancing its OWN pointer by
+                // the baseline head rule. pipe.frameLedger itself is never
+                // touched here (consumption stays paint-time in
+                // applyRecords, PLAN section 2.6), and these identity fields
+                // are NEVER used for cursor accounting - only to decide that
+                // a batch may not mix pre-sync and post-sync records.
+                for (let i = 0; i < pipe.frameLedger.length; i++) {
+                    const tok = pipe.frameLedger[i];
+                    if (tok.seq >= ownedSeen) {
+                        ownedToks.push(tok);
+                        ownedSeen = tok.seq + 1;
+                    }
                 }
-                session.ttyBacklogBytes -= chunk.byteLength;
-                // Cursor advance (rework W8), evaluated at PAINT time: advance
-                // once a sync base is known AND (this head was LIVE at feed OR
-                // the closing sync has NOT yet landed). The paint-time read of
-                // ttyClosingSyncAt is what keeps the W1 burst exact: a replay
-                // frame painted AFTER the closing sync sees ttyClosingSyncAt>0
-                // with head.live=false and cannot re-open the cursor the sync
-                // pinned, while replay painted DURING replay (ttyClosingSyncAt
-                // still 0) advances from the start-sync base so a mid-replay
-                // drop resumes at the painted position (#94-isomorphic). With
-                // NO sync base (cursorless first connect) it never advances.
-                const head = pipe.frameLedger[0];
-                if (pipe.syncBaseKnown && head && (head.live || session.ttyClosingSyncAt === 0)) {
-                    session.ttyOffset += chunk.byteLength;
+                const owner = ownedToks[ownedFront];
+                // The ownership shadow advances with the SAME baseline head
+                // rule (advance once a later fully-fed token exists), so a
+                // newly live token is seen by the boundary test no later
+                // than the baseline pump's head peek did - a batch may not
+                // mix pre/post-sync records.
+                const live = !!(owner && owner.live);
+                const baseKnown = !!pipe.syncBaseKnown;
+                // start/closing sync is a HARD batch boundary: the fed token's
+                // identity flips exactly when the closing sync lands between
+                // feeds, so a batch may never mix pre-sync and post-sync
+                // records - flush the pre-sync tail FIRST, start the
+                // post-sync records as a new batch.
+                if (batch.length) {
+                    const last = batch[batch.length - 1];
+                    if (last.live !== live || last.baseKnown !== baseKnown) {
+                        if (!(await flushBatch())) return false;
+                    }
                 }
-                // Advance the head once its wire was fully fed AND a LATER
-                // token already sits in the ledger (the next frame was fed, so
-                // this head's flush surfaced and FIFO consumption drained it).
-                if (head && !head.inflating && pipe.frameLedger.length > 1) {
-                    pipe.frameLedger.shift();
+                // Empty-after-sanitize chunks still get a record (invariant 8:
+                // backlog/cursor/ledger still complete for them).
+                if (!batch.length) batchStartedAt = Date.now();
+                batch.push({ byteLength: chunk.byteLength, live: live, baseKnown: baseKnown });
+                batchBytes += chunk.byteLength;
+                if (text) batchText += text;
+                // Ownership-shadow advance ONLY (baseline head rule applied
+                // to the private reference list; the real ledger is not
+                // shifted here).
+                if (owner && !owner.inflating && ownedToks.length - ownedFront > 1) {
+                    ownedFront++;
+                    // Bound the shadow's physical retention: once the
+                    // consumed prefix is both large (>=32) and at least half
+                    // the array, drop it. Only the consumed prefix is
+                    // dropped - the current owner and every unconsumed
+                    // suffix token stay - and ownedSeen is NOT reset, so
+                    // later feeds still key on the absolute seq. The real
+                    // pipe.frameLedger is untouched (paint-time shift).
+                    if (ownedFront >= 32 && ownedFront * 2 >= ownedToks.length) {
+                        ownedToks = ownedToks.slice(ownedFront);
+                        ownedFront = 0;
+                    }
+                }
+                return true;
+            };
+
+            const exitPump = () => {
+                // F1: marks the pump exited so a pending drain handshake
+                // settles even when the pump will never run again.
+                pipe.pumpExited = true;
+                if (drainWaiters.length) {
+                    const waiters = drainWaiters.splice(0);
+                    waiters.forEach((res) => res(true));
+                }
+            };
+
+            for (;;) {
+                if (session.ttySocket !== ws || session.ttyGeneration !== pipe.gen) return exitPump();
+                // Cap/age cut at the loop top, BEFORE issuing a read: a
+                // batch that crossed the cap (or aged past the ceiling)
+                // flushes here on the NEXT loop pass after the append that
+                // crossed it, without waiting for a pending read or a stall
+                // timer. ROUND 7 in-flight gate: if the write chain is
+                // still busy, do NOT enqueue another flush and do NOT issue
+                // a read - wait for the chain to drain (reading pauses, so
+                // pending-decode stops growing), then flush and resume.
+                if (batch.length && (batchBytes >= BATCH_MAX_BYTES || batchAgeExpired())) {
+                    if (drainWaiters.length) {
+                        // Hard boundary (inflate error drain): await the
+                        // chain so the healthy prefix is painted + accounted
+                        // before the drain is confirmed and the reset runs.
+                        if (!(await flushBatch())) return exitPump();
+                        continue;
+                    }
+                    if (flushing) {
+                        await waitChainIdle();
+                        if (session.ttySocket !== ws || session.ttyGeneration !== pipe.gen) return exitPump();
+                        if (drainWaiters.length) {
+                            if (!(await flushBatch())) return exitPump();
+                            continue;
+                        }
+                        if (batch.length) flushBatch();
+                        continue;
+                    }
+                    // Steady state, chain idle: enqueue onto the serial
+                    // write chain and keep reading - do NOT wait for the
+                    // term.write callback.
+                    if (session.ttySocket !== ws || session.ttyGeneration !== pipe.gen) return exitPump();
+                    flushBatch();
+                    continue;
+                }
+                ensureRead();
+                // No synchronous empty-chain confirmation here: a read that
+                // already dequeued synchronously still has rec.settled false
+                // until its .then microtask runs, so a sync peek would
+                // confirm over delivered-but-unappended health. The drain
+                // instead goes through the wake below: await flushBatch(),
+                // re-check inflight.settled, and only then confirm (empty)
+                // - a genuinely parked read still confirms without waiting
+                // on it, and a settled read falls through to takeRead /
+                // appendChunk and the post-append confirmation.
+                if (!inflight.settled) {
+                    // PIPELINED WAIT (round 6): wait on the ONE read promise
+                    // only. The stall timer (armed at read initiation) decides
+                    // the batch cut independently: if it fires while this read
+                    // is still pending, the current batch flushes and this
+                    // read's chunk (when it settles) enters a NEW batch. No
+                    // macrotask probe is awaited here, so a settling read
+                    // appends and the next read starts immediately. A
+                    // first-fatal drain request wakes this wait the same way
+                    // it wakes the bare park: the request's own signal ends
+                    // the wait early, the healthy prefix flushes on the serial
+                    // chain (awaited - a hard boundary), and the drain is
+                    // confirmed with that chain; the read itself is kept.
+                    await new Promise((res) => {
+                        if (!inflight.promise) { res(); return; }
+                        drainParkedWake = res;
+                        inflight.promise.then(res, res);
+                        if (drainWaiters.length && !inflight.settled) {
+                            const w = drainParkedWake;
+                            drainParkedWake = null;
+                            w();
+                        }
+                    });
+                    if (session.ttySocket !== ws || session.ttyGeneration !== pipe.gen) return exitPump();
+                    if (!inflight.settled) {
+                        // Woken by a first-fatal drain request while the read
+                        // is still undelivered: flush the healthy prefix on
+                        // the serial chain (awaited - hard boundary) and
+                        // confirm with that chain, then keep waiting on the
+                        // SAME read promise. A read that settled while the
+                        // chain flushed falls through to the settled path
+                        // below, so its record is appended BEFORE any
+                        // confirmation (never confirm over delivered-but-
+                        // unappended health).
+                        if (drainWaiters.length) {
+                            const tail = await flushBatch();
+                            if (!tail) return exitPump();
+                            if (!(inflight && inflight.settled)) {
+                                drainClosed = true;
+                                const waiters = drainWaiters.splice(0);
+                                waiters.forEach((res) => res(flushing || Promise.resolve(true)));
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if (batchBytes >= BATCH_MAX_BYTES || batchAgeExpired()) {
+                    if (drainWaiters.length) {
+                        // Hard boundary (inflate error drain): await the
+                        // chain so the healthy prefix is painted + accounted
+                        // before the drain is confirmed and the reset runs.
+                        if (!(await flushBatch())) return exitPump();
+                        continue;
+                    }
+                    if (flushing) {
+                        // ROUND 7 gate: chain busy - keep accumulating.
+                        // Fall through to takeRead/append; the loop-top
+                        // gate pauses reading and flushes once the chain
+                        // drains.
+                    } else {
+                        // Steady state: enqueue only, do not await the
+                        // term.write callback (see the cap/age cut above).
+                        if (session.ttySocket !== ws || session.ttyGeneration !== pipe.gen) return exitPump();
+                        flushBatch();
+                        continue;
+                    }
+                }
+                const t = await takeRead();
+                if (t.error) {
+                    // T-A0-2 + ROUND 6: the read fatal rides the SAME
+                    // single-ownership drain, but through handleReadError
+                    // (shared drainOwner), NOT drainFirstFatal - the first
+                    // fatal in any order owns the serial flush + one reset;
+                    // a later one joins and stays silent.
+                    await handleReadError(t.error);
+                    return exitPump();
+                }
+                if (t.r.done) {
+                    // r.done flushes the tail, and the write chain is serial
+                    // so the chain is fully awaited by the time we return.
+                    if (!(await flushBatch())) return exitPump();
+                    return exitPump();
+                }
+                if (!(await appendChunk(t.r.value))) return exitPump();
+                // A FIRST-FATAL DRAIN REQUEST is confirmed at the pump's OWN
+                // state-machine checkpoint (round 5, T4R4-1) - AFTER the
+                // read the pump was holding has been appended, never before
+                // it (a confirmation that leaves a settled-but-unappended
+                // record behind is exactly round 4's quiescence guess, only
+                // moved). The chain handed back is the one carrying the
+                // record just appended (the flush appendChunk may have
+                // started) or the batch it joined; the feed awaits it, so
+                // paint callbacks and per-record accounting complete before
+                // the visible reset.
+                if (drainWaiters.length && !drainClosed) {
+                    drainClosed = true;
+                    // Batch priority: a record appended just now lives in
+                    // `batch`, not in the in-flight `flushing` chain, so
+                    // returning `flushing` alone would reset before it
+                    // paints. flushBatch() chains the new batch onto the
+                    // in-flight chain (runFlush awaits prev, re-fences and
+                    // accounts at paint time) and returns the chain that
+                    // carries both.
+                    const chain = batch.length ? flushBatch()
+                        : (flushing || Promise.resolve(true));
+                    const waiters = drainWaiters.splice(0);
+                    waiters.forEach((res) => res(chain));
                 }
             }
         }
@@ -9165,14 +9760,33 @@
                 // errored (corrupt stream / aborted pipe). Current
                 // connection and generation -> VISIBLE status line + reset +
                 // tail reconnect; a pipe fenced by teardown is fenced
-                // already -> silent. NOTE: this frame's wire bytes stay
-                // counted in session.ttyBacklogBytes on the bare return -
-                // deliberate status quo: the reset path destroys this
-                // stream's session state and zeroes the ledger itself, so
-                // no compensating subtraction is required (and doing one
-                // after the reset could only miscount a ledger nobody reads
-                // anymore).
+                // already -> silent. T-A0-2 + F1 (R1-A0-01) + T4R4-1: the write
+                // catch must NOT bypass the pump's serial write chain, and the
+                // PUMP owns the drain. The feed REGISTERS the first-fatal
+                // drain request through pipe.drainHealthy and awaits the pump's
+                // own confirmation at its next state-machine checkpoint: every
+                // settled-but-unappended health record is appended + flushed on
+                // the SAME serial chain (callback, fence and paint-time
+                // accounting included), and only THEN does the visible reset
+                // run. An external quiescence guess is exactly what round 4
+                // got wrong (it read a settled read parked on the quiet
+                // macrotask as idle and lost delivered health). Only the first
+                // error routes here: the reset bumps the fence, so any later
+                // rejection of this stuck pipe is silent. If the drain itself
+                // gets fenced mid-flight, the generation has already moved -
+                // stay silent, never reset again. NOTE (status quo kept): the
+                // rejected frame's wire bytes stay counted in the backlog
+                // ledger on this return - the reset path destroys this
+                // stream's state and zeroes the ledger itself.
                 if (session.ttySocket === ws && session.ttyGeneration === pipe.gen) {
+                    if (pipe.drainFirstFatal) {
+                        // ROUND 6 (R1-A0-R5-01): the FIRST fatal owns the
+                        // single drain + visible reset; a later fatal joins the
+                        // same completion promise and returns false, so it
+                        // stays silent here (no second reset, no independent
+                        // empty confirmation).
+                        if (!(await pipe.drainFirstFatal())) return;
+                    }
                     if (state.activeInst === session.id) {
                         updateStatus("stream reset: stream error, data dropped");
                     }
