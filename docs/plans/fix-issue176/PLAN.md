@@ -41,8 +41,8 @@
 |---|---:|---:|---:|---|---|
 | `running` | 显示 | 隐藏 | 隐藏 | 隐藏 | visible |
 | `unhealthy` | 显示 | 隐藏 | 隐藏 | 隐藏 | visible |
-| `starting` | 显示 | 隐藏 | 隐藏 | `starting...` | visible |
-| `stopping` | 隐藏 | 隐藏 | 隐藏 | `stopping...` | visible |
+| `starting` | 显示 | 隐藏 | 隐藏 | `Starting…` | visible |
+| `stopping` | 隐藏 | 隐藏 | 隐藏 | `Stopping…` | visible |
 | `stopped` | 隐藏 | 显示 | 显示 | 隐藏 | visible |
 | `failed` | 隐藏 | 显示 | 显示 | 隐藏 | visible |
 | `exited` | 隐藏 | 显示 | 显示 | 隐藏 | visible |
@@ -63,7 +63,7 @@
 
 - 保留现有 Transport 与 tab 状态点，不修改其文案、位置或更新逻辑。
 - 动作组内只增加一个 `#instance-state-text` 宿主，用于 pending 状态的可见反馈和焦点承接；文本由同一动作模型派生，不另存状态。
-- **复用现有 `instanceStatusLabel(inst, "")` 的 pending 文案规则**（或其共享的 pending 文案助手），因此实际显示 `starting...` / `stopping...`，不是另造 `Starting…` / `Stopping…` 第二套文案。只在 pending 分支调用，避免该 helper 对 null/未知返回 `stopped` 的默认语义泄漏到动作组。
+- **动作组采用设计文案**：仅在 pending 分支按状态单独给 `Starting…` / `Stopping…`（首字母大写 + 单字符省略号 U+2026），不复用 `instanceStatusLabel(inst, "")` 的小写 `starting...` / `stopping...` 文案（Transport 与 tab 保持该小写文案不变），也不采用该 helper 对 null/未知返回 `stopped` 的默认语义。
 - 不为文本新增 timer、轮询、CJK 文案或第二套生命周期分类。
 
 ### 2.3 焦点回落
@@ -78,8 +78,8 @@
 新增实例动作专用 `Set`（与 worktree 行现有 `loadingActions` 分离），以实例 id 为键，Stop/Restart/Delete 共用同一把 per-id 锁：
 
 - 每次点击先捕获 `id = state.activeInst`，解析该 id 的最新实例记录，并用同一动作模型检查动作仍允许；不允许、无记录或已在途则零请求返回。
-- **发请求前再次**确认 `state.activeInst === capturedId`、按 captured id 找到的记录仍允许该动作且 `!flight.has(capturedId)`。不得用后来的 `state.activeInst` 替换请求 body 中捕获的 id。
-- Delete 在 confirm 前做首次检查；取消不取锁、不请求；confirm 返回后、发请求前必须再次完整复核。Stop/Restart 的直接 stale 调用也必须被处理函数拒绝，隐藏 DOM 不是唯一防线。
+- 仅做**单次入口复核**：按捕获 id 重新读 `state.instances` 并用同一动作模型检查动作仍允许（含已在途则拒绝），不得用后来的 `state.activeInst` 替换请求 body 中捕获的 id；不在入口复核与请求之间（无 `await` 间隔）做第二次复核。
+- Delete 在 confirm 前做单次入口检查；取消不取锁、不请求；confirm 返回后直接取锁发请求，不做 confirm 后复核。Stop/Restart 的直接 stale 调用也必须被处理函数拒绝，隐藏 DOM 不是唯一防线。
 - 首次合法请求前同步 `flight.add(id)` 并重绘，使当前实例所有**可见**按钮 disabled；同一实例的重复点击或另一动作均不能得到第二个请求。活动实例切到别的 id 时，不沿用旧 id 的 disabled。
 - `finally` 释放该 id 并重绘当前活动实例，成功/失败都不能永久锁死。保留现有 alert、Stop 后 web frame 销毁与终端 banner、Restart 成功后选择返回的新 id、Delete 后 frame 清理及 refresh 行为；不顺手改动这些后置生命周期语义。
 - 轮询在请求在途时推进状态，则新状态下可见按钮仍受同 id 锁禁用；释放后以最新状态重算，不能恢复旧按钮集合。
@@ -124,7 +124,7 @@ go test ./internal/ui -run '^(TestTerminalStatusHandling|TestWebStatusSyncHandli
 
 - **允许**：新建 `internal/ui/testdata/instance_actions.test.mjs`；仅在 `internal/ui/terminal_status_test.go` 加对应 wrapper。测试 agent 不改产品代码，发现实现缺陷交回 B01 返工。
 - **依赖**：B01 完成。
-- **覆盖**：逐状态 DOM 集合、无活动实例、活动 id 未解析、unknown/null/缺失字段；真实 `refresh()` 状态替换 + render 链和既有 2000ms 锚点；focus 回落；直接 stale 调用；同 id 双点击/跨动作去重；Delete 取消及 confirm 后复核；deferred API 下可见按钮 disabled 与 finally 解锁。
+- **覆盖**：逐状态 DOM 集合、无活动实例、活动 id 未解析、unknown/null/缺失字段；真实 `refresh()` 状态替换 + render 链和既有 2000ms 锚点；focus 回落；直接 stale 调用；同 id 双点击/跨动作去重；Delete 取消及 confirm 前首查拦截；deferred API 下可见按钮 disabled 与 finally 解锁。
 - **批次验收**：
 
 ```sh
@@ -137,9 +137,9 @@ go test ./internal/ui -count=1
 ## 5. 总体验收标准
 
 1. §2 表逐行成立：running/unhealthy/starting 仅 Stop；stopping 无按钮；stopped/failed/exited 仅 Restart+Delete；未知/缺失无按钮；无活动实例隐藏整个容器。
-2. 在非重命名状态，经既有 `refresh()` 轮询链依次注入 `running → stopping → stopped`，可见集合从 Stop → 无按钮+`stopping...` → Restart+Delete；另一序列 `starting → running` 从 Stop+`starting...` → Stop，全程无需手动页面刷新。
+2. 在非重命名状态，经既有 `refresh()` 轮询链依次注入 `running → stopping → stopped`，可见集合从 Stop → 无按钮+`Stopping…` → Restart+Delete；另一序列 `starting → running` 从 Stop+`Starting…` → Stop，全程无需手动页面刷新。
 3. running 直接调用 Restart/Delete、stopped 直接调用 Stop、未知状态直接调用任一动作均零 API 请求；隐藏和处理函数守卫两层均有测试。
-4. stale 点击、活动 id 已切换、同实例重复点击及 Delete confirm 后状态变化均零重复/错误请求；首个合法请求在途时可见按钮 disabled，完成和异常路径都解锁。
+4. 单次入口复核（按捕获 id 重新读 `state.instances`）拦截 stale / 非允许状态点击（Delete 在 confirm 前首查），同实例重复点击零重复请求；首个合法请求在途时可见按钮 disabled，完成和异常路径都解锁。
 5. 被隐藏的焦点按钮按状态文本 → 活动 tab → blur 的优先序回落；普通轮询不抢其他输入焦点。
 6. 新 Node suite 通过，且 `go test ./internal/ui -count=1` 全包通过；Node 缺失导致 skip 不得写成新 UI 行为通过。
 7. 实际 diff 仅限 §3.1；未改布局契约、worktree 动作、后端或 iPadOS 冻结机制。自动测试未覆盖的真实浏览器观察必须明确标为未验证。
@@ -207,7 +207,7 @@ echo $! >/tmp/mw-issue176-sandbox/daemon.pid
 
 ## 8. 待裁定 / 待验证项
 
-1. **状态文本落点（实施前确认）**：本计划选择“动作组内一个文本宿主 + 复用现有小写 `starting...`/`stopping...` 文案”，以同时满足可见反馈和焦点回落；预览原文是首字母大写及单字符省略号。若主线程要求逐字采用预览文案，或认为现有 Transport 文本已足够而取消动作组文本，须先修订本计划，不允许实现者自行选择第三套写法。
+1. **状态文本落点（实施前确认）**：本计划选择“动作组内一个文本宿主 + 动作组采用设计文案 `Starting…`/`Stopping…`（首字母大写 + 单字符省略号 U+2026）”，以同时满足可见反馈和焦点回落；Transport 与 tab 保持现有小写 `starting...`/`stopping...` 文案不变。若主线程要求取消动作组文本或认为现有 Transport 文本已足够，须先修订本计划，不允许实现者自行选择第三套写法。
 2. **真实浏览器门禁层级（验收前确认）**：B01+B02 是自动完成定义；是否必须完成 §6 真实页面观察才能关闭 issue，由主线程/owner 明确。未执行时只能报告“实现与自动验证完成”。
 3. **真实 starting/stopping 可观察性（待验证，不预设结果）**：基线代码只能证明状态与轮询路径存在，不能保证人工一定能捕捉过渡帧；按 §6.3 如实记录，不把未观察写成通过。
 
@@ -215,9 +215,10 @@ echo $! >/tmp/mw-issue176-sandbox/daemon.pid
 
 ## 9. 执行记录（实际结果）
 
-- 实现（index.html）：动作模型 `getInstanceActionModel()`（复用 live/pending 分类 + 显式 `stopped/failed/exited` 白名单，未知/缺失 fail closed）、`projectInstanceActions()` 投影、`#instance-state-text` pending 文本宿主、焦点回落、per-id `instanceActionInFlight` 锁、三个处理函数发请求前按捕获 id 复核（Delete confirm 前后双复核）。
+- 实现（index.html）：动作模型 `getInstanceActionModel()`（复用 live/pending 分类 + 显式 `stopped/failed/exited` 白名单，未知/缺失 fail closed）、`projectInstanceActions()` 投影、`#instance-state-text` pending 文本宿主、焦点回落、per-id `instanceActionInFlight` 锁、三个处理函数发请求前按捕获 id 单次入口复核（Delete 在 confirm 前首查，confirm 返回后直接取锁发请求）。
 - 测试：新建 `internal/ui/testdata/instance_actions.test.mjs`（20 用例）与 `TestInstanceActionStateHandling` wrapper；`go test ./internal/ui -count=1` 通过（node 20/20）。评审发现的首绘抛错锁泄漏已修复（首次 `add`+`renderWorkspace()` 纳入 `try`）并补回归。
 - **计划偏差（已批准登记）**：除 §3.1 清单外，`terminal_status.test.mjs`、`web_delete_autoselect.test.mjs`、`web_ghost_select.test.mjs` 补齐新函数/常量的源码切片（及 `renderWorkspace` stub），既有断言零改动——因 `renderWorkspace`/`stopInstance` 新增依赖，未补齐会直接 ReferenceError。
 - 沙盒验证（§6）：独立 worktree + 独立二进制 + 隔离配置根 + `127.0.0.1:49176` + `-portal-port 0`，headless Chrome 观察到无活动实例时 `#instance-actions` 隐藏、三按钮与状态文本均 `hidden`；真实 auth 元数据基线前后一致；沙盒进程/worktree/目录已清理。**逐状态按钮集合、starting/stopping 过渡帧、焦点回落与在途 disabled 的真实页面观察未完成**（隔离配置下无可驱动实例），记 Not verified，不宣称真机 E2E 通过。
 - 双评审：reviewer 1 首轮 REQUEST_CHANGES（锁泄漏），修复后 delta 复审 APPROVE；reviewer 2 首轮与 delta 复审均 APPROVE（含变异测试）。
 - 未验证边界：真实浏览器逐状态矩阵与过渡帧、≤1024px 下 `#instance-state-text` 对 header/tabs 宽度的实际布局影响（无自动断言，需真实浏览器测量）。
+- PR #179 评审修复轮（仲裁判定三条发现全部 VALID 后修复）：动作组 pending 文案改用设计文案 `Starting…`/`Stopping…`；删除 Stop/Restart 的无 await 第二次复核与 Delete 的 confirm 后复核（含虚假时序测试），改为单次入口复核；`renderTabs()` 在 innerHTML 替换后重落焦到新 `.tab.active` 并补跨重建回归测试。

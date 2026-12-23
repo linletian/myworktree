@@ -3680,11 +3680,17 @@
             if (isInstanceLiveStatus(inst.status)) {
                 model.Stop = true;
             } else if (isInstancePendingStatus(inst.status)) {
-                if (inst.status === 'starting') model.Stop = true;
-                // Pending only: reuse the existing "starting..."/"stopping..."
-                // wording instead of instanceStatusLabel's "stopped" default
+                if (inst.status === 'starting') {
+                    model.Stop = true;
+                    model.stateText = "Starting\u2026";
+                } else if (inst.status === 'stopping') {
+                    model.stateText = "Stopping\u2026";
+                }
+                // Pending only: use the design copy above (capitalised,
+                // single-character ellipsis U+2026), not
+                // instanceStatusLabel's lowercase "starting..."/"stopping..."
+                // wording (kept for Transport/tab) nor its "stopped" default
                 // for unknown/absent statuses.
-                model.stateText = instanceStatusLabel(inst, "");
             } else if (INSTANCE_TERMINAL_ACTION_STATUSES.has(inst.status)) {
                 model.Restart = true;
                 model.Delete = true;
@@ -7241,7 +7247,25 @@
           `;
             }).join("");
 
+            // Record before the innerHTML replacement destroys the focused
+            // node whether focus was on the current .tab.active; restore it
+            // on the replacement node below (programmatic focus only, no
+            // new tab stop), mirroring projectInstanceActions' fallback.
+            const focusedEl = document.activeElement;
+            const activeTabHadFocus = !!(focusedEl && focusedEl.classList
+                && typeof focusedEl.classList.contains === "function"
+                && focusedEl.classList.contains("tab")
+                && focusedEl.classList.contains("active"));
+
             container.innerHTML = html;
+
+            if (activeTabHadFocus && typeof container.querySelector === "function") {
+                const activeTab = container.querySelector(".tab.active");
+                if (activeTab && typeof activeTab.focus === "function") {
+                    activeTab.tabIndex = -1;
+                    activeTab.focus({ preventScroll: true });
+                }
+            }
 
             // Auto-select logic
             if (state.activeWT && !state.activeInst && instances.length > 0) {
@@ -8250,9 +8274,6 @@
         async function stopInstance() {
             const stoppedId = state.activeInst;
             if (!instanceActionAllowedForId("Stop", stoppedId)) return;
-            // Re-verify the captured id (not the current selection) before
-            // the request: the active instance may have switched meanwhile.
-            if (state.activeInst !== stoppedId || !instanceActionAllowedForId("Stop", stoppedId)) return;
             const stoppedInst = state.instances.find(i => i.id === stoppedId);
             try {
                 instanceActionInFlight.add(stoppedId);
@@ -8280,7 +8301,6 @@
         async function restartInstance() {
             const restartedId = state.activeInst;
             if (!instanceActionAllowedForId("Restart", restartedId)) return;
-            if (state.activeInst !== restartedId || !instanceActionAllowedForId("Restart", restartedId)) return;
             try {
                 instanceActionInFlight.add(restartedId);
                 renderWorkspace();
@@ -8294,9 +8314,6 @@
             const deletedId = state.activeInst;
             if (!instanceActionAllowedForId("Delete", deletedId)) return;
             if (!confirm("Delete instance?")) return; // Cancel: no lock, no request.
-            // Re-verify after confirm: the polled status may have changed
-            // while the dialog was open.
-            if (state.activeInst !== deletedId || !instanceActionAllowedForId("Delete", deletedId)) return;
             try {
                 instanceActionInFlight.add(deletedId);
                 renderWorkspace();

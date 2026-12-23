@@ -65,16 +65,53 @@ function sliceStatement(src, header) {
   return src.slice(start, end + 1);
 }
 
+// escapeHtml's replacement strings contain ';' (e.g. "&amp;"), so the
+// first-semicolon rule above truncates it; slice to the closing '");'.
+function sliceEscapeHtml(src) {
+  const start = src.indexOf("const escapeHtml");
+  assert.notEqual(start, -1, 'source no longer contains "const escapeHtml"');
+  const end = src.indexOf('");', src.indexOf("&#39;", start));
+  assert.notEqual(end, -1, "no escapeHtml terminator found");
+  return src.slice(start, end + 3);
+}
+
 // --- harness ------------------------------------------------------------------
 
 function createHarness(options = {}) {
   const document = { activeElement: null, getElementById: (id) => els[id] || null };
+  // A fresh .tab.active node, as a browser creates when renderTabs assigns
+  // container.innerHTML: a new object each time, never the pre-render node.
+  function makeTabStub() {
+    const tab = {
+      tabIndex: 0, focusCalls: 0, blurCalls: 0, _classes: new Set(["tab", "active"]),
+    };
+    tab.classList = {
+      add: (c) => tab._classes.add(c),
+      remove: (c) => tab._classes.delete(c),
+      contains: (c) => tab._classes.has(c),
+    };
+    tab.focus = (opts) => { tab.focusCalls++; tab._focusOpts = opts; document.activeElement = tab; };
+    tab.blur = () => { tab.blurCalls++; if (document.activeElement === tab) document.activeElement = null; };
+    return tab;
+  }
   function makeEl(id) {
     const el = {
       id, hidden: false, disabled: false, style: {}, textContent: "",
-      innerHTML: "", tabIndex: 0, _classes: new Set(), _attrs: {},
+      tabIndex: 0, _classes: new Set(), _attrs: {},
       focusCalls: 0, blurCalls: 0, _activeTab: null,
     };
+    // Model innerHTML replacement on #tabs-container: assigning new HTML
+    // destroys the old tab nodes and parses a fresh .tab.active node.
+    let innerHTMLValue = "";
+    Object.defineProperty(el, "innerHTML", {
+      get: () => innerHTMLValue,
+      set: (v) => {
+        innerHTMLValue = v;
+        if (el.id === "tabs-container") {
+          el._activeTab = typeof v === "string" && v.includes('tab active') ? makeTabStub() : null;
+        }
+      },
+    });
     el.classList = {
       add: (c) => el._classes.add(c),
       remove: (c) => el._classes.delete(c),
@@ -157,12 +194,15 @@ function createHarness(options = {}) {
     ${sliceBlockQuoted(inlineScript, "async function stopInstance")}
     ${sliceBlockQuoted(inlineScript, "async function restartInstance")}
     ${sliceBlockQuoted(inlineScript, "async function deleteInstance")}
+    ${options.useRealRenderTabs ? `
+    ${sliceEscapeHtml(inlineScript)}
+    ${sliceBlockQuoted(inlineScript, "function renderTabs")}` : ""}
     ${options.useRealRefresh ? `
     let refreshInFlight = null;
     let stateVersion = 0;
     ${sliceBlockQuoted(inlineScript, "async function refresh")}` : `const refresh = refreshImpl;`}
     return { getInstanceActionModel, instanceActionAllowedForId, instanceActionInFlight,
-             projectInstanceActions, renderWorkspace, render, refresh,
+             projectInstanceActions, renderWorkspace, render, refresh, renderTabs,
              stopInstance, restartInstance, deleteInstance };
     `,
   );
@@ -211,8 +251,8 @@ test("issue #176: action model matrix, pending text, and flight disables only vi
   const m = (status, f = flight) => h.api.getInstanceActionModel({ id: "A", status }, f);
   assert.deepEqual(m("running"), { Stop: true, Restart: false, Delete: false, disabled: false, stateText: "" });
   assert.deepEqual(m("unhealthy"), { Stop: true, Restart: false, Delete: false, disabled: false, stateText: "" });
-  assert.deepEqual(m("starting"), { Stop: true, Restart: false, Delete: false, disabled: false, stateText: "starting..." });
-  assert.deepEqual(m("stopping"), { Stop: false, Restart: false, Delete: false, disabled: false, stateText: "stopping..." });
+  assert.deepEqual(m("starting"), { Stop: true, Restart: false, Delete: false, disabled: false, stateText: "Starting\u2026" });
+  assert.deepEqual(m("stopping"), { Stop: false, Restart: false, Delete: false, disabled: false, stateText: "Stopping\u2026" });
   for (const s of ["stopped", "failed", "exited"]) {
     assert.deepEqual(m(s), { Stop: false, Restart: true, Delete: true, disabled: false, stateText: "" });
   }
@@ -227,7 +267,7 @@ test("issue #176: action model matrix, pending text, and flight disables only vi
 test("issue #176: renderWorkspace projects the per-status DOM set and pending text", () => {
   const cases = [
     ["running", ["Stop"], ""], ["unhealthy", ["Stop"], ""],
-    ["starting", ["Stop"], "starting..."], ["stopping", [], "stopping..."],
+    ["starting", ["Stop"], "Starting\u2026"], ["stopping", [], "Stopping\u2026"],
     ["stopped", ["Restart", "Delete"], ""], ["failed", ["Restart", "Delete"], ""],
     ["exited", ["Restart", "Delete"], ""], ["weird-future", [], ""],
   ];
@@ -295,7 +335,7 @@ test("issue #176: real refresh() replaces state and render() drives running -> s
   await h.api.refresh();
   assert.equal(h.state.instances[0].status, "stopping");
   assert.deepEqual(visibleActions(h), []);
-  assert.equal(h.els["instance-state-text"].textContent, "stopping...");
+  assert.equal(h.els["instance-state-text"].textContent, "Stopping\u2026");
   await h.api.refresh();
   assert.equal(h.state.instances[0].status, "stopped");
   assert.deepEqual(visibleActions(h).sort(), ["Delete", "Restart"]);
@@ -319,7 +359,7 @@ test("issue #176: real refresh() drives starting -> running", async () => {
   h.state.activeInst = "A";
   await h.api.refresh();
   assert.deepEqual(visibleActions(h), ["Stop"]);
-  assert.equal(h.els["instance-state-text"].textContent, "starting...");
+  assert.equal(h.els["instance-state-text"].textContent, "Starting\u2026");
   await h.api.refresh();
   assert.deepEqual(visibleActions(h), ["Stop"]);
   assert.equal(h.els["instance-state-text"].hidden, true, "pending text clears once running");
@@ -474,49 +514,13 @@ test("issue #176: delete cancel takes no lock and makes no request", async () =>
   assert.deepEqual(h2.apiCalls, [{ path: "/api/instances/delete", body: { id: "A" } }]);
 });
 
-test("issue #176: delete re-verifies after confirm when the polled status changed", async () => {
-  const h = createHarness({
-    confirmImpl: (_msg, state) => {
-      state.instances[0].status = "running"; // poll advanced while dialog was open
-      return true;
-    },
-  });
-  setInstance(h, "stopped");
+test("issue #176: delete pre-confirm guard blocks a non-deletable status without calling confirm", async () => {
+  const h = createHarness({ confirmImpl: () => true });
+  setInstance(h, "running");
   await h.api.deleteInstance();
-  assert.equal(h.confirmCalls, 1);
-  assert.equal(h.apiCalls.length, 0, "confirm-time status change blocks the request");
+  assert.equal(h.confirmCalls, 0, "single entry check precedes confirm");
+  assert.equal(h.apiCalls.length, 0);
   assert.equal(h.api.instanceActionInFlight.has("A"), false);
-});
-
-test("issue #176: delete re-verifies activeInst after confirm when the active instance switched", async () => {
-  // B is also deletable ("stopped"), so only the captured-id/activeInst
-  // re-check — not the status check on the captured id — can block this.
-  const h = createHarness({
-    confirmImpl: (_msg, state) => {
-      state.activeInst = "B"; // selection moved while dialog was open
-      return true;
-    },
-  });
-  setInstance(h, "stopped");
-  h.state.instances.push({ id: "B", kind: "pty", worktree_id: "wt1", status: "stopped" });
-  await h.api.deleteInstance();
-  assert.equal(h.confirmCalls, 1);
-  assert.equal(h.apiCalls.length, 0, "confirm-time activeInst switch blocks the request for A");
-  assert.equal(h.api.instanceActionInFlight.has("A"), false);
-  assert.equal(h.api.instanceActionInFlight.has("B"), false);
-  assert.equal(h.state.activeInst, "B", "handler does not restore the pre-confirm selection");
-
-  const cleared = createHarness({
-    confirmImpl: (_msg, state) => {
-      state.activeInst = null; // no active instance left while dialog was open
-      return true;
-    },
-  });
-  setInstance(cleared, "stopped");
-  await cleared.api.deleteInstance();
-  assert.equal(cleared.confirmCalls, 1);
-  assert.equal(cleared.apiCalls.length, 0, "confirm-time cleared activeInst blocks the request");
-  assert.equal(cleared.api.instanceActionInFlight.has("A"), false);
 });
 
 // --- focus fallback ---------------------------------------------------------------------
@@ -563,4 +567,35 @@ test("issue #176: hidden focused button with no active tab blurs; ordinary rende
   h2.api.renderWorkspace();
   assert.equal(h2.document.activeElement, other, "focus outside the action buttons is untouched");
   assert.equal(h2.els["instance-state-text"].focusCalls, 0);
+});
+
+test("issue #176: real renderTabs restores focus to the fresh .tab.active across innerHTML replacement", () => {
+  const h = createHarness({ useRealRenderTabs: true });
+  setInstance(h, "running");
+  // First render creates the (old) active tab node via the innerHTML model.
+  h.api.renderTabs();
+  const oldTab = h.els["tabs-container"]._activeTab;
+  assert.ok(oldTab, "first render produced an active tab node");
+  h.document.activeElement = oldTab;
+  // A poll re-render: innerHTML replacement destroys oldTab and parses a
+  // distinct new node; focus must land on the new node, not the old stub.
+  h.api.renderTabs();
+  const newTab = h.els["tabs-container"]._activeTab;
+  assert.ok(newTab, "second render produced an active tab node");
+  assert.notEqual(newTab, oldTab, "replacement created a distinct tab node");
+  assert.equal(h.document.activeElement, newTab, "focus restored to the fresh active tab");
+  assert.equal(newTab.tabIndex, -1, "programmatic focus only, no new tab stop");
+  assert.equal(newTab.focusCalls, 1);
+  assert.deepEqual(newTab._focusOpts, { preventScroll: true });
+  assert.equal(oldTab.focusCalls, 0, "destroyed old node is not refocused");
+
+  // Focus elsewhere is not stolen by an ordinary re-render.
+  const h2 = createHarness({ useRealRenderTabs: true });
+  setInstance(h2, "running");
+  h2.api.renderTabs();
+  const other = { tabIndex: 0, focusCalls: 0, focus() { this.focusCalls++; }, blur() {} };
+  h2.document.activeElement = other;
+  h2.api.renderTabs();
+  assert.equal(h2.document.activeElement, other, "non-active-tab focus is untouched");
+  assert.equal(h2.els["tabs-container"]._activeTab.focusCalls, 0);
 });
