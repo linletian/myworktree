@@ -224,7 +224,7 @@ test("quick keys R20: the byte table sends every built-in key, with the arrow SS
   const h = quickKeysHarness();
   const fixed = {
     esc: "\x1b", tab: "\t", "shift-tab": "\x1b[Z",
-    "ctrl-c": "\x03", "ctrl-d": "\x04",
+    "ctrl-c": "\x03", "ctrl-d": "\x04", "ctrl-s": "\x13",
   };
   for (const [key, bytes] of Object.entries(fixed)) {
     assert.equal(h.api.quickKeyBytes(key, false), bytes, `${key} (mode off)`);
@@ -258,6 +258,15 @@ test("quick keys R20: sendQuickKeyBytes goes through term.input — the shared o
   h.api.sendQuickKey("up", ev);
   assert.equal(ev.prevented, true, "preventDefault on the second tap too");
   assert.deepEqual(s.inputCalls.slice(-1), ["\x1b[A"], "mode off at send time -> CSI");
+
+  // Ctrl+S (^S) is mode-independent and rides the same shared send path.
+  for (const mode of [false, true]) {
+    s.term.modes.applicationCursorKeysMode = mode;
+    ev = { prevented: false, preventDefault() { this.prevented = true; } };
+    h.api.sendQuickKey("ctrl-s", ev);
+    assert.equal(ev.prevented, true, "ctrl-s preventDefaults");
+    assert.deepEqual(s.inputCalls.slice(-1), ["\x13"], `ctrl-s sends \\x13 with applicationCursorKeysMode=${mode}`);
+  }
 });
 
 // --- R19: derived visibility + content reset ----------------------------------
@@ -562,7 +571,7 @@ test("quick keys R22: quickKeyCopy prefers a live selection, falls back to the v
   h.api.quickKeyCopy({ preventDefault() {} });
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(h.writeCalls, ["sel\ntext"], "writeText receives the selection");
-  assert.deepEqual(h.statusCalls, ["Copied"], "success feeds back");
+  assert.deepEqual(h.statusCalls, ["Copied selection"], "selection writeText success reports the selection source");
 
   // Empty selection string counts as NO selection -> viewport fallback.
   s.term.getSelection = () => "";
@@ -570,6 +579,7 @@ test("quick keys R22: quickKeyCopy prefers a live selection, falls back to the v
   h.api.quickKeyCopy({ preventDefault() {} });
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(h.writeCalls.slice(-1), ["viewport line"], "an empty selection falls back to the viewport text");
+  assert.deepEqual(h.statusCalls.slice(-1), ["Copied viewport"], "empty-selection viewport writeText success reports the viewport source");
 
   // No clipboard at all -> execCommand('copy') with a selected temp textarea.
   const insecure = quickKeysHarness({ navigatorStub: {} });
@@ -584,13 +594,46 @@ test("quick keys R22: quickKeyCopy prefers a live selection, falls back to the v
   assert.equal(insecure.created[0].value, "exec text", "the temp textarea carries the text");
   assert.equal(insecure.created[0].selected, true, "the temp textarea is selected");
   assert.ok(insecure.created[0].attrs.readonly !== undefined, "the temp textarea is readonly-guarded");
-  assert.deepEqual(insecure.statusCalls, ["Copied"], "the fallback reports success");
+  assert.deepEqual(insecure.statusCalls, ["Copied selection"], "the fallback reports the selection source");
+
+  // Viewport via execCommand (no selection, no Clipboard API).
+  s2.term.hasSelection = () => false;
+  s2.term.buffer = { active: { viewportY: 0, length: 1, getLine: () => ({ translateToString: () => "exec viewport" }) } };
+  insecure.api.quickKeyCopy({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(insecure.execCalls.slice(-1), ["copy"], "viewport copy also uses execCommand without a Clipboard API");
+  assert.deepEqual(insecure.statusCalls.slice(-1), ["Copied viewport"], "viewport execCommand success reports the viewport source");
+
+  // Synchronous writeText throw -> execCommand rescue keeps the source.
+  const syncThrow = quickKeysHarness({ navigatorStub: { clipboard: { writeText: () => { throw new Error("sync denied"); } } } });
+  const s3 = makeSession("c");
+  syncThrow.setActive(s3);
+  s3.term.hasSelection = () => true;
+  s3.term.getSelection = () => "sync-throw text";
+  syncThrow.api.quickKeyCopy({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(syncThrow.execCalls, ["copy"], "a synchronous writeText throw falls through to execCommand");
+  assert.deepEqual(syncThrow.statusCalls, ["Copied selection"], "sync-throw rescue keeps the selection source");
 
   // execCommand refusing -> fed-back failure.
   insecure.setExecOk(false);
   insecure.api.quickKeyCopy({ preventDefault() {} });
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(insecure.statusCalls.slice(-1), ["Copy failed"], "a refused execCommand feeds back");
+
+  // No active terminal -> fed-back failure; empty final text -> skipped.
+  const noTerm = quickKeysHarness({ navigatorStub: {} });
+  noTerm.setActive(null);
+  noTerm.api.quickKeyCopy({ preventDefault() {} });
+  assert.deepEqual(noTerm.statusCalls, ["Copy failed: no active terminal"], "no active terminal feeds back");
+
+  const empty = quickKeysHarness({ navigatorStub: {} });
+  const s4 = makeSession("d");
+  empty.setActive(s4);
+  s4.term.hasSelection = () => false;
+  s4.term.buffer = { active: { viewportY: 0, length: 1, getLine: () => ({ translateToString: () => "" }) } };
+  empty.api.quickKeyCopy({ preventDefault() {} });
+  assert.deepEqual(empty.statusCalls, ["Copy skipped: nothing to copy"], "empty final text is skipped");
 });
 
 test("quick keys R21: the readText promise delivers to the session captured at pointerdown — an instance switch inside the window cannot misdeliver", async () => {
@@ -718,6 +761,17 @@ test("quick keys R22: a writeText rejection still attempts the execCommand fallb
   assert.deepEqual(h.execCalls, ["copy"], "execCommand('copy') is attempted after the writeText rejection");
   assert.equal(h.created.length, 1, "the temporary textarea is created for the fallback");
   assert.equal(h.created[0].value, "rescued text", "the fallback carries the same text");
+  assert.deepEqual(h.statusCalls, ["Copied selection"], "writeText-rejection rescue keeps the selection source");
+
+  // Same rejection rescue from a viewport source keeps the viewport source.
+  s.term.hasSelection = () => false;
+  s.term.buffer = { active: { viewportY: 0, length: 1, getLine: () => ({ translateToString: () => "rescued viewport" }) } };
+  h.api.quickKeyCopy({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0)); // rejection callback -> fallback
+  assert.equal(h.created.length, 2, "the viewport rescue creates its own temporary textarea");
+  assert.equal(h.created[1].value, "rescued viewport", "the viewport rescue carries the viewport text");
+  assert.deepEqual(h.statusCalls.slice(-1), ["Copied viewport"], "writeText-rejection rescue keeps the viewport source");
 });
 
 test("quick keys R21: capture WITHOUT clipboardData lets the default insert happen and harvests it on the next task tick", async () => {

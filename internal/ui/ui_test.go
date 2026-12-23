@@ -2174,6 +2174,7 @@ func TestQuickKeysAnchors(t *testing.T) {
 		`onpointerdown="toggleQuickKeysPanel(event)"`,
 		`onpointerdown="sendQuickKey('esc', event)"`,
 		`onpointerdown="sendQuickKey('ctrl-c', event)"`,
+		`<button class="quick-key-btn" title="Ctrl+S" onpointerdown="sendQuickKey('ctrl-s', event)">^S</button>`,
 		// Copy/Paste keys (live since PR2; the PR1 disabled-placeholder
 		// state is asserted removed in the PR2 section below).
 		`onpointerdown="quickKeyCopy(event)"`,
@@ -2189,6 +2190,46 @@ func TestQuickKeysAnchors(t *testing.T) {
 	}
 	// R20: pointerdown-only — no click binding anywhere on the panel actions
 	// (§5.3 whole-period gate: the panel never listens to click).
+	// issue #177: full 12-key order and count in the key grid.
+	{
+		gridStart := strings.Index(bodyText, `<div class="quick-keys-grid">`)
+		if gridStart < 0 {
+			t.Fatal("GET / lost the .quick-keys-grid block (issue #177)")
+		}
+		gridEnd := strings.Index(bodyText[gridStart:], "\n                        </div>")
+		if gridEnd < 0 {
+			t.Fatal("GET / .quick-keys-grid block has no closing </div> (issue #177)")
+		}
+		grid := bodyText[gridStart : gridStart+gridEnd]
+		if n := strings.Count(grid, `class="quick-key-btn"`); n != 12 {
+			t.Fatalf("GET / quick-keys grid should have exactly 12 keys, got %d (issue #177)", n)
+		}
+		ordered := []string{
+			`sendQuickKey('esc', event)`,
+			`sendQuickKey('tab', event)`,
+			`sendQuickKey('shift-tab', event)`,
+			`sendQuickKey('up', event)`,
+			`sendQuickKey('down', event)`,
+			`sendQuickKey('left', event)`,
+			`sendQuickKey('right', event)`,
+			`sendQuickKey('ctrl-c', event)`,
+			`sendQuickKey('ctrl-d', event)`,
+			`sendQuickKey('ctrl-s', event)`,
+			`quickKeyCopy(event)`,
+			`quickKeyPaste(event)`,
+		}
+		prev := -1
+		for _, anchor := range ordered {
+			at := strings.Index(grid, anchor)
+			if at < 0 {
+				t.Fatalf("GET / quick-keys grid lost key %q (issue #177)", anchor)
+			}
+			if at <= prev {
+				t.Fatalf("GET / quick-keys grid order broken at %q (issue #177)", anchor)
+			}
+			prev = at
+		}
+	}
 	for _, forbidden := range []string{
 		`onclick="toggleQuickKeysPanel`,
 		`onclick="sendQuickKey`,
@@ -2268,6 +2309,7 @@ func TestQuickKeysAnchors(t *testing.T) {
 		"function quickKeyBytes(key, applicationCursorKeysMode)",
 		`case "esc": return "\x1b";`,
 		`case "ctrl-c": return "\x03";`,
+		`case "ctrl-s": return "\x13";`,
 		"function deriveQuickKeysVisibility(session)",
 		"function syncQuickKeysPanel()",
 		"function ensureQuickKeysImeBinding(session)",
@@ -2332,8 +2374,8 @@ func TestQuickKeysAnchors(t *testing.T) {
 		"function quickKeysPasteCaptured(event)",
 		"function cancelQuickKeysPaste(event)",
 		"function quickKeyCopy(event)",
-		"function writeQuickKeysClipboard(text)",
-		"function fallbackExecCommandCopy(text)",
+		"function writeQuickKeysClipboard(text, successMessage)",
+		"function fallbackExecCommandCopy(text, successMessage)",
 	} {
 		if !strings.Contains(bodyText, check) {
 			t.Fatalf("GET / should include the PR2 clipboard function anchor %q (issue #100 R21/R22)", check)
@@ -2432,13 +2474,23 @@ func TestQuickKeysAnchors(t *testing.T) {
 	if !strings.Contains(copyFn, "term.hasSelection()") || !strings.Contains(copyFn, "extractViewportText(term)") {
 		t.Fatal("GET / quickKeyCopy must prefer a live selection and fall back to the viewport text (issue #100 R22)")
 	}
+	// issue #177: the source is fixed synchronously in quickKeyCopy and
+	// passed as immutable context through both clipboard write paths.
+	if !strings.Contains(copyFn, `"Copied selection"`) || !strings.Contains(copyFn, `"Copied viewport"`) ||
+		!strings.Contains(copyFn, "writeQuickKeysClipboard(text, successMessage)") {
+		t.Fatal("GET / quickKeyCopy must fix Copied selection/viewport synchronously and pass it to writeQuickKeysClipboard (issue #177)")
+	}
 	writeFn := sliceJSFunction(t, bodyText, "writeQuickKeysClipboard")
-	if !strings.Contains(writeFn, "navigator.clipboard.writeText") || !strings.Contains(writeFn, "fallbackExecCommandCopy(text)") {
-		t.Fatal("GET / writeQuickKeysClipboard must write via writeText with the execCommand fallback (issue #100 R22)")
+	if !strings.Contains(writeFn, "navigator.clipboard.writeText") || !strings.Contains(writeFn, "fallbackExecCommandCopy(text, successMessage)") ||
+		!strings.Contains(writeFn, "updateStatus(successMessage)") {
+		t.Fatal("GET / writeQuickKeysClipboard must write via writeText with the execCommand fallback, keeping the passed successMessage (issue #100 R22 / issue #177)")
 	}
 	fallbackFn := sliceJSFunction(t, bodyText, "fallbackExecCommandCopy")
 	if !strings.Contains(fallbackFn, `document.execCommand("copy")`) {
 		t.Fatal("GET / fallbackExecCommandCopy must drive execCommand('copy') (issue #100 R22)")
+	}
+	if !strings.Contains(fallbackFn, `updateStatus(ok ? successMessage : "Copy failed")`) {
+		t.Fatal("GET / fallbackExecCommandCopy must report the passed successMessage on success and keep 'Copy failed' (issue #177)")
 	}
 	// The viewport extractor reads buffer.active — the pty/TUI split is
 	// automatic, never special-cased.

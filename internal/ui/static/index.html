@@ -2615,6 +2615,7 @@
                             <button class="quick-key-btn" title="Right" onpointerdown="sendQuickKey('right', event)">→</button>
                             <button class="quick-key-btn" title="Ctrl+C" onpointerdown="sendQuickKey('ctrl-c', event)">^C</button>
                             <button class="quick-key-btn" title="Ctrl+D" onpointerdown="sendQuickKey('ctrl-d', event)">^D</button>
+                            <button class="quick-key-btn" title="Ctrl+S" onpointerdown="sendQuickKey('ctrl-s', event)">^S</button>
                             <button class="quick-key-btn" title="Copy" onpointerdown="quickKeyCopy(event)">Copy</button>
                             <button class="quick-key-btn" title="Paste" onpointerdown="quickKeyPaste(event)">Paste</button>
                         </div>
@@ -5288,6 +5289,7 @@
                 case "left": return applicationCursorKeysMode ? "\x1bOD" : "\x1b[D";
                 case "ctrl-c": return "\x03";
                 case "ctrl-d": return "\x04";
+                case "ctrl-s": return "\x13";
                 default: return null;
             }
         }
@@ -5711,7 +5713,10 @@
                 updateStatus("Copy skipped: nothing to copy");
                 return;
             }
-            writeQuickKeysClipboard(text);
+            // The source is fixed here, synchronously, from this copy's
+            // text — async clipboard callbacks must not re-derive it.
+            const successMessage = fromSelection ? "Copied selection" : "Copied viewport";
+            writeQuickKeysClipboard(text, successMessage);
         }
 
         // writeText in a secure context; execCommand('copy') otherwise
@@ -5724,23 +5729,23 @@
         // not, and execCommand then returns false. The failure is NOT
         // silent either way — the user sees "Copy failed" (retryable);
         // registered as an accepted residual (PRD-CHANGE §7, PR #112 M-1).
-        function writeQuickKeysClipboard(text) {
+        function writeQuickKeysClipboard(text, successMessage) {
             if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
                 let result;
                 try {
                     result = navigator.clipboard.writeText(text);
                 } catch (e) {
-                    fallbackExecCommandCopy(text);
+                    fallbackExecCommandCopy(text, successMessage);
                     return;
                 }
                 Promise.resolve(result).then(() => {
-                    updateStatus("Copied");
+                    updateStatus(successMessage);
                 }).catch(() => {
-                    fallbackExecCommandCopy(text);
+                    fallbackExecCommandCopy(text, successMessage);
                 });
                 return;
             }
-            fallbackExecCommandCopy(text);
+            fallbackExecCommandCopy(text, successMessage);
         }
 
         // The temporary textarea is off-screen but DISPLAY-visible (an
@@ -5748,7 +5753,7 @@
         // before the synchronous copy — focus() is an iOS Safari defensive
         // (a selection without focus can be ignored there); the terminal
         // losing focus during the fallback is expected, same as path B.
-        function fallbackExecCommandCopy(text) {
+        function fallbackExecCommandCopy(text, successMessage) {
             const textarea = document.createElement("textarea");
             textarea.value = text;
             textarea.setAttribute("readonly", "");
@@ -5765,7 +5770,7 @@
                 ok = false;
             }
             document.body.removeChild(textarea);
-            updateStatus(ok ? "Copied" : "Copy failed");
+            updateStatus(ok ? successMessage : "Copy failed");
         }
 
         // ==== ios-ime bridge (issue #115) BEGIN - removable block ====
