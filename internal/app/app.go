@@ -2470,7 +2470,7 @@ func (s *Server) handleInstances(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
-		item, err := s.instanceMgr.Start(r.Context(), framework.StartParams{
+		item, err := s.instanceMgr.Start(context.Background(), framework.StartParams{
 			WorktreeID: req.WorktreeID,
 			Root: func() string {
 				if req.WorktreeID == framework.MainWorktreeID {
@@ -3068,12 +3068,31 @@ var scopeDropHook = func(s *Server, id string) { s.dropScopeState(id) }
 
 // managerStop is the framework teardown verb handleInstanceStop drives.
 // Indirected as a seam (the same pattern as monitor's readVirtualMemory) so
-// a test can force its error path: framework.Manager.Stop deliberately
-// swallows a kind's Stop error — it logs it, tears the instance down anyway
-// and returns nil — so without this seam the "a FAILED teardown keeps the
-// scope state" ordering below (F-M5) has no reachable failure to drive, and
-// the wiring's error branch would be untestable rather than proven.
+// a test can force its error path: framework.Manager.Stop propagates a
+// kind's Stop error (leaving the record stopping) and returns
+// ErrStopInProgress when a bounded wait expires, so without this seam the
+// "a FAILED teardown keeps the scope state" ordering below (F-M5) has no
+// reachable failure to drive, and the wiring's error branch would be
+// untestable rather than proven.
 var managerStop = func(m *framework.Manager, id string) error { return m.Stop(id) }
+
+// writeStopError maps a Manager.Stop error onto the HTTP response:
+// a stop still in progress is a structured 409 (record stays
+// stopping, background owner continues); other errors propagate
+// as 400 as before.
+func (s *Server) writeStopError(w http.ResponseWriter, id string, err error) {
+	if errors.Is(err, framework.ErrStopInProgress) {
+		status := ""
+		if inst, gerr := s.instanceMgr.Get(id); gerr == nil {
+			status = inst.Status
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "stop_in_progress", "id": id, "status": status,
+		})
+		return
+	}
+	writeErr(w, http.StatusBadRequest, err)
+}
 
 func (s *Server) handleInstanceStop(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -3093,7 +3112,7 @@ func (s *Server) handleInstanceStop(w http.ResponseWriter, r *http.Request) {
 	// its warning. Pinned by the Stop-failure subtest inside
 	// TestTeardownRefusalKeepsScopeState.
 	if err := managerStop(s.instanceMgr, req.ID); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		s.writeStopError(w, req.ID, err)
 		return
 	}
 	scopeDropHook(s, req.ID)
@@ -5797,7 +5816,7 @@ func (s *Server) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
-		item, err := s.instanceMgr.Start(r.Context(), framework.StartParams{
+		item, err := s.instanceMgr.Start(context.Background(), framework.StartParams{
 			WorktreeID: args.WorktreeID,
 			TagID:      args.TagID,
 			Name:       args.Name,
@@ -5821,7 +5840,7 @@ func (s *Server) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.instanceMgr.Stop(args.ID); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
+			s.writeStopError(w, args.ID, err)
 			return
 		}
 		// Same teardown as POST /api/instances/stop — the second IN-DAEMON

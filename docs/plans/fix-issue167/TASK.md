@@ -3,7 +3,7 @@
 > **配套计划**：[PLAN.md](PLAN.md)（APPROVED v4）<br>
 > **日期**：2026-12-23<br>
 > **基线**：`25fcc53`（`develop`）<br>
-> **状态**：T01–T07 已完成（Phase 0 设计交付/owner 评审、Phase A0 确定性竞争夹具/合同测试交付，以及 T06 持久化字段/纯规则、T07 代际仲裁与短锁边界）；T08–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
+> **状态**：T01–T10 已完成（Phase 0 设计交付/owner 评审、Phase A0 确定性竞争夹具/合同测试交付，以及 T06–T10 的持久化字段/纯规则、代际仲裁、startOperation、stopOperation 与失败 teardown）；T11–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
 > **目标**：把 PLAN 的设计、状态机、进程回收、Restart alias、前端接续、真实验收、文档、隐私与清理要求拆成可独立派发、可验证、可返工的任务
 
 ## 0. 执行规则
@@ -65,9 +65,9 @@
 | T05 | 建立真实前端源码 harness、Node 合同测试与 Go wrapper | Phase A0 | 无 | 已完成 |
 | T06 | 定义持久化生命周期字段与七态迁移纯规则 | Phase A | T03 | 已完成 |
 | T07 | 实现代际绑定的单一迁移仲裁器与短锁边界 | Phase A | T06 | 已完成 |
-| T08 | 实现普通 Start 的 startOperation 与完整取消窗口 | Phase A | T07 | 未开始 |
-| T09 | 实现 stopOperation、stopAttempt/retry 与有界停止 | Phase A | T08 | 未开始 |
-| T10 | 实现失败 teardown、自然退出仲裁与唯一落盘重试 owner | Phase A | T09 | 未开始 |
+| T08 | 实现普通 Start 的 startOperation 与完整取消窗口 | Phase A | T07 | 已完成 |
+| T09 | 实现 stopOperation、stopAttempt/retry 与有界停止 | Phase A | T08 | 已完成 |
+| T10 | 实现失败 teardown、自然退出仲裁与唯一落盘重试 owner | Phase A | T09 | 已完成 |
 | T11 | dsh-web 接入启动上下文、有界 Stop 和退出事实 | Phase A | T10 | 未开始 |
 | T12 | opencode-web 接入启动上下文、有界 Stop 和退出事实 | Phase A | T10 | 未开始 |
 | T13 | daemon 启动恢复 stopping、termination_intent 与未确认诊断 | Phase A | T10 | 未开始 |
@@ -1285,3 +1285,18 @@ git diff --check
 - **未验证事项 / 范围外发现**：T08 startOperation、T09 stopOperation/stopAttempt/retry、T10 failure teardown 与唯一落盘 retry owner、T11/T12 driver、T13 stopping daemon 恢复（`recovery_unconfirmed` 写入点）、T14 PTY 适配均未实现，对应 A0 合同仍为预期 RED；未运行真实 daemon/浏览器/真实子进程验收，`cmd.Start` 后 daemon 崩溃的 OS 残留窗口仍按 PLAN §2.5 标为未覆盖风险。
 - **隐私与敏感信息检查**：对 8 个产品/测试文件、`TASK.md` diff 与 commit message 逐文件扫描 token 及前后缀、`sk-`/`Bearer `、API key、密码、私钥、私网/VPN/Tailscale IP、本机主机名/账户名、含用户名的绝对路径、邮箱/手机号、真实会话/PTY/浏览器 URL 证据，均为 0 命中，并以本机已知敏感串 `grep -F` 固定串复核 0 命中；测试仅用合成 ID 与合成路径，不读真实认证文件。
 - **进程、端口、缓存与临时资源清理**：全程未启动 daemon、浏览器、listener 或长期进程；验证用自建 `GOCACHE`/`TMPDIR`/隔离 `HOME`/`XDG_CONFIG_HOME` 已全部删除；评审阶段遗留的 `.gocache/`（含 528MB 评审缓存）已在提交前整树删除；自有进程 0。
+
+### T08–T10 执行记录（2026-12-24）
+
+- **任务 ID / 基线 / worktree**：T08+T09+T10；基线 `b9b993a`（T06/T07 原子提交后的分支 `plan/issue167-web-ui-lifecycle`）；在当前专用 worktree `issue167-web-ui-lifecycle` 内串行实现与验证；全部 `go test` 用任务自有隔离 `GOCACHE`/`TMPDIR`/`HOME`/`XDG_CONFIG_HOME`，未使用生产配置根或真实认证文件。
+- **实际修改文件**：新增 `internal/framework/operations.go`、`lifecycle_batch2_test.go`、`lifecycle_batch3_test.go`、`lifecycle_batch4_test.go`、`internal/app/issue167_stop409_test.go`；修改 `internal/framework/manager.go`（Start 拆 prepare → pre-commit persist → Spawn → 注册/complete、startOperation 注册提前到 Publisher 绑定前、ready 超时与 poll `StatusFailed` 进 failure teardown、自然退出按 generation 注销 running）、`internal/framework/methods.go`（Restart 拒绝 stopping）、`internal/framework/kind.go`（Stop 合同注释：成功后不再调用、返回错误允许同存活句柄重试）、`internal/app/app.go`（HTTP/MCP Start 改传 `context.Background()` 由 Manager 拥有操作 ctx；Stop 错误经 `writeStopError` 传播，`ErrStopInProgress` → 结构化 409 `{error,id,status}`）、`internal/app/issue167_instance_api_test.go`（stub stop gate 夹具扩展，未削弱任何 RED 合同）、`internal/framework/lifecycle_arbitration_test.go`（注册前终态与句柄注销语义适配，基线实现上仍 FAIL 的有效 A0 合同用例，未弱化）；本文件（T08–T10 看板、状态行、§9 记录）。
+- **实现摘要**：startOperation（记录可见前注册、operation-owned ctx、幂等 complete/abortBeforeCommit、Spawn 后注册前复查取消、迟到句柄唯一回收、pre-commit 失败取消 context/关闭 done/唤醒 waiter/移除注册项）；stopOperation + 顺序化 stopAttempt（信号前先持久化 stopping+termination_intent、初始保存失败不发信号、并发加入同一 attempt、失败后 Retry 同一 owner 再次调用 Kind.Stop、整体 done 只在可信终态关闭、HTTP 有界等待超时返回结构化 409）；失败 teardown 与唯一落盘重试 owner（ready timeout/poll 失败进 stopping+failure_teardown、可能存活才回收后 failed、每代际一个 persistence retry owner、100ms→2s 有界退避、终态落盘失败由唯一 owner 自动重试不重复信号）。
+- **执行的命令、退出码与关键结果**（最终冻结对象上由双评审独立复算）：
+  1. `go test -count=1 ./internal/framework ./internal/app -run '^TestIssue167'` → 退出码 1（预期）：54 PASS / 11 FAIL，11 条全部为 T16–T19（framework 7：Restart/replacements/crash-recovery；app 4：Snapshot/Conflict/EntryMatrix/AliasRecovery）；T08/T09/T10 本批合同全部转绿（基线 12 PASS/26 FAIL → 54 PASS/11 FAIL，15 条由 RED 转 GREEN，另 39 条本批新增/强化用例全绿）。
+  2. `go test -race -count=1 ./internal/framework -run '^TestIssue167'` → 退出码 1 仅 7 条 T16/T17 预期 RED，`DATA RACE` 命中 0；`TestIssue167.*(Stop|Attempt|Retry|Publisher|Timeout|Failure|Exit|Persistence|Reap)` 同样 0 DATA RACE。
+  3. `go test -count=1 ./internal/framework ./internal/app`（整包）→ 恰好 11 条约定 RED、非 `TestIssue167` 失败 0；`go test -count=40 -run '^TestManager_EndOffset' ./internal/framework` → exit 0；`go test -count=1 -run '^TestTeardownRefusalKeepsScopeState$' ./internal/app` → exit 0。
+  4. `gofmt -l internal/framework internal/app` → 空；`git diff --check` → 退出码 0；`go vet` 干净。
+- **评审与返工归因**：双评审首轮均为 REQUEST_CHANGES（评审1 R1–R10、评审2 F1–F11，含变异测试）；仲裁（kimi-cn/k3.1-pro，独立探针复现）裁定 R1–R10 全部 VALID、本批阻断，F1–F7 必须补测试，方向正确不升级。随后经历四轮差量修复与复审：第一轮修复 R1–R10 与 F1–F7 补测（终态落盘失败接入 persistence retry owner）；第二轮修复 D-R1（可见性为准先持久化再 cancel）、D-R2（lookupStop 只查一次）、D-R8（finishOnce 防二次 close panic）、D-R9（终态退出按 generation 注销）与 R8-P3（job 列表合并）；第三轮修复 R2-P3-A（最新优先执行 + 幂等补写 ExitCode）、R2-P3-B（owner 退出与追加同一同步协议）、R2-D-R9（去除 startOperation veto）；第四轮修复 R3-P3-A（反转算法双下标交换）与最终轮 F1（close(att.done) 前 join watcher）、F2/F3（顺序与 generation 守卫的钉住测试）。双评审最终均为 APPROVE；残留 INFO：`stopWaitBound`（1s）短于 driver 宽限（5s）的关系留给 T11/T12 合同，`manager.go` 中 `m.running` 注册与 `wg.Add(1)` 间极窄窗口属基线既有平价项。
+- **未验证事项 / 范围外发现**：T11 dsh-web 与 T12 opencode-web driver 接入（启动上下文、有界 Stop、退出事实、helper-process PID/进程树证明）、T13 daemon stopping 恢复（`recovery_unconfirmed` 写入点）、T14 PTY 适配均未实现；T16–T19 replacements/Snapshot/410-409 全矩阵未实现，11 条 A0 合同继续预期 RED；未运行真实 daemon/浏览器/真实子进程验收，`cmd.Start` 后 daemon 崩溃的 OS 残留窗口仍按 PLAN §2.5 标为未覆盖风险。
+- **隐私与敏感信息检查**：对全部产品/测试文件、`TASK.md` diff 与 commit message 逐文件扫描 token 及前后缀、`sk-`/`Bearer `、API key、密码、私钥、私网/VPN/Tailscale IP、本机主机名/账户名、含用户名的绝对路径、邮箱/手机号、真实会话/PTY/浏览器 URL 证据，均为 0 命中，并以本机已知敏感串 `grep -F` 固定串复核 0 命中；测试仅用合成 ID 与合成路径，不读真实认证文件。
+- **进程、端口、缓存与临时资源清理**：全程未启动 daemon、浏览器、listener 或长期进程；验证用自建 `GOCACHE`/`TMPDIR`/隔离 `HOME`/`XDG_CONFIG_HOME` 与评审阶段的 ignored 证据目录已全部删除；自有进程 0。

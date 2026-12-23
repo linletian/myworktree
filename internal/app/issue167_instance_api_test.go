@@ -33,6 +33,7 @@ type issue167APIStubKind struct {
 	inputCalls     int
 	readLogsCalls  int
 	subscribeCalls int
+	stopGate       chan struct{}
 }
 
 func (k *issue167APIStubKind) Manifest() framework.KindInfo {
@@ -51,8 +52,18 @@ func (k *issue167APIStubKind) Spawn(_ context.Context, params framework.SpawnPar
 func (k *issue167APIStubKind) Stop(framework.Handle, int) error {
 	k.mu.Lock()
 	k.stopCalls++
+	gate := k.stopGate
 	k.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
 	return nil
+}
+
+func (k *issue167APIStubKind) setStopGate(gate chan struct{}) {
+	k.mu.Lock()
+	k.stopGate = gate
+	k.mu.Unlock()
 }
 
 func (k *issue167APIStubKind) Status(framework.Handle) (framework.Status, string) {

@@ -93,6 +93,33 @@ type Manager struct {
 	genCounter    atomic.Uint64
 	totalBufBytes atomic.Int64
 
+	// starts and stops are the joint claim registry for lifecycle
+	// operations: a visible starting record always has a
+	// startOperation; a stopping record with a live handle has a
+	// stopOperation. Guarded by mu, held only for claim/registry
+	// changes — never across cancel, signals, Kind calls or waits.
+	starts map[string]*startOperation
+	stops  map[string]*stopOperation
+
+	// persistOwners holds at most one persistence-retry owner per
+	// instance (per generation) for final-state writes that failed
+	// after the process fact was known.
+	persistOwners map[string]*persistRetryOwner
+
+	// termMu holds per-instance mutexes used as try-locks so
+	// concurrent exit-fact callbacks elect a single terminal
+	// writer; the others return immediately instead of piling up
+	// saves behind a gated store.
+	termMu map[string]*sync.Mutex
+
+	// stopWaitBound bounds how long Stop waits on a startOperation
+	// (Spawn may block indefinitely). Production default 1s.
+	stopWaitBound time.Duration
+
+	// persistRetrySleep is a test seam for persistence-retry
+	// backoff timing (F7). Production leaves it nil → time.Sleep.
+	persistRetrySleep func(time.Duration)
+
 	// buffers holds the per-instance ring buffer pointers used by kinds that capture output (PTY).
 	buffers map[string]*atomic.Pointer[RingBuffer]
 
@@ -150,6 +177,7 @@ func NewManager(reg *Registry, s InstanceStore, logger *log.Logger) *Manager {
 		Store:            s,
 		Logger:           logger,
 		stopGraceSeconds: 5,
+		stopWaitBound:    time.Second,
 	}
 }
 
@@ -175,7 +203,7 @@ type StartParams struct {
 }
 
 // Start launches a new instance.
-func (m *Manager) Start(ctx context.Context, in StartParams) (store.ManagedInstance, error) {
+func (m *Manager) Start(_ context.Context, in StartParams) (store.ManagedInstance, error) {
 	if strings.TrimSpace(in.WorktreeID) == "" {
 		return store.ManagedInstance{}, errors.New("worktree_id is required")
 	}
@@ -271,13 +299,31 @@ func (m *Manager) Start(ctx context.Context, in StartParams) (store.ManagedInsta
 		Status:       StatusStarting.String(),
 		CreatedAt:    now,
 	}
+	// Allocate the lifecycle generation and register the
+	// startOperation BEFORE the starting record becomes visible, so
+	// every later write for this start is bound to {id, generation}
+	// and a Stop issued against the visible record always finds an
+	// owner (PLAN §2.1). The operation context is owned here, never
+	// the caller's (possibly HTTP request) context.
+	generation := m.newGeneration(id)
+	opCtx, opCancel := context.WithCancel(context.Background())
+	op := &startOperation{
+		id: id, generation: generation, ctx: opCtx, cancel: opCancel,
+		done: make(chan struct{}),
+	}
+	m.mu.Lock()
+	if m.starts == nil {
+		m.starts = map[string]*startOperation{}
+	}
+	m.starts[id] = op
+	m.mu.Unlock()
 	if err := m.persistNewInstance(inst); err != nil {
+		// Pre-commit: no handle exists. Unique abort path cancels
+		// the context, closes done and removes the registration.
+		op.abortBeforeCommit(m)
 		return store.ManagedInstance{}, err
 	}
-	// Allocate the lifecycle generation before Spawn so every later
-	// write for this start (publisher, ready, wait, timeout) is bound
-	// to {id, generation} and stale generations can be rejected.
-	generation := m.newGeneration(id)
+	op.setCommitted()
 
 	// Pre-allocate the per-instance ring buffer so kinds that capture
 	// output (PTY) write into the SAME buffer the framework tracks.
@@ -307,16 +353,43 @@ func (m *Manager) Start(ctx context.Context, in StartParams) (store.ManagedInsta
 		Buffer:       buf,
 	}
 
-	handle, ready, err := k.Spawn(ctx, params)
+	handle, ready, err := k.Spawn(op.ctx, params)
 	if err != nil {
-		m.dropBuffer(id)
-		_ = m.markFailedGen(id, generation, err)
-		return store.ManagedInstance{}, err
+		return m.handleSpawnError(inst, op, handle, err)
 	}
+
+	// Spawn returned: re-check cancellation before any publication.
+	// A cancelled handle only enters the unique reclaim path — no
+	// running write, no navigable proxy registration.
+	if op.isCancelled() {
+		return m.reclaimLateHandle(inst, op, handle, nil)
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	wg := &sync.WaitGroup{}
+
+	ri := &runningInstance{handle: handle, ready: ready, cancel: cancel, wg: wg, generation: generation, done: make(chan struct{})}
+
+	// Register handle ownership BEFORE publisher wiring: a
+	// pre-registration MarkFailed must find the live handle and
+	// go through failure teardown, not be mistaken for no process.
+	m.mu.Lock()
+	if m.running == nil {
+		m.running = map[string]*runningInstance{}
+	}
+	m.running[id] = ri
+	m.mu.Unlock()
 
 	// Kind-specific publisher wiring.
 	if binder, ok := k.(PublisherBinder); ok {
 		binder.SetPublishers(handle, &kindPublisher{m: m, id: id, generation: generation})
+	}
+
+	// Cancellation may have landed during SetPublishers: never
+	// register a navigable proxy for a cancelled start.
+	if op.isCancelled() {
+		m.removeRunning(id, ri)
+		return m.reclaimLateHandle(inst, op, handle, nil)
 	}
 
 	// Per-instance HTTP routing is opt-in. For opencode-web the proxy is registered globally in app.go.
@@ -326,28 +399,109 @@ func (m *Manager) Start(ctx context.Context, in StartParams) (store.ManagedInsta
 		m.httpHandler.Handle(prefix, http.StripPrefix(prefix, kindsMux))
 	}
 
-	runCtx, cancel := context.WithCancel(context.Background())
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-
-	ri := &runningInstance{handle: handle, ready: ready, cancel: cancel, wg: wg, generation: generation, done: make(chan struct{})}
-
-	m.mu.Lock()
-	if m.running == nil {
-		m.running = map[string]*runningInstance{}
-	}
-	m.running[id] = ri
-	m.mu.Unlock()
-
 	// A terminal fact may already have been arbitrated through the
 	// publisher before registration (closeDoneFor found no handle).
 	// Re-check the persisted status now and pre-close done so the
 	// watcher ends without waiting for ready/timeout.
 	m.recheckTerminalDone(id, ri)
 
-	go m.runLifecycle(runCtx, inst, ri)
+	// A Stop may have entered stopping in the window between the
+	// cancellation check and registration. If so, hand the handle
+	// to the stopOperation instead of letting the watcher race it.
+	if current, gerr := m.Get(id); gerr == nil {
+		if st, perr := ParseStatus(current.Status); perr == nil && st == StatusStopping {
+			intent := TerminationIntent(current.TerminationIntent)
+			if !intent.IsValid() {
+				intent = TerminationIntentUserStop
+			}
+			if sop, _, serr := m.ensureStopOperation(id, generation, handle, intent, "", ri, false); serr == nil {
+				_ = m.waitFirstAttempt(sop)
+			}
+			op.complete(m)
+			return inst, nil
+		}
+	}
 
+	wg.Add(1)
+	go m.runLifecycle(runCtx, inst, ri)
+	op.complete(m)
 	return inst, nil
+}
+
+// handleSpawnError handles a Spawn error after the starting record
+// is committed. It never aborts the visible record. Classification
+// is explicit: any non-zero handle means the process may exist and
+// goes through failure teardown; only a zero handle (no process
+// provably created) may land directly on failed/stopped, and even
+// then a terminal persist failure hands the write to the unique
+// persistence-retry owner instead of completing silently.
+func (m *Manager) handleSpawnError(inst store.ManagedInstance, op *startOperation, handle Handle, spawnErr error) (store.ManagedInstance, error) {
+	if handle.Unwrap() != nil {
+		return m.reclaimLateHandle(inst, op, handle, spawnErr)
+	}
+	m.dropBuffer(inst.ID)
+	if op.isCancelled() {
+		if err := m.terminalizeSpawnError(inst.ID, op.generation, TerminationIntentStartCancel, StatusStopped, spawnErr); err != nil {
+			m.logf("lifecycle: cancelled Spawn error terminalize failed id=%s: %v", inst.ID, err)
+		}
+		op.complete(m)
+		return store.ManagedInstance{}, spawnErr
+	}
+	if err := m.markFailedDirect(inst.ID, op.generation, spawnErr); err != nil {
+		m.ensurePersistRetry(inst.ID, op.generation, func() error {
+			if !m.generationMatches(inst.ID, op.generation) {
+				return nil
+			}
+			return m.markFailedDirect(inst.ID, op.generation, spawnErr)
+		})
+	}
+	op.complete(m)
+	return store.ManagedInstance{}, spawnErr
+}
+
+// terminalizeSpawnError persists stopping+intent then the terminal
+// fallback for a zero-handle cancelled Spawn error; on persist
+// failure the unique retry owner retries both steps.
+func (m *Manager) terminalizeSpawnError(id string, generation uint64, intent TerminationIntent, fallback Status, spawnErr error) error {
+	err := m.enterStoppingOnce(id, generation, intent, spawnErr.Error())
+	if err == nil {
+		err = m.finalizeTerminal(id, generation, fallback, "")
+	}
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrLifecycleAlreadyTerminal) || errors.Is(err, ErrStaleLifecycleGeneration) {
+		return nil
+	}
+	m.ensurePersistRetry(id, generation, func() error {
+		if !m.generationMatches(id, generation) {
+			return nil
+		}
+		if err := m.enterStoppingOnce(id, generation, intent, spawnErr.Error()); err != nil {
+			if errors.Is(err, ErrLifecycleAlreadyTerminal) || errors.Is(err, ErrStaleLifecycleGeneration) {
+				return nil
+			}
+			return err
+		}
+		if err := m.finalizeTerminal(id, generation, fallback, ""); err != nil {
+			if errors.Is(err, ErrLifecycleAlreadyTerminal) || errors.Is(err, ErrStaleLifecycleGeneration) {
+				return nil
+			}
+			return err
+		}
+		return nil
+	})
+	return err
+}
+
+// markFailedDirect lands a provably pre-process failure directly on
+// failed. Post-commit failures with a possibly alive process use
+// beginFailureTeardown instead.
+func (m *Manager) markFailedDirect(id string, generation uint64, reason error) error {
+	if reason == nil {
+		reason = errors.New("unknown failure")
+	}
+	return m.arbitrateStatus(id, generation, StatusFailed, reason.Error())
 }
 
 // recheckTerminalDone closes ri.done when the persisted record for id
@@ -365,6 +519,18 @@ func (m *Manager) recheckTerminalDone(id string, ri *runningInstance) {
 // runLifecycle waits for ReadySignal then polls the kind for terminal status.
 func (m *Manager) runLifecycle(ctx context.Context, inst store.ManagedInstance, ri *runningInstance) {
 	defer ri.wg.Done()
+	// Terminal handover deregisters the handle by generation when
+	// the watcher exits on a terminal record (D-R9): exit facts
+	// arbitrated before Start completed are compensated here.
+	// Teardown handovers (record still stopping) keep the handle
+	// for the stopOperation owner.
+	defer func() {
+		if cur, gerr := m.Get(inst.ID); gerr == nil {
+			if st, perr := ParseStatus(cur.Status); perr == nil && IsTerminal(st) {
+				m.removeRunningByGeneration(inst.ID, ri.generation)
+			}
+		}
+	}()
 	// Funnel buffer cleanup through dropBuffer (the same path used by
 	// Stop / Delete / Restart per docs/ARCHITECTURE.md §"Buffer
 	// lifecycle"): Swap(nil) the ring buffer pointer, decrement
@@ -397,16 +563,14 @@ func (m *Manager) runLifecycle(ctx context.Context, inst store.ManagedInstance, 
 		// slow CI box can need 30s+ for opencode-web to compile its plugin
 		// chain. The 60s value is empirically safe but is a ceiling, not a
 		// target.
-		// T10 owns failure teardown: this still arbitrates through the
-		// single entry, but does not yet enter stopping+failure_teardown.
+		// Ready timeout: the process may still be alive, so enter
+		// stopping+failure_teardown and hand reclaim to the unique
+		// teardown owner; failed is only written after it completes.
 		// Use the generation captured when this watcher started, not
 		// whatever generation is current when the timer fires.
-		_ = m.markFailedGen(inst.ID, ri.generation, errors.New("instance did not become ready within 60s"))
-		m.mu.Lock()
-		if cur, ok := m.running[inst.ID]; ok && cur == ri {
-			delete(m.running, inst.ID)
+		if _, err := m.beginFailureTeardown(inst.ID, ri.generation, ri.handle, "instance did not become ready within 60s"); err != nil {
+			m.logf("lifecycle: ready timeout teardown entry failed id=%s: %v", inst.ID, err)
 		}
-		m.mu.Unlock()
 		return
 	}
 
@@ -436,7 +600,22 @@ func (m *Manager) runLifecycle(ctx context.Context, inst store.ManagedInstance, 
 			}
 			st, errStr := k.Status(ri.handle)
 			switch st {
-			case StatusStopped, StatusFailed, StatusExited:
+			case StatusFailed:
+				// A failure fact with a possibly alive process goes
+				// through failure teardown first; only after the
+				// teardown owner reclaims does failed become
+				// visible. If teardown entry fails, keep the
+				// handle and record and retry on the next poll —
+				// never fall back to a direct failed write.
+				if _, err := m.beginFailureTeardown(inst.ID, ri.generation, ri.handle, errStr); err == nil {
+					return
+				} else if errors.Is(err, ErrLifecycleAlreadyTerminal) || errors.Is(err, ErrStaleLifecycleGeneration) {
+					m.removeRunning(inst.ID, ri)
+					return
+				} else {
+					m.logf("lifecycle: failure teardown entry failed id=%s: %v", inst.ID, err)
+				}
+			case StatusStopped, StatusExited:
 				// Terminal facts go through the arbitrator, which
 				// resolves them by persisted termination_intent when
 				// stopping. Only a committed terminal write reclaims
@@ -482,48 +661,81 @@ func (m *Manager) runLifecycle(ctx context.Context, inst store.ManagedInstance, 
 	}
 }
 
-// Stop terminates the instance. The claim and the stopping+intent
-// persist happen under short locks; Kind.Stop, cancel and the
-// lifecycle join run outside any lock so Publisher callbacks from
-// inside Kind.Stop can re-enter the arbitrator without deadlock.
-// A stopping persist failure returns to the caller without sending
-// any signal. The final stopped/failed outcome is arbitrated by the
-// persisted intent; a terminal write already committed by a callback
-// is not duplicated.
+// Stop terminates the instance. It claims the current generation
+// through the joint startOperation/running-handle registry under a
+// short lock, persists stopping+termination_intent before any
+// signal, and joins the unique stopOperation for the generation.
+// A stopping persist failure returns without sending any signal and
+// releases the (not yet effective) owner so a later Stop can
+// re-submit. Calls during an in-flight attempt wait on that attempt;
+// calls after a failed attempt signal the same owner for the next
+// sequence. A start still in Spawn is cancelled and waited on only
+// boundedly — the original Start owner keeps the late-handle
+// reclaim. No lock is held across cancel, Kind.Stop, process waits
+// or the join, so Publisher callbacks from inside Kind.Stop can
+// re-enter the arbitrator without deadlock.
 func (m *Manager) Stop(id string) error {
+	if op := m.lookupStop(id); op != nil {
+		return m.joinStopOperation(op)
+	}
+	if op := m.lookupStart(id); op != nil {
+		return m.stopStartOperation(op)
+	}
 	m.mu.Lock()
 	ri, ok := m.running[id]
 	m.mu.Unlock()
 	if !ok {
-		return nil
+		inst, err := m.Get(id)
+		if err != nil {
+			return err
+		}
+		switch st, perr := ParseStatus(inst.Status); {
+		case perr == nil && IsTerminal(st):
+			return nil
+		case perr == nil && st == StatusStopping:
+			return ErrStopInProgress
+		case perr == nil && st == StatusStarting:
+			// Visible starting without an operation: never a
+			// no-op success.
+			return fmt.Errorf("instance not running: %s", id)
+		default:
+			// running/unhealthy with no in-memory handle (e.g. a
+			// record seeded without a live process): nothing to
+			// signal; idempotent success as before.
+			return nil
+		}
 	}
-	// Pick the intent from the persisted status (starting → cancel,
-	// anything else → user stop) without holding any lock.
-	intent := TerminationIntentUserStop
-	if inst, err := m.Get(id); err == nil && inst.Status == StatusStarting.String() {
-		intent = TerminationIntentStartCancel
-	}
-	if err := m.enterStopping(id, ri.generation, intent); err != nil {
+	intent, _ := m.intentForStop(id)
+	if err := m.enterStoppingOnce(id, ri.generation, intent, ""); err != nil {
 		if errors.Is(err, ErrLifecycleAlreadyTerminal) || errors.Is(err, ErrStaleLifecycleGeneration) {
 			return nil
 		}
-		return err
-	}
-	k, err := m.Registry.Get(ri.handle.KindName)
-	if err == nil {
-		if err := k.Stop(ri.handle, m.stopGraceSeconds); err != nil {
-			m.logf("Stop(%s): kind returned error: %v", id, err)
+		// A concurrent claimer may have committed stopping (with
+		// our intent) between our Load and Save. Re-entering
+		// stopping with the same intent is idempotent, so proceed
+		// to the shared stopOperation. A genuine initial-persist
+		// failure (record not stopping) is returned as-is: no
+		// signal, owner released.
+		if cur, gerr := m.Get(id); gerr == nil {
+			if st, perr := ParseStatus(cur.Status); perr == nil && st == StatusStopping &&
+				TerminationIntent(cur.TerminationIntent) == intent {
+				goto claimed
+			}
 		}
-	}
-	ri.cancel()
-	ri.wg.Wait()
-	// Finalize only if a callback has not already arbitrated a
-	// terminal state; finalizeTerminal is idempotent.
-	if err := m.finalizeTerminal(id, ri.generation, StatusStopped, ""); err != nil && !errors.Is(err, ErrStaleLifecycleGeneration) {
 		return err
 	}
-	m.removeRunning(id, ri)
-	return nil
+claimed:
+	op, created, err := m.ensureStopOperation(id, ri.generation, ri.handle, intent, "", ri, false)
+	if err != nil {
+		return err
+	}
+	if created {
+		// The claimer reports the first attempt's outcome, bounded
+		// for public callers; later Stop calls arriving after a
+		// failure drive retries.
+		return m.waitFirstAttemptBounded(op)
+	}
+	return m.joinStopOperation(op)
 }
 
 // Get returns a copy of the instance record from the store.
@@ -726,8 +938,11 @@ func (m *Manager) markRunningGen(id string, generation uint64) error {
 	return m.arbitrateStatus(id, generation, StatusRunning, "")
 }
 
-// MarkFailed transitions an instance to StatusFailed. While stopping,
-// the persisted intent arbitrates the final status instead.
+// MarkFailed reports a driver failure. With a live handle the
+// process may still be alive, so the failure enters
+// stopping+failure_teardown and the unique teardown owner reclaims
+// it before failed becomes visible; only with no handle (pre-
+// registration) does it land directly on failed.
 func (m *Manager) MarkFailed(id string, reason string) error {
 	return m.markFailedGen(id, m.currentGeneration(id), errors.New(reason))
 }
@@ -735,6 +950,15 @@ func (m *Manager) MarkFailed(id string, reason string) error {
 func (m *Manager) markFailedGen(id string, generation uint64, reason error) error {
 	if reason == nil {
 		reason = errors.New("unknown failure")
+	}
+	m.mu.Lock()
+	ri, ok := m.running[id]
+	m.mu.Unlock()
+	if ok && ri.generation == generation {
+		if _, err := m.beginFailureTeardown(id, generation, ri.handle, reason.Error()); err != nil {
+			return err
+		}
+		return nil
 	}
 	return m.arbitrateStatus(id, generation, StatusFailed, reason.Error())
 }
@@ -948,6 +1172,18 @@ func (m *Manager) removeRunning(id string, ri *runningInstance) {
 	m.mu.Unlock()
 }
 
+// removeRunningByGeneration removes the registered handle only
+// when it belongs to the given generation, so a stale callback
+// never deletes a newer handle (R9/D-R9). Identity is by
+// {generation, ri}, not by startOperation handover state.
+func (m *Manager) removeRunningByGeneration(id string, generation uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cur, ok := m.running[id]; ok && cur.generation == generation {
+		delete(m.running, id)
+	}
+}
+
 // closeDoneFor closes the done channel of the current handle for id
 // when gen is current, ending its ready wait / watcher.
 func (m *Manager) closeDoneFor(id string, gen uint64) {
@@ -1054,17 +1290,74 @@ func (m *Manager) arbitrateStatus(id string, generation uint64, to Status, lastE
 // arbitrateExit handles process-exit facts: stopping resolves by
 // persisted intent (never exposing exited), other live states land
 // on exited, terminal states reject late facts.
+//
+// Exit facts are single-flight per generation: the first callback
+// writes, concurrent duplicates return immediately (the fact is
+// already being persisted by the elected writer). If the terminal
+// write fails, the record is parked at stopping with a visible
+// error — never Start-able — and the unique persistence-retry
+// owner retries the exit write with bounded backoff until it
+// lands or the generation is superseded.
 func (m *Manager) arbitrateExit(id string, generation uint64, exitCode int) error {
 	if !m.generationMatches(id, generation) {
 		m.logf("lifecycle: stale generation exit rejected id=%s gen=%d", id, generation)
 		return ErrStaleLifecycleGeneration
 	}
-	err := m.updateStore(id, func(inst *store.ManagedInstance) error {
+	if !m.tryAcquireTermWrite(id) {
+		// Another callback owns the terminal write right now.
+		// Supplementing the fact is enough.
+		return nil
+	}
+	// Even when a persistence-retry owner already exists, attempt
+	// the write: on failure ensurePersistRetry merges this target
+	// into the single owner instead of dropping it (R8-P3).
+	err := m.writeExitFact(id, generation, exitCode)
+	m.releaseTermWrite(id)
+	if err == nil {
+		m.closeDoneFor(id, generation)
+		m.removeRunningByGeneration(id, generation)
+		return nil
+	}
+	if errors.Is(err, ErrLifecycleAlreadyTerminal) || errors.Is(err, ErrStaleLifecycleGeneration) ||
+		errors.Is(err, ErrInvalidLifecycleTransition) || errors.Is(err, ErrInstanceNotFound) {
+		return err
+	}
+	// Final-state persist failed: keep the exit evidence visible
+	// (stopping + last_error), forbid Start, and hand the write to
+	// the unique persistence-retry owner.
+	m.parkExitPersistFailure(id, generation, exitCode, err)
+	m.ensurePersistRetry(id, generation, func() error {
+		if !m.generationMatches(id, generation) {
+			return nil // superseded generation: drop the retry
+		}
+		if err := m.writeExitDirect(id, generation, exitCode); err != nil {
+			if errors.Is(err, ErrLifecycleAlreadyTerminal) || errors.Is(err, ErrStaleLifecycleGeneration) ||
+				errors.Is(err, ErrInvalidLifecycleTransition) || errors.Is(err, ErrInstanceNotFound) {
+				return nil // terminal already reached by another path
+			}
+			return err
+		}
+		m.closeDoneFor(id, generation)
+		m.removeRunningByGeneration(id, generation)
+		return nil
+	})
+	return err
+}
+
+// writeExitFact performs the intent-resolving exit write. On an
+// already-terminal record it idempotently backfills a missing or
+// stale ExitCode instead of silently dropping the exit fact.
+func (m *Manager) writeExitFact(id string, generation uint64, exitCode int) error {
+	return m.updateStore(id, func(inst *store.ManagedInstance) error {
 		from, perr := ParseStatus(inst.Status)
 		if perr != nil {
 			return ErrInvalidLifecycleTransition
 		}
 		if IsTerminal(from) {
+			if inst.ExitCode != exitCode {
+				inst.ExitCode = exitCode
+				return nil
+			}
 			return ErrLifecycleAlreadyTerminal
 		}
 		target, rerr := ResolveExitTarget(from, TerminationIntent(inst.TerminationIntent))
@@ -1076,11 +1369,85 @@ func (m *Manager) arbitrateExit(id string, generation uint64, exitCode int) erro
 		inst.StoppedAt = time.Now().UTC().Format(time.RFC3339)
 		return nil
 	})
-	if err != nil {
-		return err
+}
+
+// writeExitDirect retries a previously parked exit write. A
+// stopping record with an empty intent is the park placeholder, so
+// the exit lands directly; a stopping record carrying a real
+// intent resolves by that intent instead.
+func (m *Manager) writeExitDirect(id string, generation uint64, exitCode int) error {
+	return m.updateStore(id, func(inst *store.ManagedInstance) error {
+		from, perr := ParseStatus(inst.Status)
+		if perr != nil {
+			return ErrInvalidLifecycleTransition
+		}
+		if IsTerminal(from) {
+			if inst.ExitCode != exitCode {
+				inst.ExitCode = exitCode
+				return nil
+			}
+			return ErrLifecycleAlreadyTerminal
+		}
+		if from == StatusStopping && TerminationIntent(inst.TerminationIntent).IsValid() {
+			target, rerr := ResolveStoppingExit(TerminationIntent(inst.TerminationIntent))
+			if rerr != nil {
+				return ErrInvalidLifecycleTransition
+			}
+			inst.Status = target.String()
+		} else if from == StatusStopping || from == StatusStarting || from == StatusRunning || from == StatusUnhealthy {
+			inst.Status = StatusExited.String()
+		} else {
+			return ErrInvalidLifecycleTransition
+		}
+		inst.ExitCode = exitCode
+		inst.StoppedAt = time.Now().UTC().Format(time.RFC3339)
+		return nil
+	})
+}
+
+// parkExitPersistFailure parks the record at stopping (intent
+// left empty as the placeholder marker) with the persist failure
+// as the visible last_error, so it cannot be Started while the
+// final write is unconfirmed.
+func (m *Manager) parkExitPersistFailure(id string, generation uint64, exitCode int, cause error) {
+	_ = m.updateStoreOnce(id, func(inst *store.ManagedInstance) error {
+		from, perr := ParseStatus(inst.Status)
+		if perr != nil || IsTerminal(from) {
+			return ErrInvalidLifecycleTransition
+		}
+		if from == StatusStopping {
+			inst.LastError = cause.Error()
+			return nil
+		}
+		inst.Status = StatusStopping.String()
+		inst.ExitCode = exitCode
+		inst.LastError = cause.Error()
+		return nil
+	})
+}
+
+func (m *Manager) termLock(id string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.termMu == nil {
+		m.termMu = map[string]*sync.Mutex{}
 	}
-	m.closeDoneFor(id, generation)
-	return nil
+	l, ok := m.termMu[id]
+	if !ok {
+		l = &sync.Mutex{}
+		m.termMu[id] = l
+	}
+	return l
+}
+
+func (m *Manager) tryAcquireTermWrite(id string) bool { return m.termLock(id).TryLock() }
+func (m *Manager) releaseTermWrite(id string)         { m.termLock(id).Unlock() }
+
+func (m *Manager) persistRetryActive(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.persistOwners[id]
+	return ok
 }
 
 // arbitrateAux gates non-status writes (PID, kind blob) on the
@@ -1098,17 +1465,20 @@ func (m *Manager) arbitrateAux(id string, generation uint64, fn func(*store.Mana
 	})
 }
 
-// enterStopping persists stopping + termination_intent. Re-entering
-// stopping with the same intent is idempotent (retry); a different
-// intent while already stopping is rejected rather than overwritten.
-func (m *Manager) enterStopping(id string, generation uint64, intent TerminationIntent) error {
+// enterStoppingOnce persists stopping + termination_intent. A
+// genuine initial persist failure (non-conflict error, or a
+// version conflict with no concurrent progress) ends the attempt
+// without any signal, so the owner is released and a later Stop
+// can re-submit. A version conflict caused by a concurrent write
+// that advanced the store version is absorbed with a bounded
+// retry: re-Load, re-validate generation/status, and save again.
+// Re-entering stopping with the same intent is idempotent; a
+// different intent while already stopping is rejected.
+func (m *Manager) enterStoppingOnce(id string, generation uint64, intent TerminationIntent, lastErr string) error {
 	if !intent.IsValid() {
 		return fmt.Errorf("invalid termination_intent %q", string(intent))
 	}
-	if !m.generationMatches(id, generation) {
-		return ErrStaleLifecycleGeneration
-	}
-	return m.updateStore(id, func(inst *store.ManagedInstance) error {
+	apply := func(inst *store.ManagedInstance) error {
 		from, perr := ParseStatus(inst.Status)
 		if perr != nil {
 			return ErrInvalidLifecycleTransition
@@ -1120,6 +1490,9 @@ func (m *Manager) enterStopping(id string, generation uint64, intent Termination
 			if TerminationIntent(inst.TerminationIntent) != intent {
 				return ErrInvalidLifecycleTransition
 			}
+			if lastErr != "" {
+				inst.LastError = lastErr
+			}
 			return nil
 		}
 		if !CanTransition(from, StatusStopping) {
@@ -1127,8 +1500,69 @@ func (m *Manager) enterStopping(id string, generation uint64, intent Termination
 		}
 		inst.Status = StatusStopping.String()
 		inst.TerminationIntent = string(intent)
+		if lastErr != "" {
+			inst.LastError = lastErr
+		}
 		return nil
-	})
+	}
+	const maxAttempts = 3
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if !m.generationMatches(id, generation) {
+			return ErrStaleLifecycleGeneration
+		}
+		st, err := m.Store.Load()
+		if err != nil {
+			return err
+		}
+		idx := -1
+		for i := range st.Instances {
+			if st.Instances[i].ID == id {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("%w: %s", ErrInstanceNotFound, id)
+		}
+		expected := st.Version
+		if err := apply(&st.Instances[idx]); err != nil {
+			return err
+		}
+		if err := m.Store.SaveWithVersion(st, expected); err != nil {
+			if !errors.Is(err, store.ErrVersionConflict) || attempt == maxAttempts-1 {
+				return err
+			}
+			// Retry only when a concurrent write actually
+			// advanced the version. A conflict reported while
+			// the version is unchanged is a genuine save
+			// failure, not a race: surface it without signals.
+			fresh, lerr := m.Store.Load()
+			if lerr != nil || fresh.Version == expected {
+				return err
+			}
+			continue
+		}
+		return nil
+	}
+	return store.ErrVersionConflict // unreachable: loop returns on final attempt
+}
+
+// updateStoreOnce is updateStore without version-conflict retries:
+// one Load, one mutation, one SaveWithVersion.
+func (m *Manager) updateStoreOnce(id string, fn func(*store.ManagedInstance) error) error {
+	st, err := m.Store.Load()
+	if err != nil {
+		return err
+	}
+	for i := range st.Instances {
+		if st.Instances[i].ID == id {
+			if err := fn(&st.Instances[i]); err != nil {
+				return err
+			}
+			return m.Store.SaveWithVersion(st, st.Version)
+		}
+	}
+	return fmt.Errorf("%w: %s", ErrInstanceNotFound, id)
 }
 
 // finalizeTerminal resolves the final status for a stopping instance
@@ -1156,10 +1590,6 @@ func (m *Manager) finalizeTerminal(id string, generation uint64, fallback Status
 		return nil
 	}
 	return ErrInvalidLifecycleTransition
-}
-
-func (m *Manager) markFailed(id string, reason error) {
-	_ = m.MarkFailed(id, reason.Error())
 }
 
 func (m *Manager) updateStore(id string, fn func(*store.ManagedInstance) error) error {

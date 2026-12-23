@@ -119,10 +119,12 @@ func (m *Manager) Restart(id string) (store.ManagedInstance, error) {
 		return store.ManagedInstance{}, fmt.Errorf("%w: %s", ErrInstanceNotFound, id)
 	}
 	if old.Status == StatusRunning.String() || old.Status == StatusStarting.String() ||
-		old.Status == StatusUnhealthy.String() {
+		old.Status == StatusUnhealthy.String() || old.Status == StatusStopping.String() {
 		// Unhealthy is rejected too: batch 1 persists "unhealthy" while
 		// the process and its running handle stay alive, so Restart from
 		// here would spawn a second live instance over the old one.
+		// stopping (including a parked final-persist failure) is not a
+		// Start-able terminal state either.
 		return store.ManagedInstance{}, fmt.Errorf("instance is running: %s", id)
 	}
 

@@ -158,7 +158,17 @@ func TestLifecyclePreRegisterTerminalFactEndsWatcher(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("SetPublishers not entered")
 	}
-	// Publisher bound, handle not yet registered: submit exit fact.
+	// Handle ownership is registered before SetPublishers returns;
+	// capture the ri from the committed record, then submit the
+	// exit fact while gated.
+	items, lerr := mgr.List()
+	if lerr != nil || len(items) != 1 {
+		t.Fatalf("committed instances=%d err=%v, want 1", len(items), lerr)
+	}
+	ri, ok := issue167RunningHandle(mgr, items[0].ID)
+	if !ok {
+		t.Fatal("running handle not registered before SetPublishers return")
+	}
 	if err := k.pub().MarkExited(7); err != nil {
 		t.Fatalf("pre-register MarkExited: %v", err)
 	}
@@ -166,10 +176,6 @@ func TestLifecyclePreRegisterTerminalFactEndsWatcher(t *testing.T) {
 	res := <-resCh
 	if res.err != nil {
 		t.Fatalf("Start: %v", res.err)
-	}
-	ri, ok := issue167RunningHandle(mgr, res.inst.ID)
-	if !ok {
-		t.Fatal("running handle not registered")
 	}
 	done := make(chan struct{})
 	go func() { ri.wg.Wait(); close(done) }()
@@ -181,6 +187,17 @@ func TestLifecyclePreRegisterTerminalFactEndsWatcher(t *testing.T) {
 	got, _ := mgr.Get(res.inst.ID)
 	if got.Status != StatusExited.String() || got.ExitCode != 7 {
 		t.Fatalf("record=%q/%d, want exited/7", got.Status, got.ExitCode)
+	}
+	// D-R9: the terminal fact deregisters the handle by generation.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := issue167RunningHandle(mgr, res.inst.ID); !ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := issue167RunningHandle(mgr, res.inst.ID); ok {
+		t.Fatal("running handle leaked after pre-registration terminal fact")
 	}
 }
 
