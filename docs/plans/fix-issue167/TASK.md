@@ -3,7 +3,7 @@
 > **配套计划**：[PLAN.md](PLAN.md)（APPROVED v4）<br>
 > **日期**：2026-12-23<br>
 > **基线**：`25fcc53`（`develop`）<br>
-> **状态**：T01、T02 已完成（Phase 0 设计交付与 owner 评审通过）；T03–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
+> **状态**：T01、T02 已完成（Phase 0 设计交付与 owner 评审通过）；T03 已完成（Phase A0 启动/停止/失败回收夹具与预期 RED 合同测试）；T04–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
 > **目标**：把 PLAN 的设计、状态机、进程回收、Restart alias、前端接续、真实验收、文档、隐私与清理要求拆成可独立派发、可验证、可返工的任务
 
 ## 0. 执行规则
@@ -60,7 +60,7 @@
 |---|---|---|---|---|
 | T01 | 制作七态与关键流程 UI 设计源文件及导出图 | Phase 0 | 无 | 已完成 |
 | T02 | owner 设计评审并解除视觉实现门禁 | Phase 0 | T01 | 已完成 |
-| T03 | 建立启动/停止/失败回收的确定性后端夹具与合同测试 | Phase A0 | 无 | 未开始 |
+| T03 | 建立启动/停止/失败回收的确定性后端夹具与合同测试 | Phase A0 | 无 | 已完成 |
 | T04 | 建立 Restart、Store、单快照和 API 的合同测试 | Phase A0 | T03 | 未开始 |
 | T05 | 建立真实前端源码 harness、Node 合同测试与 Go wrapper | Phase A0 | 无 | 未开始 |
 | T06 | 定义持久化生命周期字段与七态迁移纯规则 | Phase A | T03 | 未开始 |
@@ -166,15 +166,15 @@ T01/T02 与 T03–T20 可在不同 worktree 按依赖推进；T21 之前必须�
 
 **执行步骤**：
 
-- [ ] 实现测试专用 fake kind：分别控制 pre-Spawn、Spawn return、注册前、ready、Status、publisher callback、进程退出、Kind.Stop return；记录每次调用、句柄身份和事件顺序。
-- [ ] 实现 fake store：控制 Load/SaveWithVersion 的版本冲突与连续错误，记录每次提交快照，支持在提交前后释放事件，不输出敏感值。
-- [ ] 若现有硬编码 ready timeout 使竞争分支无法确定到达，只增加未导出 timer/timeout seam：生产默认仍为 60 秒，既有行为测试不变且全绿；不得借 seam 实现新迁移/回收逻辑。
-- [ ] 所有等待使用 channel + 短测试 deadline；先写夹具自检测试，证明事件可释放、调用可计数、阻塞可解除、清理可执行。
-- [ ] 添加 pre-Spawn 取消、Spawn 返回后注册前取消、ready-vs-Stop、取消后 Spawn 仍卡住的合同用例；断言 Stop 有界返回、原 Start owner 保留、迟到句柄最终回收。
-- [ ] 添加 Stop 等待期间同步 Publisher 回调、第一次 Kind.Stop 失败第二次成功、并发加入/Retry 合入、整体 done 与资源清理次数用例。
-- [ ] 添加初始 stopping 落盘失败、最终落盘连续失败、Store 版本冲突、唯一后台 owner/persistence owner 和退避次数用例。
-- [ ] 添加 ready timeout、迟到 ready、failure teardown、reap timeout、自然退出提前结束 ready 等待用例；通过上述 seam 快速触发旧 timeout 分支，证明旧实现会先 failed/丢句柄而未完成回收。
-- [ ] 在旧产品代码上运行一轮，保存“控制测试 PASS / 合同测试按预期 RED”的摘要；若合同测试意外 PASS，检查是否 vacuous pass。
+- [x] 实现测试专用 fake kind：分别控制 pre-Spawn、Spawn return、注册前、ready、Status、publisher callback、进程退出、Kind.Stop return；记录每次调用、句柄身份和事件顺序。
+- [x] 实现 fake store：控制 Load/SaveWithVersion 的版本冲突与连续错误，记录每次提交快照，支持在提交前后释放事件，不输出敏感值。
+- [x] 若现有硬编码 ready timeout 使竞争分支无法确定到达，只增加未导出 timer/timeout seam：生产默认仍为 60 秒，既有行为测试不变且全绿；不得借 seam 实现新迁移/回收逻辑。
+- [x] 所有等待使用 channel + 短测试 deadline；先写夹具自检测试，证明事件可释放、调用可计数、阻塞可解除、清理可执行。
+- [x] 添加 pre-Spawn 取消、Spawn 返回后注册前取消、ready-vs-Stop、取消后 Spawn 仍卡住的合同用例；断言 Stop 有界返回、原 Start owner 保留、迟到句柄最终回收。
+- [x] 添加 Stop 等待期间同步 Publisher 回调、第一次 Kind.Stop 失败第二次成功、并发加入/Retry 合入、整体 done 与资源清理次数用例。
+- [x] 添加初始 stopping 落盘失败、最终落盘连续失败、Store 版本冲突、唯一后台 owner/persistence owner 和退避次数用例。
+- [x] 添加 ready timeout、迟到 ready、failure teardown、reap timeout、自然退出提前结束 ready 等待用例；通过上述 seam 快速触发旧 timeout 分支，证明旧实现会先 failed/丢句柄而未完成回收。
+- [x] 在旧产品代码上运行一轮，保存“控制测试 PASS / 合同测试按预期 RED”的摘要；若合同测试意外 PASS，检查是否 vacuous pass。
 
 **最小验证 / 预算**：
 
@@ -186,6 +186,8 @@ go test -count=1 ./internal/framework -run '^(TestStartAndStatusTransition|TestS
 两组各一轮；第一组用于区分控制 PASS 与合同 RED，第二组证明 seam 不改变既有默认行为。失败后按用例归因，不重复整组。无真实进程、浏览器和 daemon 预算。
 
 **完成证据**：夹具能确定控制 PLAN §6 Phase A0 的启动/停止/失败事件；至少各有一条真实旧行为失败证据证明“visible starting no-op Stop”“Kind.Stop 错误被吞”“失败可提前释放句柄”；生产默认 timeout 不变，所有 Phase A0 竞争分支均有可执行合同测试并明确分配到 T07–T10。
+
+**完成记录（2026-12-23）**：已交付 5 个夹具控制测试（`TestIssue167Fixture...`）与 19 个合同测试（全部 `TestIssue167...`、无 `t.Run` 子测试、0 Skip），详见 §9 T03 执行记录。控制测试普通与 `-race` 均 5 PASS / 0 SKIP / exit 0；指定 4 个既有行为测试 PASS / exit 0；`manager.go` 仅新增未导出 `readyTimeoutOverride` / `readyTimerAfter` 及 `readyTimeoutDuration()` / `readyTimeoutChan()`（零值默认仍为 60s 与 `time.After`，生产行为不变，未借 seam 实现任何迁移/回收逻辑）。整组 `go test -count=1 ./internal/framework -run '^TestIssue167'` 退出码 1：控制 5 PASS、合同 19 FAIL、0 意外 PASS、0 SKIP，所有合同失败均为目标行为差异断言（逐用例核对无 panic / test timed out / DATA RACE / deadline / 编译或 fixture 假 DOM 类错误；整组 `-race` 亦 0 DATA RACE；除设计内观察窗用例：落盘退避恢复窗 11.54s、自然退出观察窗 0.60s、请求断开观察窗 0.40s 外，其余 16 个合同均 ≤0.01s），且断言不使用 `time.Sleep`，通过共享事件日志广播通知与单调 seq marker 会合。未验证：T07–T10 实现后合同转绿、真实进程/driver/daemon/浏览器验收（后者属 Phase A–D）。
 
 ### T04 — 建立 Restart、Store、单快照和 API 的合同测试
 
@@ -1138,4 +1140,34 @@ git diff --check
 
 ## 9. 执行记录
 
-> 由主集成者在执行时追加。每条记录至少包含任务 ID、基线/worktree、实际 diff、验证证据、未验证项、返工归因和清理结果；当前无执行记录。
+> 由主集成者在执行时追加。每条记录至少包含任务 ID、基线/worktree、实际 diff、验证证据、未验证项、返工归因和清理结果。
+
+### T03 执行记录（2026-12-23）
+
+- **任务 ID / 基线 / worktree**：T03；基线 `c7dce1e`（分支 `plan/issue167-web-ui-lifecycle`，含 T01/T02 提交）；在当前专用 worktree `issue167-web-ui-lifecycle` 内串行实现与验证，未新建其他 worktree。
+- **实际修改文件**：新增 `internal/framework/issue167_lifecycle_fixture_test.go`、`issue167_start_stop_test.go`、`issue167_failure_test.go`；修改 `internal/framework/manager.go`（仅 1 个未导出 timeout 字段对 + 2 个私有 helper + `runLifecycle` 中 `<-time.After(60 * time.Second)` 改为 `<-m.readyTimeoutChan()`，生产零值走 60s `time.After`，文案与分支不变）；本文件（T03 状态与记录）。其余产品文件零改动。
+- **实现与夹具摘要**：fake kind 实现 `Kind`/`PublisherBinder`/`BufferConsumer`/`ResourceCleaner`，支持 `NeedsOutputBuffer`（pre-Spawn）、`Spawn` gate 与返回/错误/部分启动存活模式、`SetPublishers` gate（用于在旧实现上确定复现注册前窗口）、`ReadySignal`、`Status`（默认随 `alive` 反映 `exited`/`starting`，可 override 模拟 stale Status）、进程退出事实、`Kind.Stop` 脚本/gate/同步 Publisher `onStop` 回调、`Cleanup` 计数；记录句柄指针身份与单调 seq 事件日志。fake store 实现 `InstanceStore`，精确复刻 `SaveWithVersion` 乐观版本语义（`expectedVersion>=0` 严格相等否则 `ErrVersionConflict`、`<0` 跳过、成功提交 `Version+1`），支持 Load 队列/持续错误与 hook/计数、Save 规则/连续错误/终态持续失败注入、提交前后 hook、深拷贝快照与提交列表、终态写并发度与最小相邻间隔统计、按 marker 无抢占广播会合 `waitSince`。所有测试使用合成 `/synthetic/wt` 路径与固定 `MemSampler`（不读系统内存、不设 token），`t.Cleanup` 统一释放全部 gate、取消 context 并回收生命周期 goroutine。
+- **合同用例到承接实现任务映射**：
+  - T08：`TestIssue167StartCancelBeforeSpawnVisibleStarting`、`TestIssue167StartCancelAfterSpawnBeforeRegister`、`TestIssue167StartCancelStuckSpawnBoundedStopAndLateReclaim`、`TestIssue167StartRequestContextDisconnectDoesNotCancelStartup`。
+  - T09：`TestIssue167StopPersistsStoppingBeforeKindStopAndSurfacesError`、`TestIssue167StopRetryAfterFailureCallsKindStopTwice`、`TestIssue167ConcurrentStopJoinsSingleAttempt`、`TestIssue167ConcurrentRetryStopMergesNextAttempt`、`TestIssue167InitialStoppingPersistFailureNoSignalAndReleasesOwner`（含非冲突与 `ErrVersionConflict` 两类）、`TestIssue167ReapTimeoutStopFailureKeepsStoppingAndRetries`。
+  - T07（含与 T09/T10 交叉标注）：`TestIssue167StopWithSyncPublisherAndReadyCallbacks`（T07 主，含 T09 stopping 顺序）、`TestIssue167LateReadyAfterTerminalRejected`、`TestIssue167FailureTeardownLateReadyIgnored`（T07 主，含 T10 failure teardown）。
+  - T10：`TestIssue167ReadyTimeoutTeardownBeforeFailedAndHandleReclaim`、`TestIssue167ReadyTimeoutLateReadyIgnored`（timeout 后首次 ready 关闭与首次 `MarkRunning`，兼含 T07 仲裁）、`TestIssue167FailureTeardownVsUserStopKeepsFailureIntent`、`TestIssue167PublisherProxyFailureReclaimsBeforeFailed`、`TestIssue167NaturalExitEndsReadyWaitAndKeepsExitCode`（exit 0 与 7）、`TestIssue167FinalSaveFailureSingleRetryOwnerAndBackoff`（非冲突与 `ErrVersionConflict` 两类）。
+- **执行的命令、退出码与关键结果**（均设置任务自有 `GOCACHE`/`TMPDIR` 与隔离 `HOME`/`XDG_CONFIG_HOME`，位于 `/var/tmp` 下独立任务目录、不在仓库内，且指向隔离配置根）：
+  1. `go test -count=1 ./internal/framework -run '^TestIssue167Fixture'` → 退出码 0，`ok`（5 个控制测试 PASS，0 FAIL，0 SKIP；另用 `-v` 与 `-race` 各验证一轮，均 exit 0 无 data race）。
+  2. `go test -count=1 ./internal/framework -run '^(TestStartAndStatusTransition|TestStopCallsKindStop|TestRestartCreatesNewID|TestReconcileRunning)$'` → 退出码 0，`ok`（4 个既有行为测试全 PASS）。
+  3. `go test -count=1 ./internal/framework -run '^TestIssue167'`（T03 卡原文命令）→ 退出码 **1（A0 预期 RED）**：5 控制 PASS、19 合同 FAIL、0 合同意外 PASS、0 SKIP，package Elapsed 约 12.59s（设计内观察窗：B4 落盘退避恢复两场景 11.54s、B3 自然退出两退出码 0.60s、B5 请求断开 0.40s，其余 16 个合同 ≤0.01s）。另用 `-json` 导出逐测试解析复核：19 个合同各有明确行为断言失败输出，禁用模式 `panic|test timed out|DATA RACE|deadline exceeded|timed out|context deadline|TempDir|was not observable` 命中数为 0；另跑 `go test -race -count=1 -timeout 180s ./internal/framework -run '^TestIssue167'` 亦退出码 1（同样 19 预期 RED）且 `DATA RACE` 命中 0。
+- **逐项完成判据核对**：
+  - 三类要求的旧行为直接证据（真实输出摘录）：
+    - visible starting no-op Stop（`TestIssue167StartCancelBeforeSpawnVisibleStarting`）：`visible starting Stop returned before cancellation commit: observation=stop_returned err=<nil>`、`visible starting status after Stop="starting", want stopping`、`pre-Spawn cancel: late handle reclaim observation=running kindStopCalls=0, want Kind.Stop on the returned handle`。
+    - Kind.Stop 错误被吞（`TestIssue167StopPersistsStoppingBeforeKindStopAndSurfacesError`）：`Stop returned nil after Kind.Stop error; error was swallowed`、`stopped commits after failed Kind.Stop=1, want 0`、`status after failed Kind.Stop="stopped", want stopping`。
+    - 失败可提前释放句柄/未回收即 failed（`TestIssue167ReadyTimeoutTeardownBeforeFailedAndHandleReclaim` 与 `TestIssue167PublisherProxyFailureReclaimsBeforeFailed`）：`first status after ready timeout="failed", want stopping`、`instance marked failed before process reclaim: kindStopCalls=0 processAlive=true`、`proxy failure marked failed with unreclaimed process: kindStopCalls=0 processAlive=true`。
+  - 其余卡步骤（fake kind/store 各控制点、初始 stopping 保存失败两类错误零信号且可重新提交、第一次 Stop 失败 Retry 调用恰为 2 与并发 Retry 合入、同步 Publisher 不死锁、最终保存失败唯一 retry owner/退避间隔/禁止 Restart/自动恢复、ready timeout/迟到 ready/failure teardown/reap timeout/自然退出 0 与 7 提前结束 ready 等待）均有对应具名合同用例并在基线失败于上述差异断言；19 个合同均非 vacuous pass，亦覆盖 PLAN §6 Phase A0 的后端启动/停止/失败条目（Restart/单快照/前端条目由 T04/T05 承接）。
+- **返工归因记录**：
+  - 实现阶段主集成者初审返工（R1）：发现控制测试绑定旧 Manager 内部注册时序、部分合同断言 `m.running` 内部 map 归属、pre-Spawn 用例强制要求取消后仍进入 `Spawn`、多 helper 共享消费单一 channel 抢事件、fake `Status` 与 `alive` 不联动；已改为广播 `notify` + `waitSince` marker 过滤、公开行为断言、pre-Spawn 零 Spawn 合法分支、fake `Status` 联动 `alive`、控制测试改为直接夹具自检 + 通用 smoke，并补充 T04 复用辅助。
+  - 提交前独立评审第 1 轮（`subagent_type=explore`、`model=kimi-code/k3.1-pro`，运行时 `profile.bind` 核实 `thinkingEffort=max`）结论 **REJECT**（无提交），提出 B1–B6 六项阻断：B1 注册前用例绑定 `SetPublishers` 与注册先后顺序；B2 缺 ready timeout 后**首次**迟到 ready 有效合同；B3 自然退出先注入 timeout 再等 watcher 退出无法证明提前结束且依赖内部字段；B4 终态落盘测试 `maxConcurrent` 不能证明唯一 owner、50ms 间隔口径松于 100ms–2s、750ms 观察窗排除 2s 合法退避；B5 request ctx 断开仅一次非阻塞检查且允许 Start 报错假绿；B6 并发 Stop 未证明调用者等待终态落盘。
+  - 针对 B1–B6 完成 R2 范围内返工：B1 加 `Kind.Stop` gate 保持 teardown 在途，兼容两种合法注册顺序；B2 新增 `TestIssue167ReadyTimeoutLateReadyIgnored`（合同数 18→19）；B3 改为先 300ms 无 timer 观察窗记录 watcher 是否因自然退出结束、随后再释放测试 timer/首次 ready 并断言 `exited`/退出码；B4 改为自管 pre-commit gate 验证“1 个 owner 进入保存、≥7 个事实回调返回”，退避下限收紧为精确 100ms（Go timer 不提前触发），恢复观察窗放宽到 3s 以兼容最长 2s 退避且 timer 分支仅做值断言；B5 fake Spawn 增加 ctx-aware 中止分支并记录返回时 `ctx.Err()`，断言 `Start` 成功、`running` 且进程存活；B6 用 `stopped` pre-commit gate 证明终态落盘前无调用者返回，并断言 `stopping` 先于 `Kind.Stop`、`Kind.Stop` 与 `stopped` 各恰一次。R2 后已重跑上述全部命令并通过控制绿/合同 RED 检查。
+  - 提交前独立评审第 2 轮（resume 原评审实例，保持 `k3.1-pro`/`max`）结论 **REJECT**：确认 B1、B2、B3、B6 已核销，指出 B4 残余两点（B4a 仅 `len>=2` 才查间隔且在首个 post-release entry 即快照，10ms 热重试可假绿，且未封闭 gate 后额外恢复循环；B4b 用瞬态 `current.Status != stopping` 进入 legacy 分支缩窗至 250ms 并 `ri.cancel()`，会误伤合法异步 owner）及 B5-residual（cancel 后立即放行 Spawn，handover 后发生的异步取消 relay 未被观察而假绿）。
+  - 针对残余 3 项完成 R3 范围内返工：B4 所有实现统一预算与统一清理（删除一切 `current.Status` 分岔、`ri.cancel()` 与 `issue167RunningHandle`），gate 放行收满全部 8 个事实回调后建 anchor，在故障仍开启时等 anchor 后首个新 attempt（预算 2.5s），计算相邻两次终态写“前次失败 `FinishedAt` → 下次 `StartedAt`”的纯退避间隔并断言 `>=100ms`，同时复查累计 `maxTerminalConcurrent()==1`；`stopping` 先经事件日志确认再查 `stopping+last_error`；最后才清除故障并给 2.5s 自动恢复窗后无条件断言 `exited/7`（基线因 `ExitCode` 从未成功写入 7 必败，与旧 Status 轮询无关；测试中统一设 stale `starting` Status 隔离旧 2s 轮询写干扰）。B5 fake `spawnRespectCtx` 进程模型补全“ctx 取消即杀死进程”（模拟 `exec.CommandContext` watcher，`releaseCh` 兜底退出并在控制测试自检），合同在放行 Spawn gate 前加 200 次 unbuffered channel 往返调度屏障，running 后再加 400ms 稳定性观察窗，最后统一断言 `Start` 成功、`running` 保持且进程仍存活（handover 后不断言 `spawn.Ctx.Err()`）。R3 后已重跑上述全部命令通过控制绿/合同 RED 与 `-race` 检查。
+- **未验证事项 / 范围外发现**：合同在 T07–T10 产品实现后转绿尚未验证（属后续实现任务责任）；未运行真实 Web driver、真实 OS 进程/PID 证据、daemon 或浏览器；`cmd.Start` 后 daemon 崩溃的 OS 残留窗口仍是 PLAN §2.5 明确未覆盖风险。本阶段 `TestIssue167` 整组非零为合同预期 RED，不得以放宽断言或实现 A0 外产品代码使其变绿。
+- **隐私与敏感信息检查**：对全部新文件、`manager.go` diff、`TASK.md` diff 与 commit message 扫描 token 及前后缀、`sk-`/`Bearer `、API key、密码、私钥、私网/VPN/Tailscale IP、主机名、本机账户名及 `/home/<user>` 绝对路径、邮箱/手机号、真实 PTY/会话/浏览器 URL 证据，均为 0 命中；并用本机已知敏感串做 `grep -F` 固定串复核 0 命中。测试仅使用合成路径与合成实例名，失败输出不含真实路径或凭证。
+- **进程、端口、缓存与临时资源清理**：全程未启动 daemon、浏览器、listener 或外部测试子进程；测试完成后无 `framework.test` 残留进程。原始 `.json`/`.log` 临时证据已提取摘要后删除；T03 自建的 `GOCACHE`/`TMPDIR`/隔离 `HOME`/`XDG_CONFIG_HOME` 临时目录已删除（后续任务按需重建并在其收尾时清理）。

@@ -98,6 +98,12 @@ type Manager struct {
 	// stopGraceSeconds is the grace period before SIGKILL during Stop. Defaults to 5s.
 	stopGraceSeconds int
 
+	// readyTimeoutOverride and readyTimerAfter are unexported test seams for
+	// deterministic ready-timeout tests. Production leaves both zero/nil, so
+	// the ready timeout stays 60s and the timer comes from time.After.
+	readyTimeoutOverride time.Duration
+	readyTimerAfter      func(time.Duration) <-chan time.Time
+
 	// httpHandler is the server-supplied mux onto which kinds register HTTP routes via RegisterHTTP. nil disables HTTP routing.
 	httpHandler *http.ServeMux
 }
@@ -332,7 +338,7 @@ func (m *Manager) runLifecycle(ctx context.Context, inst store.ManagedInstance, 
 		m.setStatus(inst.ID, StatusRunning.String(), "")
 	case <-ctx.Done():
 		return
-	case <-time.After(60 * time.Second):
+	case <-m.readyTimeoutChan():
 		// TODO(kinds): surface per-kind timeouts via ReadySignal context or
 		// a SpawnParams knob. PTY is ready in <1s, opencode-web in 1-3s; a
 		// slow CI box can need 30s+ for opencode-web to compile its plugin
@@ -687,6 +693,20 @@ func (m *Manager) sampler() MemSampler {
 		return m.memSampler
 	}
 	return DefaultSampler()
+}
+
+func (m *Manager) readyTimeoutDuration() time.Duration {
+	if m.readyTimeoutOverride > 0 {
+		return m.readyTimeoutOverride
+	}
+	return 60 * time.Second
+}
+
+func (m *Manager) readyTimeoutChan() <-chan time.Time {
+	if m.readyTimerAfter != nil {
+		return m.readyTimerAfter(m.readyTimeoutDuration())
+	}
+	return time.After(m.readyTimeoutDuration())
 }
 
 func (m *Manager) logf(format string, args ...interface{}) {
