@@ -47,6 +47,8 @@ func (m *Manager) Delete(id string) error {
 	_, isRunning := m.running[id]
 	m.mu.Unlock()
 	if isRunning {
+		// Early rejection must not touch the generation: the instance
+		// is still live and its publisher/Stop still need it.
 		return fmt.Errorf("instance is running: %s", id)
 	}
 
@@ -81,6 +83,12 @@ func (m *Manager) Delete(id string) error {
 	if err := m.Store.SaveWithVersion(st, st.Version); err != nil {
 		return err
 	}
+	// Only after the deletion is persisted may the generation be
+	// dropped; a failed save leaves the record (and its generation)
+	// intact.
+	m.mu.Lock()
+	delete(m.generations, id)
+	m.mu.Unlock()
 	// Out of the state lock: kind-owned per-instance resources that only
 	// Delete should wipe. Best-effort; the id is
 	// never reused after teardown.
@@ -246,44 +254,42 @@ func (m *Manager) ReorderInstances(worktreeID string, orderIDs []string, expecte
 // the process is still alive, so after a restart it is exactly as stale
 // as "running" and would otherwise wedge there forever.
 func (m *Manager) ReconcileRunningOnStartup() (int, error) {
-	m.stateMu.Lock()
-	defer m.stateMu.Unlock()
+	// No state lock is held across Reattach, generation allocation or
+	// handle registration: a blocked Reattach must not stall short
+	// lock operations. Stale writes go through the same arbitrator as
+	// every other status write. stopping and recovery_unconfirmed
+	// handling belong to T13 and are deliberately not included here.
 	st, err := m.Store.Load()
 	if err != nil {
 		return 0, err
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
 	changed := 0
-	for i := range st.Instances {
-		if st.Instances[i].Status != StatusRunning.String() &&
-			st.Instances[i].Status != StatusStarting.String() &&
-			st.Instances[i].Status != StatusUnhealthy.String() {
+	for _, inst := range st.Instances {
+		if inst.Status != StatusRunning.String() &&
+			inst.Status != StatusStarting.String() &&
+			inst.Status != StatusUnhealthy.String() {
 			continue
 		}
-		kindName := st.Instances[i].Kind
+		kindName := inst.Kind
 		if kindName == "" {
 			kindName = "pty"
 		}
 		if k, kerr := m.Registry.Get(kindName); kerr == nil {
 			if rs, ok := k.(RestartSurvivor); ok {
-				handle, ready, rerr := rs.Reattach(context.Background(), st.Instances[i].ID)
+				handle, ready, rerr := rs.Reattach(context.Background(), inst.ID)
 				if rerr == nil {
-					m.registerReattached(st.Instances[i], handle, ready)
+					m.registerReattached(inst, handle, ready)
 					continue
 				}
 			}
 		}
-		st.Instances[i].Status = StatusStopped.String()
-		if strings.TrimSpace(st.Instances[i].StoppedAt) == "" {
-			st.Instances[i].StoppedAt = now
+		// Generation 0: no in-memory generation exists yet for a
+		// freshly started daemon; the arbitrator's persisted source
+		// status check still gates the write.
+		if err := m.arbitrateStatus(inst.ID, 0, StatusStopped, ""); err != nil {
+			return changed, err
 		}
 		changed++
-	}
-	if changed == 0 {
-		return 0, nil
-	}
-	if err := m.Store.SaveWithVersion(st, st.Version); err != nil {
-		return changed, err
 	}
 	return changed, nil
 }

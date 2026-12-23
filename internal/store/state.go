@@ -55,25 +55,36 @@ const (
 //     (Extra field remains for backward compat) but new code should
 //     write/read KindBlob only.
 type ManagedInstance struct {
-	ID            string            `json:"id"`
-	WorktreeID    string            `json:"worktree_id"`
-	WorktreeName  string            `json:"worktree_name,omitempty"`
-	TagID         string            `json:"tag_id"`
-	Name          string            `json:"name"`
-	Command       string            `json:"command"`
-	Cwd           string            `json:"cwd"`
-	Env           map[string]string `json:"env,omitempty"`
-	Kind          string            `json:"kind,omitempty"`      // "" (legacy) means "pty"; see KindPTY/KindReasonix
-	Extra         map[string]string `json:"extra,omitempty"`     // legacy: pre-refactor per-kind blob (read-only after refactor)
-	KindBlob      json.RawMessage   `json:"kind_blob,omitempty"` // opaque per-kind blob owned by the kind's driver
-	PID           int               `json:"pid"`
-	Status        string            `json:"status"`
-	LastError     string            `json:"last_error,omitempty"`
-	ExitCode      int               `json:"exit_code,omitempty"`
-	RestartedFrom string            `json:"restarted_from,omitempty"`
-	RestartedTo   string            `json:"restarted_to,omitempty"`
-	CreatedAt     string            `json:"created_at"`
-	StoppedAt     string            `json:"stopped_at,omitempty"`
+	ID           string            `json:"id"`
+	WorktreeID   string            `json:"worktree_id"`
+	WorktreeName string            `json:"worktree_name,omitempty"`
+	TagID        string            `json:"tag_id"`
+	Name         string            `json:"name"`
+	Command      string            `json:"command"`
+	Cwd          string            `json:"cwd"`
+	Env          map[string]string `json:"env,omitempty"`
+	Kind         string            `json:"kind,omitempty"`      // "" (legacy) means "pty"; see KindPTY/KindReasonix
+	Extra        map[string]string `json:"extra,omitempty"`     // legacy: pre-refactor per-kind blob (read-only after refactor)
+	KindBlob     json.RawMessage   `json:"kind_blob,omitempty"` // opaque per-kind blob owned by the kind's driver
+	PID          int               `json:"pid"`
+	Status       string            `json:"status"`
+	LastError    string            `json:"last_error,omitempty"`
+	ExitCode     int               `json:"exit_code,omitempty"`
+	// TerminationIntent records the final intent of an in-flight
+	// stopping transition ("user_stop" / "start_cancel" /
+	// "failure_teardown"); empty when no stopping intent is pending.
+	// It is persisted before any process signal so retries, late exit
+	// events and daemon reconcile all arbitrate to the same final
+	// status. Never inferred from LastError.
+	TerminationIntent string `json:"termination_intent,omitempty"`
+	// RecoveryUnconfirmed marks a record converged by daemon startup
+	// reconcile whose pre-restart final result was not confirmed. It
+	// is a diagnostic flag only, not proof that a process was reaped.
+	RecoveryUnconfirmed bool   `json:"recovery_unconfirmed,omitempty"`
+	RestartedFrom       string `json:"restarted_from,omitempty"`
+	RestartedTo         string `json:"restarted_to,omitempty"`
+	CreatedAt           string `json:"created_at"`
+	StoppedAt           string `json:"stopped_at,omitempty"`
 }
 
 type FileStore struct {

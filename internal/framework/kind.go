@@ -158,8 +158,8 @@ type Kind interface { // Manifest returns static metadata. Called once at regist
 	//
 	// Stop is best-effort: a returned error is logged but does NOT
 	// prevent the framework from transitioning the instance to
-	// StatusStopped. Callers that need stronger guarantees should
-	// implement escalation in the kind itself.
+	// StatusStopped. Stop must be safe to retry on the same handle
+	// after an error; a successful Stop is not called again.
 	Stop(handle Handle, graceSeconds int) error
 
 	// Status returns the kind's current view of the instance state.
