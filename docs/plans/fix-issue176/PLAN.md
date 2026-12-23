@@ -219,6 +219,6 @@ echo $! >/tmp/mw-issue176-sandbox/daemon.pid
 - 测试：新建 `internal/ui/testdata/instance_actions.test.mjs`（20 用例）与 `TestInstanceActionStateHandling` wrapper；`go test ./internal/ui -count=1` 通过（node 20/20）。评审发现的首绘抛错锁泄漏已修复（首次 `add`+`renderWorkspace()` 纳入 `try`）并补回归。
 - **计划偏差（已批准登记）**：除 §3.1 清单外，`terminal_status.test.mjs`、`web_delete_autoselect.test.mjs`、`web_ghost_select.test.mjs` 补齐新函数/常量的源码切片（及 `renderWorkspace` stub），既有断言零改动——因 `renderWorkspace`/`stopInstance` 新增依赖，未补齐会直接 ReferenceError。
 - 沙盒验证（§6）：独立 worktree + 独立二进制 + 隔离配置根 + `127.0.0.1:49176` + `-portal-port 0`，headless Chrome 观察到无活动实例时 `#instance-actions` 隐藏、三按钮与状态文本均 `hidden`；真实 auth 元数据基线前后一致；沙盒进程/worktree/目录已清理。**逐状态按钮集合、starting/stopping 过渡帧、焦点回落与在途 disabled 的真实页面观察未完成**（隔离配置下无可驱动实例），记 Not verified，不宣称真机 E2E 通过。
-- 双评审：reviewer 1 首轮 REQUEST_CHANGES（锁泄漏），修复后 delta 复审 APPROVE；reviewer 2 首轮与 delta 复审均 APPROVE（含变异测试）。
+- 双评审：reviewer 1 首轮 REQUEST_CHANGES（锁泄漏），修复后 delta 复审 APPROVE；reviewer 2 首轮与 delta 复审均 APPROVE（含变异测试）。PR #179 评审修复轮（提交 `30977ca`）的 delta 复审两位评审均 APPROVE。
 - 未验证边界：真实浏览器逐状态矩阵与过渡帧、≤1024px 下 `#instance-state-text` 对 header/tabs 宽度的实际布局影响（无自动断言，需真实浏览器测量）。
 - PR #179 评审修复轮（仲裁判定三条发现全部 VALID 后修复）：动作组 pending 文案改用设计文案 `Starting…`/`Stopping…`；删除 Stop/Restart 的无 await 第二次复核与 Delete 的 confirm 后复核（含虚假时序测试），改为单次入口复核；`renderTabs()` 在 innerHTML 替换后重落焦到新 `.tab.active` 并补跨重建回归测试。
