@@ -3,7 +3,7 @@
 > **配套计划**：[PLAN.md](PLAN.md)（APPROVED v4）<br>
 > **日期**：2026-12-23<br>
 > **基线**：`25fcc53`（`develop`）<br>
-> **状态**：T01、T02 已完成（Phase 0 设计交付与 owner 评审通过）；T03 已完成（Phase A0 启动/停止/失败回收夹具与预期 RED 合同测试）；T04–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
+> **状态**：T01、T02 已完成（Phase 0 设计交付与 owner 评审通过）；T03、T04 已完成（Phase A0 后端生命周期与 Restart/Store/API 预期 RED 合同测试）；T05–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
 > **目标**：把 PLAN 的设计、状态机、进程回收、Restart alias、前端接续、真实验收、文档、隐私与清理要求拆成可独立派发、可验证、可返工的任务
 
 ## 0. 执行规则
@@ -61,7 +61,7 @@
 | T01 | 制作七态与关键流程 UI 设计源文件及导出图 | Phase 0 | 无 | 已完成 |
 | T02 | owner 设计评审并解除视觉实现门禁 | Phase 0 | T01 | 已完成 |
 | T03 | 建立启动/停止/失败回收的确定性后端夹具与合同测试 | Phase A0 | 无 | 已完成 |
-| T04 | 建立 Restart、Store、单快照和 API 的合同测试 | Phase A0 | T03 | 未开始 |
+| T04 | 建立 Restart、Store、单快照和 API 的合同测试 | Phase A0 | T03 | 已完成 |
 | T05 | 建立真实前端源码 harness、Node 合同测试与 Go wrapper | Phase A0 | 无 | 未开始 |
 | T06 | 定义持久化生命周期字段与七态迁移纯规则 | Phase A | T03 | 未开始 |
 | T07 | 实现代际绑定的单一迁移仲裁器与短锁边界 | Phase A | T06 | 未开始 |
@@ -204,14 +204,14 @@ go test -count=1 ./internal/framework -run '^(TestStartAndStatusTransition|TestS
 
 **执行步骤**：
 
-- [ ] 用当前公开 Manager/API 和通用 JSON 解码编写合同测试，避免在 A0 直接引用尚不存在的 Go 字段/方法导致“编译失败即证据”。
-- [ ] 覆盖同一 oldID 并发 Restart、Restart/Delete、Restart/Stop、替换提交失败、提交后 Spawn 失败、提交前/后崩溃恢复；记录 Spawn 次数、实例记录和 tab_order。
-- [ ] 覆盖普通 Start 首次保存失败和反复 pre-commit 失败后的 operation/context/done/waiter 清理；可见 starting 的 post-commit preStart/校验失败必须落 stopped/failed 后 complete。
-- [ ] 覆盖 replacements 与 instances 分离、历史 alias 单跳直达、连续 Restart、删除当前实例回收整条 alias 集合、旧二进制忽略未知 replacements 且不生成假实例。
-- [ ] 覆盖 `GET /api/instances` 的 instances/replacements/version 来自同一快照、Load 错误传播，禁止 List 后再次 Load 拼混合代际。
-- [ ] 覆盖 409 `invalid_instance_state`、410 `instance_replaced` 的精确 JSON 字段；真正未知 ID 保持 not-found。
-- [ ] 为 §3.3 每个控制/Web/CLI/MCP/reorder/stats/PTY stream 入口建立矩阵锚点；明确 PTY input/log/WS/SSE 旧 ID 继续 unknown-ID，不期待 410。
-- [ ] 覆盖首份列表 alias 目标缺失、下一份一致快照恢复所需的 API 观察能力；前端无自等待由 T05 负责。
+- [x] 用当前公开 Manager/API 和通用 JSON 解码编写合同测试，避免在 A0 直接引用尚不存在的 Go 字段/方法导致“编译失败即证据”。
+- [x] 覆盖同一 oldID 并发 Restart、Restart/Delete、Restart/Stop、替换提交失败、提交后 Spawn 失败、提交前/后崩溃恢复；记录 Spawn 次数、实例记录和 tab_order。
+- [x] 覆盖普通 Start 首次保存失败和反复 pre-commit 失败后的 operation/context/done/waiter 清理；可见 starting 的 post-commit preStart/校验失败必须落 stopped/failed 后 complete。
+- [x] 覆盖 replacements 与 instances 分离、历史 alias 单跳直达、连续 Restart、删除当前实例回收整条 alias 集合、旧二进制忽略未知 replacements 且不生成假实例。
+- [x] 覆盖 `GET /api/instances` 的 instances/replacements/version 来自同一快照、Load 错误传播，禁止 List 后再次 Load 拼混合代际。
+- [x] 覆盖 409 `invalid_instance_state`、410 `instance_replaced` 的精确 JSON 字段；真正未知 ID 保持 not-found。
+- [x] 为 §3.3 每个控制/Web/CLI/MCP/reorder/stats/PTY stream 入口建立矩阵锚点；明确 PTY input/log/WS/SSE 旧 ID 继续 unknown-ID，不期待 410。
+- [x] 覆盖首份列表 alias 目标缺失、下一份一致快照恢复所需的 API 观察能力；前端无自等待由 T05 负责。
 
 **最小验证 / 预算**：
 
@@ -222,6 +222,8 @@ go test -count=1 ./internal/framework ./internal/store ./internal/app -run '^Tes
 一轮收集基线 RED；不启动浏览器或真实 Web 子进程。
 
 **完成证据**：矩阵覆盖 PLAN §3.2–§3.3 的每个入口和失败窗口；至少一条基线失败证明旧 Restart 在 Spawn 后才迁移记录、旧列表存在双 Store.Load；所有测试均可在后续实现中转绿而无需更换断言语义。
+
+**完成记录（2026-12-23）**：在 T03 提交 `76f428a` 之上仅新增 3 个测试文件（`internal/framework/issue167_restart_test.go`、`internal/store/issue167_state_test.go`、`internal/app/issue167_instance_api_test.go`），产品文件零改动（也未改 T03 测试文件）。新增 3 个控制测试（`TestIssue167Fixture...`）与 14 个合同测试（全部 `TestIssue167...`、无 `t.Run` 子测试、0 Skip、无 `time.Sleep`），详见 §9 T04 执行记录。T04 控制测试连同 T03 控制共 8 PASS / 0 SKIP / exit 0（`-race` 同组亦 exit 0）；T04 卡原文命令 `go test -count=1 ./internal/framework ./internal/store ./internal/app -run '^TestIssue167'` 退出码 1（预期 RED）：三包合计 T03+T04 共 8 控制 PASS、33 合同 FAIL（T03 19 + T04 14）、0 意外 PASS、0 SKIP；逐用例 JSON 复核 T04 14 个合同全部有本文件行为断言失败，`panic|test timed out|DATA RACE|deadline exceeded|timed out|context deadline|TempDir|was not observable` 命中 0，T04 单个测试耗时均 ≤0.03s（无安全 timer 充当失败证据）。未验证：T08/T10/T13/T16–T19/T22 实现后转绿（前端自等待部分属 T05/T22）、真实 daemon/浏览器/子进程验收（Phase D）。
 
 ### T05 — 建立真实前端源码 harness、Node 合同测试与 Go wrapper
 
@@ -1171,3 +1173,43 @@ git diff --check
 - **未验证事项 / 范围外发现**：合同在 T07–T10 产品实现后转绿尚未验证（属后续实现任务责任）；未运行真实 Web driver、真实 OS 进程/PID 证据、daemon 或浏览器；`cmd.Start` 后 daemon 崩溃的 OS 残留窗口仍是 PLAN §2.5 明确未覆盖风险。本阶段 `TestIssue167` 整组非零为合同预期 RED，不得以放宽断言或实现 A0 外产品代码使其变绿。
 - **隐私与敏感信息检查**：对全部新文件、`manager.go` diff、`TASK.md` diff 与 commit message 扫描 token 及前后缀、`sk-`/`Bearer `、API key、密码、私钥、私网/VPN/Tailscale IP、主机名、本机账户名及 `/home/<user>` 绝对路径、邮箱/手机号、真实 PTY/会话/浏览器 URL 证据，均为 0 命中；并用本机已知敏感串做 `grep -F` 固定串复核 0 命中。测试仅使用合成路径与合成实例名，失败输出不含真实路径或凭证。
 - **进程、端口、缓存与临时资源清理**：全程未启动 daemon、浏览器、listener 或外部测试子进程；测试完成后无 `framework.test` 残留进程。原始 `.json`/`.log` 临时证据已提取摘要后删除；T03 自建的 `GOCACHE`/`TMPDIR`/隔离 `HOME`/`XDG_CONFIG_HOME` 临时目录已删除（后续任务按需重建并在其收尾时清理）。
+
+### T04 执行记录（2026-12-23）
+
+- **任务 ID / 基线 / worktree**：T04；基线 `76f428a`（T03 原子提交后的分支 `plan/issue167-web-ui-lifecycle`）；在当前专用 worktree `issue167-web-ui-lifecycle` 串行实现与验证。
+- **实际修改文件**：仅新增 `internal/framework/issue167_restart_test.go`、`internal/store/issue167_state_test.go`、`internal/app/issue167_instance_api_test.go` 并更新本文件（T04 状态与记录）。产品文件零改动，T03 已提交的测试文件与 `manager.go` 在 T04 中零改动。
+- **实现与测试摘要**：framework 测试复用 T03 的 fake kind/store 与 `waitSince` 非抢占日志会合，新增本地深拷贝播种、buffered channel + WaitGroup 异步汇合（统一 timer 安全网且不直接报超时失败）与 JSON `replacements` 读取；store 测试用真实 `FileStore` 和原始磁盘 JSON map 验证 `replacements` round-trip、版本冲突、字符串值约束、旧 JSON 加载与模拟旧二进制（四字段旧 struct）降级；app 测试用三个本地可控 stub kind（`pty`/`opencode-web`/`dsh-web`，均无真实进程）+ 真实 `FileStore` + `srv.registerAPIs(srv.mux)` 生产路由（仅 `httptest.NewRecorder` 进程内调用，无 listener），用 `issue167APITrackingStore` 包装 `InstanceStore` 实现首次 `Load` 返回 G1 快照后改写磁盘为 G2 的确定性混合代际复现。`replacements`/`termination_intent`/`recovery_unconfirmed` 一律经 JSON map 读取，未引用任何尚不存在的 Go 字段/方法/类型。
+- **合同用例与承接实现任务映射**：
+  - framework（8 个合同）：
+    - T17：`TestIssue167RestartConcurrentOldIDSingleCommit`、`TestIssue167RestartCommitsBeforeSpawnAndTabOrderInPlace`、`TestIssue167RestartDeleteAndStopSerialization`。
+    - T17（with T08）：`TestIssue167RestartCommitFailureAbortsBeforeSpawnAndCleansUp`。
+    - T17（with T08/T10）：`TestIssue167RestartPostCommitSpawnFailureSingleVisibleOutcome`（含 pre-process 失败与 partial-process 存活失败两类）。
+    - T17（with T13）：`TestIssue167RestartCrashRecoveryBeforeAndAfterCommit`（提交前等价未开始 + 提交后 Spawn 前崩溃 stale 收敛与 `recovery_unconfirmed`）。
+    - T08：`TestIssue167StartPreCommitCleanupAndPostCommitCancelTerminal`（同一 Manager 连续 5 轮 pre-commit Save gate 冻结（含 1 轮 `ErrVersionConflict`）+ 并发公开 `Stop` waiter：200 次 channel 交接屏障后要求 waiter 在 abort 前未提前返回、释放失败进入 abort 后要求 waiter 全部完成返回（验证 `done` 关闭唤醒行为效果）、abort 后 `Get` 与 `Stop` 均返回 `ErrInstanceNotFound`（不认领旧代际、不 no-op 成功）、全程零 Spawn 且 `instances`/`tab_order` 无残留，恢复后全新 `Start` 可达 `running`；可见 starting 取消后 post-commit preStart 失败落 `stopped` 再 complete、无取消落 `failed`）。注：通过公开 `Stop`/`Get`/`Start` 行为验证 operation/done/context 生命周期效果，不直接引用未来 `startOperation` 内部字段。
+    - T16（with T18）：`TestIssue167ReplacementsSingleHopConsecutiveAndDeletionReclaim`（连续 Restart 单跳、reorder 保留 `replacements`、Delete 当前实例回收整条 alias 且保留无关 alias）。
+  - store（2 个合同）：`TestIssue167StoreReplacementsRoundTripAndVersionConflict`（T16）、`TestIssue167StoreOldJSONLoadAndOldBinaryDowngrade`（T16）。
+  - app（4 个合同）：`TestIssue167APISingleSnapshotConsistencyAndReplacements`（T18）、`TestIssue167APIConflictAndReplacedErrorJSON`（T18）、`TestIssue167APIEntryMatrixAliasCurrentUnknown`（T18）、`TestIssue167APIAliasTargetMissingThenNextSnapshotRecovery`（T18，API 观察能力部分 with T22；前端无自等待归 T05/T22）。
+- **执行的命令、退出码与关键结果**（均设置任务自有 `/var/tmp` 下隔离 `GOCACHE`/`TMPDIR`/`HOME`/`XDG_CONFIG_HOME`）：
+  1. `go test -count=1 -v ./internal/framework ./internal/store ./internal/app -run '^TestIssue167Fixture'` → 退出码 **0**；三包共 8 个控制测试 PASS（T03 5 + T04 3）、0 FAIL、0 SKIP。另 `go test -race -count=1 -timeout 90s ./internal/framework ./internal/store ./internal/app -run '^TestIssue167Fixture'` 退出码 **0**（0 data race）。
+  2. `go test -count=1 ./internal/framework ./internal/store ./internal/app -run '^TestIssue167'`（T04 卡原文命令）→ 退出码 **1（A0 预期 RED）**：framework 6 PASS / 27 FAIL（其中 T03 5 PASS/19 FAIL、T04 1 PASS/8 FAIL），store 1 PASS / 2 FAIL（全 T04），app 1 PASS / 4 FAIL（全 T04）；合计 8 控制 PASS、33 合同 FAIL、0 SKIP。
+  3. `go test -count=1 -json -timeout 180s ./internal/framework ./internal/store ./internal/app -run '^TestIssue167'` → 退出码 **1**。Python 按 `(Package, Test)` 对照 HEAD 中 T03 源码精确分离：T03 为 5 控制 PASS + 19 合同 FAIL；T04 为 3 控制 PASS + 14 合同 FAIL、0 意外 PASS、0 SKIP，14 个合同均有本文件断言输出；T04 输出禁用关键词（`panic|test timed out|DATA RACE|deadline exceeded|timed out|context deadline|TempDir|was not observable`）0 命中；T04 单测试 Elapsed 最大 0.03s（主集成者 R1 复跑；package Elapsed 约 framework 12.65s / store 0.02s / app 0.04s），无安全 timer 充当失败证据。另对 app 合同单独跑过 `-race` 验证为 0 DATA RACE（exit 1 仅为预期合同 RED）。
+- **逐项完成判据与完成证据核对**：
+  - 步骤 1–8 均由上述具名用例直接执行：Restart 覆盖替换先提交与 **Delete 先完成**（Delete 完整返回后再 Restart 必须 `errors.Is(err, ErrInstanceNotFound)`、零 Spawn、无新实例/alias 残留；未在目标持有实例操作锁的 `SaveWithVersion` 内人为阻塞，避免与 `Delete` 互等）两类交叉；矩阵表 41 行覆盖 14 个类别（`control` 含 Start 创建、Stop/Restart/Delete alias 与 unknown not-found、当前 ID 409 冲突；`info`/`scope`（dsh 与 opencode 的 alias 410 与 unknown 404）；`launch`/`install`；`reorder`；`stats`；`rename`；`mcp`（list/stop/delete/input/log_tail，含 Stop/Delete alias 与 unknown 均不得返回 `status:ok`）；`cli`（对应 `internal/cli/cli.go` 的 `instance list`/`stop` 子命令调用 `Manager.List`/`Stop` 的锚点及 `Stop(unknown)` 分类；CLI 无 `restart` 子命令，CLI `start` 的 Manager `Start` 由创建锚点承接）；`pty_input`/`pty_log`/`pty_sse`/`pty_ws`）。矩阵完整性核对使用显式字面量 `requiredRowNames`（41 个名称）与执行时 `executedNames[name]` 计数逐项核对（每个恰好 1 次且总数相等，并对 `requiredRowNames` 字面量自身做去重检查），配合实际执行行收集的 category 集合核对，不使用恒真的 `executed != len(rows)`。
+  - unknown not-found 分类：HTTP 控制 Stop/Restart/Delete 的 unknown 要求 400 或 404 且非空非 replaced `error`（基线 unknown Stop/Delete 返回 200 已实测失败），info/scope/launch/install 的 unknown 要求 404 且不返回地址，MCP unknown Stop/Delete 要求 ≥400 且不 `status:ok`。
+  - PTY stream 防误改 410 与真实句柄非 vacuity：log 比较 alias/unknown 的 status 与 body 完全相等，input 把 body 中各自 ID 归一化为 `<ID>` 后比较 body 与 status；SSE 用预取消 ctx 比较 `returned` 与 status；WS 非升级请求仅作路由 smoke 并明确标注（因 `ws.Upgrade` 在 ID 解析前失败）。WS/流的真实 ID 行为通过 Manager 层直接订阅与读取路径验证（`SubscribeOutput`、`SubscribeOutputWith`（WS 升级后 `app.go` 订阅路径使用的同一 Manager 方法）、`Tail`、`ReadSince`、`SendInput`）：测试先用 `mgr.Start` 建立真实运行句柄并做正向探针证明 `SendInput`/`Tail` marker/`SubscribeOutput`/`SubscribeOutputWith` 回调在当前 ID 上全部生效，再断言 alias 与 unknown 结果一致、无 current 日志 marker、且 stub kind 的 `inputCalls`/`readLogsCalls`/`subscribeCalls` 增量为 0（证明没有接续调用 current kind）；其中 `SubscribeOutput`/`SubscribeOutputWith` 除断言非 nil 错误、nil channel 与 callback 未调用外，还显式拒绝 alias 错误文本含 `instance_replaced` 并将各自 ID 归一化为 `<ID>` 后比较错误分类文本一致（防止被全局替换成 `instance_replaced` 类型错误而假绿）；纯结果比较器 `issue167APIStreamEqualityProblems` 在控制测试中做了负向自检（喂入 410/串到 current marker/非零调用增量时必须报出问题）。MCP `log_tail` 另比较 alias/unknown 完整 body 相等。
+  - 两条指定基线实证（真实失败输出原文）：
+    - 旧 Restart 在 Spawn 后才迁移记录：`atomic replacement commit seq=11 happened after Spawn entry seq=6; old Restart migrated records only after Spawn`（另有移除 old 提交中 `tab_order` 非原位与缺 `replacements` 断言失败）。
+    - 旧列表存在双 Store.Load：`list response mixed Store.Load generations: old list performs List followed by a second Store.Load; got version=99, want snapshot version 10`（`instanceMgr.List()` 经 tracking Store 读到 G1 后又经 `s.store.Load()` 读到被改写为 G2 的磁盘 version=99，拼出 `version=99` + G1 `inst-A` 的混合响应且缺 `replacements`）。
+  - 409/410 精确 JSON：410 断言 3 键精确值（`error=instance_replaced`、`id`、`new_id`），409 断言 `error=invalid_instance_state`、`id`、`status`（覆盖 `running`/`starting`/`unhealthy` Restart）；真正未知 ID 按上述 not-found 分类断言。所有断言语义对应 PLAN/T 卡目标，设计为后续实现后无需更换断言即可转绿（尚未实测）。
+- **返工归因记录（评审轮次）**：
+  - 提交前独立评审第 1 轮（新评审实例，`subagent_type=explore`，`model=kimi-code/k3.1-pro`，运行时 `profile.bind` 核实 `thinkingEffort=max`）结论 **REJECT**，提出 B1–B5 五项阻断及记录准确性问题：B1 pre-commit 未构造真实并发 waiter/done 验证；B2 漏 Delete 先完成分支；B3 unknown Stop/Delete/scope 被弱化为仅“非 410”允许 200 假成功；B4 非升级 WS 请求在 ID 解析前失败不能证明 WS ID 行为、`SubscribeOutput` nil 比较过弱、stub 无流调用计数、`executed != len(rows)` 恒真；B5 单快照测试用 tracking-only 错误与 Manager Load 次数绑死了 `Manager.Store` 路径，排斥 PLAN 允许的等价单次 `s.store.Load()` 实现。
+  - 完成 R1 范围内返工：B1 改为同一 Manager 5 轮 pre-commit Save gate 冻结 + 公开 `Stop` waiter 会合与 `ErrInstanceNotFound` 后续断言；B2 追加 Delete 完整完成后 Restart 的 `ErrInstanceNotFound`/零 Spawn/无残留断言（避免与目标操作锁互等）；B3 统一 400/404 与 404 not-found 分类并补 MCP/CLI unknown 断言（新增基线失败：`unknown stop: status=200, want 400 or 404`、`unknown delete: status=200, want 400 or 404`、`MCP Stop(unknown) status=200 succeeded=true errorPresent=false, want >=400/false/true`）；B4 增加带计数与 marker 的活 PTY 句柄正探针 + Manager 订阅/读取路径强断言 + 控制内纯检查器负向自检 + 显式 `requiredRowNames` 名称计数核对（41 行）；B5 错误注入改为向共享 `state.json` 写损坏 JSON（对两条 Store 路径都生效），删除 Manager-specific Load 次数断言，保留 G1/G2 改写钩子证明基线双 Load。R1 前另做过两处主审小修（crash cleanup 改为单 timer 单次 select、补 HTTP Start 控制矩阵行）。R1 后已重跑上述全部验证命令。
+  - 提交前独立评审第 2 轮（resume 原评审实例，保持 `k3.1-pro`/`max`）结论 **REJECT**：确认 B1、B2、B3、B5 与 B4 其余部分均已核销，仅剩阻断 B4-R1（`SubscribeOutput`/`SubscribeOutputWith` 只断言非 nil error，未排除 alias 返回 `instance_replaced` 错误分类而假绿）与三条非阻断小建议。
+  - 完成 R2 小修：在 `pty_live_subscribe_unknown_contract` 中对两个订阅方法的 alias/unknown 错误文本分别做 ID→`<ID>` 归一化比较，并显式拒绝 alias 错误含 `instance_replaced`；同时落实两条纯测试自检建议（`requiredRowNames` 字面量自身去重检查、纯 stream 检查器的“日志 body 泄漏”与“kind 调用增量”负向自检拆成独立断言）。R2 后已由主集成者独立重跑全部验证命令确认结果。
+- **未验证事项 / 范围外发现**：
+  - T04 合同在 T08/T10/T13/T16–T19/T22 实现后的实际转绿未验证；未运行真实 daemon/浏览器/子进程/进程树，未宣称 crash-after-cmd.Start OS 残留已回收。
+  - 前端在无目标首份列表时无自等待由 T05/T22 验证；T04 仅固定 API 观察面（首份带 `replacements`+`version` 且无伪实例行、下份恢复一致快照）。
+  - 给后续门禁集成者的排程提示：T04 的 Phase B 合同（T16–T19 承接）在 Phase A 阶段按 §0.1 可继续保持预期 RED；T15 卡列出的未过滤全包 `go test` 若直接运行会同时执行这些仍 RED 的 Phase B 合同，主集成者应在 T15 按任务卡与 §0.1 区分所属阶段用例并如实登记，不得为凑 T15 门禁删改 T04 断言。本提示不修改 T15 任务卡。
+  - 后续 fixture 适配提醒（非本任务改动）：T16 给 `store.State` 增加 `Replacements map[string]string` 字段时，`internal/framework/issue167_lifecycle_fixture_test.go` 中的 `issue167CloneState` 需同步深拷贝该 map，避免 fake store `Load`/`SaveWithVersion` 共享 map 别名导致提交前原地污染。T04 按边界未修改 T03 测试文件。
+- **隐私与敏感信息检查**：对 3 个新文件、`TASK.md` diff 与 commit message 逐文件扫描 token 及前后缀、`sk-`/`Bearer `、API key、密码、私钥、私网/VPN/Tailscale IP、本机主机名/账户名及 `/home/<user>` 绝对路径、邮箱/手机号、真实 PTY/会话/浏览器 URL，均为 0 命中，并以本机已知敏感串做 `grep -F` 固定串复核 0 命中。测试只用合成 ID、`/synthetic/wt`、loopback `127.0.0.1` 与合成端口字符串，`AuthToken` 为空。
+- **进程、端口、缓存与临时资源清理**：全程仅用进程内 `httptest.NewRecorder` + `ServeHTTP` 与内存/临时文件 store，未开 socket/listener、未启动 daemon/浏览器/npm/子进程；验证结束后无残留 `*.test` 进程。T04 临时缓存目录、原始 `.json`/`.log` 证据文件与 `/tmp` 下扫描临时文件均在提交前删除。
