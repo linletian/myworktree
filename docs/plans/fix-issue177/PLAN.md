@@ -183,3 +183,28 @@ go test -count=1 ./internal/ui/
 - **行为不变量**：Copy 文案、选区/视口来源判定、视口提取、复制文本、字节表与发送链均不变；`Copied selection` / `Copied viewport` / `Copy failed` / `Copy skipped: nothing to copy` / `Copy failed: no active terminal` 逐字保留。
 - **范围边界**：Paste 反馈通道不在本批范围，仍走 `updateStatus`，仅登记为后续项；本批为纯前端反馈通道改动，无需 PTY 沙盒验证。
 - **实施与门禁**：允许文件、路由、步骤、Node/Go 最小验证及 §0.5 全字段交接要求见 [TASK.md](TASK.md) 的 T7；达到该节完成证据后停止扩面。
+
+## 10. T8 跟进：触控板/鼠标拖动选区 + Ctrl+D 裁定
+
+### 10.1 Ctrl+D → 实例 Stop 裁定为非 bug
+
+主线程已核实，Ctrl+D 停止实例符合 POSIX 终端行规程与真实终端行为，本批不改动 Ctrl+D 路径：
+
+1. PTY driver 的 `SendInput` 只对 `^C`（0x03）、`^Z`（0x1A）、`^\`（0x1C）做信号翻译；`^D`（0x04）不经过特殊处理，原样经 `io.WriteString(h.ptmx, ...)` 写入 PTY：[driver.go:181-212](../../../internal/instance/pty/driver.go#L181-L212)。
+2. 实例由 `zsh -f -i` 启动：[driver.go:108](../../../internal/instance/pty/driver.go#L108)。git 历史核查表明，`driver.go` 从未对 0x04 做过特殊处理，不存在本 issue 引入的 Ctrl+D 行为回退。
+3. PTY 实验实测：canonical 模式下向 PTY 写入 `\x04`，zsh 以 rc=0 退出；raw 模式下 `\x04` 作为普通数据字节交付前台应用，进程保持存活。因此 canonical 模式下 Ctrl+D 是 EOF、使 shell 正常退出；raw 模式下由前台应用决定该字节的语义。
+4. daemon 未把 Ctrl+D 错误翻译为实例停止信号，其行为与真实终端一致；本批不修 driver、不新增 `^D` 信号翻译，也不改变 quick-keys Ctrl+D 字节或发送链。
+
+### 10.2 触控板/鼠标选区事实与产品契约
+
+1. 触屏拖动由 `initTerminalTouchScroll()` 映射为滚动/wheel：[index.html:5146](../../../internal/ui/static/index.html#L5146)；该路径及触摸事件在本批保持不变。鼠标拖动走 xterm 原生路径；鼠标上报开启（`term.modes.mouseTrackingMode` ∈ `{vt200, drag, any}`）时，拖动被转发给终端应用，原生路径不建立选区。
+2. 新增 `initTerminalMouseSelect()`，仅对鼠标上报开启时的鼠标主键拖动建立本地选区：`pointerType === "mouse"`、`button === 0`，且 `mouseTrackingMode` 为 `vt200`、`drag` 或 `any`。在 capture 阶段拦截符合条件的 pointerdown（`preventDefault()` + `stopPropagation()`），记录拖动起点并调用 `term.focus()`、`setPointerCapture`，但**不**立即 `select()`；pointermove 仅当 `pointerId`、`pointerType`、`buttons` 匹配且 `activeTerm() === drag.term`（会话切换则放弃本次拖动）时拦截，拖动期间所有 move 均拦截；仅当移动到与起点不同的单元格时才置 `selected` 并建立选区。
+3. 选区通过 `term.select(startX, startY, length)` 建立；坐标用 `.xterm-screen` 的 rect 换算（screen 元素缺失时回退 `term.element` rect），`startY` 使用绝对缓冲行 `buffer.viewportY + row`，`length` 为按行优先计算的单元格数。上拖时必须把起点归一化为更靠前的单元格，再计算长度；pointerup 先 `preventDefault()` + `stopPropagation()`：`selected` 时结束拖动并保留选区；未 `selected`（普通点击）时向 `term.element` 重放恰好一对合成 `mousedown`/`mouseup`（mousedown 取 pointerdown 坐标与修饰键、`button: 0, buttons: 1`；mouseup 取 release 坐标与修饰键、`button: 0, buttons: 0`），使应用仍收到一次点击；`pointercancel` 仅结束拖动，不重放。
+4. **显式后果（未验证）**：宿主接管拖动后，应用只收到按下与抬起、不再收到移动报告（press+release 无 motion）；真实浏览器/真机下应用对该序列的判定尚未验证，不得声称对应用无影响。
+5. `mouseTrackingMode` 为 `none` 或 `x10` 时不拦截，保留 xterm 原生选区；非 mouse 指针、非主键及 touch 事件均不进入该拦截路径，触屏滚动行为不受影响。
+6. vendored xterm.js 已核实 `select(e,t,i){this._selectionService.setSelection(e,t,i)}`，其 `startY` 参数为绝对缓冲行；不修改 vendored xterm。
+7. 选区建立后由既有 Copy 消费端直接读取，Copy 的选区/视口来源判定、复制文本、提示通道与文案均零改动；不改触屏滚动、`quickKeyCopy`、Ctrl+S、字节表、发送链、Paste 通道或 iPadOS 冻结基线。
+
+### 10.3 实施与门禁
+
+允许文件、执行者与路由、非目标、pointer 事件步骤、Node/Go 测试和完成证据见 [TASK.md](TASK.md) 的 T8。最小验证为 quick-keys Node 测试、指定 Go 锚点/包装/计数测试及最终 `go test -count=1 ./internal/ui/`；本批为纯前端改动，不启动沙盒/daemon，交接按 TASK §0.5 全字段执行。
