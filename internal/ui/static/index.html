@@ -4000,23 +4000,36 @@
                     fetchDiverge();
 
                     // Fetch main repo info independently — failure is non-blocking.
-                    api("/api/main").then(main => {
-                        const prevBranch = state.mainRepo ? state.mainRepo.branch : null;
-                        state.mainRepo = main;
-                        // Guarded: the sidebar hosts the worktree rename input,
-                        // so a background poll must not rebuild #wt-list (and
-                        // tear the input plus its IME composition down) while
-                        // a row is being renamed (issue #122 pitfall #4).
-                        if (!state.renamingWT) {
-                            renderSidebar(); // Only re-render sidebar, not the full UI.
-                        }
-                        // If main repo branch changed while it's selected, refresh its git changes.
-                        if (state.activeWT === MAIN_WT_ID && prevBranch && prevBranch !== main.branch) {
-                            refreshGitChanges();
-                        }
-                    }).catch(() => {
-                        // Keep showing the last known value; don't overwrite with null.
-                    });
+                    // Single-flight: never overlap /api/main polls, so an older failure/null
+                    // cannot unlock child fallback while a newer lookup is pending and slow
+                    // lookups (>2s poll period) are never dropped before they can apply.
+                    if (!state.mainRepoInFlight) {
+                        state.mainRepoInFlight = true;
+                        api("/api/main").then(main => {
+                            state.mainRepoSettled = true;
+                            const prevBranch = state.mainRepo ? state.mainRepo.branch : null;
+                            state.mainRepo = main;
+                            // Guarded: the sidebar hosts the worktree rename input,
+                            // so a background poll must not rebuild #wt-list (and
+                            // tear the input plus its IME composition down) while
+                            // a row is being renamed (issue #122 pitfall #4).
+                            if (!state.renamingWT) {
+                                renderSidebar(); // Only re-render sidebar, not the full UI.
+                            }
+                            // If main repo branch changed while it's selected, refresh its git changes.
+                            if (state.activeWT === MAIN_WT_ID && prevBranch && prevBranch !== main.branch) {
+                                refreshGitChanges();
+                            }
+                        }).catch(() => {
+                            // Keep showing the last known value; don't overwrite with null.
+                            state.mainRepoSettled = true;
+                            if (!state.activeWT && !state.renamingWT) {
+                                renderSidebar();
+                            }
+                        }).finally(() => {
+                            state.mainRepoInFlight = false;
+                        });
+                    }
 
                     const overlay = document.getElementById("connection-overlay");
                     const recovered = !!(overlay && overlay.style.display !== "none");
@@ -6907,12 +6920,12 @@
 
             list.innerHTML = html;
 
-            // Auto-select: prefer first worktree, fall back to main repo if no worktrees exist.
+            // Auto-select: prefer main repo once its lookup settles; fall back to first worktree only when main is absent.
             if (!state.activeWT) {
-                if (state.worktrees.length > 0) {
-                    selectWorktree(state.worktrees[0].id);
-                } else if (state.mainRepo) {
+                if (state.mainRepo) {
                     selectWorktree(MAIN_WT_ID);
+                } else if (state.mainRepoSettled && state.worktrees.length > 0) {
+                    selectWorktree(state.worktrees[0].id);
                 }
             }
         }
