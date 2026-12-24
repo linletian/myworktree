@@ -434,7 +434,7 @@ Response:
 
 Response:
 ```json
-{ "instances": [ {"id":"...","worktree_id":"...","worktree_name":"...","tag_id":"...","name":"build-server","pid":123,"status":"running"} ], "version": 7 }
+{ "instances": [ {"id":"current-id","worktree_id":"...","worktree_name":"...","tag_id":"...","name":"build-server","pid":123,"status":"running"} ], "replacements": {"historical-id":"current-id"}, "version": 7 }
 ```
 
 Common lifecycle fields on instance objects returned by List, Start, Restart, and Rename:
@@ -443,9 +443,12 @@ Common lifecycle fields on instance objects returned by List, Start, Restart, an
 - `termination_intent` (optional): the persisted final intent `user_stop`, `start_cancel`, or `failure_teardown`. It is written before a stop signal, decides whether a stopping exit becomes `stopped` or `failed`, and may remain on the resulting record. Clients must not infer it from `last_error`.
 - `recovery_unconfirmed` (optional): present only as `true` when daemon startup reconcile converged a stale record without observing the pre-restart final result. `last_error` carries the fixed diagnostic. This flag describes record recovery only; it is not proof of OS-process reclamation.
 - `exit_code`: always present when `status` is `exited`, **including `0`**. Other statuses retain the existing omission rule: a zero value is omitted, while a nonzero recorded value may be present.
-- `last_error`, `stopped_at`, `restarted_from`, and `restarted_to` retain their optional-field behavior. In particular, recovery diagnostics do not turn `last_error` into a lifecycle control field.
+- `last_error` and `stopped_at` retain their optional-field behavior. Recovery diagnostics do not turn `last_error` into a lifecycle control field.
+- `restarted_from` (optional) records the **immediate** old ID from which this current row was restarted; it is display/provenance metadata, not the historical-alias index. `restarted_to` remains optional legacy metadata and is not maintained as an old-ID continuation mechanism. The top-level `replacements` object is the sole continuation authority.
 
-`version` is the monotonically increasing state version. Incrementing `SaveWithVersion` calls cause this to grow; clients track it for optimistic-locking operations such as reorder. **Phase A consistency limit:** the handler currently reads instances and `version` in two separate Store loads, so their combination is not yet an atomic snapshot guarantee.
+`replacements` is always present as an object (`{}` when empty). Each entry maps a historical instance ID directly to its current visible ID; consecutive Restarts rewrite earlier values to the newest ID, so resolution takes one hop. Aliases never appear as rows in `instances`, have no independent status, and do not occupy tabs or stats. Deleting the current instance reclaims its whole alias set, after which those old IDs are not-found.
+
+`version` is the monotonically increasing state version. Incrementing `SaveWithVersion` calls cause this to grow; clients track it for optimistic-locking operations such as reorder. The handler calls `Manager.Snapshot()` exactly once, so `instances`, `replacements`, and `version` all come from the **same `Store.Load()` generation**. It no longer stitches `Manager.List()` to a second Load. A snapshot read failure returns HTTP 500 and is never converted into a successful list with empty replacements.
 
 ### Start
 `POST /api/instances`
@@ -553,8 +556,9 @@ Body:
 Operation preconditions and state semantics:
 
 - `starting`, `running`, and `unhealthy` accept Stop. For `starting`, this cancels the in-flight start; the visible record first becomes `stopping` with `termination_intent=start_cancel`. Running/unhealthy user stops use `user_stop`.
-- `stopping` accepts a retry/join of the existing operation; it is not Start-able. `stopped`, `failed`, and `exited` retain idempotent Stop success. A visible `starting` record without its operation owner is an error, not a no-op success.
-- The initial `stopping + termination_intent` save happens before any signal. If it fails, the request returns an error and no signal is sent. On the normal managed path, `200 OK` with `{ "status": "ok" }` means the attempt reached its trusted terminal outcome (or the record was already terminal).
+- `stopping` accepts a retry/join of the existing operation; it is not Start-able. A visible `starting` record without its operation owner is rejected with structured 409 `invalid_instance_state`, not a no-op success.
+- At the **HTTP and MCP gate**, `stopped`, `failed`, and `exited` are rejected with `409 invalid_instance_state` before `Manager.Stop`, `Kind.Stop`, or scope cleanup. This public gate intentionally differs from the lower-level `Manager.Stop` method, which remains idempotent and returns `nil` for terminal records used by internal callers and the cross-process CLI.
+- The initial `stopping + termination_intent` save happens before any signal. If it fails, the request returns an error and no signal is sent. On the normal managed path, `200 OK` with `{ "status": "ok" }` means the attempt reached its trusted terminal outcome. A replacement alias returns 410; a truly unknown ID retains the legacy Stop mapping to HTTP 400 with a not-found error string.
 
 Stop waits are bounded independently of driver teardown. The default public wait is **one second**. If the operation is still running when that wait expires, the response is `409 Conflict`; the record remains `stopping` and the single background owner continues after the HTTP request returns:
 
@@ -563,6 +567,12 @@ Stop waits are bounded independently of driver teardown. The default public wait
 ```
 
 This response neither asserts failure nor grants completion. Poll the instance for the final state. Concurrent Stop calls join the current attempt; after a failed attempt, calling Stop again explicitly starts the next sequenced attempt on the same still-live handle. A driver `Kind.Stop` error is propagated (currently as HTTP `400`), leaves `stopping + termination_intent + last_error` visible, and is never converted into a false `stopped` success. The same bounded-409 contract applies to MCP `instance_stop`.
+
+A terminal or otherwise invalid current state instead uses the structured lifecycle conflict documented below, for example:
+
+```json
+{ "error": "invalid_instance_state", "id": "<instanceId>", "status": "stopped" }
+```
 
 **Kind Stop contract (driver/framework boundary):** Stop is called once per stop attempt. After success, the framework does not call it again; after an error, an explicit retry may call Stop again on the same still-alive handle. Drivers must be re-entrant and duplicate-signal-safe, and must return signal/reap/resource-cleanup errors. An already-exited handle receives cleanup/final persistence without another signal.
 
@@ -574,9 +584,49 @@ Body:
 { "id": "<instanceId>" }
 ```
 
-- Restart is the Start capability for an existing record and accepts only `stopped`, `failed`, or `exited`. `starting`, `running`, `unhealthy`, and `stopping` are rejected; these invalid-state errors currently use the existing HTTP `400` mapping rather than a structured lifecycle-conflict response.
-- Response `201` contains a **new instance ID**, initialized from the old record's worktree/tag/name/kind inputs. Clients must select and use the returned new ID.
-- In the current Phase A sequence, the new Start completes before the old record is removed and `restarted_from` is written best-effort on the new record; this is not yet an atomic old/new record replacement. The old record is not retained as a query alias, and `restarted_to` is not an old-ID continuation mechanism. On an uncertain response, refresh the list rather than issuing another create/restart blindly.
+- Restart is the Start capability for an existing record and accepts only a **current** `stopped`, `failed`, or `exited` ID. `starting`, `running`, `unhealthy`, and `stopping` return structured 409 `invalid_instance_state`; a replacement alias returns 410 and is never restarted again through the old ID; a truly unknown ID returns 404.
+- On success, response `201` contains a **new instance ID** initialized from the old record's worktree/tag/name/kind inputs and full startup configuration. Clients must select and use the returned new ID. The new record starts with `restarted_from=<immediateOldID>`; `restarted_to` is not used for lookup.
+- The implemented sequence is **atomic commit before Spawn**: one `SaveWithVersion` removes the old row, adds the new `starting` row, rewrites the old ID and every earlier alias directly to the new ID, and replaces the ID in its original `tab_order` slot. The old record is not kept as an instance/tombstone, and the old Start-then-delete/best-effort-link sequence no longer applies.
+- A commit failure performs no Spawn, leaves the old record and tab order usable, aborts the new start operation, and returns the underlying error. After a successful commit, a Spawn failure is returned through the legacy HTTP 400 error mapping, but the replacement is **not rolled back**: the old ID remains an alias and exactly one new `failed`/`stopped` record is visible. On that uncertain/error response, refresh `GET /api/instances` and follow the same-snapshot `replacements` entry to discover the new ID rather than blindly creating or restarting again.
+
+### Replacement aliases, lifecycle conflicts, and entry matrix
+
+A lifecycle operation refused by the current state returns HTTP **409** with exactly these fields:
+
+```json
+{ "error": "invalid_instance_state", "id": "<id>", "status": "running" }
+```
+
+(`stop_in_progress` is the separate bounded-wait 409 documented under Stop.) A historical replacement alias returns HTTP **410 Gone** with exactly:
+
+```json
+{ "error": "instance_replaced", "id": "<oldID>", "new_id": "<currentID>" }
+```
+
+A 410 is an identity/continuation response, not permission to execute the requested mutation against `new_id`. Clients may continue explicitly to that current ID; the server does not automatically turn the old request into Start/Restart/Stop/Delete or a dependency install.
+
+The routes below are the actual `registerAPIs` routes and their implemented identity behavior:
+
+| Entry | Current ID | Replacement alias | Truly unknown ID |
+|---|---|---|---|
+| `GET /api/instances` | Returns current rows plus same-snapshot `replacements` and `version` | Appears only in the map, never as an instance row | No row |
+| `POST /api/instances` (ordinary Start) | Creates a new current ID; no existing-ID input | Not applicable; never follows an alias implicitly | Not applicable |
+| `POST /api/instances/stop` | Runs/joins/retries Stop, or returns 409 for terminal/orphaned-starting state; bounded wait has its own `stop_in_progress` 409 | 410; no signal or scope cleanup | Legacy 400 with a not-found error string |
+| `POST /api/instances/restart` | Terminal-only atomic replacement, otherwise 409 | 410; no Spawn | 404 |
+| `POST /api/instances/delete` | Terminal-only delete; nonterminal state returns 409 | 410; current row and aliases are untouched | **404** (changed in Phase B from historical idempotent 200) |
+| `GET /api/instances/opencode?id=<id>` and `GET /api/instances/dsh?id=<id>` | Returns kind-checked info subject to the readiness gate below | 410; no `iframe_src` or other address metadata | 404; no address |
+| `GET /api/instances/opencode/scope?id=<id>` and `GET /api/instances/dsh/scope?id=<id>` | Returns that current kind's scope state | 410 | 404 |
+| `POST /api/instances/dsh/launch` and `POST /api/instances/dsh/install` | Acts only after current-ID dsh-kind validation | 410; no launch-mode/install side effect | 404; non-dsh kind is also 404 |
+| `PATCH /api/instances` (rename) | Renames the current row | 404 not-found; no rename or implicit continuation | 404 |
+| `PATCH /api/instances/reorder` | Accepts only the complete current-ID set for the worktree | Rejected with legacy 400; aliases never enter `tab_order` | Rejected with legacy 400 |
+| `GET /api/instances/stats` | Includes only current running rows | No stats/resource row | No row |
+| MCP `instance_list` / `instance_start` | Lists/creates current IDs only | No alias rows; Start has no old-ID input | No list row |
+| MCP `instance_stop` / `instance_delete` | Same lifecycle gate as the corresponding HTTP operation | 410; no automatic continuation or side effect | Stop keeps legacy 400; Delete returns 404 |
+| MCP `instance_input` / `instance_log_tail` | Existing PTY behavior only | Existing unknown-ID behavior; no new 410 or redirect (`input` errors, log tail is empty) | Same existing behavior |
+| CLI `myworktree instance list/start/stop` | Uses current Manager records/IDs; there is no CLI restart verb | `Manager.Stop` returns a typed replaced error to the CLI; no automatic Restart, Stop of the new ID, or other side effect | Explicit not-found error |
+| PTY `POST /api/instances/input`, `GET /api/instances/log`, `GET /api/instances/log/stream`, `GET /api/instances/tty/ws` | Existing input/log/SSE/WS protocol | **Unchanged unknown-ID behavior**, not 410; no alias subscription, replay, or input delivery | Same existing behavior |
+
+Web UI clients must consume the List snapshot's `replacements` and complete old-to-current continuation **before** issuing info, scope, launch/install, or PTY stream calls for an old ID. The backend contract is present in Phase B; the refresh-first browser continuation and stale-response guards remain Phase C work, not a claim that the current frontend already implements them. CLI and MCP callers likewise receive errors/results only; neither surface automatically follows an alias into a mutating operation.
 
 ### Send input
 `POST /api/instances/input`
@@ -1230,7 +1280,9 @@ Body:
 { "id": "<instanceId>" }
 ```
 
-Delete is intended for a terminal (`stopped` / `failed` / `exited`) instance record after Stop has completed; do not use it to cancel startup or interrupt `stopping`. The current handler refuses an instance with a registered running handle (HTTP `400`), while full structured invalid-state conflict handling remains a later API phase. The instance's in-memory log buffer is released, decrementing the global log-buffer accounting.
+Delete accepts only a current terminal (`stopped` / `failed` / `exited`) record after Stop has completed; do not use it to cancel startup or interrupt `stopping`. `starting`, `running`, `unhealthy`, and `stopping` return structured **409 `invalid_instance_state`**. A replacement alias returns **410** without deleting the current instance. A truly unknown ID returns **404 not-found**; this is a Phase B change from the historical idempotent **200**, not behavior that was already 404.
+
+On success (`200 {"status":"ok"}`), Delete removes the current record and its entire replacement-alias set, releases the in-memory log buffer and decrements global log-buffer accounting, then performs kind/scope cleanup. Old aliases become ordinary unknown IDs after deletion. Failed or rejected deletion performs no scope cleanup.
 
 ### Log replay (tail / incremental)
 `GET /api/instances/log?id=<instanceId>[&since=<byteOffset>][&preamble=1]`
@@ -1450,9 +1502,9 @@ GET /rx/<instanceId>/...   → 404
 
 ### 5.11 opencode-web info (instance proxy metadata)
 
-`GET /api/instances/<id>/opencode`
+`GET /api/instances/opencode?id=<id>`
 
-Returns the iframe source URL and metadata for an opencode-web instance. Only valid for instances with `kind: "opencode-web"`; returns `404` for other kinds or non-existent instances. Returns `503` if the opencode server process is not yet ready (port not populated).
+Returns iframe source and metadata for an opencode-web instance. Only valid for instances with `kind: "opencode-web"`; returns `404` for other kinds or truly unknown IDs, and structured `410 instance_replaced` for a replacement alias. It does **not** return the former not-ready 503: a current instance with incomplete/not-yet-navigable metadata returns `200` with the empty readiness fields described below.
 
 Response (200):
 ```json
@@ -1461,13 +1513,26 @@ Response (200):
   "api_base": "/__opencode/<id>",
   "worktree_path": "/abs/path/to/worktree",
   "host": "127.0.0.1",
-  "port": 51234,
+  "port": "51234",
   "version": "1.18.16",
   "version_supported": true
 }
 ```
 
-`host` and `port` are the opencode server's bound address. `iframe_src` is the full-page SPA root to load in the iframe (the deep `/session/` link was replaced by the full page — see `docs/plans/opencode-native-ui/WORKTREE-ISOLATION.md` §0.4). `version` is the installed `opencode --version` probed at spawn; `version_supported` is `false` when it is outside the `1.18.x` range the injected hide script targets (advisory only — the instance still starts). The upstream `OPENCODE_SERVER_PASSWORD` is the daemon's resolved opencode-only credential from `--opencode-auth` or its independent in-memory random default. It is shared by this daemon's opencode-web instances and injected by their proxy as Basic Auth, but it is not the client master token, is not persisted to a client token file, and does not pass main/dsh/Portal gates; see `docs/ARCHITECTURE.md` §8 for the threat model and review checklist.
+`host` and `port` are the opencode server's bound address (both strings on the wire). `iframe_src` is the full-page SPA root to load in the iframe (the deep `/session/` link was replaced by the full page — see `docs/plans/opencode-native-ui/WORKTREE-ISOLATION.md` §0.4). `version` is the installed `opencode --version` probed at spawn; `version_supported` is `false` when it is outside the `1.18.x` range the injected hide script targets (advisory only — the instance still starts). The upstream `OPENCODE_SERVER_PASSWORD` is the daemon's resolved opencode-only credential from `--opencode-auth` or its independent in-memory random default. It is shared by this daemon's opencode-web instances and injected by their proxy as Basic Auth, but it is not the client master token, is not persisted to a client token file, and does not pass main/dsh/Portal gates; see `docs/ARCHITECTURE.md` §8 for the threat model and review checklist.
+
+**Readiness gate (shared with dsh info):**
+
+| Instance status / identity | `iframe_src`, `api_base`, `host`, `port` |
+|---|---|
+| `running` with complete current host+port | Populated as in the example |
+| `running` with incomplete address | All empty strings; HTTP 200, no fabricated `/__opencode/<id>/` URL |
+| `unhealthy` | Available current address is retained for the existing iframe |
+| `starting`, `stopping`, `stopped`, `failed`, `exited` | All empty strings, even if the persisted blob contains an older address |
+| replacement alias | No info object: HTTP 410 with only `error`/`id`/`new_id` |
+| unknown ID or wrong kind | HTTP 404; no address |
+
+`worktree_path`, `version`, and `version_supported` are not navigable fields and remain available independently of readiness. The dsh endpoint applies the same status rules to its own field set in §5.14.
 
 ### 5.12 opencode reverse proxy
 
@@ -1503,16 +1568,16 @@ Response (200):
 
 `GET /api/instances/dsh?id=<id>`
 
-Returns the iframe source URL and metadata for a dsh-web instance. Only valid for instances with `kind: "dsh-web"`; returns `404` for other kinds or non-existent instances.
+Returns the iframe source URL and metadata for a dsh-web instance. Only valid for instances with `kind: "dsh-web"`; returns `404` for other kinds or truly unknown IDs and structured `410 instance_replaced` for a replacement alias.
 
 Response (200):
 ```json
 {
   "iframe_src": "http://127.0.0.1:35422/",
   "proxy_host": "127.0.0.1",
-  "proxy_port": 35422,
+  "proxy_port": "35422",
   "host": "127.0.0.1",
-  "port": 35421,
+  "port": "35421",
   "worktree_path": "/abs/path/to/worktree",
   "version": "0.2.0",
   "version_supported": true,
@@ -1540,7 +1605,8 @@ Failed instance — `missing_dsh` is present **only** when spawn failed because 
 }
 ```
 
-- `host`/`port` are the upstream `dsh web` server's bound address; `proxy_host`/`proxy_port` are the per-instance myworktree reverse-proxy listener (a **dedicated loopback origin** — the dsh SPA hardcodes its API base to `location.origin + '/api'`, so same-origin subpath mounting is not possible). `iframe_src` is what the iframe loads (plain `http://127.0.0.1:<proxyPort>/` locally).
+- `host`/`port` are the upstream `dsh web` server's bound address; `proxy_host`/`proxy_port` are the per-instance myworktree reverse-proxy listener (a **dedicated loopback origin** — the dsh SPA hardcodes its API base to `location.origin + '/api'`, so same-origin subpath mounting is not possible). All four are strings on the wire. `iframe_src` is what the iframe loads (plain `http://127.0.0.1:<proxyPort>/` locally).
+- **Lifecycle readiness**: `running` exposes these fields only when current `proxy_host` and `proxy_port` are both present; an incomplete running address produces HTTP 200 with `iframe_src`, `proxy_host`, `proxy_port`, `host`, and `port` all empty. `unhealthy` retains the available current address for its existing iframe. `starting`, `stopping`, `stopped`, `failed`, and `exited` always blank those five fields even if stale values remain in the blob. Version/diagnostic metadata and `worktree_path` remain; failed `missing_dsh` recovery information is retained. An alias returns 410 rather than this object.
 - **Remote access**: when `RequireToken=true`, every non-loopback request, including WebSocket upgrades, must pass the current dynamic gate; loopback bypass remains. The browser credential is `mw_dsh_<daemonID>_lease`, verified for dsh purpose and this daemon audience. Same-host Cookies do cross ports, so a main/portal/other-daemon lease can be sent here but is rejected with `401` rather than being "unreachable". A remote response without a valid main lease, or with empty/unknown token state, returns an **empty `iframe_src`** and never substitutes a master-token URL. Otherwise the server appends a one-shot `?mw_lease=` carrying the same audience and exact main-lease expiry. The proxy validates it, plants the dsh lease Cookie with only the remaining lifetime, best-effort clears legacy `mw_token`, and 302-redirects to a URL without `mw_lease` or `token`. Ordinary Cookie-authenticated requests do not Set-Cookie or extend expiry.
 - **Direct master-token API boundary**: dsh accepts legacy `?token=` for direct API clients until token revocation, with no Cookie expiry and no `Set-Cookie`; it does not add Bearer support. Such a token cannot bootstrap an iframe session. Token-bearing `GET`/`HEAD` still receives a 302 to a credential-free address, after which the absence of a lease can yield `401`. Stale/expired/wrong-purpose/wrong-audience leases and legacy `mw_token` Cookies return `401`; an unreadable token configuration returns `503`; a confirmed empty token keeps the remote gate `401`. Both query credentials and all `mw_` Cookies are stripped before upstream forwarding (see `docs/ARCHITECTURE.md` §9). Revocation/expiry closes ordinary and bridge downstream/upstream connections without stopping the dsh process or its per-instance proxy listener; re-login reloads the iframe against the original instance.
 - `version` is the installed `dsh --version` probed at spawn — the **parsed core** (`x.y.z`; npx mode records the raw pinned version instead); `version_supported` is `false` when it is outside the `[0.2.0, 0.3.0)` range the restrict overlay and the slash-style RPC wire target (advisory — the instance still starts; the hard gate below `0.2.0` blocks startup — 0.1.x is out of support). `overlay_verified` (L2 check) is `false` when a spawn-time `dsh web --dump-config --patch <restrict.yml>` run did not confirm the four overlay rows (`storage-json` root redirect, `directory-picker` composer disabled, `directory-picker-browse` host backend inserted and not disabled, `client-hmr` disabled) — the frontend then shows the "裁剪失效" (restriction not effective) warning. `missing_dsh` belongs to the **failed instance only** (second example above): it is present only when the `dsh` executable was not found at spawn (instance `failed`, `host`/`port`/`version` empty — never alongside a live `version`); `npm_available` tells the frontend whether the install option is offered, `suggested_pin` is the pinned npx version.

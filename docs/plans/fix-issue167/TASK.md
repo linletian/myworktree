@@ -3,7 +3,7 @@
 > **配套计划**：[PLAN.md](PLAN.md)（APPROVED v4）<br>
 > **日期**：2026-12-23<br>
 > **基线**：`25fcc53`（`develop`）<br>
-> **状态**：T01–T17 已完成（Phase 0 设计交付/owner 评审、Phase A0 确定性竞争夹具/合同测试交付，以及 T06–T17 的持久化字段/纯规则、代际仲裁、startOperation、stopOperation、失败 teardown、dsh/opencode driver 接入、daemon stopping 恢复、PTY 适配、Phase A 集成门禁、replacements 存储模型与 Spawn 前 Restart 原子替换）；T18–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
+> **状态**：T01–T20 已完成（Phase 0 设计交付/owner 评审、Phase A0 确定性竞争夹具/合同测试交付，以及 T06–T20 的持久化字段/纯规则、代际仲裁、startOperation、stopOperation、失败 teardown、dsh/opencode driver 接入、daemon stopping 恢复、PTY 适配、Phase A 集成门禁、replacements 存储模型、Spawn 前 Restart 原子替换、单快照与 409/410 全入口矩阵、Web info 就绪门与 Phase B 集成门禁）；T21–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
 > **目标**：把 PLAN 的设计、状态机、进程回收、Restart alias、前端接续、真实验收、文档、隐私与清理要求拆成可独立派发、可验证、可返工的任务
 
 ## 0. 执行规则
@@ -75,9 +75,9 @@
 | T15 | Phase A 集成门禁及 ARCHITECTURE/API 同步 | 门禁 | T03、T04、T11–T14 | 已完成 |
 | T16 | 实现 replacements 存储模型、单跳改写和删除回收原语 | Phase B | T15 | 已完成 |
 | T17 | 实现 Spawn 前 Restart 原子替换与操作串行化 | Phase B | T16 | 已完成 |
-| T18 | 实现 Manager.Snapshot、409/410 与全入口 alias 矩阵 | Phase B | T17 | 未开始 |
-| T19 | 实现 Web info 就绪门与 exited=0 API 表示 | Phase B | T18 | 未开始 |
-| T20 | Phase B 集成门禁及 ARCHITECTURE/API 同步 | 门禁 | T16–T19 | 未开始 |
+| T18 | 实现 Manager.Snapshot、409/410 与全入口 alias 矩阵 | Phase B | T17 | 已完成 |
+| T19 | 实现 Web info 就绪门与 exited=0 API 表示 | Phase B | T18 | 已完成 |
+| T20 | Phase B 集成门禁及 ARCHITECTURE/API 同步 | 门禁 | T16–T19 | 已完成 |
 | T21 | 建立共享七态 presentation/action 映射和完整重绘 | Phase C | T02、T05、T20 | 未开始 |
 | T22 | 实现 refresh 内 replacements 先接续与元数据回收 | Phase C | T21 | 未开始 |
 | T23 | 实现统一操作 helper、pendingAction 与 createPending | Phase C | T22 | 未开始 |
@@ -690,15 +690,15 @@ go test -race -count=1 ./internal/framework -run '^TestIssue167.*(Restart|Replac
 
 **执行步骤**：
 
-- [ ] 新增 `Manager.Snapshot()`（或等价单 Store.Load 结果）一次返回 `instances/replacements/version`；读取错误完整传播。
-- [ ] `GET /api/instances` 只使用该快照，始终返回 `replacements` 对象（无条目为 `{}`）和同一 version；删除 List 后再次 Load 的混合代际逻辑。
-- [ ] 定义 typed `InstanceReplacedError{OldID,NewID}` 与状态冲突错误；HTTP 410 body 精确为 `error=instance_replaced/id/new_id`，409 body 至少为 `error=invalid_instance_state/id/status`。
-- [ ] Start/Restart/Stop/Delete 按七态前置条件执行或 409；old alias 一律 410，不自动以 old ID 发起新操作；未知 ID 保持既有 not-found。
-- [ ] dsh/opencode info、scope、launch/install 通过同一 resolver 返回 410，不返回旧地址；kind 不匹配和真正未知 ID 的既有分类保持。
-- [ ] rename/reorder/stats/普通列表消费者只接受当前 ID；alias 不占顺序、不统计、不生成资源操作，读取错误不能伪装为空 replacements。
-- [ ] MCP/同进程 CLI 可识别并返回明确 replaced/not-found 错误，但不自动接续执行有副作用的操作；跨进程 CLI 不新增自动 Restart。
-- [ ] PTY input/log/WS/SSE 等流入口保持原合同，Web UI 必须先完成替换再调用；用直接测试防止全局修改 `Get()` 后意外把这些入口改成 410。
-- [ ] scope cleanup 只在当前 ID 的真实 Stop/Delete/Restart 成功后执行，old alias 410/失败请求不得误清 new scope。
+- [x] 新增 `Manager.Snapshot()`（或等价单 Store.Load 结果）一次返回 `instances/replacements/version`；读取错误完整传播。
+- [x] `GET /api/instances` 只使用该快照，始终返回 `replacements` 对象（无条目为 `{}`）和同一 version；删除 List 后再次 Load 的混合代际逻辑。
+- [x] 定义 typed `InstanceReplacedError{OldID,NewID}` 与状态冲突错误；HTTP 410 body 精确为 `error=instance_replaced/id/new_id`，409 body 至少为 `error=invalid_instance_state/id/status`。
+- [x] Start/Restart/Stop/Delete 按七态前置条件执行或 409；old alias 一律 410，不自动以 old ID 发起新操作；未知 ID 保持既有 not-found。
+- [x] dsh/opencode info、scope、launch/install 通过同一 resolver 返回 410，不返回旧地址；kind 不匹配和真正未知 ID 的既有分类保持。
+- [x] rename/reorder/stats/普通列表消费者只接受当前 ID；alias 不占顺序、不统计、不生成资源操作，读取错误不能伪装为空 replacements。
+- [x] MCP/同进程 CLI 可识别并返回明确 replaced/not-found 错误，但不自动接续执行有副作用的操作；跨进程 CLI 不新增自动 Restart。
+- [x] PTY input/log/WS/SSE 等流入口保持原合同，Web UI 必须先完成替换再调用；用直接测试防止全局修改 `Get()` 后意外把这些入口改成 410。
+- [x] scope cleanup 只在当前 ID 的真实 Stop/Delete/Restart 成功后执行，old alias 410/失败请求不得误清 new scope。
 
 **最小验证 / 预算**：
 
@@ -723,12 +723,12 @@ go test -count=1 ./internal/framework ./internal/store ./internal/app -run '^Tes
 
 **执行步骤**：
 
-- [ ] 建立共享的就绪判定：starting 不就绪；running 仅当前地址/端口完整可导航时返回 `iframe_src` 和 kind 所需端口字段；unhealthy 保留当前地址供既有 iframe。
-- [ ] stopping/stopped/failed/exited 的 `iframe_src/api_base/host/port/proxy_*` 等可导航字段按 kind 置空，不泄露旧地址；其他版本/诊断元数据按现有合同保留。
-- [ ] running 地址不完整时不编造 `/__opencode/<id>/` 或 dsh proxy URL；alias 继续 410。
-- [ ] dsh failed 的 missing_dsh 结构化恢复信息仍可用，即使不就绪字段为空；远程无有效 main lease 的既有空 src 规则不回归。
-- [ ] `instanceView` 在 `status=exited` 时无条件写 `exit_code`，包括 0；其他状态继续现有 omitempty 行为。
-- [ ] 覆盖七态 × 两 kind、ready 地址完整/缺失、unhealthy、failed missing_dsh、alias、exited 0/非 0 和其他状态无 exit_code。
+- [x] 建立共享的就绪判定：starting 不就绪；running 仅当前地址/端口完整可导航时返回 `iframe_src` 和 kind 所需端口字段；unhealthy 保留当前地址供既有 iframe。
+- [x] stopping/stopped/failed/exited 的 `iframe_src/api_base/host/port/proxy_*` 等可导航字段按 kind 置空，不泄露旧地址；其他版本/诊断元数据按现有合同保留。
+- [x] running 地址不完整时不编造 `/__opencode/<id>/` 或 dsh proxy URL；alias 继续 410。
+- [x] dsh failed 的 missing_dsh 结构化恢复信息仍可用，即使不就绪字段为空；远程无有效 main lease 的既有空 src 规则不回归。
+- [x] `instanceView` 在 `status=exited` 时无条件写 `exit_code`，包括 0；其他状态继续现有 omitempty 行为。
+- [x] 覆盖七态 × 两 kind、ready 地址完整/缺失、unhealthy、failed missing_dsh、alias、exited 0/非 0 和其他状态无 exit_code。
 
 **最小验证 / 预算**：
 
@@ -752,11 +752,11 @@ go test -count=1 ./internal/app -run 'Issue167|OpencodeInfo|DshInfo|InstanceView
 
 **执行步骤**：
 
-- [ ] 审查实际 diff，核对 PLAN §10 第 5–6 条；任何 Spawn 前原子提交、操作串行化、startOperation 清理和删除回收均有直接测试。
-- [ ] 核对连续 Restart、Restart/Delete/Stop、提交/Spawn 失败、daemon 恢复、旧版本读取、单快照和全入口矩阵无遗漏。
-- [ ] 在 ARCHITECTURE 记录 replacements 独立模型、单跳直达、线性增长代价、tab_order/删除/降级、单快照、Web info 就绪门和 exited=0。
-- [ ] 在 API 更新 List/Stop/Restart/Delete、409/410、全入口矩阵、restarted_from/restarted_to 新边界、Web info 空值和退出码；按 `registerAPIs` 的实际路由修正旧文档路径/行为矛盾。
-- [ ] 明确 PTY input/log/WS/SSE 不新增 alias 协议，Web UI 必须先接续；CLI/MCP 不自动产生副作用。
+- [x] 审查实际 diff，核对 PLAN §10 第 5–6 条；任何 Spawn 前原子提交、操作串行化、startOperation 清理和删除回收均有直接测试。
+- [x] 核对连续 Restart、Restart/Delete/Stop、提交/Spawn 失败、daemon 恢复、旧版本读取、单快照和全入口矩阵无遗漏。
+- [x] 在 ARCHITECTURE 记录 replacements 独立模型、单跳直达、线性增长代价、tab_order/删除/降级、单快照、Web info 就绪门和 exited=0。
+- [x] 在 API 更新 List/Stop/Restart/Delete、409/410、全入口矩阵、restarted_from/restarted_to 新边界、Web info 空值和退出码；按 `registerAPIs` 的实际路由修正旧文档路径/行为矛盾。
+- [x] 明确 PTY input/log/WS/SSE 不新增 alias 协议，Web UI 必须先接续；CLI/MCP 不自动产生副作用。
 
 **验证命令 / 预算**：
 
@@ -1343,4 +1343,33 @@ git diff --check
 - **评审与返工归因**：双评审首轮均为 REQUEST_CHANGES；仲裁（kimi-cn/k3.1-pro，独立探针复现）裁定 R1（Stop 初始 claim 未用 opLocks，旧 startOperation 截获）、R2（已提交替换的 Spawn 失败时应用层 old scope 不回收）、R3（提交失败时锁内 cancel）与 F-01~F-05（测试缺口）全部 VALID，F-06（非法状态错误不携带 status、提交不做版本冲突重试）驳回归 T18。修复轮后差量复审：评审1 APPROVE；评审2 APPROVE 但指出 3 处锁边界/拷贝不变量仍无测试钉住（REV2-01/02/03），补强轮后主线程独立复核通过（`TestIssue167RestartCommitFailureReleasesLockBeforeAbort`、`TestIssue167StopDoesNotHoldInstanceLockAcrossStartWait`、`TestStateApplyReplacementDoesNotMutateOriginalMap` 均 PASS），双评审最终均为 APPROVE。
 - **未验证事项 / 范围外发现**：T18（`Manager.Snapshot`、409/410 全入口矩阵、Web info 就绪门属 T19）未实现，13 条 A0 合同继续预期 RED；`handleInstances` 二次 Load 混合代际问题留给 T18；`cmd.Start` 后 daemon 崩溃残留窗口仍按 PLAN §2.5 标为未覆盖风险；replacements 随历史 ID 线性增长且无固定上限的代价按 PLAN 接受。
 - **隐私与敏感信息检查**：对全部产品/测试文件、`TASK.md` diff 与 commit message 逐文件扫描 token 及前后缀、`sk-`/`Bearer `、API key、密码、私钥、私网/VPN/Tailscale IP、本机主机名/账户名、含用户名的绝对路径、邮箱/手机号、真实会话/PTY/浏览器 URL 证据，均为 0 命中，并以本机已知敏感串 `grep -F` 固定串复核 0 命中；测试仅用合成 ID 与合成路径，不读真实认证文件。
+- **进程、端口、缓存与临时资源清理**：全程未启动 daemon、浏览器、listener 或长期进程；验证用自建 `GOCACHE`/`TMPDIR`/隔离 `HOME`/`XDG_CONFIG_HOME` 已全部删除；自有进程 0。
+
+### T18–T19 执行记录（2026-12-24）
+
+- **任务 ID / 基线 / worktree**：T18+T19；基线 `5380b04`（T16/T17 原子提交后的分支 `plan/issue167-web-ui-lifecycle`）；在当前专用 worktree `issue167-web-ui-lifecycle` 内串行实现与验证；全部 `go test` 用任务自有隔离 `GOCACHE`/`TMPDIR`/`HOME`/`XDG_CONFIG_HOME`，未使用生产配置根或真实认证文件。
+- **实际修改文件**：新增 `internal/app/issue167_webinfo_matrix_test.go`、`internal/framework/issue167_snapshot_test.go`；修改 `internal/framework/manager.go`（`Manager.Snapshot()` 单次 `Store.Load` 返回 instances/replacements/version；`Manager.Resolve` alias resolver）、`internal/framework/methods.go`（Restart 非法态 typed 错误；Delete unknown→`ErrInstanceNotFound`、非终态→typed 冲突）、`internal/app/app.go`（Snapshot 列表、410/409/resolve 映射辅助、五处 handler 改 Resolve、双 info 就绪门、MCP delete 分类）、`internal/app/scope_reset_test.go`（Delete/Restart running 期望 400→409）；本文件（T18/T19 看板、状态行、§9 记录）。
+- **实现摘要**：`GET /api/instances` 只使用快照，始终返回 `replacements` 对象（无条目为 `{}`）和同一 version，删除 List 后再次 Load 的混合代际逻辑；HTTP 410 body 精确为 `error=instance_replaced/id/new_id`，409 body 至少为 `error=invalid_instance_state/id/status`；Start/Restart/Stop/Delete 按七态前置条件执行或 409；old alias 一律 410，不自动以 old ID 发起新操作；未知 ID 保持既有 not-found（Delete 未知 ID 由历史幂等 200 统一为 404，偏差已登记 PLAN）；dsh/opencode info、scope、launch/install 通过同一 resolver 返回 410，不返回旧地址；PTY input/log/WS/SSE 流入口保持原合同（`Get()` 未被全局改为 410）。Web info 就绪门：starting 不就绪；running 仅当前地址/端口完整可导航时返回 `iframe_src` 和 kind 所需端口字段；unhealthy 保留当前地址；stopping/stopped/failed/exited 的可导航字段按 kind 置空；`instanceView` 在 `status=exited` 时无条件写 `exit_code`，包括 0。
+- **执行的命令、退出码与关键结果**（最终冻结对象上由双评审独立复算）：
+  1. `go test -count=1 ./internal/framework ./internal/store ./internal/app -run '^TestIssue167'` → 退出码 0（97 PASS / 0 FAIL / 0 SKIP），T04 四条 app 合同全部转绿。
+  2. `go test -count=1 ./internal/app -run 'Issue167|OpencodeInfo|DshInfo|InstanceView'` → 退出码 0（26 PASS / 0 FAIL / 0 SKIP），七态 × 两 kind 矩阵、running 地址不完整、failed missing_dsh 保留、alias 410、exited 0/非 0、远程无 main lease 空 src 均通过。
+  3. `go test -count=1 ./internal/framework ./internal/store ./internal/app ./internal/instance/dsh_web ./internal/instance/opencode_web ./internal/instance/pty` → 退出码 0（735 PASS / 0 FAIL / 6 SKIP，6 个 SKIP 均为既有无关用例）。
+  4. `go test -race -count=1 ./internal/framework ./internal/store ./internal/app -run '^TestIssue167'` → 退出码 0，`DATA RACE` 命中 0。
+  5. `go test -count=1 ./internal/cli` → 退出码 0。
+- **评审与返工归因**：双评审首轮均为 REQUEST_CHANGES（评审1 R1（Delete 双锁泄漏，阻断）、R2（清理先于校验/提交）、R3（Stop 未落实七态前置条件）、R4（T19 测试环境依赖与 API 证据缺口）；评审2 REV2-01（Delete 锁泄漏，CRITICAL）、REV2-02（Delete 侧 scope 覆盖缺口）、REV2-03/04/05（文案、字符串分类、未知 ID 行为变化））；仲裁（kimi-cn/k3.1-pro，独立探针复现）裁定 R1、R2、R3、R4、REV2-02、REV2-03、REV2-04、REV2-05 全部 VALID，REV2-06 为主集成者台账项。修复轮后差量复审：评审1 APPROVE；评审2 APPROVE 但指出 R3 的框架层 typed 409 击穿 7 条既有合同并引入 joiner 抖动，仲裁第二轮裁定改用门层 (a)（Manager.Stop 恢复幂等 nil，HTTP/MCP 门层在调用前读取当前状态并自行返回 409），经第二轮差量修复与复审后双评审最终均为 APPROVE。
+- **未验证事项 / 范围外发现**：T20（Phase B 集成门禁与 ARCHITECTURE/API 同步）尚未完成，文档仍描述旧的双向 tombstone；`handleInstanceStats`/MCP `instance_list` 仍用 `List()`（仅 instances，天然无 alias）；`unhealthy` 且地址不完整时的输出形态计划未细化；真实 daemon/浏览器、真实 dsh/opencode/PTY 进程组行为未验证；`cmd.Start` 后 daemon 崩溃的 OS 残留窗口仍按 PLAN §2.5 标为未覆盖风险。
+- **隐私与敏感信息检查**：对全部产品/测试文件、`TASK.md` diff 与 commit message 逐文件扫描 token 及前后缀、`sk-`/`Bearer `、API key、密码、私钥、私网/VPN/Tailscale IP、本机主机名/账户名、含用户名的绝对路径、邮箱/手机号、真实会话/PTY/浏览器 URL 证据，均为 0 命中，并以本机已知敏感串 `grep -F` 固定串复核 0 命中；测试仅用合成 ID 与合成路径，不读真实认证文件。
+- **进程、端口、缓存与临时资源清理**：全程未启动 daemon、浏览器、listener 或长期进程；验证用自建 `GOCACHE`/`TMPDIR`/隔离 `HOME`/`XDG_CONFIG_HOME` 已全部删除；自有进程 0。
+
+### T20 执行记录（2026-12-24）
+
+- **任务 ID / 基线 / worktree**：T20；基线 `5380b04` + Batch2（T18/T19）未提交改动；主集成者执行集成门禁，docs 角色（`kimi-cn/k3.1-pro`）同步主文档。
+- **实际修改文件**：`docs/ARCHITECTURE.md`（写入 replacements 独立模型、单跳直达、线性增长代价、`tab_order` 原位替换、删除回收、降级边界、Spawn 前原子 Restart、单快照、Web info 就绪门及 `exited=0`；保留 Phase C 与崩溃窗口边界）、`docs/API.md`（更新 List/Stop/Restart/Delete、409/410、全入口矩阵、`restarted_from`/`restarted_to` 新边界、Web info 空值和退出码；修正 opencode 实际路由为 `/api/instances/opencode?id=<id>`，删除旧 503 口径，写明七态空字段、running 地址完整性、unhealthy 与 `missing_dsh` 规则；如实记录 Stop 门层 409、`Manager.Stop` 幂等 nil、Delete 未知 ID 历史 200→本批 404）、`docs/plans/fix-issue167/PLAN.md`（仅追加 Delete 未知 ID 的实际偏差记录，未回溯改写历史事实）、本文件（T20 看板、状态行、§9 记录）。产品文件零改动。
+- **集成门禁审查**：对照 PLAN §10 第 5–6 条逐项核实 T16–T19 实际 diff：Spawn 前原子提交、操作串行化、startOperation 清理和删除回收均有直接测试；连续 Restart、Restart/Delete/Stop、提交/Spawn 失败、daemon 恢复、旧版本读取、单快照和全入口矩阵无遗漏；文档与实现一致（写入前对照 `state.go`、`manager.go`、`methods.go`、`app.go`、`cli.go` 核对口径）。
+- **执行的命令、退出码与关键结果**（隔离环境，主集成者独立复核）：
+  1. `go test -count=1 ./internal/framework ./internal/store ./internal/app ./internal/instance/dsh_web ./internal/instance/opencode_web ./internal/instance/pty` → 退出码 0（六包全绿）。
+  2. `go test -race -count=1 ./internal/framework -run '^TestIssue167.*(Restart|Replace|Stop|Delete|Snapshot)'` → 退出码 0，`DATA RACE` 命中 0。
+  3. `git diff --check` → 退出码 0。
+- **完成证据与未验证项**：所有命令真实全绿；T04 后端合同无预期 RED；主文档与实现一致。未验证：真实跨标签/浏览器接续仍留 Phase C/D，不提前宣称；`cmd.Start` 后 daemon 崩溃残留窗口始终未覆盖。
+- **隐私与敏感信息检查**：对两份文档与 `TASK.md` diff、commit message 逐文件扫描 token 及前后缀、`sk-`/`Bearer `、API key、密码、私钥、私网/VPN/Tailscale IP、本机主机名/账户名、含用户名的绝对路径、邮箱/手机号、真实会话/PTY/浏览器 URL 证据，均为 0 命中；测试与文档仅用合成 ID 与合成路径，不读真实认证文件。
 - **进程、端口、缓存与临时资源清理**：全程未启动 daemon、浏览器、listener 或长期进程；验证用自建 `GOCACHE`/`TMPDIR`/隔离 `HOME`/`XDG_CONFIG_HOME` 已全部删除；自有进程 0。

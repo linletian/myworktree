@@ -537,3 +537,11 @@ Node suite 必须直接运行或显式证明未 Skip；Go wrapper 全绿不能�
 10. crash-after-cmd.Start 是否始终标为未覆盖风险，恢复文案是否不冒充进程已回收？
 11. UI 设计与 `docs/PRD.md`、`docs/ARCHITECTURE.md`、`docs/API.md`、`CHANGELOG.md` 是否仍为明确交付门禁？
 12. 是否只宣称已执行并通过的验证，且沙盒资源和隐私检查全部收尾？
+
+---
+
+## 11. 实际偏差追加记录
+
+### Phase B / T20（2026-12-24）
+
+- **Delete 真正未知 ID 的 HTTP 行为**：§3.3 当时仅写“既有 not-found 错误”，未记录旧 handler 对未知 ID 实际返回历史幂等 `200`。本批 T18 将其统一为 not-found `404`；这不是对旧行为的事后改写。`docs/API.md` 已同时标明“历史 200 → 本批 404”。其余计划结论不变。
