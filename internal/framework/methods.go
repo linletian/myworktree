@@ -51,17 +51,16 @@ func (m *Manager) Delete(id string) error {
 	if isRunning {
 		// Early rejection must not touch the generation: the instance
 		// is still live and its publisher/Stop still need it.
-		return fmt.Errorf("instance is running: %s", id)
+		status := "running"
+		if inst, gerr := m.Get(id); gerr == nil {
+			status = inst.Status
+		}
+		return &InvalidInstanceStateError{ID: id, Status: status}
 	}
 
-	m.dropBuffer(id)
-
-	m.mu.Lock()
-	delete(m.subscribers, id)
-	m.connsMu.Lock()
-	delete(m.conns, id)
-	m.connsMu.Unlock()
-	m.mu.Unlock()
+	// Buffer/subscriber/connection cleanup is a POST-COMMIT phase
+	// (see below): a refused or failed Delete must leave every
+	// resource exactly as it was.
 
 	// Serialize the removal against a concurrent Restart of the same
 	// ID: the per-ID lock covers only this Load+Save commit, never any
@@ -88,11 +87,20 @@ func (m *Manager) Delete(id string) error {
 		m.stateMu.Unlock()
 		unlock()
 		// Not a current instance: a replacement alias reports the
-		// replacement; a truly gone id stays idempotent.
+		// replacement; a truly unknown id is not-found (404 at the
+		// HTTP layer), never a silent success.
 		if newID, ok := st.LookupReplacement(id); ok {
 			return &InstanceReplacedError{OldID: id, NewID: newID}
 		}
-		return nil
+		return fmt.Errorf("%w: %s", ErrInstanceNotFound, id)
+	}
+	if from, perr := ParseStatus(st.Instances[idx].Status); perr != nil || !IsTerminal(from) {
+		// R1: release BOTH locks before returning. Returning here
+		// while holding lockInstance(id) and m.stateMu wedges every
+		// later operation on this id forever.
+		m.stateMu.Unlock()
+		unlock()
+		return &InvalidInstanceStateError{ID: id, Status: st.Instances[idx].Status}
 	}
 	st.Instances = append(st.Instances[:idx], st.Instances[idx+1:]...)
 	// Reclaim every replacement entry related to the deleted current
@@ -106,9 +114,16 @@ func (m *Manager) Delete(id string) error {
 	}
 	m.stateMu.Unlock()
 	unlock()
-	// Only after the deletion is persisted may the generation be
-	// dropped; a failed save leaves the record (and its generation)
-	// intact.
+	// Post-commit cleanup only: the deletion is persisted, so the
+	// buffer, subscribers, connections and generation are all
+	// dropped now — a failed save above leaves every one intact.
+	m.dropBuffer(id)
+	m.mu.Lock()
+	delete(m.subscribers, id)
+	m.mu.Unlock()
+	m.connsMu.Lock()
+	delete(m.conns, id)
+	m.connsMu.Unlock()
 	m.mu.Lock()
 	delete(m.generations, id)
 	m.mu.Unlock()
@@ -193,7 +208,7 @@ func (m *Manager) Restart(id string) (store.ManagedInstance, error) {
 	// the old one. stopping (including a parked final-persist
 	// failure) is not a Start-able terminal state either.
 	if from, perr := ParseStatus(old.Status); perr != nil || !CanStart(from) {
-		return store.ManagedInstance{}, fmt.Errorf("instance is running: %s", id)
+		return store.ManagedInstance{}, &InvalidInstanceStateError{ID: id, Status: old.Status}
 	}
 	kindName := old.Kind
 	if kindName == "" {

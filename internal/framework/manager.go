@@ -51,6 +51,36 @@ func (e *InstanceReplacedError) Error() string {
 // Is matches the ErrInstanceReplaced sentinel.
 func (e *InstanceReplacedError) Is(target error) bool { return target == ErrInstanceReplaced }
 
+// ErrInvalidInstanceState is the sentinel matched (via errors.Is) by
+// *InvalidInstanceStateError when a lifecycle operation is attempted
+// from a status that does not admit it (PLAN §3.3). HTTP callers map
+// it to 409 with the carried status.
+var ErrInvalidInstanceState = errors.New("invalid instance state")
+
+// InvalidInstanceStateError reports that operation on ID was refused
+// because the instance is in Status, a state the operation does not
+// admit (e.g. Restart from running, Delete from stopping). Status
+// carries the persisted wire form so the 409 body can report it
+// without a second read.
+type InvalidInstanceStateError struct {
+	ID     string
+	Status string
+}
+
+func (e *InvalidInstanceStateError) Error() string {
+	switch e.Status {
+	case "starting", "running", "unhealthy":
+		// Legacy phrasing, restored (REV2-03 withdrawn): the 409
+		// body carries the status separately via Status.
+		return fmt.Sprintf("instance is running: %s", e.ID)
+	default:
+		return fmt.Sprintf("instance %s is in state %s", e.ID, e.Status)
+	}
+}
+
+// Is matches the ErrInvalidInstanceState sentinel.
+func (e *InvalidInstanceStateError) Is(target error) bool { return target == ErrInvalidInstanceState }
+
 // InstanceStore is the subset of store.FileStore the Manager needs.
 // Defined here so tests can supply a fake store that injects errors.
 type InstanceStore interface {
@@ -757,13 +787,17 @@ func (m *Manager) Stop(id string) error {
 		}
 		switch st, perr := ParseStatus(inst.Status); {
 		case perr == nil && IsTerminal(st):
+			// Idempotent nil: the HTTP/MCP gates (a) reject
+			// terminal Stops with 409 before calling Stop; the
+			// framework-level verb stays idempotent for joiners
+			// and internal callers.
 			return nil
 		case perr == nil && st == StatusStopping:
 			return ErrStopInProgress
 		case perr == nil && st == StatusStarting:
 			// Visible starting without an operation: never a
-			// no-op success.
-			return fmt.Errorf("instance not running: %s", id)
+			// no-op success; typed so the caller gets the status.
+			return &InvalidInstanceStateError{ID: id, Status: inst.Status}
 		default:
 			// running/unhealthy with no in-memory handle (e.g. a
 			// record seeded without a live process): nothing to
@@ -774,6 +808,8 @@ func (m *Manager) Stop(id string) error {
 	intent, _ := m.intentForStop(id)
 	if err := m.enterStoppingOnce(id, ri.generation, intent, ""); err != nil {
 		if errors.Is(err, ErrLifecycleAlreadyTerminal) || errors.Is(err, ErrStaleLifecycleGeneration) {
+			// Idempotent nil (gate (a)): the record has already
+			// moved on; the HTTP/MCP gates own the terminal 409.
 			return nil
 		}
 		// A concurrent claimer may have committed stopping (with
@@ -825,6 +861,60 @@ func (m *Manager) List() ([]store.ManagedInstance, error) {
 		return nil, err
 	}
 	return st.Instances, nil
+}
+
+// Snapshot is one consistent generation of the persisted state:
+// instances, replacement aliases and the store version all come from
+// a single Store.Load (PLAN §3.3). Callers must never stitch List()
+// and a second Load together — that can mix generations.
+type Snapshot struct {
+	Instances    []store.ManagedInstance
+	Replacements map[string]string
+	Version      int64
+}
+
+// Snapshot returns the current instances, replacement aliases and
+// store version from exactly one Store.Load. A load error propagates
+// verbatim: it must never be reported as an empty replacement set.
+// Replacements is always non-nil (empty when there are no aliases);
+// Instances is always non-nil.
+func (m *Manager) Snapshot() (Snapshot, error) {
+	st, err := m.Store.Load()
+	if err != nil {
+		return Snapshot{}, err
+	}
+	instances := st.Instances
+	if instances == nil {
+		instances = []store.ManagedInstance{}
+	}
+	replacements := make(map[string]string, len(st.Replacements))
+	for k, v := range st.Replacements {
+		replacements[k] = v
+	}
+	return Snapshot{Instances: instances, Replacements: replacements, Version: st.Version}, nil
+}
+
+// Resolve returns the current instance record for id, distinguishing
+// a replacement alias from a truly unknown id: an alias returns a
+// typed *InstanceReplacedError, an unknown id ErrInstanceNotFound.
+// Unlike Get it never returns an alias as if it were current. Stream
+// and PTY paths deliberately keep using Get/List so their
+// unknown-ID contract is unchanged (PLAN §3.3); only control and
+// Web-info callers resolve through this.
+func (m *Manager) Resolve(id string) (store.ManagedInstance, error) {
+	st, err := m.Store.Load()
+	if err != nil {
+		return store.ManagedInstance{}, err
+	}
+	for _, it := range st.Instances {
+		if it.ID == id {
+			return it, nil
+		}
+	}
+	if newID, ok := st.LookupReplacement(id); ok {
+		return store.ManagedInstance{}, &InstanceReplacedError{OldID: id, NewID: newID}
+	}
+	return store.ManagedInstance{}, fmt.Errorf("%w: %s", ErrInstanceNotFound, id)
 }
 
 // TerminalPreamble returns the synthetic terminal-mode preamble a

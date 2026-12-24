@@ -367,19 +367,21 @@ func TestTeardownRefusalKeepsScopeState(t *testing.T) {
 
 	srv.ocScope.Record(inst.ID, opencode_web.ScopeState{Scope: opencode_web.ScopeOutOfScope, Directory: "/elsewhere"})
 
-	// Delete refuses a running instance.
+	// Delete refuses a running instance — T18 maps the illegal-state
+	// refusal to a structured 409 (invalid_instance_state).
 	w := postInstance(t, srv.handleInstanceDelete, "/api/instances/delete", `{"id":"`+inst.ID+`"}`)
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("delete of a running instance: status %d, want 400 (%s)", w.Code, w.Body.String())
+	if w.Code != http.StatusConflict {
+		t.Fatalf("delete of a running instance: status %d, want 409 (%s)", w.Code, w.Body.String())
 	}
 	if _, ok := srv.ocScope.Get(inst.ID); !ok {
 		t.Error("a refused delete must leave the live instance's warning in place")
 	}
 
-	// Restart refuses it too (running is not a restartable state).
+	// Restart refuses it too (running is not a restartable state) —
+	// also a structured 409 under T18.
 	w = postInstance(t, srv.handleInstanceRestart, "/api/instances/restart", `{"id":"`+inst.ID+`"}`)
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("restart of a running instance: status %d, want 400 (%s)", w.Code, w.Body.String())
+	if w.Code != http.StatusConflict {
+		t.Fatalf("restart of a running instance: status %d, want 409 (%s)", w.Code, w.Body.String())
 	}
 	if _, ok := srv.ocScope.Get(inst.ID); !ok {
 		t.Error("a refused restart must leave the live instance's warning in place")
@@ -473,11 +475,14 @@ func TestMCPCallTeardownClearsScopeTrackers(t *testing.T) {
 		return w
 	}
 
-	if w := call("instance_stop", "oc-mcp"); w.Code != http.StatusOK {
-		t.Fatalf("instance_stop oc-mcp: status %d, want 200 (%s)", w.Code, w.Body.String())
+	// R3: Stop on a terminal (stopped) instance is now a typed 409,
+	// not an idempotent success — and a refused Stop must keep the
+	// scope warning in place.
+	if w := call("instance_stop", "oc-mcp"); w.Code != http.StatusConflict {
+		t.Fatalf("instance_stop oc-mcp: status %d, want 409 (%s)", w.Code, w.Body.String())
 	}
-	if _, ok := srv.ocScope.Get("oc-mcp"); ok {
-		t.Error("opencode tracker still holds oc-mcp after MCP instance_stop")
+	if _, ok := srv.ocScope.Get("oc-mcp"); !ok {
+		t.Error("refused MCP instance_stop on a stopped instance cleared its scope state")
 	}
 
 	if w := call("instance_delete", "dsh-mcp"); w.Code != http.StatusOK {
@@ -485,6 +490,37 @@ func TestMCPCallTeardownClearsScopeTrackers(t *testing.T) {
 	}
 	if _, ok := srv.dshScope.Get("dsh-mcp"); ok {
 		t.Error("dsh tracker still holds dsh-mcp after MCP instance_delete")
+	}
+}
+
+// TestMCPStopRunningClearsScopeTrackers is the R3 positive anchor:
+// a real running instance stopped over MCP returns 200 and clears
+// its scope state (contrast the stopped-instance 409 above).
+func TestMCPStopRunningClearsScopeTrackers(t *testing.T) {
+	srv := newScopeResetServer(t, store.State{
+		Version: 1,
+		Worktrees: []store.ManagedWorktree{
+			{ID: "wt1", Name: "wt1", Path: t.TempDir()},
+		},
+	})
+	inst, err := srv.instanceMgr.Start(context.Background(), framework.StartParams{
+		WorktreeID: "wt1", Kind: "opencode-web", Name: "oc-run-mcp",
+	})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.instanceMgr.Stop(inst.ID) })
+	srv.ocScope.Record(inst.ID, opencode_web.ScopeState{Scope: opencode_web.ScopeOutOfScope, Directory: "/elsewhere"})
+	req := httptest.NewRequest(http.MethodPost, "/api/mcp/call",
+		strings.NewReader(`{"tool":"instance_stop","args":{"id":"`+inst.ID+`"}}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.handleMCPCall(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("instance_stop running: status %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+	if _, ok := srv.ocScope.Get(inst.ID); ok {
+		t.Error("accepted MCP instance_stop must clear the scope state")
 	}
 }
 
