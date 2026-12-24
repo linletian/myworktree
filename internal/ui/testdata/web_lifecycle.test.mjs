@@ -1167,6 +1167,14 @@ function elapsedPattern(seconds) {
   return new RegExp(`(?:\\b${seconds}\\s*s|\\b${seconds}\\s*sec|0:${seconds}|00:${seconds})`, "i");
 }
 
+function cssRuleBlock(selector) {
+  const at = shipped.index.indexOf(selector);
+  assert.ok(at >= 0, `index.html contains CSS selector ${selector}`);
+  const end = shipped.index.indexOf("}", at);
+  assert.ok(end > at, `CSS rule for ${selector} has a closing brace`);
+  return shipped.index.slice(at, end + 1);
+}
+
 function isFrameLoadingShown(h) {
   const panel = activePanel(h);
   if (!panel) return false;
@@ -1485,6 +1493,8 @@ selfCheck("self-check: pure text and selector helper negative checks reject simu
 
 
 // Contract owner: T21
+// Tab status text on tabs was explicitly removed by owner design revision on 2026-12-24
+// (PLAN §5.1 revision + design/status-icon-family.png); state text remains in title/aria-label.
 contract("contract: seven-state tab presentation matrix shared across dsh and opencode", "T21", async () => {
   const checker = makeChecker();
   const h = await createHarness();
@@ -1511,23 +1521,25 @@ contract("contract: seven-state tab presentation matrix shared across dsh and op
         const text = visibleText(tab).replace(/\s+/g, " ").trim();
         const title = tab.getAttribute("title") || "";
         const aria = tab.getAttribute("aria-label") || "";
-        checker.check(() => assert.ok(new RegExp(`\\b${label}\\b`).test(text), `${kind}/${status}: visible tab text must include ${label}; got ${text}`));
-        checker.check(() => assert.ok(title.length > 0, `${kind}/${status}: tab title must be non-empty`));
-        checker.check(() => assert.ok(aria.length > 0, `${kind}/${status}: tab aria-label must be non-empty`));
-        const glyph = tab.querySelector('[aria-hidden="true"]');
-        checker.check(() => assert.ok(glyph, `${kind}/${status}: at least one state glyph must be aria-hidden`));
-        checker.check(() => assert.ok(new RegExp(`\\b${label}\\b`).test(title + " " + aria) || glyph, `${kind}/${status}: accessible text or an aria-hidden glyph is required`));
-        const indicators = [tab, ...tab.querySelectorAll("span, svg, i")];
-        const classText = indicators.map((node) => node.className).join(" ");
+        checker.check(() => assert.equal(tab.dataset.status, status, `${kind}/${status}: tab data-status carries backend state`));
+        checker.check(() => assert.ok(text.includes(instance.name), `${kind}/${status}: tab visible text includes instance name; got ${text}`));
+        checker.check(() => assert.doesNotMatch(text, new RegExp(`\\b${label}\\b`), `${kind}/${status}: owner revision removes visible status text from tab; got ${text}`));
+        checker.check(() => assert.equal(tab.querySelectorAll(".tab-status-label, .tab-status-glyph").length, 0, `${kind}/${status}: no status text/glyph spans on tab`));
+        const dot = tab.querySelector(".tab-status");
+        checker.check(() => assert.ok(dot && dot.classList.contains(`status-${status}`) && dot.getAttribute("aria-hidden") === "true", `${kind}/${status}: classic 8px status dot carries status-* class and is aria-hidden`));
+        checker.check(() => assert.match(cssRuleBlock(`.status-${status} {`), new RegExp(`background:\\s*var\\(--status-${status}\\)`), `${kind}/${status}: dot color token defined (starting must never be transparent)`));
+        checker.check(() => assert.ok(new RegExp(`\\b${label}\\b`).test(title) && new RegExp(`\\b${label}\\b`).test(aria), `${kind}/${status}: title and aria-label carry state text (${title} / ${aria})`));
+        checker.check(() => assert.ok(title.length > 0 && aria.length > 0, `${kind}/${status}: title and aria non-empty`));
+        const indicators = [tab, dot];
+        const classText = indicators.filter(Boolean).map((node) => node.className).join(" ");
         checker.check(() => assert.ok(classText.includes(status), `${kind}/${status}: a state-specific class marker is required`));
         signatures.add(classText);
-        const match = text.match(new RegExp(`\\b(${Object.values(labels).join("|")})\\b`));
-        observed[kind][status] = match ? match[1] : "";
+        observed[kind][status] = aria.split(":")[0].trim();
       }
     }
     for (const [status, label] of Object.entries(labels)) {
-      checker.check(() => assert.equal(observed["dsh-web"][status], label, `dsh ${status} shared label`));
-      checker.check(() => assert.equal(observed["opencode-web"][status], label, `opencode ${status} shared label`));
+      checker.check(() => assert.equal(observed["dsh-web"][status], label, `dsh ${status} shared accessible label`));
+      checker.check(() => assert.equal(observed["opencode-web"][status], label, `opencode ${status} shared accessible label`));
     }
     checker.check(() => assert.ok(signatures.size >= 5, `state class signatures must distinguish at least five states; got ${signatures.size}`));
 
@@ -1535,7 +1547,7 @@ contract("contract: seven-state tab presentation matrix shared across dsh and op
     h.seed([restarted]);
     await h.select(restarted.id);
     const restartedTab = findTab(h, restarted.id);
-    checker.check(() => assert.ok(restartedTab && /(Starting|Restarting)/.test(visibleText(restartedTab)), "restart-origin starting tab must say Starting or Restarting"));
+    checker.check(() => assert.ok(restartedTab && restartedTab.dataset.status === "starting" && /\bStarting\b/.test(restartedTab.getAttribute("aria-label") || "") && !/Restarting/.test(visibleText(restartedTab)), "restart-origin tab stays starting dot without text status; panel title carries Restarting"));
     checker.assertClean("seven-state tab presentation matrix");
   } finally {
     h.dispose();
@@ -2095,8 +2107,8 @@ contract("contract: frame loading tracks iframe document load with navigation ge
     info.resolve({ iframe_src: "/synthetic/frame-a/", host: "", port: "19099", version: "1.4.0" });
     await settle();
     const runningTab = () => findTab(h, instance.id);
-    checker.check(() => assert.ok(runningTab() && /\bRunning\b/.test(visibleText(runningTab())), "document loading does not change the Running process tab"));
-    checker.check(() => assert.doesNotMatch(visibleText(runningTab()), /\bFailed\b/, "document loading never paints process failure"));
+    checker.check(() => assert.ok(runningTab() && runningTab().dataset.status === "running" && /\bRunning\b/.test(runningTab().getAttribute("aria-label") || ""), "document loading does not change the Running process tab"));
+    checker.check(() => assert.doesNotMatch(visibleText(runningTab()), /\b(Failed|Running)\b/, "document loading never paints failure or a text status label on the tab"));
     checker.check(() => assert.equal(isFrameLoadingShown(h), true, "iframe loading stays visible until the navigated document loads"));
     const navigated = h.currentFrame("dsh-web", instance.id);
     fireFrameEvent(navigated, "load");
@@ -2142,14 +2154,14 @@ contract("contract: frame loading tracks iframe document load with navigation ge
         await settle();
         checker.check(() => assert.equal(isFrameLoadingShown(reloaded), true, "old navigation callbacks cannot complete the Reload generation"));
         const tab = findTab(reloaded, instance.id);
-        checker.check(() => assert.ok(tab && /\bRunning\b/.test(visibleText(tab)), "old navigation callbacks preserve Running"));
+        checker.check(() => assert.ok(tab && tab.dataset.status === "running" && /\bRunning\b/.test(tab.getAttribute("aria-label") || ""), "old navigation callbacks preserve Running"));
         const frameNow = reloaded.currentFrame("dsh-web", instance.id);
         checker.check(() => assert.ok(frameNow, "Reload scenario reacquires its current iframe"));
         if (frameNow) {
           fireFrameEvent(frameNow, "load");
           await settle();
           checker.check(() => assert.equal(isFrameLoadingShown(reloaded), false, "current Reload generation completes on its own load"));
-          checker.check(() => assert.ok(tab && /\bRunning\b/.test(visibleText(findTab(reloaded, instance.id))), "Reload ready state remains independent of Running"));
+          checker.check(() => assert.ok(tab && tab.dataset.status === "running" && /\bRunning\b/.test(tab.getAttribute("aria-label") || ""), "Reload ready state remains independent of Running"));
         }
       }
     }
@@ -2934,4 +2946,350 @@ contract("contract: Retry Stop follows stop_attempt_failed, not last_error", "C3
     await settle(10);
   }
   checker.assertClean("C3 Retry Stop stop_attempt_failed capability");
+});
+
+// Contract owner: T21+T24 (T26 sandbox defect: duplicate Starting panels and 50/50 loading/iframe split)
+contract("contract: web main panel renders one status surface and never a 50/50 loading/iframe split", "T21+T24", async () => {
+  const checker = makeChecker();
+  const cssBlock = (selector) => {
+    const at = shipped.index.indexOf(selector);
+    assert.ok(at >= 0, `index.html contains ${selector}`);
+    const end = shipped.index.indexOf("}", at);
+    return shipped.index.slice(at, end + 1);
+  };
+  checker.check(() => assert.match(cssBlock('#dsh-loading[data-compact="true"]'), /flex:\s*0 0 auto/, "dsh compact banner uses flex: 0 0 auto, never flex: 1"));
+  checker.check(() => assert.match(cssBlock('#opencode-loading[data-compact="true"]'), /flex:\s*0 0 auto/, "opencode compact banner uses flex: 0 0 auto, never flex: 1"));
+  checker.check(() => assert.match(cssBlock("#dsh-frames[hidden]"), /display:\s*none\s*!important/, "hidden dsh frames host is display:none even against flex CSS"));
+  checker.check(() => assert.match(cssBlock("#opencode-frames[hidden]"), /display:\s*none\s*!important/, "hidden opencode frames host is display:none even against flex CSS"));
+
+  const domShown = (node) => {
+    if (!node) return false;
+    let cur = node;
+    while (cur && cur.nodeType === 1) {
+      if (cur.hidden || (cur.style && cur.style.display === "none")) return false;
+      cur = cur.parentNode;
+    }
+    return true;
+  };
+
+  for (const kind of ["dsh-web", "opencode-web"]) {
+    const loadingId = kind === "dsh-web" ? "dsh-loading" : "opencode-loading";
+    const infoUrl = kind === "dsh-web" ? "dshInfoByID" : "ocInfoByID";
+    const loadingEl = (h) => h.document.getElementById(loadingId);
+    const sharedPanel = (h) => h.document.getElementById("instance-status-panel");
+
+    // 1. starting (restart origin): one card, zero visible iframe, no shared duplicate card.
+    const s1 = await createHarness();
+    try {
+      const inst = makeInstance(`one-surf-start-${kind}`, kind, "starting", { restarted_from: "prior-id" });
+      s1.controller[infoUrl][inst.id] = { iframe_src: "", host: "", port: "", version: "1.0.0" };
+      s1.seed([inst]);
+      await s1.select(inst.id, 600);
+      const ov = loadingEl(s1);
+      checker.check(() => assert.ok(sharedPanel(s1) && sharedPanel(s1).hidden === true, `${kind}/starting: #instance-status-panel must not stack with renderer panel`));
+      checker.check(() => assert.ok(ov && !ov.hidden && domShown(ov), `${kind}/starting: single loading/status surface is visible`));
+      checker.check(() => assert.match(ov ? ov.textContent : "", /Starting|Restarting/, `${kind}/starting: surface shows Starting/Restarting`));
+      for (const frame of s1.renderers[kind]._frames.values()) {
+        if (!frame.isConnected) continue;
+        checker.check(() => assert.equal(frame.hidden, true, `${kind}/starting: frame.hidden is true (no iframe while starting)`));
+        checker.check(() => assert.equal(domShown(frame), false, `${kind}/starting: no iframe actually displayed`));
+      }
+      // 2. Move to running document loading: loading card only, iframe hidden until load.
+      s1.controller[infoUrl][inst.id] = { iframe_src: `/synthetic/${kind}-surf/`, host: "", port: "19099", version: "1.0.0" };
+      s1.setSnapshot([makeInstance(inst.id, kind, "running")], {}, 2);
+      await s1.refresh();
+      s1.clock.advance(600);
+      await settle(10);
+      const navFrame = s1.currentFrame(kind, inst.id);
+      checker.check(() => assert.ok(navFrame && navFrame.dataset.src, `${kind}/loading: poll assigned iframe src`));
+      checker.check(() => assert.equal(s1.renderers[kind]._navStateFor(inst.id), "loading", `${kind}/loading: frameState is loading before document load`));
+      checker.check(() => assert.ok(sharedPanel(s1).hidden === true, `${kind}/loading: shared status panel stays hidden`));
+      checker.check(() => assert.ok(ov && !ov.hidden && /Loading interface/.test(ov.textContent), `${kind}/loading: loading card is the visible surface`));
+      checker.check(() => assert.ok(navFrame && navFrame.hidden === true && !domShown(navFrame), `${kind}/loading: iframe is NOT visible beside the loading card (no 50/50 split)`));
+
+      fireFrameEvent(navFrame, "load");
+      await settle();
+      checker.check(() => assert.ok(ov && ov.hidden === true, `${kind}/ready: loading card hides once current navigation loads`));
+      checker.check(() => assert.ok(sharedPanel(s1).hidden === true, `${kind}/ready: shared status panel still hidden`));
+      checker.check(() => assert.ok(navFrame && navFrame.hidden === false && domShown(navFrame), `${kind}/ready: iframe shown alone`));
+
+      // 3. unhealthy keeps iframe with a compact banner and last_error; back to running clears banner & pointer-events.
+      s1.setSnapshot([makeInstance(inst.id, kind, "unhealthy", { last_error: "health-banner-reason-61" })], {}, 3);
+      await s1.refresh();
+      checker.check(() => assert.ok(sharedPanel(s1).hidden === true, `${kind}/unhealthy: no second status card`));
+      checker.check(() => assert.ok(navFrame && navFrame.isConnected && domShown(navFrame), `${kind}/unhealthy: retained iframe stays displayed`));
+      checker.check(() => assert.ok(ov && !ov.hidden && ov.dataset.compact === "true" && /health-banner-reason-61/.test(ov.textContent), `${kind}/unhealthy: compact banner shows last_error above iframe`));
+
+      s1.setSnapshot([makeInstance(inst.id, kind, "running")], {}, 4);
+      await s1.refresh();
+      checker.check(() => assert.ok(ov && ov.hidden === true, `${kind}/running recovered: compact banner hidden once healthy`));
+      checker.check(() => assert.notEqual(navFrame.style.pointerEvents, "none", `${kind}/running recovered: iframe interactive again`));
+
+      // 4. stopping with retained frame: compact banner + non-interactive old iframe, no 50/50 peer.
+      s1.setSnapshot([makeInstance(inst.id, kind, "stopping", { last_error: "stop-banner-reason-62", stop_attempt_failed: true })], {}, 5);
+      await s1.refresh();
+      checker.check(() => assert.ok(sharedPanel(s1).hidden === true, `${kind}/stopping: shared panel does not duplicate Stopping`));
+      checker.check(() => assert.ok(ov && !ov.hidden && ov.dataset.compact === "true" && /stop-banner-reason-62/.test(ov.textContent), `${kind}/stopping: compact Stopping banner shows last_error`));
+      checker.check(() => assert.ok(navFrame && navFrame.isConnected && domShown(navFrame), `${kind}/stopping: old iframe stays visible per design`));
+      checker.check(() => assert.equal(navFrame.style.pointerEvents, "none", `${kind}/stopping: retained old iframe is non-interactive`));
+
+      s1.setSnapshot([makeInstance(inst.id, kind, "running")], {}, 6);
+      await s1.refresh();
+      checker.check(() => assert.notEqual(navFrame.style.pointerEvents, "none", `${kind}/leaving stopping: pointer-events reset on retained frame`));
+    } finally {
+      s1.dispose();
+      await settle(10);
+    }
+  }
+  checker.assertClean("single status surface without duplicate panels or 50/50 loading split");
+});
+
+// Contract owner: T21+T24 (2026-12-24 owner revision: unified ring-family icon slot, no medallion background)
+contract("contract: web status cards share one ring-family icon slot without background boxes and transport label follows status", "T21+T24", async () => {
+  const checker = makeChecker();
+  checker.check(() => assert.match(cssRuleBlock(".web-status-icon[hidden]"), /display:\s*none\s*!important/, "hidden status icon slot is display:none"));
+  const baseIconCss = cssRuleBlock(".web-status-icon {");
+  checker.check(() => assert.doesNotMatch(baseIconCss, /background|border|border-radius/, "icon slot has NO background fill, border or medallion circle"));
+  checker.check(() => assert.doesNotMatch(baseIconCss, /animation/, "icon slot container has no animation of its own"));
+  checker.check(() => assert.match(shipped.index, /\.web-ring-spin\s*\{[^}]*animation:/, "only ring spinner carries rotation animation"));
+  checker.check(() => assert.match(shipped.index, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*\.web-ring-spin/, "reduced-motion rule pauses .web-ring-spin into static arc"));
+
+  for (const kind of ["dsh-web", "opencode-web"]) {
+    const h = await createHarness();
+    try {
+      const id = `ring-${kind}`;
+      const infoUrl = kind === "dsh-web" ? "dshInfoByID" : "ocInfoByID";
+      const ov = () => h.document.getElementById(kind === "dsh-web" ? "dsh-loading" : "opencode-loading");
+      const legacySpinner = () => ov().querySelector(kind === "dsh-web" ? ".dsh-loading-spinner" : ".opencode-loading-spinner");
+      const slot = () => ov().querySelector(".web-status-icon");
+      const transport = () => h.document.getElementById("status-bar-transport");
+
+      h.seed([makeInstance(id, kind, "starting")]);
+      await h.select(id, 600);
+      checker.check(() => assert.ok(slot() && !slot().hidden && slot().dataset.icon === "spinner", `${kind}/starting: unified slot shows spinner arc`));
+      checker.check(() => assert.match(slot().innerHTML, /class="web-ring-spin"/, `${kind}/starting: spinner svg carries rotation class`));
+      checker.check(() => assert.match(slot().innerHTML, /viewBox="0 0 40 40"/, `${kind}/starting: viewBox 40`));
+      checker.check(() => assert.equal(legacySpinner() && legacySpinner().hidden, true, `${kind}/starting: legacy spinner stays hidden in shared mode`));
+      checker.check(() => assert.match(transport().textContent, /starting/i, `${kind}/starting: transport label shows starting`));
+      const spinSvg = slot().innerHTML;
+
+      h.controller[infoUrl][id] = { iframe_src: `/synthetic/ring-${kind}/`, host: "", port: "19099", version: "1.0.0" };
+      h.setSnapshot([makeInstance(id, kind, "running")], {}, 2);
+      await h.refresh();
+      h.clock.advance(600);
+      await settle(10);
+      const frame = h.currentFrame(kind, id);
+      checker.check(() => assert.equal(slot().dataset.icon, "spinner", `${kind}/frame loading: same spinner icon family during frame loading`));
+      if (frame) fireFrameEvent(frame, "load");
+      await settle();
+      checker.check(() => assert.equal(transport().textContent, `Transport: ${kind === "dsh-web" ? "dsh" : "opencode"} web ui`, `${kind}/running ready: transport label updates off starting`));
+      checker.check(() => assert.equal(transport().classList.contains("transport-warn"), false, `${kind}/running ready: transport pill not stuck in warn`));
+
+      for (const [status, expectedIcon, extra] of [
+        ["stopped", "stopped", {}],
+        ["failed", "failed", { last_error: "ring-fail-reason-9" }],
+        ["exited", "exited", { exit_code: 0 }],
+      ]) {
+        h.setSnapshot([makeInstance(id, kind, status, extra)], {}, 10);
+        await h.refresh();
+        checker.check(() => assert.ok(ov() && !ov().hidden, `${kind}/${status}: status card visible`));
+        checker.check(() => assert.ok(slot() && !slot().hidden && slot().dataset.icon === expectedIcon, `${kind}/${status}: static icon "${expectedIcon}" shown`));
+        checker.check(() => assert.doesNotMatch(slot().innerHTML, /web-ring-spin/, `${kind}/${status}: static icon never carries spin class`));
+        checker.check(() => assert.ok(slot().innerHTML.includes('<circle cx="20" cy="20" r="16.25"'), `${kind}/${status}: static icon shares exact ring geometry with spinner family`));
+        checker.check(() => assert.equal(slot().getAttribute("aria-hidden") || "true", "true", `${kind}/${status}: decorative icon is aria-hidden`));
+        checker.check(() => assert.equal(legacySpinner() && legacySpinner().hidden, true, `${kind}/${status}: legacy spinner hidden on static state`));
+      }
+      checker.check(() => assert.equal(transport().textContent, "Transport: stopped", `${kind}/terminal: transport label uses stopped bucket label`));
+
+      // Stopping without live frame uses static ring+square icon, never a spinning loader on a settled card.
+      h.setSnapshot([makeInstance(id, kind, "stopping", { last_error: "stop-ring-1" })], {}, 20);
+      await h.refresh();
+      checker.check(() => assert.ok(slot() && slot().dataset.icon === "stopping", `${kind}/stopping (no frame): ring + stop square icon`));
+      checker.check(() => assert.doesNotMatch(slot().innerHTML, /web-ring-spin/, `${kind}/stopping (no frame): no rotating animation class`));
+
+      // Back to starting: arc spinner returns (icon toggles in both directions without DOM drift).
+      h.setSnapshot([makeInstance(id, kind, "starting")], {}, 21);
+      await h.refresh();
+      checker.check(() => assert.ok(slot() && !slot().hidden && slot().dataset.icon === "spinner" && slot().innerHTML === spinSvg, `${kind}/re-starting: identical spinner markup restored`));
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+  checker.assertClean("unified ring icon family without background boxes");
+});
+
+// Contract owner: T26 remote dsh finding — server appends mw_lease (T45), stale frontend checked token= only
+contract("contract: remote dsh iframe src with server mw_lease is credentialed while tokenless src still warns", "T26", async () => {
+  const checker = makeChecker();
+  const okH = await createHarness();
+  try {
+    okH.call("window.isRemoteAccess = () => true");
+    const inst = makeInstance("lease-ok-dsh", "dsh-web", "running");
+    okH.controller.dshInfoByID[inst.id] = {
+      iframe_src: "http://203.0.113.10:41000/?mw_lease=synthetic-one-shot-lease",
+      host: "", port: "41001", proxy_host: "203.0.113.10", proxy_port: "41000",
+      version: "0.2.2", version_supported: true, remote_capable: true, overlay_verified: true,
+    };
+    okH.seed([inst]);
+    await okH.select(inst.id, 600);
+    okH.clock.advance(1500);
+    await settle(10);
+    const renderer = okH.renderers["dsh-web"];
+    const warn = okH.document.getElementById("dsh-scope-warning");
+    const frame = okH.currentFrame("dsh-web", inst.id);
+    checker.check(() => assert.ok(frame && frame.src.includes("mw_lease="), "server lease iframe src is navigated unmodified"));
+    checker.check(() => assert.equal(renderer._remoteAuthMissing, false, "mw_lease-bearing src is recognized as credentialed remotely"));
+    checker.check(() => assert.doesNotMatch(warn ? warn.textContent : "", /Remote access requires authentication/, "no false remote-auth banner on mw_lease src, even after scope ticks"));
+
+    // Also verify _tokenizeIframeSrc directly in both directions.
+    renderer._tokenizeIframeSrc("http://203.0.113.10:41000/?mw_lease=abc");
+    checker.check(() => assert.equal(renderer._remoteAuthMissing, false, "_tokenizeIframeSrc clears flag for mw_lease"));
+    renderer._tokenizeIframeSrc("http://203.0.113.10:41000/?not_mw_lease=1&foo=2");
+    checker.check(() => assert.equal(renderer._remoteAuthMissing, true, "query key lookalike does not count as credential"));
+  } finally {
+    okH.dispose();
+    await settle(10);
+  }
+
+  // Negative control: truly credential-less remote src must still surface the warning (guard is not just disabled).
+  const negH = await createHarness();
+  try {
+    negH.call("window.isRemoteAccess = () => true");
+    const inst = makeInstance("lease-missing-dsh", "dsh-web", "running");
+    negH.controller.dshInfoByID[inst.id] = {
+      iframe_src: "http://203.0.113.10:41000/",
+      host: "", port: "41001", proxy_host: "203.0.113.10", proxy_port: "41000",
+      version: "0.2.2", version_supported: true, remote_capable: true, overlay_verified: true,
+    };
+    negH.seed([inst]);
+    await negH.select(inst.id, 600);
+    negH.clock.advance(600);
+    await settle(10);
+    const warn = negH.document.getElementById("dsh-scope-warning");
+    checker.check(() => assert.equal(negH.renderers["dsh-web"]._remoteAuthMissing, true, "tokenless remote src still marks credential missing"));
+    checker.check(() => assert.match(warn ? warn.textContent : "", /Remote access requires authentication/, "tokenless remote src still warns"));
+    checker.check(() => assert.equal(warn ? warn.hidden : true, false, "tokenless warning banner is visible"));
+  } finally {
+    negH.dispose();
+    await settle(10);
+  }
+  checker.assertClean("remote mw_lease credential detection with negative control");
+});
+
+// Contract owner: T21 (2026-12-24 owner design revision: classic dot + name on tabs, status text in title/aria)
+contract("contract: tabs show classic status dot and instance name without text status label and carry state in title and aria", "T21", async () => {
+  const checker = makeChecker();
+  for (const kind of ["dsh-web", "opencode-web"]) {
+    const h = await createHarness();
+    try {
+      const inst = makeInstance(`tab-clean-${kind}`, kind, "running", { name: "alpha-demo" });
+      h.seed([inst]);
+      await h.select(inst.id);
+      const tab = findTab(h, inst.id);
+      checker.check(() => assert.ok(tab, `${kind}: tab exists`));
+      if (!tab) continue;
+      const text = visibleText(tab).replace(/\s+/g, " ").trim();
+      checker.check(() => assert.equal(tab.querySelectorAll(".tab-status").length, 1, `${kind}: exactly one classic status dot on tab`));
+      checker.check(() => assert.equal(tab.querySelectorAll(".tab-status-label, .tab-status-glyph").length, 0, `${kind}: no status text or unicode glyph span on tab`));
+      checker.check(() => assert.match(text, /alpha-demo/, `${kind}: instance name visible in tab`));
+      checker.check(() => assert.doesNotMatch(text, /\bRunning\b/, `${kind}: no status word in visible tab text`));
+      checker.check(() => assert.match(tab.getAttribute("title") || "", /\bRunning\b/, `${kind}: title keeps status text`));
+      checker.check(() => assert.match(tab.getAttribute("aria-label") || "", /\bRunning\b/, `${kind}: aria-label keeps status text`));
+
+      // starting tab's dot uses a defined background token (the historical missing piece).
+      const startInst = makeInstance(`tab-clean-start-${kind}`, kind, "starting", { name: "beta-start" });
+      h.seed([startInst], startInst.id);
+      h.call("renderTabs()");
+      const sTab = findTab(h, startInst.id);
+      const dot = sTab && sTab.querySelector(".tab-status");
+      checker.check(() => assert.ok(dot && dot.classList.contains("status-starting"), `${kind}/starting: dot carries status-starting class`));
+      checker.check(() => assert.match(cssRuleBlock(".status-starting {"), /background:\s*var\(--status-starting\)/, `${kind}/starting: .status-starting background token defined`));
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+  checker.assertClean("classic dot and name tabs with accessible status text");
+});
+
+// Contract owner: T21+T24 (2026-12-24 owner detail: icon vertical position locked relative to page/card height)
+contract("contract: status card icon row position is locked against variable text line counts and DOM nodes stay stable", "T21+T24", async () => {
+  const checker = makeChecker();
+  const splitTracks = (css) => {
+    const m = css.match(/grid-template-rows:\s*([^;]+);/);
+    assert.ok(m, `grid-template-rows declared in ${css}`);
+    const out = [];
+    let depth = 0, cur = "";
+    for (const ch of m[1].trim()) {
+      if (ch === "(") depth++;
+      if (ch === ")") depth--;
+      if (/\s/.test(ch) && depth === 0) { if (cur) { out.push(cur); cur = ""; } }
+      else cur += ch;
+    }
+    if (cur) out.push(cur);
+    return out;
+  };
+  for (const panelId of ["#dsh-loading", "#opencode-loading"]) {
+    const rule = cssRuleBlock(panelId + " {");
+    checker.check(() => assert.match(rule, /display:\s*grid/, `${panelId} uses fixed-track grid, not shared stack centering`));
+    checker.check(() => assert.doesNotMatch(rule, /justify-content:\s*center/, `${panelId} must not vertically re-center variable text stacks`));
+    checker.check(() => assert.match(rule, /align-content:\s*start/, `${panelId} anchors tracks to top on overflow`));
+    const tracks = splitTracks(rule);
+    checker.check(() => assert.equal(tracks.length, 6, `${panelId} has 6 explicit rows [top band, icon, title, info, reload, bottom absorber]; got ${tracks.join(",")}`));
+    checker.check(() => assert.equal(tracks[1], "36px", `${panelId} icon track is fixed 36px`));
+    checker.check(() => assert.match(tracks[0], /%/, `${panelId} top band is a fixed page/card height percentage, never fr flexible`));
+    checker.check(() => assert.doesNotMatch(tracks.slice(1, -1).join(" "), /fr/, `${panelId} icon/text rows contain no flexible fr units`));
+    checker.check(() => assert.match(tracks[tracks.length - 1], /1fr/, `${panelId} only bottom row is 1fr flexible absorber`));
+    checker.check(() => assert.match(rule, /overflow-y:\s*auto/, `${panelId} overflows scroll internally rather than shifting icon`));
+  }
+  checker.check(() => assert.match(cssRuleBlock(".web-status-icon,"), /grid-row:\s*2/, "icon slot pinned to grid row 2"));
+  checker.check(() => assert.match(cssRuleBlock(".dsh-loading-title,"), /grid-row:\s*3/, "title pinned to grid row 3"));
+  checker.check(() => assert.match(cssRuleBlock(".dsh-loading-info,"), /grid-row:\s*4/, "info pinned to grid row 4"));
+  checker.check(() => assert.match(shipped.index, /#dsh-loading\[data-compact="true"\][^{]*\{[^}]*display:\s*flex/, "compact banner overrides grid back to flex"));
+
+  // DOM stability: switching statuses with different text line counts updates icon in place on the SAME slot element.
+  for (const kind of ["dsh-web", "opencode-web"]) {
+    const h = await createHarness();
+    try {
+      const id = `lock-pos-${kind}`;
+      const slotOf = () => h.document.getElementById(kind === "dsh-web" ? "dsh-loading" : "opencode-loading").querySelector(".web-status-icon");
+      h.seed([makeInstance(id, kind, "starting")]);
+      await h.select(id, 600);
+      const s0 = slotOf();
+      const infoEl = () => (kind === "dsh-web" ? h.document.querySelector("#dsh-loading .dsh-loading-info") : h.document.querySelector("#opencode-loading .opencode-loading-info"));
+      const lineCount = () => infoEl().textContent.split("\n").filter(Boolean).length;
+      const startLines = lineCount();
+      checker.check(() => assert.equal(startLines, 3, `${kind}: starting renders 3 info lines (precondition, got ${startLines})`));
+
+      // plain stopped renders 2 info lines -> text height changes while slot DOM must not move.
+      h.setSnapshot([makeInstance(id, kind, "stopped")], {}, 2);
+      await h.refresh();
+      checker.check(() => assert.equal(lineCount(), 2, `${kind}: plain stopped renders 2 info lines (got ${lineCount()})`));
+      checker.check(() => assert.equal(slotOf(), s0, `${kind}: icon slot DOM element is never re-created across Starting(3 lines) -> Stopped(2 lines)`));
+      checker.check(() => assert.equal(slotOf().dataset.icon, "stopped", `${kind}: icon updates to static ring in same slot`));
+
+      // recovery_unconfirmed adds a line back on the SAME stopped icon state (2 -> 3 lines without icon swap).
+      h.setSnapshot([makeInstance(id, kind, "stopped", { recovery_unconfirmed: true })], {}, 3);
+      await h.refresh();
+      checker.check(() => assert.equal(lineCount(), 3, `${kind}: recovery line restores 3rd info line (got ${lineCount()})`));
+      checker.check(() => assert.equal(slotOf(), s0 && slotOf().dataset.icon === "stopped" ? s0 : null, `${kind}: adding a text line inside Stopped keeps the exact same icon slot node`));
+
+      // failed with long last_error -> icon changes to failed on same slot.
+      const longErr = "failure-detail-segment-".repeat(30);
+      h.setSnapshot([makeInstance(id, kind, "failed", { last_error: longErr })], {}, 4);
+      await h.refresh();
+      checker.check(() => assert.equal(slotOf(), s0, `${kind}: failed transition keeps the exact same icon slot node`));
+      checker.check(() => assert.equal(slotOf().dataset.icon, "failed", `${kind}: failed icon swapped in place`));
+
+      // And back to starting (2/3 line variation again).
+      h.setSnapshot([makeInstance(id, kind, "starting")], {}, 5);
+      await h.refresh();
+      checker.check(() => assert.equal(slotOf(), s0 && slotOf().dataset.icon === "spinner" ? s0 : null, `${kind}: returning to Starting reuses identical slot node`));
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+  checker.assertClean("icon vertical position lock against text line count changes");
 });

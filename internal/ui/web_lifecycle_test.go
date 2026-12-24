@@ -38,8 +38,8 @@ func TestWebLifecycleHandling(t *testing.T) {
 	// Exact pins, not lower bounds: a self-check-only run (6 tests,
 	// no contracts) or a silently dropped contract must not pass.
 	// 新增/删除合同后同步更新此常量。
-	const wantContractRuns = 26
-	const wantTotal = 32
+	const wantContractRuns = 31
+	const wantTotal = 37
 	contractRuns := strings.Count(string(out), "✔ contract:")
 	if contractRuns != wantContractRuns {
 		t.Fatalf("node output lacks contract-execution evidence (found %d contract runs, want exactly %d); self-check-only runs must not pass:\n%s", contractRuns, wantContractRuns, out)

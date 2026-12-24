@@ -55,6 +55,20 @@
 //     fallback). Locally the iframe is never token-bearing (loopback
 //     clients bypass the gate).
 
+// Unified main-panel ring icon family (2026-12-24 owner revision,
+// docs/plans/fix-issue167/design/status-icon-family.png): every icon uses
+// the same 36px box and 40 viewBox ring (r=16.25, stroke-width 3.6) and
+// currentColor stroke with no background box. Only spinner carries a
+// rotating class (paused under prefers-reduced-motion).
+const DSH_STATUS_ICON_SVG = {
+    spinner: '<svg class="web-ring-spin" viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round"><path d="M20 3.75 A16.25 16.25 0 1 1 3.75 20"/></svg>',
+    stopping: '<svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="20" cy="20" r="16.25"/><rect x="15" y="15" width="10" height="10" rx="1.2" fill="currentColor" stroke="none"/></svg>',
+    stopped: '<svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="20" cy="20" r="16.25"/></svg>',
+    failed: '<svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="20" cy="20" r="16.25"/><path d="M13.5 13.5 L26.5 26.5 M26.5 13.5 L13.5 26.5"/></svg>',
+    exited: '<svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="20" cy="20" r="16.25"/><path d="M12.5 20 H27.5 M22.5 14.5 L28 20 L22.5 25.5"/></svg>',
+    unhealthy: '<svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="20" cy="20" r="16.25"/><path d="M20 11.5 V20.5 M20 24.5 V25.5"/></svg>',
+};
+
 class DshWebRenderer {
     constructor() {
         this._frames = new Map(); // instance id → iframe element
@@ -153,8 +167,10 @@ class DshWebRenderer {
                 this._showLoading(panel, {
                     title: 'Interface failed to load',
                     lines: ['instance:  ' + id, 'The embedded interface reported a load error.'],
-                    showReload: true, reloadId: id,
+                    showReload: true, reloadId: id, icon: 'none',
                 });
+                const failedLive = (window.state.instances || []).find((entry) => entry && entry.id === id);
+                if (failedLive && this._presentationFor(failedLive)) this._showPresentationLoading(panel, failedLive);
             }
         };
         if (typeof frame.addEventListener === 'function') {
@@ -166,7 +182,7 @@ class DshWebRenderer {
             this._showLoading(panel, {
                 title: 'Loading interface…',
                 lines: ['instance:  ' + id],
-                showReload: false, reloadId: id,
+                showReload: false, reloadId: id, icon: 'spinner',
             });
         }
         this._clearFrameLoadingTimer(id);
@@ -176,11 +192,27 @@ class DshWebRenderer {
                 this._showLoading(panel, {
                     title: 'Loading interface…',
                     lines: ['instance:  ' + id, 'The interface is taking a long time to load.'],
-                    showReload: true, reloadId: id,
+                    showReload: true, reloadId: id, icon: 'spinner',
                 });
             }
         }, 5000));
         if (typeof navigate === 'function') navigate();
+        // Shared single-surface rule: an active navigation that is still loading
+        // shows only the loading card; the iframe document loads hidden until its
+        // own generation's load event readies it (never a 50/50 split).
+        if (window.state && window.state.activeInst === id) {
+            const loadingLive = (window.state.instances || []).find((entry) => entry && entry.id === id);
+            if (loadingLive && this._presentationFor(loadingLive) && this._navStateFor(id) !== 'ready') {
+                frame.hidden = true;
+                const framesHost = panel && panel.querySelector('#dsh-frames');
+                if (framesHost) framesHost.hidden = true;
+                if (panel) this._showLoading(panel, {
+                    title: 'Loading interface…',
+                    lines: ['instance:  ' + id, 'The interface is still loading.'],
+                    showReload: false, reloadId: id, icon: 'spinner',
+                });
+            }
+        }
     }
     // Manual Reload / Retry: re-acquire the CURRENT tracked iframe and
     // start a fresh generation. Never writes backend process state.
@@ -204,41 +236,76 @@ class DshWebRenderer {
     _showPresentationLoading(panel, inst) {
         const pres = this._presentationFor(inst);
         if (!pres || !panel) return false;
-        if (pres.status === 'running' && this._currentFrame && this._currentFrame.dataset && this._currentFrame.dataset.src) {
-            const navState = this._navStateFor(inst ? inst.id : null);
-            if (navState === 'ready') {
-                this._hideLoading(panel);
-            } else if (navState === 'loading') {
-                this._showLoading(panel, {
-                    title: 'Loading interface…',
-                    lines: ['instance:  ' + inst.id],
-                    showReload: false, reloadId: inst.id,
-                });
-            } else if (navState === 'error') {
-                this._showLoading(panel, {
-                    title: 'Interface failed to load',
-                    lines: ['instance:  ' + inst.id, 'The embedded interface reported a load error.'],
-                    showReload: true, reloadId: inst.id,
-                });
-            } else {
-                // idle with a src assigned: no current-generation load has
-                // been observed yet, so stay in frame loading.
-                this._showLoading(panel, {
-                    title: 'Loading interface…',
-                    lines: ['instance:  ' + inst.id],
-                    showReload: false, reloadId: inst.id,
-                });
+        const frame = (this._frames && inst && this._frames.get(inst.id)) || null;
+        const framesHost = panel.querySelector('#dsh-frames');
+        const hasLiveSrc = !!(frame && frame.isConnected && frame.dataset && frame.dataset.src);
+        const detailLines = [pres.description, ...(pres.lines || [])].filter(Boolean);
+        if (frame && frame.style && pres.status !== 'stopping') frame.style.pointerEvents = '';
+        if (pres.status === 'running') {
+            if (hasLiveSrc) {
+                const navState = this._navStateFor(inst.id);
+                if (navState === 'ready') {
+                    if (framesHost) framesHost.hidden = false;
+                    frame.hidden = false;
+                    this._hideLoading(panel);
+                    return true;
+                }
+                if (framesHost) framesHost.hidden = true;
+                frame.hidden = true;
+                if (navState === 'error') {
+                    this._showLoading(panel, {
+                        title: 'Interface failed to load',
+                        lines: ['instance:  ' + inst.id, 'The embedded interface reported a load error.'],
+                        showReload: true, reloadId: inst.id, icon: 'none',
+                    });
+                } else {
+                    this._showLoading(panel, {
+                        title: 'Loading interface…',
+                        lines: ['instance:  ' + inst.id, 'The interface is still loading.'],
+                        showReload: false, reloadId: inst.id, icon: 'spinner',
+                    });
+                }
+                return true;
             }
+            // Process running, address not delivered yet: single status card.
+            if (framesHost) framesHost.hidden = true;
+            if (frame) frame.hidden = true;
+            this._showLoading(panel, { title: pres.panelTitle, lines: detailLines, icon: 'spinner' });
             return true;
         }
         if (pres.status === 'unhealthy') {
-            this._hideLoading(panel);
+            if (hasLiveSrc) {
+                // PLAN §4.2: keep the iframe, show the health reason as a slim
+                // banner above it (compact = flex:0 0 auto, not a 50% peer).
+                if (framesHost) framesHost.hidden = false;
+                frame.hidden = false;
+                this._showLoading(panel, { title: pres.panelTitle, lines: detailLines, compact: true, icon: 'none' });
+            } else {
+                if (framesHost) framesHost.hidden = true;
+                this._showLoading(panel, { title: pres.panelTitle, lines: detailLines, icon: 'unhealthy' });
+            }
             return true;
         }
-        if (pres.status === 'stopping' && this._currentFrame) {
-            this._currentFrame.style.pointerEvents = 'none';
+        if (pres.status === 'stopping') {
+            if (hasLiveSrc) {
+                if (framesHost) framesHost.hidden = false;
+                frame.hidden = false;
+                frame.style.pointerEvents = 'none';
+                this._showLoading(panel, { title: pres.panelTitle, lines: detailLines, compact: true, icon: 'none' });
+            } else {
+                if (framesHost) framesHost.hidden = true;
+                if (frame) frame.hidden = true;
+                this._showLoading(panel, { title: pres.panelTitle, lines: detailLines, icon: 'stopping' });
+            }
+            return true;
         }
-        this._showLoading(panel, { title: pres.panelTitle, lines: pres.lines });
+        // starting / stopped / failed / exited / unknown: single full status card,
+        // no iframe shown, one shared ring-family icon slot. Only starting spins.
+        if (framesHost) framesHost.hidden = true;
+        if (frame) frame.hidden = true;
+        const stateIcon = pres.status === 'starting' ? 'spinner'
+            : ((pres.status === 'stopped' || pres.status === 'failed' || pres.status === 'exited') ? pres.status : 'none');
+        this._showLoading(panel, { title: pres.panelTitle, lines: detailLines, icon: stateIcon });
         return true;
     }
 
@@ -300,6 +367,7 @@ class DshWebRenderer {
         this._currentFrame = frame;
         this._startPolling(session, dshPanel, frame);
         this._startScopeMonitoring(session, dshPanel, dshWarning);
+        if (inst && this._presentationFor(inst)) this._showPresentationLoading(dshPanel, inst);
     }
 
     // teardownStopped — the single truth for what "this instance is
@@ -342,7 +410,7 @@ class DshWebRenderer {
         // `stopped` activation keeps today's exact placeholder.
         const pres = this._presentationFor(session.instance);
         if (pres) {
-            this._showLoading(dshPanel, { title: pres.panelTitle, lines: pres.lines });
+            this._showPresentationLoading(dshPanel, session.instance);
             if (pres.status === 'failed') this._checkMissingDsh(session.instance);
             return;
         }
@@ -513,6 +581,17 @@ class DshWebRenderer {
             reloadBtn.hidden = true;
             el.appendChild(reloadBtn);
         }
+        let iconSlot = el.querySelector('.web-status-icon');
+        if (!iconSlot) {
+            iconSlot = document.createElement('div');
+            iconSlot.className = 'web-status-icon';
+            iconSlot.id = 'dsh-status-icon';
+            iconSlot.setAttribute('aria-hidden', 'true');
+            iconSlot.hidden = true;
+            const titleEl = el.querySelector('.dsh-loading-title');
+            if (titleEl) el.insertBefore(iconSlot, titleEl);
+            else el.appendChild(iconSlot);
+        }
         return el;
     }
 
@@ -533,6 +612,30 @@ class DshWebRenderer {
                 }
             }
         }
+        // Shared presentation passes an explicit `icon` key ('spinner' or a static
+        // ring-family key or 'none') and uses ONLY the unified .web-status-icon slot;
+        // legacy hosts without an `icon` key keep their original spinner element.
+        const isSharedIcon = !!(info && Object.prototype.hasOwnProperty.call(info, 'icon'));
+        const iconKey = isSharedIcon && DSH_STATUS_ICON_SVG[info.icon] ? info.icon : '';
+        const iconEl = el.querySelector('.web-status-icon');
+        if (iconEl) {
+            if (iconKey) {
+                iconEl.dataset.icon = iconKey;
+                if (iconEl.dataset.iconKey !== iconKey) {
+                    iconEl.dataset.iconKey = iconKey;
+                    iconEl.innerHTML = DSH_STATUS_ICON_SVG[iconKey];
+                }
+                iconEl.hidden = false;
+            } else if (!iconEl.hidden || iconEl.dataset.icon) {
+                iconEl.hidden = true;
+                delete iconEl.dataset.icon;
+                delete iconEl.dataset.iconKey;
+                iconEl.innerHTML = '';
+            }
+        }
+        el.dataset.compact = (info && info.compact) ? 'true' : 'false';
+        const spinnerEl = el.querySelector('.dsh-loading-spinner');
+        if (spinnerEl) spinnerEl.hidden = isSharedIcon ? true : !!(info && info.spinner === false);
         el.hidden = false;
     }
 
@@ -694,42 +797,17 @@ class DshWebRenderer {
         tick();
     }
 
-    // _tokenizeIframeSrc: iframe URL token handling for remote mode.
-    // The browser session credential is an HttpOnly lease cookie the page
-    // can never read, and login flows carry no ?token= in the address bar
-    // (T25 strips it at load), so the SERVER appends ?token= to iframe_src
-    // itself when the proxy's token gate is on (handleInstanceDshInfo) —
-    // the embed is a dedicated origin and its FIRST navigation must carry
-    // the credential. Here we only:
-    //   - accept a server-tokenized src (no warning, no double-append);
-    //   - warn when a remote page ends up with a token-less src (the
-    //     proxy's mandatory gate will 401 that first navigation).
-    // The address-bar token fallback this function used to carry is GONE
-    // (T24, disposing T25 arbitration F3): after T25 no master token
-    // survives in location.search, so the branch could never fire again,
-    // and leaving it in would mean page JS still hunts a master token in
-    // order to build a credential URL.
-    // Locally the iframe stays token-free (loopback clients bypass the
-    // gate). The proxy validates the first navigation, syncs the HttpOnly
-    // cookie on its own origin, and 302-redirects to a token-free URL, so
-    // the embedded document never KEEPS the credential in its
-    // location.search.
+    // _tokenizeIframeSrc: verify that a remote iframe src carries a server-minted
+    // credential, never minting or editing anything in page JS. Since T45 the
+    // server (handleInstanceDshInfo) appends a one-shot dsh lease parameter
+    // (mw_lease=, authq.LeaseQueryParam) instead of a master credential; the proxy
+    // verifies it on the first navigation, plants its HttpOnly cookie on the embed
+    // origin and redirects to a clean URL. Legacy server-tokenized links with a
+    // token= query parameter are also accepted. Locally no query credential is needed.
     _tokenizeIframeSrc(src) {
-        // Remote detection: window.isRemoteAccess() (framework.js,
-        // single source of truth; loopback IPv4/IPv6 literals included).
         if (window.isRemoteAccess()) {
-            if (src.indexOf('token=') !== -1) {
-                this._remoteAuthMissing = false;
-                return src;
-            }
-            // Remote page with a token-less src: the server issued no
-            // credential for it, so the proxy's mandatory token gate will
-            // 401 the first iframe navigation. Keep the frame hidden behind
-            // the loading placeholder and surface a hint
-            // (REVIEW-2026-08-15.md #13). The only browser-side recovery
-            // is a fresh login and the FULL page reload it performs — that
-            // reload re-runs this poll against a re-issued iframe_src.
-            this._remoteAuthMissing = true;
+            const hasCredential = typeof src === 'string' && /[?&](?:mw_lease|token)=/.test(src);
+            this._remoteAuthMissing = !hasCredential;
             return src;
         }
         this._remoteAuthMissing = false;

@@ -1415,6 +1415,7 @@
             height: 8px;
             border-radius: 50%;
             display: inline-block;
+            flex: 0 0 auto;
         }
 
         /* Unified kind badge (issue #70): one base style shared by the
@@ -1448,7 +1449,7 @@
            Shown while the upstream server is starting; info lines mirror the
            debug bar (instance/upstream/proxy/worktree) so the user can see
            what is being waited on. */
-        #opencode-loading { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--text-secondary, #586069); font-size: 13px; padding: 12px; box-sizing: border-box; }
+        #opencode-loading { flex: 1; min-height: 0; display: grid; grid-template-rows: minmax(0, 22%) 36px auto auto auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); align-content: start; justify-items: center; align-items: start; row-gap: 10px; color: var(--text-secondary, #586069); font-size: 13px; padding: 12px; box-sizing: border-box; overflow-y: auto; }
         #opencode-loading[hidden] { display: none !important; }
         .opencode-loading-spinner { width: 26px; height: 26px; border: 3px solid rgba(9,105,218,0.2); border-top-color: #0969da; border-radius: 50%; animation: opencode-loading-spin 0.8s linear infinite; }
         @keyframes opencode-loading-spin { to { transform: rotate(360deg); } }
@@ -1499,7 +1500,7 @@
             text-align: center;
             box-shadow: var(--dialog-shadow);
         }
-        #dsh-loading { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--text-secondary, #586069); font-size: 13px; padding: 12px; box-sizing: border-box; }
+        #dsh-loading { flex: 1; min-height: 0; display: grid; grid-template-rows: minmax(0, 22%) 36px auto auto auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); align-content: start; justify-items: center; align-items: start; row-gap: 10px; color: var(--text-secondary, #586069); font-size: 13px; padding: 12px; box-sizing: border-box; overflow-y: auto; }
         #dsh-loading[hidden] { display: none !important; }
         .dsh-loading-spinner { width: 26px; height: 26px; border: 3px solid rgba(9,105,218,0.2); border-top-color: #0969da; border-radius: 50%; animation: opencode-loading-spin 0.8s linear infinite; }
         .dsh-loading-title { font-size: 14px; font-weight: 600; }
@@ -1510,6 +1511,61 @@
         #dsh-scope-warning { flex: 0 0 auto; width: 100%; box-sizing: border-box; padding: 6px 12px; font-size: 12px; line-height: 1.4; color: #7c2d12; background: #ffedd5; border-bottom: 1px solid #fdba74; word-break: break-all; }
         #dsh-scope-warning[hidden] { display: none !important; }
         #dsh-scope-warning.dsh-warning-danger { color: var(--danger-text); background: var(--danger-bg); border-color: var(--danger-border); }
+        /* Issue #167 T21/T24 single-surface follow-up: when shared presentation
+           owns the web main panel, the frames host collapses when its iframe is
+           not shown, and the renderer loading surface switches between a full
+           status card and a compact banner above a retained iframe — never two
+           flex:1 peers splitting the panel 50/50. */
+        #dsh-frames[hidden], #opencode-frames[hidden] { display: none !important; }
+        #dsh-loading[data-compact="true"], #opencode-loading[data-compact="true"] {
+            flex: 0 0 auto;
+            padding: 8px 12px;
+            gap: 6px;
+            border-bottom: 1px solid var(--border-color);
+        }
+        #dsh-loading[data-compact="true"] .dsh-loading-spinner,
+        #opencode-loading[data-compact="true"] .opencode-loading-spinner {
+            display: none;
+        }
+        .dsh-loading-spinner[hidden], .opencode-loading-spinner[hidden] { display: none !important; }
+
+        /* Unified ring-family status icon slot (2026-12-24 owner design revision,
+           design/status-icon-family.png): one 36px box, viewBox 40, r=16.25,
+           stroke 3.6 — loading arc and static emblems share the exact ring
+           geometry. Pure currentColor stroke on the card surface with NO
+           background fill or border box; SVG is aria-hidden (title has text). */
+        .web-status-icon {
+            width: 36px;
+            height: 36px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex: 0 0 auto;
+        }
+        .web-status-icon[hidden] { display: none !important; }
+        .web-status-icon svg { display: block; width: 36px; height: 36px; }
+        .web-status-icon[data-icon="spinner"] { color: var(--status-starting); }
+        .web-status-icon[data-icon="stopping"] { color: var(--status-stopping); }
+        .web-status-icon[data-icon="stopped"] { color: var(--status-stopped); }
+        .web-status-icon[data-icon="failed"] { color: var(--status-failed); }
+        .web-status-icon[data-icon="exited"] { color: var(--status-exited); }
+        .web-status-icon[data-icon="unhealthy"] { color: var(--status-unhealthy); }
+        .web-ring-spin { animation: opencode-loading-spin 0.9s linear infinite; transform-origin: 50% 50%; }
+        /* Icon position lock (owner detail 2026-12-24): explicit fixed grid tracks
+           keep icon in row 2 (36px) below the fixed 22% top band while text lines
+           below change height. Bottom minmax(0,1fr) row absorbs free space first;
+           align-content:start + overflow-y:auto prevent overflow from moving it.
+           Compact banners use flex again so grid-row lines are ignored there. */
+        .web-status-icon, .dsh-loading-spinner, .opencode-loading-spinner { grid-row: 2; align-self: center; justify-self: center; }
+        .dsh-loading-title, .opencode-loading-title { grid-row: 3; justify-self: center; }
+        .dsh-loading-info, .opencode-loading-info { grid-row: 4; justify-self: center; align-self: start; }
+        #dsh-loading > .web-loading-reload, #opencode-loading > .web-loading-reload { grid-row: 5; justify-self: center; }
+        #dsh-loading[data-compact="true"], #opencode-loading[data-compact="true"] {
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            overflow-y: visible;
+        }
+        #dsh-loading[data-compact="true"] .web-status-icon,
+        #opencode-loading[data-compact="true"] .web-status-icon { display: none; }
 
         .status-running {
             background: var(--status-running);
@@ -1539,24 +1595,11 @@
             background: var(--status-stopping);
         }
 
-        /* Visible status label on tabs (PLAN §5.1): status is never
-           conveyed by colour alone, and the glyph stays aria-hidden. */
-        .tab-status-label {
-            font-size: 11px;
-            font-weight: 600;
-            white-space: nowrap;
-        }
-
-        .tab-status-glyph {
-            font-size: 12px;
-            line-height: 1;
-        }
-
-        .tab-status-glyph.status-stopping {
-            /* Ring-plus-square stopping glyph: blue like the other
-               in-progress states, distinguished by shape and label. */
-            color: var(--status-stopping);
-        }
+        /* Tab presentation (2026-12-24 owner revision): classic 8 px status dot
+           + kind badge + instance name (no visible status text on the tab); the
+           seven .status-* background tokens above colour every dot including
+           starting (previously missing for starting). Status English text lives
+           in the tab's title and aria-label. */
 
         /* Shared lifecycle status panel: one repainted surface for every
            web kind, positioned over the workspace when no live frame owns
@@ -1609,7 +1652,8 @@
         @media (prefers-reduced-motion: reduce) {
             .instance-status-spinner,
             .dsh-loading-spinner,
-            .opencode-loading-spinner {
+            .opencode-loading-spinner,
+            .web-ring-spin {
                 animation: none;
             }
         }
@@ -7676,17 +7720,21 @@
             const isWeb = !!(inst && WEB_UI_KINDS.includes(inst.kind));
             // Issue #167 T22: missing replacement target — keep the local
             // placeholder visible with a manual Retry instead of letting
-            // the ordinary selection correction jump elsewhere.
+            // the ordinary selection correction jump elsewhere. It is the
+            // ONLY visible surface in that branch: hide both web panels so
+            // their absolute inset:0 frames cannot cover the placeholder.
             if (pendingReplacementFor(state.activeInst)) {
                 if (lifecycleElapsedTimer) { clearInterval(lifecycleElapsedTimer); lifecycleElapsedTimer = null; }
                 panel.hidden = false;
                 panel.dataset.status = "replaced";
+                panel.removeAttribute("data-mode");
                 panel.setAttribute("role", "status");
                 panel.setAttribute("aria-label", "Replacement target unavailable");
                 panel.innerHTML =
                     '<div class="instance-status-title">Replacement target unavailable</div> ' +
                     '<div class="instance-status-detail">The replacement target is not available yet. The previous instance is kept as a placeholder.</div> ' +
                     '<button onclick="retryReplacementContinuation()" title="Retry">Retry</button>';
+                hideWebPanels();
                 return;
             }
             // Only starting needs a live elapsed repaint; stop the ticker
@@ -7700,29 +7748,21 @@
                     else if (lifecycleElapsedTimer) { clearInterval(lifecycleElapsedTimer); lifecycleElapsedTimer = null; }
                 }, 1000);
             }
-            if (!isWeb) { panel.hidden = true; panel.innerHTML = ""; panel.removeAttribute("data-status"); return; }
-            const pres = lifecyclePresentation(inst);
-            // A running instance with a loaded frame owns the workspace;
-            // keep the status panel out of the way (renderers re-sync it
-            // when a frame navigates).
+            // One surface only: outside the missing-replacement placeholder the
+            // active web renderer's own loading/status overlay paints the shared
+            // presentation (starting/loading/unhealthy/stopping/terminal). Never
+            // leave #instance-status-panel visible beside or beneath #dsh-panel
+            // or #opencode-panel (transparent absolute panels stacked on it).
+            panel.hidden = true;
+            panel.innerHTML = "";
+            panel.removeAttribute("data-status");
+            if (!isWeb) return;
+            const kindPanel = document.getElementById(inst.kind === "dsh-web" ? "dsh-panel" : "opencode-panel");
+            if (kindPanel) kindPanel.hidden = false;
             const renderer = (window.KindRenderers || {})[inst.kind];
-            const frame = renderer && renderer._frames ? renderer._frames.get(inst.id) : null;
-            if (inst.status === "running" && frame && frame.isConnected && frame.dataset && frame.dataset.src) {
-                panel.hidden = true; panel.innerHTML = ""; panel.removeAttribute("data-status"); return;
+            if (kindPanel && renderer && typeof renderer._showPresentationLoading === "function") {
+                renderer._showPresentationLoading(kindPanel, inst);
             }
-            panel.hidden = false;
-            panel.dataset.status = pres.status;
-            panel.setAttribute("role", "status");
-            panel.setAttribute("aria-label", pres.tabAriaLabel);
-            const spinner = (pres.status === "starting" || pres.status === "stopping")
-                ? '<div class="instance-status-spinner" aria-hidden="true"></div>' : "";
-            const detailLines = [pres.description, ...pres.lines];
-            if (pendingNotice) detailLines.push(pendingNotice.text);
-            const detail = detailLines.filter(Boolean).map(escapeHtml).join("\n");
-            panel.innerHTML = spinner +
-                '<div class="instance-status-title">' + escapeHtml(pres.panelTitle) + '</div> ' +
-                (pres.status === "starting" ? '<div class="instance-status-elapsed">Elapsed: ' + pres.elapsed + 's</div> ' : "") +
-                '<div class="instance-status-detail">' + detail + '</div>';
         }
 
         function renderTabs() {
@@ -7786,12 +7826,16 @@
                     tabTitle: (i.status || "Unknown") + " — " + displayName + " (Drag to reorder; double-click to rename)",
                     tabAriaLabel: (i.status || "Unknown") + ": " + displayName,
                 };
-                const glyphHtml = `<span class="tab-status-glyph ${statusClass}" aria-hidden="true">${pres.glyph}</span><span class="tab-status-label">${escapeHtml(pres.label)}</span>`;
+                // 2026-12-24 owner design revision: classic status dot + kind badge
+                // + instance name only (no visible status text, no unicode glyph on
+                // tabs — status-* background tokens colour the 8px dot directly,
+                // including starting). English status stays in title / aria-label.
+                const badgeHtml = i.kind === 'opencode-web' ? '<span class="kind-badge kind-badge-oc">OC</span>' : (i.kind === 'dsh-web' ? '<span class="kind-badge kind-badge-dsh" title="DeepSeek Harness web UI">DS</span>' : '');
+                const tabInner = `<span class="tab-status ${statusClass}" aria-hidden="true"></span> ${badgeHtml} ${escapeHtml(displayName)}`;
                 if (isRenaming) {
                     return `
             <div class="tab ${isActive ? 'active' : ''}" data-instance-id="${i.id}" data-status="${escapeHtml(pres.status)}" title="${escapeHtml(pres.tabTitle)}" aria-label="${escapeHtml(pres.tabAriaLabel)}" onclick="selectInstance('${i.id}')">
               <span class="tab-status ${statusClass}" aria-hidden="true"></span>
-              ${glyphHtml}
               <input id="rename-input-${i.id}" class="tab-rename-input"
                 value="${renameValueEsc}"
                 onkeydown="handleRenameKeydown('${i.id}', event)"
@@ -7814,13 +7858,7 @@
                  ondragleave="handleDragLeave(event)"
                  ondrop="handleDrop('${i.id}', event)"
                  title="${escapeHtml(pres.tabTitle)}"
-                 aria-label="${escapeHtml(pres.tabAriaLabel)}">
-              <span class="tab-status ${statusClass}" aria-hidden="true"></span>
-              ${glyphHtml}
-              ${i.kind === 'opencode-web' ? '<span class="kind-badge kind-badge-oc">OC</span>' : ''}
-              ${i.kind === 'dsh-web' ? '<span class="kind-badge kind-badge-dsh" title="DeepSeek Harness web UI">DS</span>' : ''}
-               ${escapeHtml(displayName)}
-            </div>
+                 aria-label="${escapeHtml(pres.tabAriaLabel)}">${tabInner}</div>
           `;
             }).join("");
 
@@ -8009,6 +8047,12 @@
                 // placeholder; do not repaint it as a terminal session.
                 // Guarded for source-slice harnesses (see renderTabs).
                 const pendingReplacement = typeof pendingReplacementFor === 'function' && !!pendingReplacementFor(state.activeInst);
+                // Keep the bottom transport label live across refresh ticks for
+                // web kinds too (previously only set once at select time, so it
+                // stayed stuck on "starting..." forever). Text only — no layout change.
+                if (isWeb && !pendingReplacement && inst && typeof updateStatus === "function" && typeof instanceStatusLabel === "function") {
+                    updateStatus(instanceStatusLabel(inst, isOC ? 'opencode web ui' : 'dsh web ui'));
+                }
                 empty.style.display = "none";
                 // The refresh / scroll-to-bottom shortcuts overlay the
                 // terminal's top-right corner; they are meaningless for the
@@ -8053,6 +8097,7 @@
                 // previous worktree's keep-alive iframe covers the empty
                 // state (issue #101).
                 hideWebPanels();
+                if (typeof updateStatus === "function") updateStatus("idle");
                 if (controls) controls.classList.toggle("oc-hidden", true);
                 actions.classList.remove("visible");
             }
@@ -8286,7 +8331,7 @@
                 hideWebPanels();
                 renderer.activate(session, document.getElementById('workspace'));
                 if (kind === 'opencode-web') {
-                    updateStatus('opencode web ui');
+                    updateStatus(instanceStatusLabel(inst, 'opencode web ui'));
                 }
                 if (kind === 'dsh-web') {
                     updateStatus(instanceStatusLabel(inst, 'dsh web ui'));
