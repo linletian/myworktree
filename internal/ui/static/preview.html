@@ -29,6 +29,8 @@
             --error-bg: #ffebe9;
             --error-text: #cf222e;
             --loading-text: #656d76;
+            --checker-a: #ffffff;
+            --checker-b: #e5e5e5;
         }
         @media (prefers-color-scheme: dark) {
             :root {
@@ -55,6 +57,8 @@
                 --error-bg: #3a1a1a;
                 --error-text: #f85149;
                 --loading-text: #8b949e;
+                --checker-a: #161b22;
+                --checker-b: #2a2f36;
             }
         }
         * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -245,6 +249,16 @@
         }
         #content .preview-image {
             display: block; max-width: 100%; max-height: 100%;
+            /* Photoshop-style checkerboard behind the image: only
+               transparent pixels reveal it; opaque images are unaffected. */
+            background-color: var(--checker-a);
+            background-image:
+                linear-gradient(45deg, var(--checker-b) 25%, transparent 25%),
+                linear-gradient(-45deg, var(--checker-b) 25%, transparent 25%),
+                linear-gradient(45deg, transparent 75%, var(--checker-b) 75%),
+                linear-gradient(-45deg, transparent 75%, var(--checker-b) 75%);
+            background-size: 16px 16px;
+            background-position: 0 0, 0 8px, 8px -8px, -8px 0px;
         }
     </style>
 </head>
