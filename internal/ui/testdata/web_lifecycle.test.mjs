@@ -3246,7 +3246,7 @@ contract("contract: status card icon row position is locked against variable tex
   checker.check(() => assert.match(cssRuleBlock(".web-status-icon,"), /grid-row:\s*2/, "icon slot pinned to grid row 2"));
   checker.check(() => assert.match(cssRuleBlock(".dsh-loading-title,"), /grid-row:\s*3/, "title pinned to grid row 3"));
   checker.check(() => assert.match(cssRuleBlock(".dsh-loading-info,"), /grid-row:\s*4/, "info pinned to grid row 4"));
-  checker.check(() => assert.match(shipped.index, /#dsh-loading\[data-compact="true"\][^{]*\{[^}]*display:\s*flex/, "compact banner overrides grid back to flex"));
+  checker.check(() => assert.match(shipped.index, /#dsh-loading\[data-compact="true"\][^{]*\{[^}]*display:\s*grid[^}]*grid-template-columns:\s*auto auto/, "compact banner uses fixed 2-column icon+text grid on left"));
 
   // DOM stability: switching statuses with different text line counts updates icon in place on the SAME slot element.
   for (const kind of ["dsh-web", "opencode-web"]) {
@@ -3292,4 +3292,208 @@ contract("contract: status card icon row position is locked against variable tex
     }
   }
   checker.assertClean("icon vertical position lock against text line count changes");
+});
+
+// Contract owner: T24 (T26 live defect: reloadFrame threw cross-origin SecurityError on remote embed origins)
+contract("contract: cross-origin iframe Reload falls back to src reassignment without SecurityError and readies current generation", "T24", async () => {
+  const checker = makeChecker();
+  for (const kind of ["dsh-web", "opencode-web"]) {
+    const h = await createHarness();
+    try {
+      const id = `xorigin-reload-${kind}`;
+      const infoUrl = kind === "dsh-web" ? "dshInfoByID" : "ocInfoByID";
+      h.controller[infoUrl][id] = { iframe_src: `/synthetic/xorigin-${kind}/`, host: "", port: "19099", version: "1.0.0" };
+      h.seed([makeInstance(id, kind, "running")]);
+      await h.select(id, 600);
+      const frame = h.currentFrame(kind, id);
+      assert.ok(frame, `${kind}: frame created`);
+      fireFrameEvent(frame, "load");
+      await settle();
+      checker.check(() => assert.equal(isFrameLoadingShown(h), false, `${kind}: initial frame ready`));
+      const genBefore = h.renderers[kind]._navStateFor(id);
+      void genBefore;
+
+      // Simulate real Chromium cross-origin WindowProxy: reading .location throws SecurityError.
+      const crossWin = {};
+      Object.defineProperty(crossWin, "location", {
+        get() { const err = new Error("Blocked a frame with origin from accessing a cross-origin frame."); err.name = "SecurityError"; throw err; },
+        configurable: true,
+      });
+      Object.defineProperty(frame, "contentWindow", { value: crossWin, configurable: true });
+      const writesBefore = h.totalIframeNavActions();
+      const navBefore = h.renderers[kind]._navSessions.get(id).navigationGeneration;
+      const renderer = h.renderers[kind];
+      let threw = null;
+      try { renderer.reloadFrame(id); } catch (e) { threw = e; }
+      checker.check(() => assert.equal(threw, null, `${kind}: reloadFrame must NOT throw cross-origin SecurityError (got ${threw && threw.message})`));
+      checker.check(() => assert.equal(h.renderers[kind]._navSessions.get(id).navigationGeneration, navBefore + 1, `${kind}: new navigationGeneration started despite cross-origin fallback`));
+      checker.check(() => assert.equal(isFrameLoadingShown(h), true, `${kind}: loading overlay shown while cross-origin frame reloads`));
+      checker.check(() => assert.ok(h.totalIframeNavActions() > writesBefore, `${kind}: fallback performed a real iframe src navigation action`));
+      checker.check(() => assert.equal(findTab(h, id) && findTab(h, id).dataset.status, "running", `${kind}: process status stays Running during frame reload`));
+
+      const curFrame = h.currentFrame(kind, id);
+      fireFrameEvent(curFrame, "load");
+      await settle();
+      checker.check(() => assert.equal(isFrameLoadingShown(h), false, `${kind}: current generation load readies cross-origin reload`));
+      checker.check(() => assert.ok(curFrame && curFrame.hidden === false, `${kind}: iframe visible after cross-origin reload ready`));
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+  checker.assertClean("cross-origin iframe Reload src fallback");
+});
+
+// Contract owner: T24 (T26 live defect: 5s long-loading Reload hint was overwritten by next 500ms/2s tick and poll re-showed loading frame)
+contract("contract: long-loading Reload hint survives periodic status repaints and keeps loading iframe hidden until ready", "T24", async () => {
+  const checker = makeChecker();
+  for (const kind of ["dsh-web", "opencode-web"]) {
+    const h = await createHarness();
+    try {
+      const id = `long-load-persist-${kind}`;
+      const infoUrl = kind === "dsh-web" ? "dshInfoByID" : "ocInfoByID";
+      h.controller[infoUrl][id] = { iframe_src: `/synthetic/long-load-${kind}/`, host: "", port: "19099", version: "1.0.0" };
+      h.seed([makeInstance(id, kind, "running")]);
+      await h.select(id, 600);
+      const ov = () => h.document.getElementById(kind === "dsh-web" ? "dsh-loading" : "opencode-loading");
+      const reloadBtn = () => ov().querySelector(".web-loading-reload");
+      const frame0 = h.currentFrame(kind, id);
+      checker.check(() => assert.ok(frame0, `${kind}: frame exists`));
+      if (frame0) fireFrameEvent(frame0, "load");
+      await settle();
+      const renderer = h.renderers[kind];
+      const genBeforeManual = renderer._navSessions.get(id).navigationGeneration;
+      renderer.reloadFrame(id);
+      const genAfterManual = renderer._navSessions.get(id).navigationGeneration;
+      checker.check(() => assert.equal(genAfterManual, genBeforeManual + 1, `${kind}: manual reload opened new generation`));
+
+      // Advance clock past 5s timer so long-loading timer fires.
+      h.clock.advance(5300);
+      await settle(10);
+      const visibleReloadAtTimer = () => {
+        const b = reloadBtn();
+        return !!(b && !b.hidden);
+      };
+      checker.check(() => assert.ok(visibleReloadAtTimer(), `${kind}: Reload button visible immediately after 5s timer`));
+
+      // Simulate repeated periodic poll ticks and status repaints (every ~500ms over next 3s)
+      for (let step = 0; step < 6; step++) {
+        h.clock.advance(500);
+        await settle(10);
+        checker.check(() => {
+          const curFrame = h.currentFrame(kind, id);
+          assert.ok(visibleReloadAtTimer(), `${kind}: Reload button STILL visible after +${(step + 1) * 500}ms periodic repaint (tick ${step + 1})`);
+          assert.match(ov().textContent, /taking a long time to load/, `${kind}: long-loading copy preserved across periodic repaint (tick ${step + 1})`);
+          assert.ok(curFrame && curFrame.hidden === true, `${kind}: loading iframe remains hidden during periodic repaint (tick ${step + 1})`);
+          assert.equal(findTab(h, id) && findTab(h, id).dataset.status, "running", `${kind}: process tab stays Running throughout document loading`);
+        });
+      }
+
+      // Click real Reload button -> new generation, timer resets (showReload false until new 5s timer), then current load readies
+      reloadBtn().click();
+      await settle(10);
+      checker.check(() => assert.equal(renderer._navSessions.get(id).navigationGeneration, genAfterManual + 1, `${kind}: Reload button click opened the next generation`));
+      const frameAfterClick = h.currentFrame(kind, id);
+      if (frameAfterClick) fireFrameEvent(frameAfterClick, "load");
+      await settle();
+      checker.check(() => assert.equal(ov().hidden, true, `${kind}: loading overlay hidden once current reloaded generation loads`));
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+  checker.assertClean("long-loading Reload hint persistence across ticks");
+});
+
+// Contract owner: T21+T24 (owner-approved v3 banner: design/status-banner-layout.png, left icon + left-aligned text, full-screen cards unchanged)
+contract("contract: retained-iframe Unhealthy and Stopping use left-icon banner without instance line and fall back to centered card without iframe", "T21+T24", async () => {
+  const checker = makeChecker();
+  const compactCss = cssRuleBlock('#dsh-loading[data-compact="true"],');
+  checker.check(() => assert.match(compactCss, /flex:\s*0 0 auto/, "banner keeps flex: 0 0 auto inside panel flex column"));
+  checker.check(() => assert.match(compactCss, /display:\s*grid/, "banner internal layout is grid for icon+text alignment"));
+  checker.check(() => assert.match(compactCss, /grid-template-columns:\s*auto auto minmax\(0, 1fr\)/, "banner columns: icon | title | desc"));
+  checker.check(() => assert.match(shipped.index, /data-banner-tone="unhealthy"\][^{]*\{[^}]*background:\s*var\(--warning-bg\)/, "unhealthy tone uses theme warning background"));
+  checker.check(() => assert.match(shipped.index, /\[data-compact="true"\]\s+\.web-banner-desc\s*\{[^}]*grid-row:\s*1/, "banner desc sits on row 1 beside title"));
+  checker.check(() => assert.match(shipped.index, /\[data-compact="true"\]\s+\.dsh-loading-title[^{]*\{[^}]*align-self:\s*baseline[^}]*font-size:\s*14px[^}]*line-height:\s*20px/, "banner title uses 14px/20px baseline alignment"));
+  checker.check(() => assert.match(shipped.index, /\[data-compact="true"\]\s+\.web-banner-desc[^{]*\{[^}]*align-self:\s*baseline[^}]*font-size:\s*14px[^}]*line-height:\s*20px/, "banner desc uses matching 14px/20px baseline alignment"));
+  const compactIconCss = cssRuleBlock('#dsh-loading[data-compact="true"] .web-status-icon,');
+  checker.check(() => assert.match(compactIconCss, /width:\s*22px/, "compact banner icon slot sized 22px on the left"));
+  checker.check(() => assert.doesNotMatch(compactIconCss, /display:\s*none/, "compact banner icon slot is displayed, not display:none"));
+
+  for (const kind of ["dsh-web", "opencode-web"]) {
+    const h = await createHarness();
+    try {
+      const id = `banner-v3-${kind}`;
+      const infoUrl = kind === "dsh-web" ? "dshInfoByID" : "ocInfoByID";
+      const loadingId = kind === "dsh-web" ? "dsh-loading" : "opencode-loading";
+      const ov = () => h.document.getElementById(loadingId);
+      const titleEl = () => ov().querySelector(`.${kind === "dsh-web" ? "dsh" : "opencode"}-loading-title`);
+      const infoEl = () => ov().querySelector(`.${kind === "dsh-web" ? "dsh" : "opencode"}-loading-info`);
+      const descEl = () => ov().querySelector(".web-banner-desc");
+      const iconEl = () => ov().querySelector(".web-status-icon");
+      const frameOf = () => h.currentFrame(kind, id);
+
+      // Set up running frame first so iframe is ready.
+      h.controller[infoUrl][id] = { iframe_src: `/synthetic/banner-v3-${kind}/`, host: "", port: "19099", version: "1.0.0" };
+      h.seed([makeInstance(id, kind, "running")]);
+      await h.select(id, 600);
+      h.clock.advance(600);
+      await settle(10);
+      if (frameOf()) fireFrameEvent(frameOf(), "load");
+      await settle();
+
+      // 1. Unhealthy with retained iframe -> left icon + banner tone + desc + last_error, no instance: line
+      h.setSnapshot([makeInstance(id, kind, "unhealthy", { last_error: "probe-timeout-banner-v3" })], {}, 2);
+      await h.refresh();
+      checker.check(() => assert.equal(ov().dataset.compact, "true", `${kind}/unhealthy: compact banner mode`));
+      checker.check(() => assert.equal(ov().dataset.bannerTone, "unhealthy", `${kind}/unhealthy: warning banner tone`));
+      checker.check(() => assert.ok(iconEl() && !iconEl().hidden && iconEl().dataset.icon === "unhealthy", `${kind}/unhealthy: static ring-exclamation icon present on left`));
+      checker.check(() => assert.equal(titleEl().textContent, "Unhealthy", `${kind}/unhealthy: title is exact Unhealthy`));
+      checker.check(() => assert.ok(descEl() && !descEl().hidden && descEl().textContent === "The process is still running and can be stopped.", `${kind}/unhealthy: description on right row 1`));
+      checker.check(() => assert.ok(infoEl() && !infoEl().hidden && /last_error:\s*probe-timeout-banner-v3/.test(infoEl().textContent), `${kind}/unhealthy: last_error on row 2`));
+      checker.check(() => assert.doesNotMatch(ov().textContent, /instance:/, `${kind}/unhealthy: no instance: ID debug line in banner`));
+      checker.check(() => assert.ok(frameOf() && frameOf().hidden === false, `${kind}/unhealthy: iframe kept visible`));
+      checker.check(() => assert.notEqual(frameOf().style.pointerEvents, "none", `${kind}/unhealthy: kept iframe remains interactive`));
+
+      // 2. Stopping in progress (no error) with retained iframe -> icon + desc, last_error row hidden (collapses), iframe dimmed & non-interactive
+      h.setSnapshot([makeInstance(id, kind, "stopping")], {}, 3);
+      await h.refresh();
+      checker.check(() => assert.equal(ov().dataset.compact, "true", `${kind}/stopping: compact banner mode`));
+      checker.check(() => assert.equal(ov().dataset.bannerTone, "stopping", `${kind}/stopping: stopping banner tone`));
+      checker.check(() => assert.ok(iconEl() && !iconEl().hidden && iconEl().dataset.icon === "stopping", `${kind}/stopping: ring+square icon on left`));
+      checker.check(() => assert.equal(titleEl().textContent, "Stopping", `${kind}/stopping: title exact Stopping`));
+      checker.check(() => assert.ok(descEl() && !descEl().hidden && /not interactive/.test(descEl().textContent), `${kind}/stopping: non-interactive note beside title`));
+      checker.check(() => assert.ok(infoEl() && infoEl().hidden === true && infoEl().textContent === "", `${kind}/stopping: empty error row hidden cleanly`));
+      checker.check(() => assert.doesNotMatch(ov().textContent, /instance:/, `${kind}/stopping: no instance: line in banner`));
+      checker.check(() => assert.equal(frameOf().style.pointerEvents, "none", `${kind}/stopping: old iframe pointer-events none`));
+
+      // 3. Stopping failed (stop_attempt_failed=true + last_error) -> last_error row shown, Retry Stop enabled, NO fake Attempt N number
+      h.setSnapshot([makeInstance(id, kind, "stopping", { last_error: "SIGTERM timed out 77", stop_attempt_failed: true })], {}, 4);
+      await h.refresh();
+      checker.check(() => assert.ok(infoEl() && !infoEl().hidden && /last_error:.*SIGTERM timed out 77/.test(infoEl().textContent), `${kind}/stopping failed: last_error visible`));
+      checker.check(() => assert.doesNotMatch(ov().textContent, /Attempt\s+\d/i, `${kind}/stopping: no fabricated attempt count`));
+      const retryBtns = collectActionButtons(h).filter((b) => actionLabel(b) === "Retry Stop");
+      checker.check(() => assert.ok(retryBtns.some((b) => buttonEnabled(b)), `${kind}/stopping failed: header Retry Stop button enabled`));
+
+      // 4. Back to running ready -> compact off, opacity restored, interactive again
+      h.setSnapshot([makeInstance(id, kind, "running")], {}, 5);
+      await h.refresh();
+      checker.check(() => assert.equal(ov().hidden, true, `${kind}/running restored: banner hidden when iframe ready`));
+      checker.check(() => assert.notEqual(frameOf().style.opacity, "0.55", `${kind}/running restored: iframe opacity restored from dim`));
+      checker.check(() => assert.notEqual(frameOf().style.pointerEvents, "none", `${kind}/running restored: pointer events restored`));
+      checker.check(() => assert.equal(descEl().textContent, "", `${kind}/running: hidden desc cleared text`));
+
+      // 5. Full-screen card (stopped) untouched: desc hidden & empty, info visible with lines
+      h.setSnapshot([makeInstance(id, kind, "stopped")], {}, 6);
+      await h.refresh();
+      checker.check(() => assert.equal(ov().dataset.compact, "false", `${kind}/stopped: full-screen card mode`));
+      checker.check(() => assert.ok(!ov().hidden && iconEl() && iconEl().dataset.icon === "stopped", `${kind}/stopped: centered stopped card and static ring`));
+      checker.check(() => assert.equal(descEl().hidden, true, `${kind}/stopped: banner desc hidden in full card`));
+      checker.check(() => assert.equal(infoEl().hidden, false, `${kind}/stopped: full card info lines visible`));
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+  checker.assertClean("v3 left-icon banner without instance line and centered full cards unchanged");
 });

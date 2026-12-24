@@ -137,6 +137,7 @@ class DshWebRenderer {
         const session = this._navSessionFor(id);
         session.navigationGeneration += 1;
         session.state = 'loading';
+        session.longLoading = false;
         const generation = session.navigationGeneration;
         frame.dataset.frameState = 'loading';
         this._removeFrameNavHandlers(frame);
@@ -145,6 +146,7 @@ class DshWebRenderer {
             if (this._navSessions.get(id) !== session) return;
             if (this._frames.get(id) !== frame || !frame.isConnected) return;
             session.state = 'ready';
+            session.longLoading = false;
             frame.dataset.frameState = 'ready';
             this._clearFrameLoadingTimer(id);
             // A background instance's load only updates its own nav state:
@@ -161,6 +163,7 @@ class DshWebRenderer {
             if (this._navSessions.get(id) !== session) return;
             if (this._frames.get(id) !== frame || !frame.isConnected) return;
             session.state = 'error';
+            session.longLoading = false;
             frame.dataset.frameState = 'error';
             this._clearFrameLoadingTimer(id);
             if (window.state && window.state.activeInst === id && this._currentFrame === frame && panel) {
@@ -189,11 +192,17 @@ class DshWebRenderer {
         this._frameLoadingTimers.set(id, setTimeout(() => {
             this._frameLoadingTimers.delete(id);
             if (session.state === 'loading' && session.navigationGeneration === generation && this._frames.get(id) === frame && frame.isConnected && panel) {
-                this._showLoading(panel, {
-                    title: 'Loading interface…',
-                    lines: ['instance:  ' + id, 'The interface is taking a long time to load.'],
-                    showReload: true, reloadId: id, icon: 'spinner',
-                });
+                session.longLoading = true;
+                if (typeof window !== 'undefined' && typeof window.renderInstanceStatusPanel === 'function' && window.state && window.state.activeInst === id) {
+                    // Route through shared presentation so subsequent 500ms/2s ticks preserve this exact state.
+                    window.renderInstanceStatusPanel();
+                } else {
+                    this._showLoading(panel, {
+                        title: 'Loading interface…',
+                        lines: ['instance:  ' + id, 'The interface is taking a long time to load.'],
+                        showReload: true, reloadId: id, icon: 'spinner',
+                    });
+                }
             }
         }, 5000));
         if (typeof navigate === 'function') navigate();
@@ -206,11 +215,15 @@ class DshWebRenderer {
                 frame.hidden = true;
                 const framesHost = panel && panel.querySelector('#dsh-frames');
                 if (framesHost) framesHost.hidden = true;
-                if (panel) this._showLoading(panel, {
-                    title: 'Loading interface…',
-                    lines: ['instance:  ' + id, 'The interface is still loading.'],
-                    showReload: false, reloadId: id, icon: 'spinner',
-                });
+                if (panel) {
+                    const sessNow = this._navSessions.get(id);
+                    const isLong = !!(sessNow && sessNow.longLoading);
+                    this._showLoading(panel, {
+                        title: 'Loading interface…',
+                        lines: isLong ? ['instance:  ' + id, 'The interface is taking a long time to load.'] : ['instance:  ' + id, 'The interface is still loading.'],
+                        showReload: isLong, reloadId: id, icon: 'spinner',
+                    });
+                }
             }
         }
     }
@@ -221,16 +234,25 @@ class DshWebRenderer {
         if (!frame || !frame.isConnected) return;
         const panel = document.getElementById('dsh-panel');
         this._beginNavigation(id, frame, panel, () => {
-            if (frame.src) {
+            // Issue #167 T26 D-RELOAD finding: remote embeds load from a dedicated
+            // proxy origin (cross-origin to the main page), so touching
+            // contentWindow.location.reload throws SecurityError synchronously.
+            // Prefer location.reload() when same-origin, and fall back to
+            // reassigning the iframe's own src attribute (allowed cross-origin)
+            // when Location access is denied or absent.
+            let didReload = false;
+            try {
                 if (frame.contentWindow && frame.contentWindow.location && typeof frame.contentWindow.location.reload === 'function') {
                     frame.contentWindow.location.reload();
-                } else if (frame.dataset.src) {
-                    frame.src = frame.dataset.src;
+                    didReload = true;
                 }
-            } else if (frame.dataset.src) {
-                frame.src = frame.dataset.src;
+            } catch (_err) {
+                didReload = false;
             }
-            frame.hidden = false;
+            if (!didReload) {
+                const target = (frame.dataset && frame.dataset.src) || (frame.getAttribute && frame.getAttribute('src')) || frame.src || '';
+                if (target) frame.src = target;
+            }
         });
     }
     _showPresentationLoading(panel, inst) {
@@ -240,7 +262,11 @@ class DshWebRenderer {
         const framesHost = panel.querySelector('#dsh-frames');
         const hasLiveSrc = !!(frame && frame.isConnected && frame.dataset && frame.dataset.src);
         const detailLines = [pres.description, ...(pres.lines || [])].filter(Boolean);
-        if (frame && frame.style && pres.status !== 'stopping') frame.style.pointerEvents = '';
+        const lastErrorLine = pres.lastError ? 'last_error:  ' + pres.lastError : '';
+        if (frame && frame.style) {
+            if (pres.status !== 'stopping') frame.style.pointerEvents = '';
+            if (pres.status !== 'stopping') frame.style.opacity = '';
+        }
         if (pres.status === 'running') {
             if (hasLiveSrc) {
                 const navState = this._navStateFor(inst.id);
@@ -259,10 +285,12 @@ class DshWebRenderer {
                         showReload: true, reloadId: inst.id, icon: 'none',
                     });
                 } else {
+                    const sessLoading = this._navSessions.get(inst.id);
+                    const isLong = !!(sessLoading && sessLoading.longLoading);
                     this._showLoading(panel, {
                         title: 'Loading interface…',
-                        lines: ['instance:  ' + inst.id, 'The interface is still loading.'],
-                        showReload: false, reloadId: inst.id, icon: 'spinner',
+                        lines: isLong ? ['instance:  ' + inst.id, 'The interface is taking a long time to load.'] : ['instance:  ' + inst.id, 'The interface is still loading.'],
+                        showReload: isLong, reloadId: inst.id, icon: 'spinner',
                     });
                 }
                 return true;
@@ -275,11 +303,15 @@ class DshWebRenderer {
         }
         if (pres.status === 'unhealthy') {
             if (hasLiveSrc) {
-                // PLAN §4.2: keep the iframe, show the health reason as a slim
-                // banner above it (compact = flex:0 0 auto, not a 50% peer).
+                // Owner-approved v3 banner (status-banner-layout.png): left 22px
+                // icon + right left-aligned title/desc and last_error; iframe kept below.
                 if (framesHost) framesHost.hidden = false;
                 frame.hidden = false;
-                this._showLoading(panel, { title: pres.panelTitle, lines: detailLines, compact: true, icon: 'none' });
+                this._showLoading(panel, {
+                    title: pres.panelTitle, lines: lastErrorLine ? [lastErrorLine] : [],
+                    compact: true, icon: 'unhealthy', bannerTone: 'unhealthy',
+                    bannerDesc: 'The process is still running and can be stopped.',
+                });
             } else {
                 if (framesHost) framesHost.hidden = true;
                 this._showLoading(panel, { title: pres.panelTitle, lines: detailLines, icon: 'unhealthy' });
@@ -291,7 +323,12 @@ class DshWebRenderer {
                 if (framesHost) framesHost.hidden = false;
                 frame.hidden = false;
                 frame.style.pointerEvents = 'none';
-                this._showLoading(panel, { title: pres.panelTitle, lines: detailLines, compact: true, icon: 'none' });
+                frame.style.opacity = '0.55';
+                this._showLoading(panel, {
+                    title: pres.panelTitle, lines: lastErrorLine ? [lastErrorLine] : [],
+                    compact: true, icon: 'stopping', bannerTone: 'stopping',
+                    bannerDesc: 'The old interface is visible but not interactive.',
+                });
             } else {
                 if (framesHost) framesHost.hidden = true;
                 if (frame) frame.hidden = true;
@@ -592,6 +629,16 @@ class DshWebRenderer {
             if (titleEl) el.insertBefore(iconSlot, titleEl);
             else el.appendChild(iconSlot);
         }
+        let bannerDesc = el.querySelector('.web-banner-desc');
+        if (!bannerDesc) {
+            bannerDesc = document.createElement('div');
+            bannerDesc.className = 'web-banner-desc';
+            bannerDesc.hidden = true;
+            bannerDesc.textContent = '';
+            const infoEl = el.querySelector('.dsh-loading-info');
+            if (infoEl) el.insertBefore(bannerDesc, infoEl);
+            else el.appendChild(bannerDesc);
+        }
         return el;
     }
 
@@ -634,6 +681,16 @@ class DshWebRenderer {
             }
         }
         el.dataset.compact = (info && info.compact) ? 'true' : 'false';
+        const isCompactShared = !!(info && info.compact === true && isSharedIcon);
+        const bannerDesc = el.querySelector('.web-banner-desc');
+        const infoBlock = el.querySelector('.dsh-loading-info');
+        if (bannerDesc) {
+            const descText = isCompactShared && info && typeof info.bannerDesc === 'string' ? info.bannerDesc : '';
+            bannerDesc.textContent = descText;
+            bannerDesc.hidden = !descText;
+        }
+        if (infoBlock) infoBlock.hidden = isCompactShared ? !String(infoBlock.textContent || '').trim() : false;
+        el.dataset.bannerTone = isCompactShared && info && info.bannerTone ? String(info.bannerTone) : '';
         const spinnerEl = el.querySelector('.dsh-loading-spinner');
         if (spinnerEl) spinnerEl.hidden = isSharedIcon ? true : !!(info && info.spinner === false);
         el.hidden = false;
@@ -641,7 +698,11 @@ class DshWebRenderer {
 
     _hideLoading(dshPanel) {
         const el = dshPanel && dshPanel.querySelector('#dsh-loading');
-        if (el) el.hidden = true;
+        if (el) {
+            el.hidden = true;
+            const bd = el.querySelector('.web-banner-desc');
+            if (bd) { bd.textContent = ''; bd.hidden = true; }
+        }
     }
 
     _frameFor(id, dshPanel) {
@@ -766,8 +827,12 @@ class DshWebRenderer {
                                     frame.hidden = false;
                                 });
                             } else {
-                                frame.hidden = false;
-                                if (this._navStateFor(id) === 'ready') this._hideLoading(dshPanel);
+                                if (this._navStateFor(id) === 'ready') {
+                                    frame.hidden = false;
+                                    this._hideLoading(dshPanel);
+                                } else if (!this._presentationFor(((window.state && window.state.instances || []).find((entry) => entry && entry.id === id) || null))) {
+                                    frame.hidden = false;
+                                }
                             }
                         }
                         if (typeof window.renderInstanceStatusPanel === 'function') window.renderInstanceStatusPanel();

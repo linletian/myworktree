@@ -1519,9 +1519,27 @@
         #dsh-frames[hidden], #opencode-frames[hidden] { display: none !important; }
         #dsh-loading[data-compact="true"], #opencode-loading[data-compact="true"] {
             flex: 0 0 auto;
-            padding: 8px 12px;
-            gap: 6px;
+            display: grid;
+            grid-template-columns: auto auto minmax(0, 1fr);
+            grid-template-rows: auto auto;
+            column-gap: 10px;
+            row-gap: 4px;
+            align-items: center;
+            align-content: center;
+            justify-items: start;
+            text-align: left;
+            padding: 10px 20px;
+            background: var(--main-bg);
             border-bottom: 1px solid var(--border-color);
+        }
+        #dsh-loading[data-compact="true"][data-banner-tone="unhealthy"],
+        #opencode-loading[data-compact="true"][data-banner-tone="unhealthy"] {
+            background: var(--warning-bg);
+            border-bottom-color: var(--warning-border);
+        }
+        #dsh-loading[data-compact="true"] .dsh-loading-spinner,
+        #opencode-loading[data-compact="true"] .opencode-loading-spinner {
+            display: none;
         }
         #dsh-loading[data-compact="true"] .dsh-loading-spinner,
         #opencode-loading[data-compact="true"] .opencode-loading-spinner {
@@ -1560,12 +1578,81 @@
         .dsh-loading-title, .opencode-loading-title { grid-row: 3; justify-self: center; }
         .dsh-loading-info, .opencode-loading-info { grid-row: 4; justify-self: center; align-self: start; }
         #dsh-loading > .web-loading-reload, #opencode-loading > .web-loading-reload { grid-row: 5; justify-self: center; }
+        /* Owner-approved v3 banner layout (design/status-banner-layout.png):
+           only Unhealthy / Stopping with a retained iframe use a top strip.
+           Left 22px icon spanning 2 rows; right left-aligned title (+desc on
+           row 1) and optional last_error on row 2. Full-screen cards stay on
+           the locked 6-row grid above untouched. */
+        .web-banner-desc {
+            color: var(--text-secondary);
+            font-family: inherit;
+            font-size: 14px;
+            font-weight: 400;
+            line-height: 20px;
+            text-align: left;
+        }
+        .web-banner-desc[hidden] { display: none !important; }
+        #dsh-loading[data-compact="true"] .web-status-icon,
+        #opencode-loading[data-compact="true"] .web-status-icon {
+            grid-column: 1;
+            grid-row: 1 / span 2;
+            align-self: center;
+            justify-self: start;
+            width: 22px;
+            height: 22px;
+        }
+        #dsh-loading[data-compact="true"] .web-status-icon[hidden],
+        #opencode-loading[data-compact="true"] .web-status-icon[hidden] { display: none !important; }
+        #dsh-loading[data-compact="true"] .web-status-icon svg,
+        #opencode-loading[data-compact="true"] .web-status-icon svg { width: 22px; height: 22px; }
+        #dsh-loading[data-compact="true"] .dsh-loading-title,
+        #opencode-loading[data-compact="true"] .opencode-loading-title {
+            grid-column: 2;
+            grid-row: 1;
+            justify-self: start;
+            align-self: baseline;
+            text-align: left;
+            font-family: inherit;
+            font-size: 14px;
+            font-weight: 600;
+            line-height: 20px;
+            color: var(--text-primary);
+        }
+        #dsh-loading[data-compact="true"] .web-banner-desc,
+        #opencode-loading[data-compact="true"] .web-banner-desc {
+            grid-column: 3;
+            grid-row: 1;
+            justify-self: start;
+            align-self: baseline;
+            font-family: inherit;
+            font-size: 14px;
+            font-weight: 400;
+            line-height: 20px;
+        }
+        #dsh-loading[data-compact="true"] .dsh-loading-info,
+        #opencode-loading[data-compact="true"] .opencode-loading-info {
+            grid-column: 2 / span 2;
+            grid-row: 2;
+            justify-self: start;
+            align-self: center;
+            text-align: left;
+            background: none;
+            border: none;
+            padding: 0;
+            max-width: 100%;
+            font-size: 12px;
+            line-height: 1.5;
+            white-space: normal;
+            word-break: normal;
+            overflow-wrap: break-word;
+        }
+        #dsh-loading[data-compact="true"] .dsh-loading-info[hidden],
+        #opencode-loading[data-compact="true"] .opencode-loading-info[hidden] { display: none !important; }
+        #dsh-loading[data-compact="true"] .web-loading-reload,
+        #opencode-loading[data-compact="true"] .web-loading-reload { display: none !important; }
         #dsh-loading[data-compact="true"], #opencode-loading[data-compact="true"] {
-            display: flex; flex-direction: column; align-items: center; justify-content: center;
             overflow-y: visible;
         }
-        #dsh-loading[data-compact="true"] .web-status-icon,
-        #opencode-loading[data-compact="true"] .web-status-icon { display: none; }
 
         .status-running {
             background: var(--status-running);
