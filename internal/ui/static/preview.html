@@ -476,11 +476,28 @@
         var img = document.createElement('img');
         img.className = 'preview-image';
         img.alt = fileName;
-        img.src = URL.createObjectURL(blob);
-        activeImageObjectURL = img.src;
+        // Capture this render's URL before assigning src and register the
+        // load/error handlers first, so a cached image cannot complete
+        // before they exist. Each handler re-checks the captured URL
+        // against activeImageObjectURL: late events from a replaced,
+        // tab-switched or otherwise superseded image are discarded instead
+        // of changing the current image's state or revoking its URL.
+        var imageURL = URL.createObjectURL(blob);
+        activeImageObjectURL = imageURL;
+        content.setAttribute('data-render-state', 'loading');
+        img.addEventListener('load', function() {
+            if (activeImageObjectURL !== imageURL) return;
+            content.setAttribute('data-render-state', 'complete');
+        });
+        img.addEventListener('error', function() {
+            if (activeImageObjectURL !== imageURL) return;
+            // Reuse the content error path: it revokes this URL, clears
+            // the image cache and removes the broken <img>.
+            showContentLoadError(new Error('Failed to decode image'));
+        });
+        img.src = imageURL;
         wrap.appendChild(img);
         content.appendChild(wrap);
-        content.setAttribute('data-render-state', 'complete');
     }
 
     // Formatting/measurement helpers are deliberately independent of the DOM

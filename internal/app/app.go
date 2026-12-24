@@ -2272,6 +2272,13 @@ func (s *Server) handleWorktreeFileContent(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
+	// SVG is active content: force download so a direct navigation to this
+	// URL cannot execute embedded scripts in the page origin. Only the
+	// successful SVG response gets this; raster and text responses are
+	// unaffected and the bytes, Content-Type and X-File-Type stay as set.
+	if fileType == "image/svg+xml" {
+		w.Header().Set("Content-Disposition", "attachment")
+	}
 	_, _ = w.Write(data)
 }
 

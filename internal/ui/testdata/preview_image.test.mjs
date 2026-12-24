@@ -292,22 +292,91 @@ test("issue #178: showImagePreview renders <img> with fileName alt and one blob 
   assert.equal(imgs[0].src, "blob:fake-1");
   assert.equal(log.created.length, 1);
   assert.equal(log.created[0].blob, blob);
-  assert.equal(content.getAttribute("data-render-state"), "complete");
+  // Decode is asynchronous: the state stays loading until the <img> loads,
+  // and both handlers must already be registered before src is assigned.
+  assert.equal(content.getAttribute("data-render-state"), "loading");
+  assert.equal((imgs[0].listeners.load || []).length, 1);
+  assert.equal((imgs[0].listeners.error || []).length, 1);
   assert.deepEqual(content._innerHTMLAssignments, [""],
     "only the clearing assignment may touch innerHTML");
   assert.ok(!content._innerHTMLAssignments.join("\n").includes("<svg"));
+  imgs[0].dispatch("load");
+  assert.equal(content.getAttribute("data-render-state"), "complete");
 
-  // Replacement: old URL revoked exactly once, a new URL created.
+  // Replacement: old URL revoked exactly once, a new URL created, and the
+  // state returns to loading until the replacement image loads.
   const blob2 = { size: 7 };
   u.showImagePreview(blob2);
   assert.deepEqual(log.revoked, ["blob:fake-1"]);
   assert.equal(log.created.length, 2);
   assert.equal(findImages(content)[0].src, "blob:fake-2");
   assert.equal(u.__getState().activeImageObjectURL, "blob:fake-2");
+  assert.equal(content.getAttribute("data-render-state"), "loading");
+  findImages(content)[0].dispatch("load");
+  assert.equal(content.getAttribute("data-render-state"), "complete");
 
   // Falsy blob is a no-op (no new URL, no revoke).
   u.showImagePreview(null);
   assert.equal(log.created.length, 2);
+  assert.deepEqual(log.revoked, ["blob:fake-1"]);
+});
+
+test("issue #178: showImagePreview decode error shows error state, removes the broken <img> and revokes exactly once", () => {
+  const document = makeDocument();
+  const log = { created: [], revoked: [] };
+  const u = makeImageUnits(document, makeFakeURL(log), "broken.png");
+  u.__setCachedBlob({ size: 3 });
+  u.showImagePreview({ size: 3, _marker: "not a png" });
+  const content = document.getElementById("content");
+  const imgs = findImages(content);
+  assert.equal(imgs.length, 1);
+  assert.equal(content.getAttribute("data-render-state"), "loading");
+
+  imgs[0].dispatch("error");
+  assert.equal(content.getAttribute("data-render-state"), "error");
+  assert.equal(findImages(content).length, 0, "broken <img> must not be kept");
+  assert.deepEqual(log.revoked, ["blob:fake-1"]);
+  assert.equal(u.__getState().activeImageObjectURL, null);
+  assert.equal(u.__getState().cachedImageBlob, null);
+  assert.ok(allText(content).includes("Failed to decode image"));
+
+  // A load arriving after the error must not resurrect the image.
+  imgs[0].dispatch("load");
+  assert.equal(content.getAttribute("data-render-state"), "error");
+  assert.deepEqual(log.revoked, ["blob:fake-1"]);
+});
+
+test("issue #178: late load/error from a replaced image do not change the new image's state or revoke its URL", () => {
+  const document = makeDocument();
+  const log = { created: [], revoked: [] };
+  const u = makeImageUnits(document, makeFakeURL(log), "a.png");
+  u.showImagePreview({ size: 1 });
+  const content = document.getElementById("content");
+  const first = findImages(content)[0];
+
+  u.showImagePreview({ size: 2 });
+  const second = findImages(content)[0];
+  assert.equal(second.src, "blob:fake-2");
+  assert.equal(content.getAttribute("data-render-state"), "loading");
+  assert.deepEqual(log.revoked, ["blob:fake-1"]);
+
+  // Late load from the replaced image: the new image is still loading.
+  first.dispatch("load");
+  assert.equal(content.getAttribute("data-render-state"), "loading");
+  assert.equal(u.__getState().activeImageObjectURL, "blob:fake-2");
+  assert.deepEqual(log.revoked, ["blob:fake-1"]);
+
+  // Late error from the replaced image: no error state, no extra revoke,
+  // and the new <img> stays in place.
+  first.dispatch("error");
+  assert.equal(content.getAttribute("data-render-state"), "loading");
+  assert.equal(findImages(content).length, 1);
+  assert.equal(findImages(content)[0].src, "blob:fake-2");
+  assert.deepEqual(log.revoked, ["blob:fake-1"]);
+
+  // The current image's own load completes the render.
+  second.dispatch("load");
+  assert.equal(content.getAttribute("data-render-state"), "complete");
   assert.deepEqual(log.revoked, ["blob:fake-1"]);
 });
 
@@ -372,10 +441,41 @@ test("issue #178: raster default load issues no diff request, hides #tab-diff, a
   assert.equal(imgs.length, 1);
   assert.equal(imgs[0].alt, "photo.PNG");
   assert.equal(imgs[0].src, "blob:fake-1");
-  assert.equal(content.getAttribute("data-render-state"), "complete");
   assert.equal(urlLog.created.length, 1);
   assert.equal(resps[0]._blobCalls, 1);
   assert.equal(resps[0]._textCalls, 0);
+  // Not complete until the <img> actually decodes.
+  assert.equal(content.getAttribute("data-render-state"), "loading");
+  imgs[0].dispatch("load");
+  assert.equal(content.getAttribute("data-render-state"), "complete");
+});
+
+test("issue #178: HTTP 200 invalid .png decode failure shows error state, no broken <img>, one revoke", async () => {
+  const { document, urlLog, fetchCalls } = await runPreview(
+    imageSearch({ path: "assets/broken.png", file: "broken.png" }),
+    (url) => {
+      assert.ok(url.startsWith("/api/worktree/file/content"), `unexpected URL ${url}`);
+      return makeResp({
+        headers: { "X-File-Type": "image/png", "X-File-Size": "3" },
+        blob: { size: 3, _marker: "not a png" },
+      });
+    },
+  );
+  await flush();
+  assert.equal(fetchCalls.length, 1);
+  const content = document.getElementById("content");
+  const imgs = findImages(content);
+  assert.equal(imgs.length, 1);
+  assert.equal(imgs[0].src, "blob:fake-1");
+  assert.equal(content.getAttribute("data-render-state"), "loading");
+  assert.deepEqual(urlLog.revoked, []);
+
+  imgs[0].dispatch("error");
+  assert.equal(content.getAttribute("data-render-state"), "error");
+  assert.equal(findImages(content).length, 0, "broken <img> must not be kept");
+  assert.equal(urlLog.created.length, 1);
+  assert.deepEqual(urlLog.revoked, ["blob:fake-1"], "object URL must be revoked exactly once");
+  assert.ok(allText(content).includes("Failed to decode image"));
 });
 
 test("issue #178: raster ?tab=diff is forced to formatted before any request", async () => {
@@ -432,6 +532,9 @@ test("issue #178: SVG ?tab=formatted uses resp.blob() + <img> and never inlines 
   assert.equal(imgs[0].alt, "icon.svg");
   assert.equal(imgs[0].src, "blob:fake-1");
   assert.equal(urlLog.created.length, 1);
+  assert.equal(content.getAttribute("data-render-state"), "loading");
+  imgs[0].dispatch("load");
+  assert.equal(content.getAttribute("data-render-state"), "complete");
   assert.ok(!content._innerHTMLAssignments.join("\n").includes(svgText),
     "SVG payload must not enter innerHTML");
   assert.ok(!content._innerHTMLAssignments.join("\n").includes("<svg"),
@@ -601,8 +704,13 @@ test("issue #178: shipped page keeps the image branch, cache and pagehide anchor
     "if (isImageFileType(ft)) {",
     "return resp.blob().then(function(blob) {",
     "img.alt = fileName;",
-    "img.src = URL.createObjectURL(blob);",
-    "activeImageObjectURL = img.src;",
+    "var imageURL = URL.createObjectURL(blob);",
+    "activeImageObjectURL = imageURL;",
+    "img.addEventListener('load', function() {",
+    "img.addEventListener('error', function() {",
+    "if (activeImageObjectURL !== imageURL) return;",
+    "showContentLoadError(new Error('Failed to decode image'));",
+    "img.src = imageURL;",
     "URL.revokeObjectURL(url)",
     "window.addEventListener('pagehide', function() { revokeActiveImageURL(); });",
     "if (cachedImageBlob !== null) {",

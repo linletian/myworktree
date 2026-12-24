@@ -1421,6 +1421,11 @@ func TestHandleWorktreeFileContentSVGStillValidatesText(t *testing.T) {
 	if got := rec.Header().Get("X-File-Type"); got != "image/svg+xml" {
 		t.Fatalf("valid SVG: X-File-Type = %q, want image/svg+xml", got)
 	}
+	// SVG is active content: a direct navigation must download it instead
+	// of rendering (and executing) it in the page origin.
+	if got := rec.Header().Get("Content-Disposition"); got != "attachment" {
+		t.Fatalf("valid SVG: Content-Disposition = %q, want attachment", got)
+	}
 	if !bytes.Equal(rec.Body.Bytes(), valid) {
 		t.Fatalf("valid SVG: body = %q, want verbatim %q", rec.Body.Bytes(), valid)
 	}
