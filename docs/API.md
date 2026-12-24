@@ -543,9 +543,9 @@ Body:
 ```
 
 - When the instance has an in-memory running handle, the manager best-effort persists `stopping` before invoking the kind's Stop, then cancels and waits for the lifecycle before persisting `stopped` and removing the handle. With no running handle, Stop returns successfully without a status write.
-- While teardown is in progress, `GET /api/instances` can report `stopping`. This is a pending state, not confirmation that the process has exited; the same record subsequently converges to `stopped`, including when the process exits during the Stop call.
+- While teardown is in progress, `GET /api/instances` can report `stopping`. This is a pending state, not confirmation that the process has exited; the same record subsequently converges to `stopped` when the final `stopped` persistence succeeds, including when the process exits during the Stop call.
 - A kind Stop error is logged and teardown still proceeds best-effort to `stopped`. Failure to persist the intermediate `stopping` write likewise does not skip signaling or cleanup.
-- PTY Stop itself waits for the process: it sends SIGTERM to the process group, waits up to the grace period (5 seconds by default), escalates to SIGKILL, and then waits up to 2 seconds for the reap. If SIGKILL delivery or the reap fails, the kind Stop returns an error — but teardown still converges to `stopped`, so a `stopped` record after a failed PTY Stop does not guarantee the process has exited. Other kinds keep their own Stop semantics.
+- PTY Stop itself waits for the process: it sends SIGTERM to the process group, waits up to the grace period (5 seconds by default), escalates to SIGKILL, and then waits up to 2 seconds for the reap. If SIGKILL delivery or the reap fails, the kind Stop returns an error — but teardown still converges to `stopped` when the final `stopped` write succeeds, so a `stopped` record after a failed PTY Stop does not guarantee the process has exited. Other kinds keep their own Stop semantics.
 - Observing `stopping` requires a read to overlap the teardown window, which for PTY now spans the real exit/reap wait rather than a single signal; a process that exits instantly on SIGTERM can still settle between polls.
 
 Response (200):

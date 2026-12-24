@@ -421,7 +421,9 @@ func (m *Manager) Stop(id string) error {
 	}
 	ri.cancel()
 	ri.wg.Wait()
-	m.setStatus(id, StatusStopped.String(), "")
+	if err := m.setStatus(id, StatusStopped.String(), ""); err != nil {
+		m.logf("Stop(%s): stopped write failed: %v", id, err)
+	}
 	m.mu.Lock()
 	delete(m.running, id)
 	m.mu.Unlock()
