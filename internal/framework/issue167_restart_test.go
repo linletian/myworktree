@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"myworktree/internal/store"
+	"myworktree/internal/tag"
 )
 
 type issue167rRestartResult struct {
@@ -25,6 +26,20 @@ func issue167rErrorState(err error) string {
 		return "nil"
 	}
 	return "non-nil"
+}
+
+// issue167rAssertReplaced requires err to be a *InstanceReplacedError
+// (via errors.As, not just errors.Is) carrying the exact OldID/NewID.
+func issue167rAssertReplaced(t *testing.T, scenario string, err error, wantOld, wantNew string) {
+	t.Helper()
+	var replaced *InstanceReplacedError
+	if err == nil || !errors.As(err, &replaced) {
+		t.Errorf("%s: error=%v, want *InstanceReplacedError", scenario, err)
+		return
+	}
+	if replaced.OldID != wantOld || replaced.NewID != wantNew {
+		t.Errorf("%s: replaced OldID=%q NewID=%q, want %q -> %q", scenario, replaced.OldID, replaced.NewID, wantOld, wantNew)
+	}
 }
 
 func issue167rSeedStore(t *testing.T, f *issue167Fixture, st store.State) {
@@ -405,6 +420,13 @@ collectResults:
 	if !reflect.DeepEqual(final.TabOrder["wt-2"], otherOrder) {
 		t.Errorf("unrelated wt-2 tab_order=%v, want %v", final.TabOrder["wt-2"], otherOrder)
 	}
+	if len(newIDs) == 1 {
+		for _, result := range returned {
+			if result.Err != nil {
+				issue167rAssertReplaced(t, "concurrent Restart loser", result.Err, oldID, newIDs[0])
+			}
+		}
+	}
 	issue167rAssertReplacementIntegrity(t, "concurrent Restart", final)
 }
 
@@ -719,6 +741,8 @@ func TestIssue167RestartDeleteAndStopSerialization(t *testing.T) {
 		operationErr, operationReturned := issue167rAwaitError(operationResult, 2*time.Second)
 		if !operationReturned || operationErr == nil {
 			t.Errorf("%s old alias after replacement commit returned=%t error=%s, want true/non-nil replaced error", operation, operationReturned, issue167rErrorState(operationErr))
+		} else if firstSpawn, ok := f.kind.spawnCall(1); ok {
+			issue167rAssertReplaced(t, operation+" alias after commit", operationErr, oldID, firstSpawn.ID)
 		}
 		releaseSpawn()
 		first, firstReturned := issue167rAwaitRestart(restartResult, 3*time.Second)
@@ -730,6 +754,8 @@ func TestIssue167RestartDeleteAndStopSerialization(t *testing.T) {
 			second, secondReturned := issue167rAwaitRestart(issue167rRestartAsync(&wg, f.mgr, oldID, 2), 3*time.Second)
 			if !secondReturned || second.Err == nil {
 				t.Errorf("second old-alias Restart returned=%t error=%s, want true/non-nil", secondReturned, issue167rErrorState(second.Err))
+			} else if firstSpawn, ok := f.kind.spawnCall(1); ok {
+				issue167rAssertReplaced(t, "second old-alias Restart", second.Err, oldID, firstSpawn.ID)
 			}
 			if got := f.kind.spawnCount() - spawnBeforeSecond; got != 0 {
 				t.Errorf("second old-alias Restart Spawn delta=%d, want 0", got)
@@ -1359,5 +1385,439 @@ func TestIssue167ReplacementsSingleHopConsecutiveAndDeletionReclaim(t *testing.T
 	}
 	if _, err := f.mgr.Get(instB.ID); !errors.Is(err, ErrInstanceNotFound) {
 		t.Errorf("Get(intermediate) not-found=%t after alias reclaim, want true", errors.Is(err, ErrInstanceNotFound))
+	}
+}
+
+// TestIssue167RestartPreservesAdhocConfigAndSpawnParams covers F-01:
+// an ad-hoc Restart must carry the old record's non-nil sentinel
+// Command/Cwd/Env through the atomic commit into the actual Spawn.
+func TestIssue167RestartPreservesAdhocConfigAndSpawnParams(t *testing.T) {
+	f := newIssue167Fixture(t)
+	const oldID = "restart-adhoc-config-old"
+	old := issue167rInstance(f, oldID, "wt-1", StatusStopped.String())
+	old.Command = "sentinel-adhoc-cmd"
+	old.Cwd = "/synthetic/adhoc-cwd"
+	old.Name = "sentinel-adhoc-name"
+	old.Env = map[string]string{"ADHOC_SENTINEL": "adhoc-value", "SECOND": "2"}
+	issue167rSeedStore(t, f, issue167rState(f, []store.ManagedInstance{old}, map[string][]string{"wt-1": {oldID}}))
+	var wg sync.WaitGroup
+	issue167rTrackGroup(t, f, &wg)
+	result, returned := issue167rAwaitRestart(issue167rRestartAsync(&wg, f.mgr, oldID, 1), 5*time.Second)
+	if !returned || result.Err != nil || result.Instance.ID == "" {
+		t.Fatalf("adhoc Restart returned=%t error=%s freshID=%t", returned, issue167rErrorState(result.Err), result.Instance.ID != "")
+	}
+	// Atomic commit record carries the full ad-hoc config.
+	var committed store.ManagedInstance
+	for _, st := range f.store.committedStates() {
+		if issue167rContainsID(st.Instances, oldID) {
+			continue
+		}
+		for _, inst := range st.Instances {
+			if inst.ID == result.Instance.ID {
+				committed = inst
+			}
+		}
+	}
+	if committed.ID != result.Instance.ID {
+		t.Fatalf("atomic commit missing new record %q", result.Instance.ID)
+	}
+	if committed.Command != "sentinel-adhoc-cmd" || committed.Cwd != "/synthetic/adhoc-cwd" ||
+		committed.WorktreeID != "wt-1" || committed.WorktreeName != "wt-1-name" ||
+		committed.TagID != "adhoc" || committed.Name != "sentinel-adhoc-name" {
+		t.Errorf("atomic commit config=%+v, want sentinel command/cwd/worktree/tag/name", committed)
+	}
+	if !reflect.DeepEqual(committed.Env, old.Env) {
+		t.Errorf("atomic commit Env=%v, want %v", committed.Env, old.Env)
+	}
+	params, ok := f.kind.spawnParams(1)
+	if !ok {
+		t.Fatalf("SpawnParams snapshot missing for call 1")
+	}
+	if params.Command != "sentinel-adhoc-cmd" || params.WorktreePath != "/synthetic/adhoc-cwd" ||
+		params.WorktreeID != "wt-1" || params.WorktreeName != "wt-1-name" ||
+		params.Name != "sentinel-adhoc-name" || params.InstanceID != result.Instance.ID || params.TagID != "" {
+		t.Errorf("Spawn received params=%+v, want sentinel command/path/worktree/name/id and normalized empty TagID", params)
+	}
+	if !reflect.DeepEqual(params.ExtraEnv, old.Env) {
+		t.Errorf("Spawn received ExtraEnv=%v, want %v", params.ExtraEnv, old.Env)
+	}
+	// Mutating the returned snapshot must not corrupt the recorded one.
+	params.ExtraEnv["ADHOC_SENTINEL"] = "mutated"
+	if again, _ := f.kind.spawnParams(1); again.ExtraEnv["ADHOC_SENTINEL"] != "adhoc-value" {
+		t.Errorf("SpawnParams snapshot aliases the recorded Env: %v", again.ExtraEnv)
+	}
+	// REV2-03: a kind-side mutation of the ExtraEnv map it received
+	// must not reach the already-committed record, the live store
+	// record, or the seed's old.Env — i.e. restartConfig must copy
+	// old.Env, not alias it.
+	if spawn, ok := f.kind.spawnCall(1); !ok || spawn.ReceivedEnv == nil {
+		t.Fatalf("ReceivedEnv not recorded for Spawn call 1 (ok=%t)", ok)
+	} else {
+		spawn.ReceivedEnv["ADHOC_SENTINEL"] = "kind-mutated"
+		spawn.ReceivedEnv["KIND_ONLY"] = "1"
+		if current, present := f.store.currentInstance(result.Instance.ID); !present ||
+			current.Env["ADHOC_SENTINEL"] != "adhoc-value" || current.Env["KIND_ONLY"] != "" {
+			t.Errorf("kind-side ExtraEnv mutation leaked into live record: present=%t Env=%v", present, current.Env)
+		}
+		if committed.Env["ADHOC_SENTINEL"] != "adhoc-value" || committed.Env["KIND_ONLY"] != "" {
+			t.Errorf("kind-side ExtraEnv mutation leaked into committed record: Env=%v", committed.Env)
+		}
+		if old.Env["ADHOC_SENTINEL"] != "adhoc-value" || old.Env["KIND_ONLY"] != "" {
+			t.Errorf("kind-side ExtraEnv mutation leaked into seed old.Env (shallow copy): %v", old.Env)
+		}
+	}
+}
+
+// TestIssue167RestartUsesRealTagDefinition covers F-02: a Restart of
+// an instance with a real TagID re-resolves the tag definition.
+func TestIssue167RestartUsesRealTagDefinition(t *testing.T) {
+	f := newIssue167Fixture(t)
+	tagsPath := filepath.Join(t.TempDir(), "tags.json")
+	payload, err := json.Marshal(tag.File{Tags: []tag.Tag{{
+		ID: "real-tag", Command: "sentinel-tag-cmd", Cwd: "sub/dir",
+		PreStart: "sentinel-prestart", Env: map[string]string{"TAG_SENTINEL": "real-tag-value"},
+	}}})
+	if err != nil {
+		t.Fatalf("marshal tags fixture: %v", err)
+	}
+	if err := os.WriteFile(tagsPath, payload, 0o600); err != nil {
+		t.Fatalf("write tags fixture: %v", err)
+	}
+	f.mgr.Tags = tag.Manager{GlobalPath: tagsPath}
+	const oldID = "restart-real-tag-old"
+	old := issue167rInstance(f, oldID, "wt-1", StatusStopped.String())
+	old.TagID = "real-tag"
+	old.Command = "stale-command"
+	old.Cwd = "/stale/cwd"
+	old.Env = map[string]string{"STALE": "1"}
+	issue167rSeedStore(t, f, issue167rState(f, []store.ManagedInstance{old}, map[string][]string{"wt-1": {oldID}}))
+	var wg sync.WaitGroup
+	issue167rTrackGroup(t, f, &wg)
+	result, returned := issue167rAwaitRestart(issue167rRestartAsync(&wg, f.mgr, oldID, 1), 5*time.Second)
+	if !returned || result.Err != nil || result.Instance.ID == "" {
+		t.Fatalf("real-tag Restart returned=%t error=%s freshID=%t", returned, issue167rErrorState(result.Err), result.Instance.ID != "")
+	}
+	got, present := f.store.currentInstance(result.Instance.ID)
+	wantCwd := filepath.Join("/synthetic/wt", "sub/dir")
+	if !present || got.Command != "sentinel-tag-cmd" || got.Cwd != wantCwd ||
+		got.TagID != "real-tag" || !reflect.DeepEqual(got.Env, map[string]string{"TAG_SENTINEL": "real-tag-value"}) {
+		t.Errorf("real-tag new record present=%t record=%+v, want tag command/Cwd-joined/Env/TagID", present, got)
+	}
+	params, ok := f.kind.spawnParams(1)
+	if !ok || params.Command != "sentinel-tag-cmd" || params.WorktreePath != wantCwd ||
+		params.PreStart != "sentinel-prestart" || params.TagID != "real-tag" ||
+		!reflect.DeepEqual(params.ExtraEnv, map[string]string{"TAG_SENTINEL": "real-tag-value"}) {
+		t.Errorf("real-tag Spawn params ok=%t params=%+v, want tag command/Cwd/PreStart/Env/TagID", ok, params)
+	}
+}
+
+// TestIssue167RestartCommitFailureAbortsOperationAndLockBoundary
+// covers F-03 and R3: repeated commit failures (both error classes)
+// abort the new startOperation — unregistered, context cancelled,
+// done closed — and the old-ID lock is held during the commit attempt
+// but released before the abort's cancel is observable after return.
+func TestIssue167RestartCommitFailureAbortsOperationAndLockBoundary(t *testing.T) {
+	for _, scenario := range []struct {
+		name string
+		err  error
+	}{
+		{name: "non-conflict", err: errors.New("synthetic commit failure")},
+		{name: "version-conflict", err: store.ErrVersionConflict},
+	} {
+		f := newIssue167Fixture(t)
+		oldID := "restart-abort-old-" + scenario.name
+		initial := []store.ManagedInstance{issue167rInstance(f, oldID, "wt-1", StatusStopped.String())}
+		initialIDs := issue167rIDSet(initial)
+		issue167rSeedStore(t, f, issue167rState(f, initial, map[string][]string{"wt-1": {oldID}}))
+		f.store.setSaveFailureRule(func(_ int, st store.State, _ int64) error {
+			if !issue167rContainsID(st.Instances, oldID) {
+				return scenario.err
+			}
+			return nil
+		})
+		var wg sync.WaitGroup
+		issue167rTrackGroup(t, f, &wg)
+		var abandoned []string
+		for attempt := 0; attempt < 3; attempt++ {
+			gate := make(chan struct{})
+			entered := make(chan string, 1)
+			var captured *startOperation
+			var capturedMu sync.Mutex
+			f.store.setPreCommit(func(_ int, st store.State, _ int64) {
+				for _, inst := range st.Instances {
+					if initialIDs[inst.ID] == 0 {
+						if op := f.mgr.lookupStart(inst.ID); op != nil {
+							capturedMu.Lock()
+							captured = op
+							capturedMu.Unlock()
+							select {
+							case entered <- inst.ID:
+							default:
+							}
+						}
+						f.store.waitForTestGate(gate)
+						return
+					}
+				}
+			})
+			resultCh := issue167rRestartAsync(&wg, f.mgr, oldID, attempt+1)
+			var newID string
+			select {
+			case newID = <-entered:
+			case <-time.After(2 * time.Second):
+				close(gate)
+				t.Fatalf("%s attempt %d: pre-commit entry not observed", scenario.name, attempt)
+			}
+			// Lock held while the commit attempt is in flight.
+			acquired := make(chan func(), 1)
+			go func() { acquired <- f.mgr.lockInstance(oldID) }()
+			select {
+			case <-acquired:
+				t.Errorf("%s attempt %d: old-ID lock acquirable during commit attempt, want held", scenario.name, attempt)
+			case <-time.After(300 * time.Millisecond):
+			}
+			close(gate)
+			result, returned := issue167rAwaitRestart(resultCh, 5*time.Second)
+			if !returned || result.Err == nil {
+				t.Errorf("%s attempt %d: Restart returned=%t error=%s, want true/non-nil", scenario.name, attempt, returned, issue167rErrorState(result.Err))
+			}
+			capturedMu.Lock()
+			op := captured
+			capturedMu.Unlock()
+			if op == nil {
+				t.Fatalf("%s attempt %d: captured startOperation is nil for %q", scenario.name, attempt, newID)
+			}
+			if f.mgr.lookupStart(newID) != nil {
+				t.Errorf("%s attempt %d: lookupStart(%q) still registered after abort", scenario.name, attempt, newID)
+			}
+			if op.ctx.Err() == nil {
+				t.Errorf("%s attempt %d: aborted operation context not cancelled", scenario.name, attempt)
+			}
+			select {
+			case <-op.done:
+			default:
+				t.Errorf("%s attempt %d: aborted operation done not closed", scenario.name, attempt)
+			}
+			abandoned = append(abandoned, newID)
+			// Lock free again after the failed commit.
+			select {
+			case unlock := <-acquired:
+				unlock()
+			case <-time.After(2 * time.Second):
+				t.Errorf("%s attempt %d: old-ID lock not released after failed commit", scenario.name, attempt)
+			}
+			f.store.setPreCommit(nil)
+		}
+		f.store.setSaveFailureRule(nil)
+		spawnBefore := f.kind.spawnCount()
+		result, returned := issue167rAwaitRestart(issue167rRestartAsync(&wg, f.mgr, oldID, 99), 5*time.Second)
+		if !returned || result.Err != nil {
+			t.Errorf("%s: retry after repeated failures returned=%t error=%s, want true/nil", scenario.name, returned, issue167rErrorState(result.Err))
+		}
+		if got := f.kind.spawnCount() - spawnBefore; got != 1 {
+			t.Errorf("%s: retry Spawn delta=%d, want 1", scenario.name, got)
+		}
+		for _, id := range abandoned {
+			if f.mgr.lookupStart(id) != nil {
+				t.Errorf("%s: abandoned newID %q still in starts registry", scenario.name, id)
+			}
+		}
+		if len(result.Instance.ID) > 0 {
+			issue167rAssertReplacementIntegrity(t, scenario.name+" retry", f.store.currentState())
+		}
+	}
+}
+
+// TestIssue167RestartThenStopOldIDAfterCommitReturnsReplaced covers
+// R1/F-04: Stop on the old ID after the replacement commit must
+// return a typed replaced error and never touch the new handle.
+func TestIssue167RestartThenStopOldIDAfterCommitReturnsReplaced(t *testing.T) {
+	f := newIssue167Fixture(t)
+	const oldID = "restart-stop-alias-old"
+	issue167rSeedStore(t, f, issue167rState(f, []store.ManagedInstance{
+		issue167rInstance(f, oldID, "wt-1", StatusStopped.String()),
+	}, map[string][]string{"wt-1": {oldID}}))
+	spawnGate := make(chan struct{})
+	var spawnOnce sync.Once
+	releaseSpawn := func() { spawnOnce.Do(func() { close(spawnGate) }) }
+	t.Cleanup(releaseSpawn)
+	f.kind.setSpawnGate(spawnGate)
+	var wg sync.WaitGroup
+	issue167rTrackGroup(t, f, &wg)
+	restartResult := issue167rRestartAsync(&wg, f.mgr, oldID, 1)
+	select {
+	case spawn := <-f.kind.spawnEntered:
+		stopErr := f.mgr.Stop(oldID)
+		issue167rAssertReplaced(t, "Stop(old alias)", stopErr, oldID, spawn.ID)
+		if got := f.kind.stopCountFor(spawn.State); got != 0 {
+			t.Errorf("Stop(old alias) called Kind.Stop on new handle: calls=%d, want 0", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("replacement Spawn entry not observed")
+	}
+	releaseSpawn()
+	if result, returned := issue167rAwaitRestart(restartResult, 3*time.Second); !returned || result.Err != nil {
+		t.Errorf("Restart returned=%t error=%s, want true/nil", returned, issue167rErrorState(result.Err))
+	}
+}
+
+// TestIssue167RestartCommitFailureReleasesLockBeforeAbort pins
+// REV2-01: in Restart's commit-failure branch, restartPreAbortHook
+// fires after release() and before abortBeforeCommit's cancel — so
+// at hook time the old-ID lock must be immediately acquirable.
+func TestIssue167RestartCommitFailureReleasesLockBeforeAbort(t *testing.T) {
+	f := newIssue167Fixture(t)
+	const oldID = "restart-pre-abort-hook-old"
+	issue167rSeedStore(t, f, issue167rState(f, []store.ManagedInstance{
+		issue167rInstance(f, oldID, "wt-1", StatusStopped.String()),
+	}, map[string][]string{"wt-1": {oldID}}))
+	f.store.setSaveFailureRule(func(_ int, st store.State, _ int64) error {
+		if !issue167rContainsID(st.Instances, oldID) {
+			return errors.New("synthetic pre-abort hook commit failure")
+		}
+		return nil
+	})
+	type hookReport struct {
+		acquired bool
+	}
+	reportCh := make(chan hookReport, 1)
+	prevHook := restartPreAbortHook
+	t.Cleanup(func() { restartPreAbortHook = prevHook })
+	restartPreAbortHook = func(gotID string) {
+		if gotID != oldID {
+			reportCh <- hookReport{acquired: false}
+			return
+		}
+		acquired := make(chan func(), 1)
+		go func() { acquired <- f.mgr.lockInstance(oldID) }()
+		select {
+		case unlock := <-acquired:
+			unlock()
+			reportCh <- hookReport{acquired: true}
+		case <-time.After(2 * time.Second):
+			reportCh <- hookReport{acquired: false}
+		}
+	}
+	var wg sync.WaitGroup
+	issue167rTrackGroup(t, f, &wg)
+	result, returned := issue167rAwaitRestart(issue167rRestartAsync(&wg, f.mgr, oldID, 1), 5*time.Second)
+	if !returned || result.Err == nil {
+		t.Fatalf("Restart returned=%t error=%s, want true/non-nil commit failure", returned, issue167rErrorState(result.Err))
+	}
+	select {
+	case report := <-reportCh:
+		if !report.acquired {
+			t.Error("old-ID lock not acquirable at restartPreAbortHook time; release must precede abortBeforeCommit")
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("restartPreAbortHook did not fire on commit failure")
+	}
+}
+
+// TestIssue167StopDoesNotHoldInstanceLockAcrossStartWait pins
+// REV2-02: while Stop waits (bounded) on a pending startOperation,
+// the per-ID operation lock must already be free for a competitor.
+func TestIssue167StopDoesNotHoldInstanceLockAcrossStartWait(t *testing.T) {
+	f := newIssue167Fixture(t)
+	issue167rSeedStore(t, f, issue167rState(f, nil, map[string][]string{"wt-1": {}}))
+	spawnGate := make(chan struct{})
+	var spawnOnce sync.Once
+	releaseSpawn := func() { spawnOnce.Do(func() { close(spawnGate) }) }
+	t.Cleanup(releaseSpawn)
+	f.kind.setSpawnGate(spawnGate)
+	startResult := f.startAsync(context.Background())
+	var spawn issue167SpawnCall
+	select {
+	case spawn = <-f.kind.spawnEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Spawn entry not observed")
+	}
+	stopResult := make(chan error, 1)
+	go func() { stopResult <- f.mgr.Stop(spawn.ID) }()
+	// Wait until Stop has claimed the start and persisted stopping,
+	// i.e. it is now in the bounded wait on op.done.
+	marker := f.log.sequence()
+	if _, ok := issue167WaitCommit(f.store, spawn.ID, StatusStopping.String(), marker, 2*time.Second); !ok {
+		t.Fatal("stopping commit not observed before lock probe")
+	}
+	acquired := make(chan func(), 1)
+	go func() { acquired <- f.mgr.lockInstance(spawn.ID) }()
+	select {
+	case unlock := <-acquired:
+		unlock()
+	case <-time.After(2 * time.Second):
+		t.Fatal("lockInstance(sameID) blocked while Stop waits on startOperation; lock must not cross the wait")
+	}
+	select {
+	case <-stopResult:
+		t.Fatal("Stop returned before Spawn was released; probe did not observe the wait")
+	default:
+	}
+	releaseSpawn()
+	if _, ok := issue167rAwaitError(stopResult, 3*time.Second); !ok {
+		t.Error("Stop did not return after Spawn release")
+	}
+	<-startResult
+}
+
+// TestIssue167RestartAcceptsFailedRecordWithPendingStartOperation
+// covers the R1 critical window: the old Start's failed record is
+// visible but its startOperation has not completed yet; Restart
+// legally replaces the failed record, and a subsequent Stop(oldID)
+// returns replaced, not a stale startOperation cancel.
+func TestIssue167RestartAcceptsFailedRecordWithPendingStartOperation(t *testing.T) {
+	f := newIssue167Fixture(t)
+	issue167rSeedStore(t, f, issue167rState(f, nil, map[string][]string{"wt-1": {}}))
+	f.kind.setSpawnErrorMode(errors.New("synthetic pending failed record"), false, false)
+	entered := make(chan struct{}, 1)
+	gate := make(chan struct{})
+	f.store.setPostCommit(func(_ int, st store.State) {
+		for _, inst := range st.Instances {
+			if inst.Status == StatusFailed.String() {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				f.store.waitForTestGate(gate)
+				return
+			}
+		}
+	})
+	startResult := f.startAsync(context.Background())
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		close(gate)
+		t.Fatal("failed record commit not observed")
+	}
+	// Old record is visible as failed while its operation is pending.
+	var oldID string
+	for _, inst := range f.store.currentState().Instances {
+		if inst.Status == StatusFailed.String() {
+			oldID = inst.ID
+		}
+	}
+	if oldID == "" || f.mgr.lookupStart(oldID) == nil {
+		t.Fatalf("pending window precondition failed: oldID=%q startOperation registered=%v", oldID, f.mgr.lookupStart(oldID) != nil)
+	}
+	f.kind.setSpawnErrorMode(nil, false, false)
+	restarted, restartErr := f.mgr.Restart(oldID)
+	if restartErr != nil {
+		close(gate)
+		t.Fatalf("Restart of pending-failed record error=%s, want nil", issue167rErrorState(restartErr))
+	}
+	issue167rAssertReplaced(t, "Stop(old alias) after pending-failed replacement", f.mgr.Stop(oldID), oldID, restarted.ID)
+	if spawn, ok := f.kind.spawnCall(2); ok && spawn.State != nil {
+		if got := f.kind.stopCountFor(spawn.State); got != 0 {
+			t.Errorf("Stop(old alias) called Kind.Stop on replacement handle: calls=%d, want 0", got)
+		}
+	} else {
+		t.Errorf("replacement Spawn call 2 present=%t, want true", ok)
+	}
+	close(gate)
+	select {
+	case <-startResult:
+	case <-time.After(3 * time.Second):
+		t.Error("original failed Start did not return after gate release")
 	}
 }

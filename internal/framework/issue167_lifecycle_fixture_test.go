@@ -172,6 +172,25 @@ type issue167SpawnCall struct {
 	State          *issue167HandleState
 	Ready          *ReadySignal
 	CtxErrAtReturn error
+	// Params is a snapshot of the SpawnParams received by the kind,
+	// with ExtraEnv deep-copied, so tests can assert the exact
+	// configuration a Restart/Start delivered (F-01).
+	Params SpawnParams
+	// ReceivedEnv is the original ExtraEnv map reference received
+	// by the kind (no copy), so tests can simulate a kind-side
+	// mutation and prove it cannot reach committed records.
+	ReceivedEnv map[string]string
+}
+
+func issue167SnapshotSpawnParams(p SpawnParams) SpawnParams {
+	out := p
+	if p.ExtraEnv != nil {
+		out.ExtraEnv = make(map[string]string, len(p.ExtraEnv))
+		for key, value := range p.ExtraEnv {
+			out.ExtraEnv[key] = value
+		}
+	}
+	return out
 }
 
 type issue167SpawnResult struct {
@@ -279,7 +298,7 @@ func (k *issue167FakeKind) Spawn(ctx context.Context, params SpawnParams) (Handl
 	ready := NewReadySignal()
 	state.setReady(ready)
 	handle := NewHandle(k.name, state)
-	call := issue167SpawnCall{Ctx: ctx, ID: params.InstanceID, Handle: handle, State: state, Ready: ready}
+	call := issue167SpawnCall{Ctx: ctx, ID: params.InstanceID, Handle: handle, State: state, Ready: ready, Params: issue167SnapshotSpawnParams(params), ReceivedEnv: params.ExtraEnv}
 	k.handles = append(k.handles, state)
 	callIndex := len(k.spawnCalls)
 	k.spawnCalls = append(k.spawnCalls, call)
@@ -537,6 +556,17 @@ func (k *issue167FakeKind) spawnCall(number int) (issue167SpawnCall, bool) {
 	return k.spawnCalls[number-1], true
 }
 
+// spawnParams returns the recorded SpawnParams snapshot for the
+// nth Spawn call (1-based).
+func (k *issue167FakeKind) spawnParams(number int) (SpawnParams, bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if number < 1 || number > len(k.spawnCalls) {
+		return SpawnParams{}, false
+	}
+	return issue167SnapshotSpawnParams(k.spawnCalls[number-1].Params), true
+}
+
 func (k *issue167FakeKind) stopCount() int {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -658,7 +688,40 @@ func issue167CloneState(st store.State) store.State {
 			out.TabOrder[key] = append([]string(nil), ids...)
 		}
 	}
+	if st.Replacements != nil {
+		out.Replacements = make(map[string]string, len(st.Replacements))
+		for key, value := range st.Replacements {
+			out.Replacements[key] = value
+		}
+	}
 	return out
+}
+
+// TestIssue167FixtureCloneStateReplacementsIsolation is the F-05
+// fixture counterexample: a cloned state's Replacements map must not
+// alias the input's map in either direction.
+func TestIssue167FixtureCloneStateReplacementsIsolation(t *testing.T) {
+	in := store.State{
+		Instances:    []store.ManagedInstance{{ID: "cur-1", Status: StatusStopped.String()}},
+		Replacements: map[string]string{"old-1": "cur-1"},
+	}
+	out := issue167CloneState(in)
+	if out.Replacements["old-1"] != "cur-1" {
+		t.Fatalf("clone replacements=%v, want old-1:cur-1", out.Replacements)
+	}
+	out.Replacements["old-2"] = "cur-1"
+	out.Replacements["old-1"] = "mutated"
+	if _, present := in.Replacements["old-2"]; present || in.Replacements["old-1"] != "cur-1" {
+		t.Fatalf("mutating clone leaked into input: %v", in.Replacements)
+	}
+	in.Replacements["old-3"] = "cur-1"
+	if _, present := out.Replacements["old-3"]; present {
+		t.Fatalf("mutating input leaked into clone: %v", out.Replacements)
+	}
+	var empty store.State
+	if got := issue167CloneState(empty); got.Replacements != nil {
+		t.Fatalf("nil Replacements cloned as %v, want nil", got.Replacements)
+	}
 }
 
 func issue167TerminalStatus(status string) bool {

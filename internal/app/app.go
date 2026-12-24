@@ -3141,6 +3141,14 @@ func (s *Server) handleInstanceRestart(w http.ResponseWriter, r *http.Request) {
 	}
 	item, err := s.instanceMgr.Restart(req.ID)
 	if err != nil {
+		// A post-commit Spawn failure still migrated onto a fresh id:
+		// the old session's scope state is orphaned and must be
+		// dropped exactly once (new id untouched). Pre-commit, claim
+		// and unknown-ID failures keep the old scope state (F-M5).
+		var committed *framework.RestartCommittedError
+		if errors.As(err, &committed) {
+			scopeDropHook(s, req.ID)
+		}
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}

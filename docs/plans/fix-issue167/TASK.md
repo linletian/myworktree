@@ -3,7 +3,7 @@
 > **配套计划**：[PLAN.md](PLAN.md)（APPROVED v4）<br>
 > **日期**：2026-12-23<br>
 > **基线**：`25fcc53`（`develop`）<br>
-> **状态**：T01–T15 已完成（Phase 0 设计交付/owner 评审、Phase A0 确定性竞争夹具/合同测试交付，以及 T06–T15 的持久化字段/纯规则、代际仲裁、startOperation、stopOperation、失败 teardown、dsh/opencode driver 接入、daemon stopping 恢复、PTY 适配与 Phase A 集成门禁）；T16–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
+> **状态**：T01–T17 已完成（Phase 0 设计交付/owner 评审、Phase A0 确定性竞争夹具/合同测试交付，以及 T06–T17 的持久化字段/纯规则、代际仲裁、startOperation、stopOperation、失败 teardown、dsh/opencode driver 接入、daemon stopping 恢复、PTY 适配、Phase A 集成门禁、replacements 存储模型与 Spawn 前 Restart 原子替换）；T18–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
 > **目标**：把 PLAN 的设计、状态机、进程回收、Restart alias、前端接续、真实验收、文档、隐私与清理要求拆成可独立派发、可验证、可返工的任务
 
 ## 0. 执行规则
@@ -73,8 +73,8 @@
 | T13 | daemon 启动恢复 stopping、termination_intent 与未确认诊断 | Phase A | T10 | 已完成 |
 | T14 | PTY 最小适配新 Kind 合同并完成共享回归 | Phase A | T10 | 已完成 |
 | T15 | Phase A 集成门禁及 ARCHITECTURE/API 同步 | 门禁 | T03、T04、T11–T14 | 已完成 |
-| T16 | 实现 replacements 存储模型、单跳改写和删除回收原语 | Phase B | T15 | 未开始 |
-| T17 | 实现 Spawn 前 Restart 原子替换与操作串行化 | Phase B | T16 | 未开始 |
+| T16 | 实现 replacements 存储模型、单跳改写和删除回收原语 | Phase B | T15 | 已完成 |
+| T17 | 实现 Spawn 前 Restart 原子替换与操作串行化 | Phase B | T16 | 已完成 |
 | T18 | 实现 Manager.Snapshot、409/410 与全入口 alias 矩阵 | Phase B | T17 | 未开始 |
 | T19 | 实现 Web info 就绪门与 exited=0 API 表示 | Phase B | T18 | 未开始 |
 | T20 | Phase B 集成门禁及 ARCHITECTURE/API 同步 | 门禁 | T16–T19 | 未开始 |
@@ -623,13 +623,13 @@ git diff --check
 
 **执行步骤**：
 
-- [ ] 在 `store.State` 增加 `Replacements map[string]string`（JSON tag `json:"replacements,omitempty"`），语义仅为 historical ID → current visible ID。
-- [ ] `instances` 永远只含当前可管理实例；alias 不生成实例行、状态、stats、tab_order 或可 Spawn/Stop/Delete 的伪记录。
-- [ ] 提供窄 helper：替换时把所有指向 old current ID 的 alias 与 oldID 本身直接改写到 newID，查询最多一跳，不链式跟随。
-- [ ] 新实例保留 `restarted_from=<immediateOldID>`；`restarted_to` 不再承担查询索引，独立 replacements 是唯一接续事实源。
-- [ ] 提供 `tab_order` 原位替换 helper，不追加重复项、不改变同 worktree 其他 tab 位置；reorder 只接受当前 ID。
-- [ ] Delete 当前实例时回收所有指向它的 alias 及该当前 ID 相关条目；旧 ID 此后按 not-found，不保留无用元数据。
-- [ ] 覆盖旧 JSON 无 replacements、空 map、连续替换、多 worktree、删除回收、版本冲突和旧二进制忽略未知字段；记录映射随历史 ID 线性增长且无固定上限的接受代价。
+- [x] 在 `store.State` 增加 `Replacements map[string]string`（JSON tag `json:"replacements,omitempty"`），语义仅为 historical ID → current visible ID。
+- [x] `instances` 永远只含当前可管理实例；alias 不生成实例行、状态、stats、tab_order 或可 Spawn/Stop/Delete 的伪记录。
+- [x] 提供窄 helper：替换时把所有指向 old current ID 的 alias 与 oldID 本身直接改写到 newID，查询最多一跳，不链式跟随。
+- [x] 新实例保留 `restarted_from=<immediateOldID>`；`restarted_to` 不再承担查询索引，独立 replacements 是唯一接续事实源。
+- [x] 提供 `tab_order` 原位替换 helper，不追加重复项、不改变同 worktree 其他 tab 位置；reorder 只接受当前 ID。
+- [x] Delete 当前实例时回收所有指向它的 alias 及该当前 ID 相关条目；旧 ID 此后按 not-found，不保留无用元数据。
+- [x] 覆盖旧 JSON 无 replacements、空 map、连续替换、多 worktree、删除回收、版本冲突和旧二进制忽略未知字段；记录映射随历史 ID 线性增长且无固定上限的接受代价。
 
 **最小验证 / 预算**：
 
@@ -655,15 +655,15 @@ go test -count=1 ./internal/store ./internal/framework -run 'Issue167|Reorder|De
 
 **执行步骤**：
 
-- [ ] Restart 只接受当前可见 stopped/failed/exited；old alias 请求返回 typed replaced 错误，真正未知 ID 返回 ErrInstanceNotFound。
-- [ ] 以 old current ID 的操作锁与 Start/Stop/Delete 串行；锁内只做 claim、代际/状态复核和所有权提交，Store 乐观版本仍保证持久化原子性。
-- [ ] 分配 new ID 并按 T08 建立 new startOperation；复用 old 的完整启动配置，不仅保留 worktree/tag，还要保持现有 Restart 配置语义。
-- [ ] 用一次 `SaveWithVersion` 原子移除 old、加入带 `restarted_from=oldID` 的 new starting、单跳改写 alias 集合、原位替换 tab_order。
-- [ ] 原子提交失败时不 Spawn，旧记录和 tab_order 保持可用；立即 abortBeforeCommit 并唤醒所有 waiter，返回真实错误。
-- [ ] 提交成功后才进入 Spawn；失败只产生一个可见 new failed/stopped，old 不恢复成第二个可 Start tab，alias 始终有效。
-- [ ] Restart/Delete/Stop 交叉按锁和提交先后收敛：替换先提交则 old 410，Delete 先完成则 Restart not-found，任一侧失败不得产生无主进程。
-- [ ] old kind ResourceCleaner/scope 只在替换路径清理一次，new 不继承 old scope；锁外执行清理，不让 best-effort 清理反向改写原子记录。
-- [ ] 为提交前/后崩溃写恢复测试：提交前等价未开始，提交后由 stale new starting 恢复，alias 仍指向 new；不承诺 crash-after-cmd.Start OS 残留回收。
+- [x] Restart 只接受当前可见 stopped/failed/exited；old alias 请求返回 typed replaced 错误，真正未知 ID 返回 ErrInstanceNotFound。
+- [x] 以 old current ID 的操作锁与 Start/Stop/Delete 串行；锁内只做 claim、代际/状态复核和所有权提交，Store 乐观版本仍保证持久化原子性。
+- [x] 分配 new ID 并按 T08 建立 new startOperation；复用 old 的完整启动配置，不仅保留 worktree/tag，还要保持现有 Restart 配置语义。
+- [x] 用一次 `SaveWithVersion` 原子移除 old、加入带 `restarted_from=oldID` 的 new starting、单跳改写 alias 集合、原位替换 tab_order。
+- [x] 原子提交失败时不 Spawn，旧记录和 tab_order 保持可用；立即 abortBeforeCommit 并唤醒所有 waiter，返回真实错误。
+- [x] 提交成功后才进入 Spawn；失败只产生一个可见 new failed/stopped，old 不恢复成第二个可 Start tab，alias 始终有效。
+- [x] Restart/Delete/Stop 交叉按锁和提交先后收敛：替换先提交则 old 410，Delete 先完成则 Restart not-found，任一侧失败不得产生无主进程。
+- [x] old kind ResourceCleaner/scope 只在替换路径清理一次，new 不继承 old scope；锁外执行清理，不让 best-effort 清理反向改写原子记录。
+- [x] 为提交前/后崩溃写恢复测试：提交前等价未开始，提交后由 stale new starting 恢复，alias 仍指向 new；不承诺 crash-after-cmd.Start OS 残留回收。
 
 **最小验证 / 预算**：
 
@@ -1327,4 +1327,20 @@ git diff --check
   3. `git diff --check` → 退出码 0。
 - **完成证据与未验证项**：命令真实执行且失败集合已逐条归因到 T16–T19；T03 的 Phase A 合同用例（T06–T14 承接部分）已全部转绿；文档与代码一致（写入前对照 `lifecycle.go`、`manager.go`、`operations.go`、`methods.go`、`kind.go`、`app.go` 及三个实际 driver 核对口径）。未验证：T16–T19 的 replacements/Snapshot/409-410 全入口矩阵与 Web info 就绪门、Phase C 前端能力、Phase D 真实 daemon/浏览器/真实 dsh/opencode/npx 进程组验收；`cmd.Start` 后 daemon 崩溃残留窗口始终未覆盖。
 - **隐私与敏感信息检查**：对两份文档与 `TASK.md` diff、commit message 逐文件扫描 token 及前后缀、`sk-`/`Bearer `、API key、密码、私钥、私网/VPN/Tailscale IP、本机主机名/账户名、含用户名的绝对路径、邮箱/手机号、真实会话/PTY/浏览器 URL 证据，均为 0 命中；测试与文档仅用合成 ID 与合成路径，不读真实认证文件。
+- **进程、端口、缓存与临时资源清理**：全程未启动 daemon、浏览器、listener 或长期进程；验证用自建 `GOCACHE`/`TMPDIR`/隔离 `HOME`/`XDG_CONFIG_HOME` 已全部删除；自有进程 0。
+
+### T16–T17 执行记录（2026-12-24）
+
+- **任务 ID / 基线 / worktree**：T16+T17；基线 `126c3a5`（T15 原子提交后的分支 `plan/issue167-web-ui-lifecycle`）；在当前专用 worktree `issue167-web-ui-lifecycle` 内串行实现与验证；全部 `go test` 用任务自有隔离 `GOCACHE`/`TMPDIR`/`HOME`/`XDG_CONFIG_HOME`，未使用生产配置根或真实认证文件。
+- **实际修改文件**：新增 `internal/framework/operations.go` 的 `InstanceReplacedError`/`ErrInstanceReplaced` 与 `lockInstance`/`replacementFor`/`replacedErrorFor`、Stop 的 replacement 判定、Start 拆出的共享 `spawnCommitted`；修改 `internal/store/state.go`（`Replacements map[string]string`（`json:"replacements,omitempty"`）、`LookupReplacement` 单跳查询、`ApplyReplacement` 单跳改写、`RemoveReplacementsFor` 删除回收、`ReplaceTabOrderID` 原位替换）、`internal/framework/methods.go`（新 Restart：claim → 一次 `SaveWithVersion` 原子移除 old、加入带 `restarted_from` 的 new starting、单跳改写 alias、原位替换 tab_order；提交失败 `abortBeforeCommit` 零 Spawn；提交后 `release()` 才 `spawnCommitted`；Delete 围 per-ID 锁并在 alias 时返回 replaced 错误、删除时 `RemoveReplacementsFor` 回收；`restartConfig`/`restartSpawnTagID`）、`internal/framework/manager.go`；`internal/app/app.go`（`handleInstanceRestart` 对 `RestartCommittedError` 恰好一次 `scopeDropHook(oldID)`）；测试 `internal/framework/issue167_restart_test.go`、`issue167_lifecycle_fixture_test.go`（`issue167CloneState` 深拷贝 Replacements、fake kind 记录 `SpawnParams` 快照）、`internal/app/scope_reset_test.go`、`internal/store/state_test.go`；本文件（T16/T17 看板、状态行、§9 记录）。
+- **实现摘要**：`instances` 永远只含当前可管理实例，alias 不生成实例行/状态/stats/tab_order 或可 Spawn/Stop/Delete 的伪记录；替换时把所有指向 old current ID 的 alias 与 oldID 本身直接改写到 newID，查询最多一跳；新实例保留 `restarted_from=<immediateOldID>`，`restarted_to` 不再承担查询索引；Restart 只接受当前可见 stopped/failed/exited，old alias 请求返回 typed `*InstanceReplacedError`，真正未知 ID 返回 `ErrInstanceNotFound`；复用 old 的完整启动配置（Command/Env/Cwd，tag 重新解析）；old kind ResourceCleaner/scope 只在替换路径清理一次，new 不继承 old scope；`handleInstances` 二次 Load 问题按批界留给 T18，未在本批顺手改。
+- **执行的命令、退出码与关键结果**（最终冻结对象上由双评审独立复算）：
+  1. `go test -count=1 ./internal/store ./internal/framework -run 'Issue167|Reorder|Delete'` → 退出码 0（store 3 PASS、framework 63 PASS）。
+  2. `go test -count=1 ./internal/framework ./internal/app -run '^TestIssue167.*(Restart|Replace|PreCommit|Spawn|Delete|Stop)'` → framework 全过；app 仅 2 条 T18 预期 RED（`TestIssue167APISingleSnapshotConsistencyAndReplacements`、`TestIssue167APIConflictAndReplacedErrorJSON`）。
+  3. `go test -race -count=1 ./internal/framework -run '^TestIssue167.*(Restart|Replace|Delete|Stop)'` → 退出码 0，`DATA RACE` 命中 0。
+  4. `go test -count=1 ./internal/framework ./internal/store` → 退出码 0（117 PASS）。
+  5. `go test -count=1 ./internal/app -run '^(TestHandleInstanceRestartClearsOldIdOnly|TestTeardownRefusalKeepsScopeState)$'` → 退出码 0（含新增 `TestHandleInstanceRestartPostCommitSpawnFailureDropsOldScopeOnly`）。
+- **评审与返工归因**：双评审首轮均为 REQUEST_CHANGES；仲裁（kimi-cn/k3.1-pro，独立探针复现）裁定 R1（Stop 初始 claim 未用 opLocks，旧 startOperation 截获）、R2（已提交替换的 Spawn 失败时应用层 old scope 不回收）、R3（提交失败时锁内 cancel）与 F-01~F-05（测试缺口）全部 VALID，F-06（非法状态错误不携带 status、提交不做版本冲突重试）驳回归 T18。修复轮后差量复审：评审1 APPROVE；评审2 APPROVE 但指出 3 处锁边界/拷贝不变量仍无测试钉住（REV2-01/02/03），补强轮后主线程独立复核通过（`TestIssue167RestartCommitFailureReleasesLockBeforeAbort`、`TestIssue167StopDoesNotHoldInstanceLockAcrossStartWait`、`TestStateApplyReplacementDoesNotMutateOriginalMap` 均 PASS），双评审最终均为 APPROVE。
+- **未验证事项 / 范围外发现**：T18（`Manager.Snapshot`、409/410 全入口矩阵、Web info 就绪门属 T19）未实现，13 条 A0 合同继续预期 RED；`handleInstances` 二次 Load 混合代际问题留给 T18；`cmd.Start` 后 daemon 崩溃残留窗口仍按 PLAN §2.5 标为未覆盖风险；replacements 随历史 ID 线性增长且无固定上限的代价按 PLAN 接受。
+- **隐私与敏感信息检查**：对全部产品/测试文件、`TASK.md` diff 与 commit message 逐文件扫描 token 及前后缀、`sk-`/`Bearer `、API key、密码、私钥、私网/VPN/Tailscale IP、本机主机名/账户名、含用户名的绝对路径、邮箱/手机号、真实会话/PTY/浏览器 URL 证据，均为 0 命中，并以本机已知敏感串 `grep -F` 固定串复核 0 命中；测试仅用合成 ID 与合成路径，不读真实认证文件。
 - **进程、端口、缓存与临时资源清理**：全程未启动 daemon、浏览器、listener 或长期进程；验证用自建 `GOCACHE`/`TMPDIR`/隔离 `HOME`/`XDG_CONFIG_HOME` 已全部删除；自有进程 0。

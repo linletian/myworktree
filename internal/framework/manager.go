@@ -29,6 +29,28 @@ const MainWorktreeID = "__main__"
 // ErrInstanceNotFound is returned by Get / Stop / Tail / etc. when the supplied id does not match any instance.
 var ErrInstanceNotFound = errors.New("unknown instance id")
 
+// ErrInstanceReplaced is the sentinel matched (via errors.Is) by
+// *InstanceReplacedError when an id is a replacement alias for a
+// current instance rather than a current instance itself.
+var ErrInstanceReplaced = errors.New("instance replaced")
+
+// InstanceReplacedError reports that OldID was replaced by NewID via
+// Restart. It is a typed error so callers can surface the current id
+// (HTTP 410 in T18) instead of treating the alias as not-found. The
+// alias must never be re-Started/Restarted/Stopped/Deleted: those
+// operations target NewID only.
+type InstanceReplacedError struct {
+	OldID string
+	NewID string
+}
+
+func (e *InstanceReplacedError) Error() string {
+	return fmt.Sprintf("instance %s was replaced by %s", e.OldID, e.NewID)
+}
+
+// Is matches the ErrInstanceReplaced sentinel.
+func (e *InstanceReplacedError) Is(target error) bool { return target == ErrInstanceReplaced }
+
 // InstanceStore is the subset of store.FileStore the Manager needs.
 // Defined here so tests can supply a fake store that injects errors.
 type InstanceStore interface {
@@ -111,6 +133,16 @@ type Manager struct {
 	// writer; the others return immediately instead of piling up
 	// saves behind a gated store.
 	termMu map[string]*sync.Mutex
+
+	// opLocks holds one mutex per instance ID serializing the
+	// claim/commit phase of lifecycle operations against the same ID
+	// (Restart vs Restart/Delete, and Delete vs Restart). Guarded by
+	// mu; the mutexes themselves are held only for claim, generation /
+	// status re-validation and the atomic ownership commit — never
+	// across Spawn, Kind calls, signals, HTTP or waits (PLAN §1.3,
+	// §3.2). Entries are retained for the daemon lifetime; the map is
+	// bounded by the number of distinct IDs ever operated on.
+	opLocks map[string]*sync.Mutex
 
 	// stopWaitBound bounds how long Stop waits on a startOperation
 	// (Spawn may block indefinitely). Production default 1s.
@@ -325,6 +357,30 @@ func (m *Manager) Start(_ context.Context, in StartParams) (store.ManagedInstanc
 	}
 	op.setCommitted()
 
+	params := SpawnParams{
+		WorktreeID:   in.WorktreeID,
+		WorktreePath: wtPath,
+		WorktreeName: wtName,
+		TagID:        tagID,
+		Name:         instName,
+		AuthToken:    m.AuthToken,
+		ExtraEnv:     extraEnv,
+		Command:      command,
+		PreStart:     preStart,
+		InstanceID:   id,
+	}
+
+	return m.spawnCommitted(inst, op, k, params, capBytes)
+}
+
+// spawnCommitted runs the post-commit half of a Start/Restart: buffer
+// allocation, Spawn, late-handle reclaim, handle registration,
+// publisher wiring and lifecycle watching. The starting record must
+// already be committed (op.setCommitted called by the caller) and op
+// must be the operation registered for inst.ID. Spawn failures never
+// abort the visible record; they go through handleSpawnError.
+func (m *Manager) spawnCommitted(inst store.ManagedInstance, op *startOperation, k Kind, params SpawnParams, capBytes int64) (store.ManagedInstance, error) {
+	id := inst.ID
 	// Pre-allocate the per-instance ring buffer so kinds that capture
 	// output (PTY) write into the SAME buffer the framework tracks.
 	// AllocateBuffer already adds capBytes to totalBufBytes; the
@@ -338,20 +394,7 @@ func (m *Manager) Start(_ context.Context, in StartParams) (store.ManagedInstanc
 	} else {
 		buf = m.AllocateBuffer(id, capBytes)
 	}
-
-	params := SpawnParams{
-		WorktreeID:   in.WorktreeID,
-		WorktreePath: wtPath,
-		WorktreeName: wtName,
-		TagID:        tagID,
-		Name:         instName,
-		AuthToken:    m.AuthToken,
-		ExtraEnv:     extraEnv,
-		Command:      command,
-		PreStart:     preStart,
-		InstanceID:   id,
-		Buffer:       buf,
-	}
+	params.Buffer = buf
 
 	handle, ready, err := k.Spawn(op.ctx, params)
 	if err != nil {
@@ -368,7 +411,7 @@ func (m *Manager) Start(_ context.Context, in StartParams) (store.ManagedInstanc
 	runCtx, cancel := context.WithCancel(context.Background())
 	wg := &sync.WaitGroup{}
 
-	ri := &runningInstance{handle: handle, ready: ready, cancel: cancel, wg: wg, generation: generation, done: make(chan struct{})}
+	ri := &runningInstance{handle: handle, ready: ready, cancel: cancel, wg: wg, generation: op.generation, done: make(chan struct{})}
 
 	// Register handle ownership BEFORE publisher wiring: a
 	// pre-registration MarkFailed must find the live handle and
@@ -382,7 +425,7 @@ func (m *Manager) Start(_ context.Context, in StartParams) (store.ManagedInstanc
 
 	// Kind-specific publisher wiring.
 	if binder, ok := k.(PublisherBinder); ok {
-		binder.SetPublishers(handle, &kindPublisher{m: m, id: id, generation: generation})
+		binder.SetPublishers(handle, &kindPublisher{m: m, id: id, generation: op.generation})
 	}
 
 	// Cancellation may have landed during SetPublishers: never
@@ -414,7 +457,7 @@ func (m *Manager) Start(_ context.Context, in StartParams) (store.ManagedInstanc
 			if !intent.IsValid() {
 				intent = TerminationIntentUserStop
 			}
-			if sop, _, serr := m.ensureStopOperation(id, generation, handle, intent, "", ri, false); serr == nil {
+			if sop, _, serr := m.ensureStopOperation(id, op.generation, handle, intent, "", ri, false); serr == nil {
 				_ = m.waitFirstAttempt(sop)
 			}
 			op.complete(m)
@@ -675,18 +718,41 @@ func (m *Manager) runLifecycle(ctx context.Context, inst store.ManagedInstance, 
 // or the join, so Publisher callbacks from inside Kind.Stop can
 // re-enter the arbitrator without deadlock.
 func (m *Manager) Stop(id string) error {
+	// Initial claim under the same per-ID operation lock Restart
+	// uses: replacement check first, then the start/stop registries
+	// and the running handle. The lock is released before any
+	// cancel, join, wait or Kind call, so a Stop never blocks behind
+	// a Restart Spawn — and a Restart that already committed is
+	// seen here as a replaced error instead of falling through to a
+	// stale startOperation for the old ID (R1).
+	unlock := m.lockInstance(id)
+	if replaced := m.replacedErrorFor(id); replaced != nil {
+		unlock()
+		return replaced
+	}
 	if op := m.lookupStop(id); op != nil {
+		unlock()
 		return m.joinStopOperation(op)
 	}
 	if op := m.lookupStart(id); op != nil {
+		unlock()
 		return m.stopStartOperation(op)
 	}
 	m.mu.Lock()
 	ri, ok := m.running[id]
 	m.mu.Unlock()
+	unlock()
 	if !ok {
 		inst, err := m.Get(id)
 		if err != nil {
+			// A replacement alias (e.g. Stop on an old ID after a
+			// Restart committed between the locked claim and this
+			// lookup) is a replaced error, not a not-found: the
+			// current instance must never be stopped through the
+			// alias.
+			if replaced := m.replacedErrorFor(id); replaced != nil {
+				return replaced
+			}
 			return err
 		}
 		switch st, perr := ParseStatus(inst.Status); {
@@ -1129,6 +1195,46 @@ var (
 	// the write is an idempotent no-op.
 	ErrLifecycleAlreadyTerminal = errors.New("instance already in terminal state")
 )
+
+// lockInstance acquires the per-ID operation lock for id and returns
+// its unlock function. The lock serializes only the claim/commit
+// phase of operations on that ID (Restart's atomic replacement,
+// Delete's removal); callers must release it before Spawn, Kind calls,
+// signals, HTTP or any wait.
+func (m *Manager) lockInstance(id string) func() {
+	m.mu.Lock()
+	if m.opLocks == nil {
+		m.opLocks = map[string]*sync.Mutex{}
+	}
+	l, ok := m.opLocks[id]
+	if !ok {
+		l = &sync.Mutex{}
+		m.opLocks[id] = l
+	}
+	m.mu.Unlock()
+	l.Lock()
+	return l.Unlock
+}
+
+// replacementFor returns the current visible ID that id was replaced
+// by, if id is a replacement alias in the persisted state. Lookup is
+// one hop via store.State.LookupReplacement.
+func (m *Manager) replacementFor(id string) (string, bool) {
+	st, err := m.Store.Load()
+	if err != nil {
+		return "", false
+	}
+	return st.LookupReplacement(id)
+}
+
+// replacedErrorFor returns a typed *InstanceReplacedError when id is
+// a replacement alias, nil otherwise.
+func (m *Manager) replacedErrorFor(id string) error {
+	if newID, ok := m.replacementFor(id); ok {
+		return &InstanceReplacedError{OldID: id, NewID: newID}
+	}
+	return nil
+}
 
 // newGeneration allocates and registers the next lifecycleGeneration
 // for id under a short lock only.

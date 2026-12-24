@@ -7,6 +7,32 @@ import (
 	"testing"
 )
 
+// TestStateApplyReplacementDoesNotMutateOriginalMap pins REV2-03:
+// ApplyReplacement must rewrite into a fresh map, leaving the map
+// the State held before the call untouched.
+func TestStateApplyReplacementDoesNotMutateOriginalMap(t *testing.T) {
+	original := map[string]string{"hist-1": "cur-1", "hist-2": "cur-1", "other": "cur-2"}
+	st := State{Replacements: original}
+	st.ApplyReplacement("cur-1", "cur-3")
+	if st.Replacements["hist-1"] != "cur-3" || st.Replacements["hist-2"] != "cur-3" ||
+		st.Replacements["cur-1"] != "cur-3" || st.Replacements["other"] != "cur-2" {
+		t.Errorf("rewritten replacements=%v, want all cur-1 targets at cur-3 and other preserved", st.Replacements)
+	}
+	if original["hist-1"] != "cur-1" || original["hist-2"] != "cur-1" || original["other"] != "cur-2" {
+		t.Errorf("original map mutated by ApplyReplacement: %v", original)
+	}
+	if _, present := original["cur-1"]; present {
+		t.Errorf("original map gained cur-1 entry: %v", original)
+	}
+	// A second replacement must not disturb the first rewritten map
+	// either (each call copies again).
+	previous := st.Replacements
+	st.ApplyReplacement("cur-3", "cur-4")
+	if previous["cur-1"] != "cur-3" || previous["hist-1"] != "cur-3" {
+		t.Errorf("second ApplyReplacement mutated previous map: %v", previous)
+	}
+}
+
 func TestFileStorePathRequired(t *testing.T) {
 	fs := FileStore{}
 	if _, err := fs.Load(); err == nil {

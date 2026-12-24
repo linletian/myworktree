@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -61,10 +63,16 @@ func (m *Manager) Delete(id string) error {
 	m.connsMu.Unlock()
 	m.mu.Unlock()
 
+	// Serialize the removal against a concurrent Restart of the same
+	// ID: the per-ID lock covers only this Load+Save commit, never any
+	// wait. If Restart committed first, the alias check below reports
+	// the replacement instead of deleting (or silently ignoring) it.
+	unlock := m.lockInstance(id)
 	m.stateMu.Lock()
-	defer m.stateMu.Unlock()
 	st, err := m.Store.Load()
 	if err != nil {
+		m.stateMu.Unlock()
+		unlock()
 		return err
 	}
 	idx := -1
@@ -77,12 +85,27 @@ func (m *Manager) Delete(id string) error {
 		}
 	}
 	if idx == -1 {
-		return nil // already gone; idempotent
+		m.stateMu.Unlock()
+		unlock()
+		// Not a current instance: a replacement alias reports the
+		// replacement; a truly gone id stays idempotent.
+		if newID, ok := st.LookupReplacement(id); ok {
+			return &InstanceReplacedError{OldID: id, NewID: newID}
+		}
+		return nil
 	}
 	st.Instances = append(st.Instances[:idx], st.Instances[idx+1:]...)
+	// Reclaim every replacement entry related to the deleted current
+	// instance (aliases pointing at it and any entry keyed by it):
+	// old IDs become plain not-found after this commit.
+	st.RemoveReplacementsFor(id)
 	if err := m.Store.SaveWithVersion(st, st.Version); err != nil {
+		m.stateMu.Unlock()
+		unlock()
 		return err
 	}
+	m.stateMu.Unlock()
+	unlock()
 	// Only after the deletion is persisted may the generation be
 	// dropped; a failed save leaves the record (and its generation)
 	// intact.
@@ -96,100 +119,255 @@ func (m *Manager) Delete(id string) error {
 	return nil
 }
 
-// Restart creates a new instance from a stopped one's configuration.
+// restartPreAbortHook is a package-level test seam, following the
+// scopeDropHook convention in internal/app: when non-nil it is called
+// from Restart's commit-failure branch after the old-ID lock has been
+// released and before abortBeforeCommit cancels the new startOperation.
+// Production leaves it nil.
+var restartPreAbortHook func(oldID string)
+
+// RestartCommittedError wraps a Spawn-phase error from Restart: the
+// atomic replacement commit already succeeded, so the old ID is a
+// replacement alias and the new instance owns a (failed) record.
+// Callers that perform post-Restart teardown of the old ID (e.g. the
+// HTTP handler's scope drop) must treat this like a successful
+// Restart, unlike pre-commit or claim failures. Unwrap exposes the
+// underlying Spawn error.
+type RestartCommittedError struct {
+	NewID string
+	Err   error
+}
+
+func (e *RestartCommittedError) Error() string { return e.Err.Error() }
+func (e *RestartCommittedError) Unwrap() error { return e.Err }
+
+// Restart atomically replaces a stopped/failed/exited instance with a
+// fresh instance carrying the old record's full startup configuration
+// (PLAN §3.2). The old ID is removed, the new "starting" record is
+// added, every replacement alias pointing at the old ID is rewritten
+// directly to the new ID, and tab_order is replaced in place — all in
+// ONE SaveWithVersion commit, before any Spawn. A failed commit spawns
+// nothing, leaves the old record and tab_order untouched, aborts the
+// new startOperation and returns the real error. Only after a
+// successful commit does the new instance enter the normal Spawn
+// path; a Spawn failure then yields exactly one visible new terminal
+// record, never a second startable old tab.
+//
+// Restart is serialized against other operations on the old ID by the
+// per-ID operation lock, held only for the claim/commit phase. An
+// alias request returns a typed *InstanceReplacedError; a truly
+// unknown ID returns ErrInstanceNotFound.
 func (m *Manager) Restart(id string) (store.ManagedInstance, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return store.ManagedInstance{}, errors.New("id is required")
 	}
+
+	unlock := m.lockInstance(id)
+	// release is idempotent: early returns defer it, and the Spawn
+	// phase releases it explicitly before any Kind call.
+	release := sync.OnceFunc(unlock)
+	defer release()
+
 	st, err := m.Store.Load()
 	if err != nil {
 		return store.ManagedInstance{}, err
 	}
-	var old store.ManagedInstance
-	idx := -1
+	oldIdx := -1
 	for i, inst := range st.Instances {
 		if inst.ID == id {
-			old = st.Instances[i]
-			idx = i
+			oldIdx = i
 			break
 		}
 	}
-	if idx == -1 {
+	if oldIdx < 0 {
+		if newID, ok := st.LookupReplacement(id); ok {
+			return store.ManagedInstance{}, &InstanceReplacedError{OldID: id, NewID: newID}
+		}
 		return store.ManagedInstance{}, fmt.Errorf("%w: %s", ErrInstanceNotFound, id)
 	}
-	if old.Status == StatusRunning.String() || old.Status == StatusStarting.String() ||
-		old.Status == StatusUnhealthy.String() || old.Status == StatusStopping.String() {
-		// Unhealthy is rejected too: batch 1 persists "unhealthy" while
-		// the process and its running handle stay alive, so Restart from
-		// here would spawn a second live instance over the old one.
-		// stopping (including a parked final-persist failure) is not a
-		// Start-able terminal state either.
+	old := st.Instances[oldIdx]
+	// Only terminal states are Start-able. Unhealthy is rejected too:
+	// it persists while the process and its running handle stay alive,
+	// so Restart from here would spawn a second live instance over
+	// the old one. stopping (including a parked final-persist
+	// failure) is not a Start-able terminal state either.
+	if from, perr := ParseStatus(old.Status); perr != nil || !CanStart(from) {
 		return store.ManagedInstance{}, fmt.Errorf("instance is running: %s", id)
 	}
-
-	startIn := StartParams{
-		WorktreeID: old.WorktreeID,
-		TagID:      old.TagID,
-		Name:       old.Name,
-		Kind:       old.Kind,
+	kindName := old.Kind
+	if kindName == "" {
+		kindName = "pty"
 	}
-	if old.WorktreeID == MainWorktreeID && m.Root != "" {
-		startIn.Root = m.Root
+	k, err := m.Registry.Get(kindName)
+	if err != nil {
+		return store.ManagedInstance{}, fmt.Errorf("kind %q not registered", kindName)
 	}
-
-	newInst, err := m.Start(context.Background(), startIn)
+	command, cwd, wtName, preStart, extraEnv, effectiveTagID, err := m.restartConfig(old)
+	if err != nil {
+		return store.ManagedInstance{}, err
+	}
+	capBytes, err := ResolveCap(m.LogBufferBytes, m.sampler(), m.totalBufBytes.Load())
 	if err != nil {
 		return store.ManagedInstance{}, err
 	}
 
+	newID, err := newID()
+	if err != nil {
+		return store.ManagedInstance{}, err
+	}
+	instName := strings.TrimSpace(old.Name)
+	if instName == "" {
+		instName = effectiveTagID
+	}
+	if len(extraEnv) == 0 {
+		extraEnv = nil
+	}
+	inst := store.ManagedInstance{
+		ID:            newID,
+		WorktreeID:    old.WorktreeID,
+		WorktreeName:  wtName,
+		TagID:         effectiveTagID,
+		Name:          instName,
+		Command:       command,
+		Cwd:           cwd,
+		Env:           extraEnv,
+		Kind:          kindName,
+		Status:        StatusStarting.String(),
+		RestartedFrom: id,
+		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+	}
+	// Register the new startOperation before the replacement record
+	// becomes visible (PLAN §2.1), bound to the new generation.
+	generation := m.newGeneration(newID)
+	opCtx, opCancel := context.WithCancel(context.Background())
+	op := &startOperation{
+		id: newID, generation: generation, ctx: opCtx, cancel: opCancel,
+		done: make(chan struct{}),
+	}
+	m.mu.Lock()
+	if m.starts == nil {
+		m.starts = map[string]*startOperation{}
+	}
+	m.starts[newID] = op
+	m.mu.Unlock()
+
+	// Single atomic commit: remove old, add new starting, rewrite the
+	// alias set in one hop, replace tab_order in place. Helpers copy
+	// the map/slice before mutating so a failed Save cannot leak
+	// partial changes into the loaded snapshot.
+	st.Instances = append(st.Instances[:oldIdx], st.Instances[oldIdx+1:]...)
+	st.Instances = append(st.Instances, inst)
+	st.ApplyReplacement(id, newID)
+	st.ReplaceTabOrderID(old.WorktreeID, id, newID)
+	if err := m.Store.SaveWithVersion(st, st.Version); err != nil {
+		// Release the old-ID lock before aborting: cancel/done must
+		// never be observed while the lock is still held (R3). The
+		// deferred release remains the fallback for other returns.
+		release()
+		// Test seam (scopeDropHook convention): invoked after
+		// release() and before abortBeforeCommit cancels the
+		// operation, so tests can pin release-before-abort.
+		if restartPreAbortHook != nil {
+			restartPreAbortHook(id)
+		}
+		// Pre-commit: no handle exists. Unique abort path cancels
+		// the context, closes done and removes the registration;
+		// the old record and tab_order stay usable.
+		op.abortBeforeCommit(m)
+		return store.ManagedInstance{}, err
+	}
+	op.setCommitted()
+
+	// The atomic commit is the lock's whole job: release before
+	// Spawn so a blocked Spawn never stalls Delete/Stop/Restart
+	// claims on the (now aliased) old ID.
+	release()
+
+	params := SpawnParams{
+		WorktreeID:   old.WorktreeID,
+		WorktreePath: cwd,
+		WorktreeName: wtName,
+		TagID:        restartSpawnTagID(old.TagID),
+		Name:         instName,
+		AuthToken:    m.AuthToken,
+		ExtraEnv:     extraEnv,
+		Command:      command,
+		PreStart:     preStart,
+		InstanceID:   newID,
+	}
+	newInst, spawnErr := m.spawnCommitted(inst, op, k, params, capBytes)
 	// The restart migrates onto a fresh id, so the old kind-managed
 	// state dir is dropped rather than left to accumulate under the old
-	// id.
+	// id. Exactly once, lock-free and best-effort: a cleanup failure
+	// must not rewrite the atomic record.
 	m.cleanupKind(old.Kind, id)
-
-	// Save the RestartedFrom link. The runLifecycle goroutine may
-	// concurrently mark the new instance "running", so retry on
-	// version conflict.
-	const maxRetries = 3
-	for attempt := 0; attempt < maxRetries; attempt++ {
-		m.stateMu.Lock()
-		st2, err := m.Store.Load()
-		m.stateMu.Unlock()
-		if err != nil {
-			return newInst, nil
-		}
-		oldIdx := -1
-		for i, inst := range st2.Instances {
-			if inst.ID == id {
-				oldIdx = i
-				break
-			}
-		}
-		if oldIdx >= 0 {
-			st2.Instances = append(st2.Instances[:oldIdx], st2.Instances[oldIdx+1:]...)
-		}
-		foundNew := false
-		for i := range st2.Instances {
-			if st2.Instances[i].ID == newInst.ID {
-				st2.Instances[i].RestartedFrom = id
-				foundNew = true
-				break
-			}
-		}
-		if !foundNew {
-			return newInst, nil
-		}
-		if err := m.Store.SaveWithVersion(st2, st2.Version); err != nil {
-			if errors.Is(err, store.ErrVersionConflict) && attempt < maxRetries-1 {
-				time.Sleep(10 * time.Millisecond)
-				continue
-			}
-			return newInst, nil
-		}
-		break
+	if spawnErr != nil {
+		return store.ManagedInstance{}, &RestartCommittedError{NewID: newID, Err: spawnErr}
 	}
 	return newInst, nil
+}
+
+// restartSpawnTagID normalizes a persisted TagID for SpawnParams the
+// same way Start does: the "adhoc"/"idle" sentinels mean "no tag".
+func restartSpawnTagID(tagID string) string {
+	if tagID == "adhoc" || tagID == "idle" {
+		return ""
+	}
+	return tagID
+}
+
+// restartConfig resolves the full startup configuration for a
+// replacement from the old record. "adhoc"/"idle" records reuse the
+// persisted resolved Command/Env/Cwd verbatim (preserving ad-hoc
+// commands and env that a TagID-only Restart would drop); a real tag
+// is re-resolved from the tag store exactly as Start does, so
+// command/cwd/preStart/env follow the current tag definition.
+func (m *Manager) restartConfig(old store.ManagedInstance) (command, cwd, wtName, preStart string, extraEnv map[string]string, effectiveTagID string, err error) {
+	tagID := strings.TrimSpace(old.TagID)
+	if tagID == "" || tagID == "adhoc" || tagID == "idle" {
+		command = old.Command
+		cwd = old.Cwd
+		wtName = old.WorktreeName
+		if tagID == "adhoc" {
+			effectiveTagID = "adhoc"
+		} else {
+			effectiveTagID = "idle"
+			if command != "" {
+				effectiveTagID = "adhoc"
+			}
+		}
+		if old.Env != nil {
+			extraEnv = make(map[string]string, len(old.Env))
+			for key, value := range old.Env {
+				extraEnv[key] = value
+			}
+		}
+		return command, cwd, wtName, "", extraEnv, effectiveTagID, nil
+	}
+	if m.Tags.GlobalPath == "" && m.Tags.ProjectPath == "" {
+		return "", "", "", "", nil, "", errors.New("tag support is not configured")
+	}
+	tags, err := m.Tags.LoadMerged()
+	if err != nil {
+		return "", "", "", "", nil, "", err
+	}
+	t, ok := tags[tagID]
+	if !ok {
+		return "", "", "", "", nil, "", fmt.Errorf("unknown tag id: %s", tagID)
+	}
+	resolveIn := StartParams{WorktreeID: old.WorktreeID}
+	if old.WorktreeID == MainWorktreeID && m.Root != "" {
+		resolveIn.Root = m.Root
+	}
+	wtPath, wtName, err := m.resolveWorktree(resolveIn)
+	if err != nil {
+		return "", "", "", "", nil, "", err
+	}
+	if strings.TrimSpace(t.Cwd) != "" && t.Cwd != "." {
+		wtPath = filepath.Join(wtPath, t.Cwd)
+	}
+	return t.Command, wtPath, wtName, t.PreStart, t.Env, tagID, nil
 }
 
 // ReorderInstances sets the tab order for a worktree.
