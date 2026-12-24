@@ -182,6 +182,12 @@ type ManagedInstance struct {
 	// events and daemon reconcile all arbitrate to the same final
 	// status. Never inferred from LastError.
 	TerminationIntent string `json:"termination_intent,omitempty"`
+	// StopAttemptFailed marks only that the most recent stop attempt
+	// during the current stopping period failed explicitly (retryable).
+	// A new attempt entering stopping clears it; terminal writes and
+	// recovery convergence clear it. It must never be derived from
+	// LastError, which may carry a historical reason.
+	StopAttemptFailed bool `json:"stop_attempt_failed,omitempty"`
 	// RecoveryUnconfirmed marks a record converged by daemon startup
 	// reconcile whose pre-restart final result was not confirmed. It
 	// is a diagnostic flag only, not proof that a process was reaped.

@@ -549,6 +549,7 @@ func (m *Manager) reconcileStaleToTerminal(id string) error {
 			}
 		}
 		inst.Status = target.String()
+		inst.StopAttemptFailed = false
 		inst.RecoveryUnconfirmed = true
 		inst.StoppedAt = time.Now().UTC().Format(time.RFC3339)
 		if !strings.Contains(inst.LastError, recoveryUnconfirmedDiagnostic) {

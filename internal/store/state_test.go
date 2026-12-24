@@ -1,6 +1,8 @@
 package store
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"sync"
@@ -384,5 +386,33 @@ func TestManagedInstance_KindExtraRoundTrip(t *testing.T) {
 	}
 	if inst.Extra["host"] != "127.0.0.1" {
 		t.Fatalf("Extra[host] = %q, want 127.0.0.1", inst.Extra["host"])
+	}
+}
+
+// TestIssue167StopAttemptFailedJSONRoundTrip pins the wire form:
+// true serializes as stop_attempt_failed and round-trips; false is
+// omitted (omitempty) so legacy records load as false.
+func TestIssue167StopAttemptFailedJSONRoundTrip(t *testing.T) {
+	inst := ManagedInstance{ID: "s1", Status: "stopping", StopAttemptFailed: true}
+	raw, err := json.Marshal(inst)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if !bytes.Contains(raw, []byte(`"stop_attempt_failed":true`)) {
+		t.Errorf("marshaled record missing stop_attempt_failed:true: %s", raw)
+	}
+	var back ManagedInstance
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if !back.StopAttemptFailed {
+		t.Error("round-trip lost StopAttemptFailed")
+	}
+	plain, err := json.Marshal(ManagedInstance{ID: "s2", Status: "stopping"})
+	if err != nil {
+		t.Fatalf("Marshal plain: %v", err)
+	}
+	if bytes.Contains(plain, []byte("stop_attempt_failed")) {
+		t.Errorf("false StopAttemptFailed must be omitted: %s", plain)
 	}
 }

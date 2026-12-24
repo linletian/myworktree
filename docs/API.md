@@ -441,6 +441,7 @@ Common lifecycle fields on instance objects returned by List, Start, Restart, an
 
 - `status`: `starting`, `running`, `unhealthy`, `stopping`, `stopped`, `failed`, or `exited`. `stopping` is a real state, not an alias for `stopped`; only `stopped`/`failed`/`exited` are Start-able through Restart.
 - `termination_intent` (optional): the persisted final intent `user_stop`, `start_cancel`, or `failure_teardown`. It is written before a stop signal, decides whether a stopping exit becomes `stopped` or `failed`, and may remain on the resulting record. Clients must not infer it from `last_error`.
+- `stop_attempt_failed` (optional): present only as `true` while `status` is `stopping` and the most recent stop attempt failed explicitly; drives Retry Stop. It is never inferred from `last_error`.
 - `recovery_unconfirmed` (optional): present only as `true` when daemon startup reconcile converged a stale record without observing the pre-restart final result. `last_error` carries the fixed diagnostic. This flag describes record recovery only; it is not proof of OS-process reclamation.
 - `exit_code`: always present when `status` is `exited`, **including `0`**. Other statuses retain the existing omission rule: a zero value is omitted, while a nonzero recorded value may be present.
 - `last_error` and `stopped_at` retain their optional-field behavior. Recovery diagnostics do not turn `last_error` into a lifecycle control field.
@@ -626,7 +627,7 @@ The routes below are the actual `registerAPIs` routes and their implemented iden
 | CLI `myworktree instance list/start/stop` | Uses current Manager records/IDs; there is no CLI restart verb | `Manager.Stop` returns a typed replaced error to the CLI; no automatic Restart, Stop of the new ID, or other side effect | Explicit not-found error |
 | PTY `POST /api/instances/input`, `GET /api/instances/log`, `GET /api/instances/log/stream`, `GET /api/instances/tty/ws` | Existing input/log/SSE/WS protocol | **Unchanged unknown-ID behavior**, not 410; no alias subscription, replay, or input delivery | Same existing behavior |
 
-Web UI clients must consume the List snapshot's `replacements` and complete old-to-current continuation **before** issuing info, scope, launch/install, or PTY stream calls for an old ID. The backend contract is present in Phase B; the refresh-first browser continuation and stale-response guards remain Phase C work, not a claim that the current frontend already implements them. CLI and MCP callers likewise receive errors/results only; neither surface automatically follows an alias into a mutating operation.
+Web UI clients must consume the List snapshot's `replacements` and complete old-to-current continuation **before** issuing info, scope, launch/install, or PTY stream calls for an old ID. The backend contract is present in Phase B; the refresh-first browser continuation and stale-response guards are implemented in Phase C (refresh resolves the alias before auto-select, and 410 responses are followed through the same continuation helper). CLI and MCP callers likewise receive errors/results only; neither surface automatically follows an alias into a mutating operation.
 
 ### Send input
 `POST /api/instances/input`

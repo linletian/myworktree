@@ -442,6 +442,15 @@ func (m *Manager) runStopAttempt(op *stopOperation, att *stopAttempt) error {
 	if st, _ := k.Status(op.handle); st == StatusExited || st == StatusStopped {
 		return m.finalizeStopAttempt(op)
 	}
+	// Every attempt that is about to signal must first persist-clear
+	// StopAttemptFailed: a retry joining an existing stopOperation
+	// does not re-enter stopping, so without this the flag set by
+	// the failed attempt would stay visible for the whole retry.
+	// A clear failure ends the attempt with no signal and leaves
+	// the persisted flag untouched for the next attempt.
+	if err := m.clearStopAttemptFailed(op); err != nil {
+		return err
+	}
 	if err := k.Stop(op.handle, m.stopGraceSeconds); err != nil {
 		m.recordStopFailure(op, err)
 		return err
@@ -487,6 +496,31 @@ func (m *Manager) ensureFinalizeRetry(op *stopOperation, fallback Status) {
 	})
 }
 
+// clearStopAttemptFailed persist-clears StopAttemptFailed before an
+// attempt signals, gated on the record still being stopping with
+// this operation's termination_intent. A no-op when the flag is
+// already clear (the common first-attempt path, where
+// enterStoppingOnce already cleared it). A gated-out record or a
+// persist failure returns an error so the attempt ends without a
+// signal and the persisted flag is preserved.
+func (m *Manager) clearStopAttemptFailed(op *stopOperation) error {
+	inst, err := m.Get(op.id)
+	if err != nil {
+		return err
+	}
+	if !inst.StopAttemptFailed {
+		return nil
+	}
+	return m.updateStore(op.id, func(inst *store.ManagedInstance) error {
+		from, perr := ParseStatus(inst.Status)
+		if perr != nil || from != StatusStopping || TerminationIntent(inst.TerminationIntent) != op.intent {
+			return fmt.Errorf("stop attempt flag clear: not stopping with matching intent")
+		}
+		inst.StopAttemptFailed = false
+		return nil
+	})
+}
+
 // recordStopFailure keeps the record stopping with a visible
 // last_error after a failed attempt. Best-effort: a persist error
 // here must not mask the attempt error itself.
@@ -497,6 +531,7 @@ func (m *Manager) recordStopFailure(op *stopOperation, cause error) {
 			return fmt.Errorf("not stopping with matching intent")
 		}
 		inst.LastError = cause.Error()
+		inst.StopAttemptFailed = true
 		return nil
 	})
 }

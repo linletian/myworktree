@@ -49,6 +49,9 @@
             --status-stopped: #999;
             --status-exited: #6a737d;
             --status-failed: #cb2431;
+            --status-starting: #0969da;
+            --status-unhealthy: #bf8700;
+            --status-stopping: #0969da;
             --additions: #28a745;
             --deletions: #cb2431;
             --warning-bg: #fff8c5;
@@ -118,6 +121,9 @@
                 --status-stopped: #8b949e;
                 --status-exited: #6e7681;
                 --status-failed: #f85149;
+                --status-starting: #58a6ff;
+                --status-unhealthy: #d29922;
+                --status-stopping: #58a6ff;
                 --additions: #3fb950;
                 --deletions: #f85149;
                 --warning-bg: #341a00;
@@ -1519,6 +1525,93 @@
 
         .status-failed {
             background: var(--status-failed);
+        }
+
+        .status-starting {
+            background: var(--status-starting);
+        }
+
+        .status-unhealthy {
+            background: var(--status-unhealthy);
+        }
+
+        .status-stopping {
+            background: var(--status-stopping);
+        }
+
+        /* Visible status label on tabs (PLAN §5.1): status is never
+           conveyed by colour alone, and the glyph stays aria-hidden. */
+        .tab-status-label {
+            font-size: 11px;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+
+        .tab-status-glyph {
+            font-size: 12px;
+            line-height: 1;
+        }
+
+        .tab-status-glyph.status-stopping {
+            /* Ring-plus-square stopping glyph: blue like the other
+               in-progress states, distinguished by shape and label. */
+            color: var(--status-stopping);
+        }
+
+        /* Shared lifecycle status panel: one repainted surface for every
+           web kind, positioned over the workspace when no live frame owns
+           it. Theme tokens only, so light/dark follow the page. */
+        #instance-status-panel {
+            flex: 1;
+            min-height: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            padding: 16px;
+            box-sizing: border-box;
+            text-align: center;
+            color: var(--text-secondary);
+            font-size: 13px;
+        }
+
+        #instance-status-panel[hidden] {
+            display: none !important;
+        }
+
+        .instance-status-title {
+            font-size: 15px;
+            font-weight: 600;
+            color: var(--text-primary);
+        }
+
+        .instance-status-detail {
+            white-space: pre-wrap;
+            word-break: break-word;
+            max-width: 92%;
+        }
+
+        .instance-status-elapsed {
+            font-family: monospace;
+            font-size: 12px;
+        }
+
+        .instance-status-spinner {
+            width: 26px;
+            height: 26px;
+            border: 3px solid rgba(9, 105, 218, 0.2);
+            border-top-color: #0969da;
+            border-radius: 50%;
+            animation: opencode-loading-spin 0.8s linear infinite;
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            .instance-status-spinner,
+            .dsh-loading-spinner,
+            .opencode-loading-spinner {
+                animation: none;
+            }
         }
 
         .new-tab-btn {
@@ -3104,6 +3197,29 @@
         let divergeTimer = null;
         let refreshInFlight = null;
         let stateVersion = 0;
+        // Issue #167 T22: last-known kind/worktree per instance ID, used to
+        // tear down the old renderer/frame when a replacements alias moves
+        // the selection to a current ID. Entries are maintained from every
+        // refresh snapshot (and from selectInstance) and reclaimed once the
+        // ID is gone from the snapshot and is no longer a pending active
+        // replacement key.
+        let lastKnownByID = {};
+        let refreshSequence = 0;
+        let pendingReplacementCheck = null;
+        let replacementRetry = null;
+        let replacementCheckFired = null;
+        let operationGeneration = 0;
+        // Issue #167 T23: single browser-local operation identity. Existing
+        // instances use {id, action, generation}; ordinary creates (no server
+        // ID yet) use {createPending:true, worktreeID, action:"create",
+        // generation}. Established synchronously on the first click, before
+        // any await, so duplicate clicks merge into one POST. Distinct
+        // browser pages have independent copies by construction.
+        let pendingAction = null;
+        let pendingConfirmTimer = null;
+        let pendingNotice = null;
+        const PENDING_CONFIRM_TIMEOUT_MS = 30000;
+        const PENDING_CONFIRM_INTERVAL_MS = 2000;
 
         // Git Changes
         let gitChanges = { staged: { changes: [], total: { additions: 0, deletions: 0 } }, unstaged: { changes: [], total: { additions: 0, deletions: 0 } } };
@@ -3975,6 +4091,275 @@
             return true;
         }
 
+        // Issue #167 T22: replacement continuation helpers. A replacements
+        // alias always points directly at a current ID (single hop), so
+        // resolving the active ID once is sufficient for consecutive
+        // restarts.
+        function pendingReplacementFor(activeID) {
+            if (!activeID || !state.replacements) return null;
+            const targetID = state.replacements[activeID];
+            if (!targetID || targetID === activeID) return null;
+            if (state.instances && state.instances.find(i => i.id === targetID)) return null;
+            return targetID;
+        }
+
+        function teardownReplacedRenderer(oldID) {
+            const known = lastKnownByID[oldID];
+            const row = state.instances ? state.instances.find(i => i.id === oldID) : null;
+            const kind = (known && known.kind) || (row && row.kind) || null;
+            if (kind) {
+                const renderer = (window.KindRenderers || {})[kind];
+                if (renderer) {
+                    if (typeof renderer.deactivate === 'function') renderer.deactivate();
+                    if (typeof renderer.destroyFrame === 'function') renderer.destroyFrame(oldID);
+                }
+                return;
+            }
+            for (const webKind of WEB_UI_KINDS) {
+                const renderer = (window.KindRenderers || {})[webKind];
+                if (renderer && typeof renderer.destroyFrame === 'function') renderer.destroyFrame(oldID);
+            }
+        }
+
+        function cancelReplacementRetry() {
+            if (replacementRetry && replacementRetry.timerID) clearTimeout(replacementRetry.timerID);
+            replacementRetry = null;
+        }
+
+        function scheduleReplacementRetry(req) {
+            if (!req || state.activeInst !== req.oldID) return;
+            if (replacementCheckFired === req.oldID + "\0" + req.targetID) return;
+            if (replacementRetry && replacementRetry.oldID === req.oldID && replacementRetry.targetID === req.targetID) return;
+            if (replacementRetry && replacementRetry.timerID) clearTimeout(replacementRetry.timerID);
+            const timerID = setTimeout(() => fireReplacementRetry(req), 1000);
+            replacementRetry = { oldID: req.oldID, targetID: req.targetID, seq: req.seq, timerID };
+        }
+
+        function fireReplacementRetry(req) {
+            // Armed-entry identity: a stale timer closure (superseded by a
+            // newer scheduleReplacementRetry for the same old/target) must
+            // return without clearing the current entry or refreshing.
+            if (!replacementRetry || replacementRetry.oldID !== req.oldID || replacementRetry.targetID !== req.targetID || replacementRetry.seq !== req.seq) return;
+            replacementRetry = null;
+            // A manual selection cancels the retry; a stale timer must
+            // never force the page back to the replaced ID.
+            if (state.activeInst !== req.oldID) return;
+            if (refreshInFlight) return;
+            const currentTarget = state.replacements && state.replacements[req.oldID];
+            if (currentTarget && currentTarget !== req.targetID) return;
+            replacementCheckFired = req.oldID + "\0" + req.targetID;
+            refresh();
+        }
+
+        async function retryReplacementContinuation() {
+            replacementCheckFired = null;
+            cancelReplacementRetry();
+            return refresh();
+        }
+
+        // Runs inside refresh() after the single snapshot is applied and
+        // before render(), so continuation always precedes renderTabs'
+        // ordinary invalid-selection/auto-select correction.
+        function handleReplacementContinuation(seq) {
+            const activeID = state.activeInst;
+            if (!activeID || !state.replacements) return;
+            const targetID = state.replacements[activeID];
+            if (!targetID || targetID === activeID) return;
+            const target = state.instances.find(i => i.id === targetID);
+            if (target) {
+                cancelReplacementRetry();
+                teardownReplacedRenderer(activeID);
+                selectInstance(targetID);
+                return;
+            }
+            // Target not in this snapshot yet: keep the local placeholder
+            // and old selection; the one-shot check is armed in finally,
+            // after refreshInFlight is cleared (never awaited here).
+            pendingReplacementCheck = { oldID: activeID, targetID, seq };
+        }
+
+        // Issue #167 T24 (§4.4): every refresh reconciles ALL tracked
+        // Web IDs against the fresh snapshot, not just the active one.
+        // A non-active instance entering stopped/failed/exited loses its
+        // frame (renderer.destroyFrame also retires its navigation
+        // session and timers); the active one is left to
+        // syncActiveWebStatus/teardownStopped so its presentation is
+        // painted exactly once. An ID that vanished from the snapshot
+        // (not-found, alias already reclaimed) is destroyed from its
+        // last-known kind, except a pending replacement's old-ID
+        // placeholder, which T22 owns. stopping keeps its frame (only
+        // made non-interactive). Network failures never reach here —
+        // the snapshot assignment throws first — so last-known state
+        // is preserved. No info/scope requests are issued here.
+        const WEB_FRAME_CLEANUP_STATUSES = new Set(['stopped', 'failed', 'exited']);
+        function reconcileTrackedWebFrames() {
+            const renderers = window.KindRenderers || {};
+            const present = new Set((state.instances || []).map(i => i.id));
+            for (const inst of state.instances || []) {
+                if (!inst || !WEB_UI_KINDS.includes(inst.kind)) continue;
+                if (!WEB_FRAME_CLEANUP_STATUSES.has(inst.status)) continue;
+                if (inst.id === state.activeInst) continue;
+                const renderer = renderers[inst.kind];
+                if (renderer && typeof renderer.destroyFrame === 'function') {
+                    renderer.destroyFrame(inst.id);
+                }
+            }
+            const placeholderID = state.activeInst && typeof pendingReplacementFor === 'function'
+                && pendingReplacementFor(state.activeInst) ? state.activeInst : null;
+            for (const id of Object.keys(lastKnownByID || {})) {
+                if (present.has(id) || id === placeholderID) continue;
+                const known = lastKnownByID[id];
+                const kind = known && known.kind;
+                if (!kind || !WEB_UI_KINDS.includes(kind)) continue;
+                const renderer = renderers[kind];
+                if (renderer && typeof renderer.destroyFrame === 'function') {
+                    renderer.destroyFrame(id);
+                }
+            }
+        }
+
+        function pruneLastKnown() {
+            if (!state.instances) return;
+            const present = new Set(state.instances.map(i => i.id));
+            const pendingTarget = pendingReplacementFor(state.activeInst);
+            for (const id of Object.keys(lastKnownByID)) {
+                if (!present.has(id) && !(pendingTarget && id === state.activeInst)) {
+                    delete lastKnownByID[id];
+                }
+            }
+        }
+
+        // ---- Issue #167 T23: unified operation pending helper ----
+        // acquirePending is the only place a pendingAction is born; it runs
+        // synchronously, before any await in the caller. A duplicate click
+        // for the same identity returns the in-flight promise instead of
+        // issuing a second POST. releasePending only clears the pending
+        // whose generation is still current, so a late completion can never
+        // clear or replace a newer operation's identity.
+        function pendingIdentityMatches(pending, identity) {
+            if (!pending || !identity) return false;
+            if (identity.createPending) {
+                return pending.createPending === true && pending.action === "create"
+                    && pending.worktreeID === identity.worktreeID;
+            }
+            return pending.createPending !== true && pending.id === identity.id
+                && pending.action === identity.action;
+        }
+
+        function acquirePending(identity) {
+            if (pendingAction && pendingIdentityMatches(pendingAction, identity)) {
+                return { pending: pendingAction, isNew: false };
+            }
+            const generation = ++operationGeneration;
+            const pending = { ...identity, generation, promise: null, timedOut: false };
+            if (pending.createPending) { pending.id = null; }
+            pendingAction = pending;
+            pendingNotice = null;
+            if (pendingConfirmTimer) { clearTimeout(pendingConfirmTimer); pendingConfirmTimer = null; }
+            pendingConfirmTimer = setTimeout(() => {
+                pendingConfirmTimer = null;
+                if (pendingAction && pendingAction.generation === generation) {
+                    pending.timedOut = true;
+                    pendingAction = null;
+                    // Bounded confirmation elapsed: show an unconfirmed
+                    // result only — never infer success or failure.
+                    pendingNotice = { generation, text: "Result unconfirmed: the operation did not confirm within the bounded wait. Refresh to see the current status." };
+                    syncPendingButtons();
+                    if (typeof renderInstanceStatusPanel === "function") renderInstanceStatusPanel();
+                    if (typeof renderInstanceActions === "function") renderInstanceActions();
+                }
+            }, PENDING_CONFIRM_TIMEOUT_MS);
+            syncPendingButtons();
+            return { pending, isNew: true };
+        }
+
+        function isCurrentPending(generation) {
+            return !!(pendingAction && pendingAction.generation === generation);
+        }
+
+        function releasePending(generation) {
+            if (!pendingAction || pendingAction.generation !== generation) return false;
+            if (pendingConfirmTimer) { clearTimeout(pendingConfirmTimer); pendingConfirmTimer = null; }
+            pendingAction = null;
+            syncPendingButtons();
+            return true;
+        }
+
+        // Synchronously disable the submit entry for the pending operation
+        // (and re-enable entries when the pending is released). Re-renders
+        // of the action buttons consult pendingAction directly, so the
+        // disabled state survives refresh-driven repaints.
+        function syncPendingButtons() {
+            const modal = document.getElementById("modal-start-instance");
+            const modalButtons = modal
+                ? [...modal.querySelectorAll("button")].filter(b => (b.getAttribute("onclick") || "").includes("doStartInstance"))
+                : [];
+            for (const btn of modalButtons) {
+                if (pendingAction && pendingAction.createPending) btn.disabled = true;
+                else if (!pendingAction) btn.disabled = false;
+            }
+            const actionButtons = document.getElementById("instance-actions");
+            if (!actionButtons) return;
+            const pending = pendingAction && !pendingAction.createPending && pendingAction.id === state.activeInst
+                ? pendingAction : null;
+            for (const btn of actionButtons.querySelectorAll("button")) {
+                const label = (btn.textContent || "").trim();
+                const onclick = btn.getAttribute("onclick") || "";
+                const isStopEntry = /^(Stop|Retry Stop)$/.test(label) || onclick.includes("stopInstance()");
+                const isStartEntry = label === "Start" || label === "Restart" || onclick.includes("restartInstance()");
+                if (pending && pending.action === "stop" && isStopEntry) btn.disabled = true;
+                else if (pending && (pending.action === "restart" || pending.action === "start") && isStartEntry) btn.disabled = true;
+                else if (!pending && isStartEntry && typeof lifecyclePresentation === "function"
+                    && state.activeInst && state.instances.find(i => i.id === state.activeInst)
+                    && lifecyclePresentation(state.instances.find(i => i.id === state.activeInst)).actions.start) {
+                    btn.disabled = false;
+                }
+            }
+        }
+
+        // Called inside refresh() once a fresh snapshot is applied: polling
+        // proof that the operation reached its target state releases the
+        // pending before the original POST even responds. No unconfirmed
+        // notice is shown on this path.
+        function checkPendingConfirmed() {
+            if (!pendingAction || pendingAction.createPending) return;
+            const pending = pendingAction;
+            if (pending.action === "stop") {
+                const inst = state.instances.find(i => i.id === pending.id);
+                if (inst && inst.status === "stopped") releasePending(pending.generation);
+                return;
+            }
+            if (pending.action === "restart" || pending.action === "start") {
+                const targetID = state.replacements && state.replacements[pending.id];
+                const targetPresent = !!(targetID && state.instances.find(i => i.id === targetID));
+                const successorPresent = state.instances.some(i => i.restarted_from === pending.id);
+                if (targetPresent || successorPresent) releasePending(pending.generation);
+            }
+        }
+
+        // Unified 410 continuation for operation responses (T23 reuses
+        // this). Only follows when the operation generation is still the
+        // latest and the page is still on the ID the operation targeted.
+        async function followReplacedInstance(requestedID, newID, generation) {
+            if (!requestedID || !newID || newID === requestedID) return false;
+            if (generation !== undefined && generation !== operationGeneration) return false;
+            if (state.activeInst !== requestedID) return false;
+            const known = state.instances ? state.instances.find(i => i.id === newID) : null;
+            if (known) {
+                teardownReplacedRenderer(requestedID);
+                selectInstance(newID);
+                return true;
+            }
+            await refresh();
+            if (generation !== undefined && generation !== operationGeneration) return false;
+            if (state.activeInst !== requestedID) return true;
+            const after = state.instances ? state.instances.find(i => i.id === newID) : null;
+            if (!after) return false;
+            teardownReplacedRenderer(requestedID);
+            selectInstance(newID);
+            return true;
+        }
+
         async function refresh() {
             // Issue #137: the credential is known-dead. Nothing this poll can
             // do will succeed and every attempt is charged against the per-IP
@@ -3991,10 +4376,31 @@
                         api("/api/branches")
                     ]);
                     state.worktrees = wt.worktrees || [];
+                    // Absorb the previous list first: an ID whose row
+                    // disappears in this very snapshot still needs its
+                    // last-known kind for replacement teardown.
+                    for (const inst of state.instances || []) {
+                        if (inst && inst.id) {
+                            lastKnownByID[inst.id] = { kind: inst.kind, worktree_id: inst.worktree_id };
+                        }
+                    }
                     state.instances = ins.instances || [];
+                    state.replacements = (ins && ins.replacements) || {};
                     stateVersion = ins.version || 0;
                     state.tags = tags.tags || [];
                     state.branches = branches;
+                    for (const inst of state.instances) {
+                        if (inst && inst.id) {
+                            lastKnownByID[inst.id] = { kind: inst.kind, worktree_id: inst.worktree_id };
+                        }
+                    }
+                    const seq = ++refreshSequence;
+                    if (!state.renamingInst && !state.renamingWT) {
+                        handleReplacementContinuation(seq);
+                    }
+                    checkPendingConfirmed();
+                    reconcileTrackedWebFrames();
+                    pruneLastKnown();
                     reconcileTerminalSessions();
 
                     fetchDiverge();
@@ -4054,6 +4460,14 @@
                     showConnectionFailure(e);
                 } finally {
                     refreshInFlight = null;
+                    // Arm the one-shot replacement check only now, after
+                    // refreshInFlight is cleared, so it can never await or
+                    // overlap this refresh.
+                    if (pendingReplacementCheck) {
+                        const req = pendingReplacementCheck;
+                        pendingReplacementCheck = null;
+                        scheduleReplacementRetry(req);
+                    }
                 }
             })();
 
@@ -7125,6 +7539,192 @@
             event.stopPropagation();
         }
 
+        // ---- Issue #167 T21: single shared seven-state presentation ----
+        // One mapping drives tab glyph/label/class/title/ARIA, the main
+        // status panel and the Start/Stop/Delete/Retry Stop capability
+        // matrix, for every web kind. Renderers consume this mapping via
+        // window.lifecyclePresentation when present and keep their legacy
+        // placeholder only as a fallback for hosts without it.
+        const LIFECYCLE_PRESENTATIONS = {
+            starting: { label: "Starting", glyph: "◔", color: "blue" },
+            running: { label: "Running", glyph: "●", color: "green" },
+            unhealthy: { label: "Unhealthy", glyph: "⚠", color: "yellow" },
+            stopping: { label: "Stopping", glyph: "◐", color: "blue" },
+            stopped: { label: "Stopped", glyph: "○", color: "gray" },
+            failed: { label: "Failed", glyph: "✕", color: "red" },
+            exited: { label: "Exited", glyph: "■", color: "darkgray" },
+        };
+        const LIFECYCLE_KIND_LABELS = { "dsh-web": "dsh-web", "opencode-web": "opencode-web" };
+
+        function lifecycleElapsedSeconds(inst) {
+            if (!inst || !inst.created_at) return 0;
+            const started = Date.parse(inst.created_at);
+            if (!Number.isFinite(started)) return 0;
+            return Math.max(0, Math.floor((Date.now() - started) / 1000));
+        }
+
+        function lifecyclePresentation(inst) {
+            const status = inst && LIFECYCLE_PRESENTATIONS[inst.status] ? inst.status : "unknown";
+            const base = LIFECYCLE_PRESENTATIONS[status] || { label: "Unknown", glyph: "?", color: "gray" };
+            const kindLabel = (inst && LIFECYCLE_KIND_LABELS[inst.kind]) || (inst && inst.kind) || "instance";
+            const name = (inst && (inst.name || inst.tag_id || inst.id)) || "";
+            const lastError = (inst && inst.last_error) || "";
+            const isRestartOrigin = !!(inst && inst.restarted_from);
+            const recoveryLine = inst && inst.recovery_unconfirmed
+                ? "Final result before the previous daemon restart is unconfirmed."
+                : "";
+            const elapsed = lifecycleElapsedSeconds(inst);
+            let panelTitle = base.label;
+            let description = "";
+            const lines = [];
+            if (inst) lines.push("instance:  " + inst.id);
+            if (status === "starting") {
+                panelTitle = (isRestartOrigin ? "Restarting " : "Starting ") + kindLabel + "…";
+                description = "Starting the instance. You can stop this attempt.";
+                lines.push("elapsed:   " + elapsed + "s");
+            } else if (status === "running") {
+                description = "The instance process is ready.";
+            } else if (status === "unhealthy") {
+                description = "The instance is unhealthy. The embedded page is retained.";
+                if (lastError) lines.push("error:     " + lastError);
+            } else if (status === "stopping") {
+                description = "Stopping the instance. The previous page is no longer interactive.";
+                if (lastError) lines.push("error:     " + lastError);
+            } else if (status === "stopped") {
+                description = "The instance is stopped.";
+            } else if (status === "failed") {
+                description = "The instance failed.";
+                if (lastError) lines.push("error:     " + lastError);
+            } else if (status === "exited") {
+                description = "The instance exited on its own.";
+                if (inst && inst.exit_code !== undefined && inst.exit_code !== null) {
+                    lines.push("exit code: " + inst.exit_code);
+                }
+            } else if (status === "unknown") {
+                description = "The instance status is unknown.";
+            }
+            if (status === "stopped" || status === "failed") {
+                if (recoveryLine) lines.push(recoveryLine);
+            }
+            // Actions: stopped/failed/exited -> Start (restart) + Delete;
+            // starting/running/unhealthy -> Stop only; stopping -> no
+            // Start/Delete, Retry Stop only after a failed attempt.
+            const actions = {
+                start: ["stopped", "failed", "exited", "unknown"].includes(status),
+                stop: ["starting", "running", "unhealthy"].includes(status),
+                delete: ["stopped", "failed", "exited", "unknown"].includes(status),
+                retryStop: status === "stopping" && inst.stop_attempt_failed === true,
+                retryStopVisible: status === "stopping",
+            };
+            return {
+                status, label: base.label, glyph: base.glyph, color: base.color,
+                kindLabel, name, lastError, elapsed, panelTitle, description,
+                lines, actions, recoveryUnconfirmed: !!(inst && inst.recovery_unconfirmed),
+                tabTitle: base.label + (name ? " — " + name : "") + " (Drag to reorder; double-click to rename)",
+                tabAriaLabel: base.label + (name ? ": " + name : ""),
+            };
+        }
+
+        function renderInstanceActions() {
+            const actions = document.getElementById("instance-actions");
+            if (!actions || !state.activeInst) return;
+            // Issue #167 T22: a missing replacement target is served by
+            // the status panel's manual Retry, not by stale action buttons.
+            if (pendingReplacementFor(state.activeInst)) {
+                actions.innerHTML = "";
+                return;
+            }
+            const inst = state.instances.find(i => i.id === state.activeInst);
+            if (!inst) return;
+            const pres = lifecyclePresentation(inst);
+            // Issue #167 T23: a pending operation on this instance disables
+            // its own submit entry in every repaint.
+            const pending = pendingAction && !pendingAction.createPending && pendingAction.id === inst.id
+                ? pendingAction : null;
+            const startDisabled = pending && (pending.action === "restart" || pending.action === "start");
+            const stopDisabled = !!pending && pending.action === "stop";
+            const buttons = [];
+            if (pres.actions.start) {
+                buttons.push('<button class="instance-action-start" onclick="restartInstance()" title="Start"' + (startDisabled ? " disabled" : "") + '>Start</button>');
+            }
+            if (pres.actions.stop) {
+                buttons.push('<button onclick="stopInstance()" title="Stop"' + (stopDisabled ? " disabled" : "") + '>Stop</button>');
+            }
+            if (pres.actions.retryStopVisible) {
+                buttons.push('<button onclick="stopInstance()" title="Retry Stop"' + ((pres.actions.retryStop && !stopDisabled) ? "" : " disabled") + '>Retry Stop</button>');
+            }
+            if (pres.actions.delete) {
+                buttons.push('<button class="danger" onclick="deleteInstance()" title="Delete">Delete</button>');
+            }
+            if (pendingNotice) {
+                buttons.push('<div class="instance-status-detail">' + escapeHtml(pendingNotice.text) + '</div>');
+            }
+            actions.innerHTML = buttons.join("");
+        }
+
+        let lifecycleElapsedTimer = null;
+        function renderInstanceStatusPanel() {
+            const workspace = document.getElementById("workspace");
+            if (!workspace) return;
+            let panel = document.getElementById("instance-status-panel");
+            if (!panel) {
+                panel = document.createElement("div");
+                panel.id = "instance-status-panel";
+                workspace.insertBefore(panel, workspace.firstChild);
+            }
+            const inst = state.activeInst ? state.instances.find(i => i.id === state.activeInst) : null;
+            const isWeb = !!(inst && WEB_UI_KINDS.includes(inst.kind));
+            // Issue #167 T22: missing replacement target — keep the local
+            // placeholder visible with a manual Retry instead of letting
+            // the ordinary selection correction jump elsewhere.
+            if (pendingReplacementFor(state.activeInst)) {
+                if (lifecycleElapsedTimer) { clearInterval(lifecycleElapsedTimer); lifecycleElapsedTimer = null; }
+                panel.hidden = false;
+                panel.dataset.status = "replaced";
+                panel.setAttribute("role", "status");
+                panel.setAttribute("aria-label", "Replacement target unavailable");
+                panel.innerHTML =
+                    '<div class="instance-status-title">Replacement target unavailable</div> ' +
+                    '<div class="instance-status-detail">The replacement target is not available yet. The previous instance is kept as a placeholder.</div> ' +
+                    '<button onclick="retryReplacementContinuation()" title="Retry">Retry</button>';
+                return;
+            }
+            // Only starting needs a live elapsed repaint; stop the ticker
+            // on every other render so a stale interval cannot revive text.
+            if (!inst || inst.status !== "starting") {
+                if (lifecycleElapsedTimer) { clearInterval(lifecycleElapsedTimer); lifecycleElapsedTimer = null; }
+            } else if (!lifecycleElapsedTimer) {
+                lifecycleElapsedTimer = setInterval(() => {
+                    const current = state.activeInst ? state.instances.find(i => i.id === state.activeInst) : null;
+                    if (current && current.status === "starting") renderInstanceStatusPanel();
+                    else if (lifecycleElapsedTimer) { clearInterval(lifecycleElapsedTimer); lifecycleElapsedTimer = null; }
+                }, 1000);
+            }
+            if (!isWeb) { panel.hidden = true; panel.innerHTML = ""; panel.removeAttribute("data-status"); return; }
+            const pres = lifecyclePresentation(inst);
+            // A running instance with a loaded frame owns the workspace;
+            // keep the status panel out of the way (renderers re-sync it
+            // when a frame navigates).
+            const renderer = (window.KindRenderers || {})[inst.kind];
+            const frame = renderer && renderer._frames ? renderer._frames.get(inst.id) : null;
+            if (inst.status === "running" && frame && frame.isConnected && frame.dataset && frame.dataset.src) {
+                panel.hidden = true; panel.innerHTML = ""; panel.removeAttribute("data-status"); return;
+            }
+            panel.hidden = false;
+            panel.dataset.status = pres.status;
+            panel.setAttribute("role", "status");
+            panel.setAttribute("aria-label", pres.tabAriaLabel);
+            const spinner = (pres.status === "starting" || pres.status === "stopping")
+                ? '<div class="instance-status-spinner" aria-hidden="true"></div>' : "";
+            const detailLines = [pres.description, ...pres.lines];
+            if (pendingNotice) detailLines.push(pendingNotice.text);
+            const detail = detailLines.filter(Boolean).map(escapeHtml).join("\n");
+            panel.innerHTML = spinner +
+                '<div class="instance-status-title">' + escapeHtml(pres.panelTitle) + '</div> ' +
+                (pres.status === "starting" ? '<div class="instance-status-elapsed">Elapsed: ' + pres.elapsed + 's</div> ' : "") +
+                '<div class="instance-status-detail">' + detail + '</div>';
+        }
+
         function renderTabs() {
             const container = document.getElementById("tabs-container");
             if (!state.activeWT) {
@@ -7135,8 +7735,17 @@
             // Filter instances for current WT
             let instances = state.instances.filter(i => i.worktree_id === state.activeWT);
 
+            // Issue #167 T22: a replacement whose target is not in this
+            // snapshot yet keeps the local old-ID placeholder. Ordinary
+            // invalid-selection/auto-select correction must not jump to an
+            // unrelated instance while the continuation is pending.
+            // Guarded so source-slice harnesses that extract renderTabs
+            // without the helper still run (same pattern as the T21
+            // lifecyclePresentation fallback below).
+            const pendingReplacement = !!(state.activeInst && typeof pendingReplacementFor === 'function' && pendingReplacementFor(state.activeInst));
+
             // Fix invalid selection (e.g. deleted)
-            if (state.activeInst && !instances.find(i => i.id === state.activeInst)) {
+            if (!pendingReplacement && state.activeInst && !instances.find(i => i.id === state.activeInst)) {
                 let newId = null;
                 const oldInst = state.instances.find(i => i.id === state.activeInst);
                 // If old instance still exists, try to select neighbors
@@ -7168,10 +7777,21 @@
 
                 const renameValue = isRenaming && state.renamingInstValue ? state.renamingInstValue : displayName;
                 const renameValueEsc = escapeHtml(renameValue);
+                // The shared presentation is authoritative on the shipped
+                // page; the minimal fallback only serves source-slice
+                // harnesses that extract renderTabs without the helper.
+                const pres = typeof lifecyclePresentation === "function" ? lifecyclePresentation(i) : {
+                    status: i.status, label: i.status ? i.status.charAt(0).toUpperCase() + i.status.slice(1) : "Unknown",
+                    glyph: "●",
+                    tabTitle: (i.status || "Unknown") + " — " + displayName + " (Drag to reorder; double-click to rename)",
+                    tabAriaLabel: (i.status || "Unknown") + ": " + displayName,
+                };
+                const glyphHtml = `<span class="tab-status-glyph ${statusClass}" aria-hidden="true">${pres.glyph}</span><span class="tab-status-label">${escapeHtml(pres.label)}</span>`;
                 if (isRenaming) {
                     return `
-            <div class="tab ${isActive ? 'active' : ''}" onclick="selectInstance('${i.id}')">
-              <span class="tab-status ${statusClass}"></span>
+            <div class="tab ${isActive ? 'active' : ''}" data-instance-id="${i.id}" data-status="${escapeHtml(pres.status)}" title="${escapeHtml(pres.tabTitle)}" aria-label="${escapeHtml(pres.tabAriaLabel)}" onclick="selectInstance('${i.id}')">
+              <span class="tab-status ${statusClass}" aria-hidden="true"></span>
+              ${glyphHtml}
               <input id="rename-input-${i.id}" class="tab-rename-input"
                 value="${renameValueEsc}"
                 onkeydown="handleRenameKeydown('${i.id}', event)"
@@ -7185,6 +7805,7 @@
             <div class="tab ${isActive ? 'active' : ''}"
                  draggable="true"
                  data-instance-id="${i.id}"
+                 data-status="${escapeHtml(pres.status)}"
                  onclick="selectInstance('${i.id}')"
                  ondblclick="startRename('${i.id}', event)"
                  ondragstart="handleDragStart('${i.id}', event)"
@@ -7192,8 +7813,10 @@
                  ondragover="handleDragOver(event)"
                  ondragleave="handleDragLeave(event)"
                  ondrop="handleDrop('${i.id}', event)"
-                 title="Drag to reorder; double-click to rename">
-              <span class="tab-status ${statusClass}"></span>
+                 title="${escapeHtml(pres.tabTitle)}"
+                 aria-label="${escapeHtml(pres.tabAriaLabel)}">
+              <span class="tab-status ${statusClass}" aria-hidden="true"></span>
+              ${glyphHtml}
               ${i.kind === 'opencode-web' ? '<span class="kind-badge kind-badge-oc">OC</span>' : ''}
               ${i.kind === 'dsh-web' ? '<span class="kind-badge kind-badge-dsh" title="DeepSeek Harness web UI">DS</span>' : ''}
                ${escapeHtml(displayName)}
@@ -7204,7 +7827,9 @@
             container.innerHTML = html;
 
             // Auto-select logic
-            if (state.activeWT && !state.activeInst && instances.length > 0) {
+            if (pendingReplacement) {
+                // Preserve the pending replacement placeholder selection.
+            } else if (state.activeWT && !state.activeInst && instances.length > 0) {
                 // Prefer running, else first
                 const running = instances.find(i => i.status === "running");
                 selectInstance(running ? running.id : instances[0].id);
@@ -7380,6 +8005,10 @@
                 const isOC = inst && inst.kind === 'opencode-web';
                 const isDSH = inst && inst.kind === 'dsh-web';
                 const isWeb = !!(isOC || isDSH);
+                // Issue #167 T22: missing replacement target keeps the
+                // placeholder; do not repaint it as a terminal session.
+                // Guarded for source-slice harnesses (see renderTabs).
+                const pendingReplacement = typeof pendingReplacementFor === 'function' && !!pendingReplacementFor(state.activeInst);
                 empty.style.display = "none";
                 // The refresh / scroll-to-bottom shortcuts overlay the
                 // terminal's top-right corner; they are meaningless for the
@@ -7395,7 +8024,7 @@
                 // terminal container. renderWorkspace must NOT overwrite
                 // them, or the 8-second refresh cycle will fight the
                 // renderer and hide the iframe.
-                if (!isWeb) {
+                if (!isWeb && !pendingReplacement) {
                     termContainer.style.display = "block";
                     hideWebPanels();
                 }
@@ -7404,12 +8033,12 @@
                 // Styling for a terminal-bucket instance (terminal kinds only).
                 // A pending instance is greyed out by no means: it is a live
                 // process that has not finished coming up yet (issue #80).
-                if (!isWeb && inst && isInstanceTerminalStatus(inst.status)) {
+                if (!pendingReplacement && !isWeb && inst && isInstanceTerminalStatus(inst.status)) {
                     termContainer.style.opacity = "0.6";
                     termContainer.style.filter = "grayscale(100%)";
                     const session = getActiveTerminalSession();
                     if (session && session.term) session.term.options.cursorBlink = false;
-                } else if (!isWeb) {
+                } else if (!pendingReplacement && !isWeb) {
                     termContainer.style.opacity = "1";
                     termContainer.style.filter = "none";
                     const session = getActiveTerminalSession();
@@ -7427,6 +8056,8 @@
                 if (controls) controls.classList.toggle("oc-hidden", true);
                 actions.classList.remove("visible");
             }
+            if (typeof renderInstanceActions === "function") renderInstanceActions();
+            if (typeof renderInstanceStatusPanel === "function") renderInstanceStatusPanel();
             renderTerminalSessions();
             // R19: derived panel visibility follows every render (instance
             // switch / delete / worktree switch / web kind / 2s poll all
@@ -7540,10 +8171,19 @@
         function selectInstance(id) {
             if (state.activeInst === id) return;
             const previousID = state.activeInst;
+            // Issue #167 T22: a manual selection away from a pending
+            // replacement's old ID cancels its one-shot retry. Guarded
+            // for source-slice harnesses that extract selectInstance
+            // without the replacement state.
+            if (typeof replacementRetry !== 'undefined' && replacementRetry && id !== replacementRetry.oldID
+                && typeof cancelReplacementRetry === 'function') cancelReplacementRetry();
             state.activeInst = id;
-            
+
             // Check if the new instance is running
             const inst = id ? state.instances.find(i => i.id === id) : null;
+            if (id && inst && typeof lastKnownByID !== 'undefined' && lastKnownByID) {
+                lastKnownByID[id] = { kind: inst.kind, worktree_id: inst.worktree_id };
+            }
 
             render(); // update UI highlights
 
@@ -7896,7 +8536,8 @@
             const activeTab = document.querySelector('#modal-start-instance .modal-tab.active');
             const onDsh = activeTab && activeTab.dataset.tab === 'dsh-web';
             const remote = isRemoteAccess();
-            const btn = document.getElementById('start-instance-btn');
+            const modal = document.getElementById('modal-start-instance');
+            const btn = modal ? modal.querySelector('#start-instance-btn') : null;
             const warn = document.getElementById('dsh-remote-warning');
             if (!(onDsh && remote)) {
                 if (btn) btn.disabled = false;
@@ -8081,70 +8722,139 @@
         }
 
         async function doStartInstance() {
-            try {
-                // Determine which tab is active and what kind to send.
-                // The Terminal tab always sends kind="" (backend
-                // normalises to "pty"); the OpenCode-Web / DSH-Web tabs
-                // always send their kind regardless of any tag selection
-                // (the kind is a UI decision, not a tag selection —
-                // that's the whole point of the tab split).
-                const activeTab = document.querySelector('#modal-start-instance .modal-tab.active');
-                const tabName = activeTab ? activeTab.dataset.tab : 'terminal';
-                // Defense in depth (the Start button is already gated on
-                // the dsh-web tab under remote access): dsh-web needs
-                // dsh >= min_remote_version for remote networks (issue #72).
-                if (tabName === 'dsh-web' && isRemoteAccess()) {
-                    const cap = await fetchDshCapability();
-                    // Probe failure first: a failed request carries no
-                    // version, so the version-too-low alert below would
-                    // wrongly tell the user to upgrade dsh.
-                    if (cap._error) {
-                        alert('Could not check the dsh version for remote access (request failed); remote Start is disabled. Retry, or use dsh from the local 127.0.0.1 environment.');
+            // Issue #167 T23: establish createPending synchronously, before
+            // the dsh capability await or any other await, so a double
+            // click in that window merges into one POST. No server ID
+            // exists yet; the response maps this pending to the new ID.
+            const acquired = acquirePending({ createPending: true, worktreeID: state.activeWT, action: "create" });
+            if (!acquired.isNew) return acquired.pending.promise;
+            const pending = acquired.pending;
+            const promise = (async () => {
+                try {
+                    // Determine which tab is active and what kind to send.
+                    // The Terminal tab always sends kind="" (backend
+                    // normalises to "pty"); the OpenCode-Web / DSH-Web tabs
+                    // always send their kind regardless of any tag selection
+                    // (the kind is a UI decision, not a tag selection —
+                    // that's the whole point of the tab split).
+                    const activeTab = document.querySelector('#modal-start-instance .modal-tab.active');
+                    const tabName = activeTab ? activeTab.dataset.tab : 'terminal';
+                    // Defense in depth (the Start button is already gated on
+                    // the dsh-web tab under remote access): dsh-web needs
+                    // dsh >= min_remote_version for remote networks (issue #72).
+                    if (tabName === 'dsh-web' && isRemoteAccess()) {
+                        const cap = await fetchDshCapability();
+                        // Probe failure first: a failed request carries no
+                        // version, so the version-too-low alert below would
+                        // wrongly tell the user to upgrade dsh.
+                        if (cap._error) {
+                            if (pending.generation === operationGeneration) {
+                                alert('Could not check the dsh version for remote access (request failed); remote Start is disabled. Retry, or use dsh from the local 127.0.0.1 environment.');
+                            }
+                            return;
+                        }
+                        if (!cap.remote_capable) {
+                            if (pending.generation === operationGeneration) {
+                                alert('dsh-web managed instances require dsh ≥ ' + (cap.min_remote_version || '0.2.0') + (cap.version ? ' (found ' + cap.version + ')' : '') + ': 0.1.x is no longer supported (0.2 replaced the dotted RPC method names with <namespace>/<method> endpoints and nests every verb argument at payload.args.request). Please upgrade dsh.');
+                            }
+                            return;
+                        }
+                    }
+                    let body;
+                    if (tabName === 'opencode-web') {
+                        body = {
+                            worktree_id: state.activeWT,
+                            tag_id: 'opencode-web',
+                            command: '',
+                            name: document.getElementById("instNameOc").value || 'opencode-web',
+                            kind: 'opencode-web',
+                        };
+                    } else if (tabName === 'dsh-web') {
+                        body = {
+                            worktree_id: state.activeWT,
+                            tag_id: 'dsh-web',
+                            command: '',
+                            name: document.getElementById("instNameDsh").value || 'dsh-web',
+                            kind: 'dsh-web',
+                        };
+                    } else {
+                        const tagId = document.getElementById("tagSelect").value;
+                        body = {
+                            worktree_id: state.activeWT,
+                            tag_id: tagId,
+                            command: document.getElementById("cmd").value,
+                            name: document.getElementById("instName").value,
+                            kind: '',
+                        };
+                    }
+                    const res = await api("/api/instances", { method: "POST", body: JSON.stringify(body) });
+                    if (pending.generation !== operationGeneration || pending.timedOut) return;
+                    closeModal("modal-start-instance");
+                    const selectionBeforeRefresh = state.activeInst;
+                    await refresh();
+                    // Re-check the captured generation (refresh may have
+                    // released the pending) and the live selection: a manual
+                    // switch during the refresh must win over this create.
+                    if (pending.generation === operationGeneration && !pending.timedOut
+                        && (state.activeInst === selectionBeforeRefresh || state.activeInst === res.id) && res && res.id) {
+                        // Map the pending to the server ID and select it.
+                        // Align the active worktree with the created row
+                        // (identical in production, where the POST body
+                        // carries state.activeWT) so tab filtering keeps
+                        // the new selection.
+                        const created = state.instances.find(i => i.id === res.id);
+                        if (created && created.worktree_id) state.activeWT = created.worktree_id;
+                        selectInstance(res.id);
+                    }
+                } catch (e) {
+                    if (pending.generation !== operationGeneration) return;
+                    if (e && e.status === 503 && e.body && e.body.error === "log_buffer_budget_exceeded") {
+                        showBudgetError(e.body);
                         return;
                     }
-                    if (!cap.remote_capable) {
-                        alert('dsh-web managed instances require dsh ≥ ' + (cap.min_remote_version || '0.2.0') + (cap.version ? ' (found ' + cap.version + ')' : '') + ': 0.1.x is no longer supported (0.2 replaced the dotted RPC method names with <namespace>/<method> endpoints and nests every verb argument at payload.args.request). Please upgrade dsh.');
+                    if (e && e.status) {
+                        // Explicit server answer: release now, never resend.
+                        if (pending.generation === operationGeneration) alert(e.message || e);
                         return;
                     }
+                    // Network-ambiguous create: the POST may already have
+                    // landed. Never auto-resend; run bounded confirmation
+                    // refreshes on an independent timer chain (still holding
+                    // the pending), then release with an unconfirmed notice
+                    // if nothing confirms. The create promise itself returns
+                    // promptly — confirmation must not block the caller.
+                    pending.ambiguous = true;
+                    scheduleBoundedCreateConfirmation(pending);
+                } finally {
+                    if (!pending.ambiguous) releasePending(pending.generation);
                 }
-                let body;
-                if (tabName === 'opencode-web') {
-                    body = {
-                        worktree_id: state.activeWT,
-                        tag_id: 'opencode-web',
-                        command: '',
-                        name: document.getElementById("instNameOc").value || 'opencode-web',
-                        kind: 'opencode-web',
-                    };
-                } else if (tabName === 'dsh-web') {
-                    body = {
-                        worktree_id: state.activeWT,
-                        tag_id: 'dsh-web',
-                        command: '',
-                        name: document.getElementById("instNameDsh").value || 'dsh-web',
-                        kind: 'dsh-web',
-                    };
-                } else {
-                    const tagId = document.getElementById("tagSelect").value;
-                    body = {
-                        worktree_id: state.activeWT,
-                        tag_id: tagId,
-                        command: document.getElementById("cmd").value,
-                        name: document.getElementById("instName").value,
-                        kind: '',
-                    };
-                }
-                const res = await api("/api/instances", { method: "POST", body: JSON.stringify(body) });
-                closeModal("modal-start-instance");
-                await refresh();
-                selectInstance(res.id);
-            } catch (e) {
-                if (e && e.status === 503 && e.body && e.body.error === "log_buffer_budget_exceeded") {
-                    showBudgetError(e.body);
+            })();
+            pending.promise = promise;
+            return promise;
+        }
+
+        // Bounded confirmation for a network-ambiguous create: refresh on
+        // a short interval up to the pending timeout window, then release
+        // with an unconfirmed notice. Runs independently of the create
+        // promise; the global pending timeout is the backstop if this
+        // chain is interrupted.
+        function scheduleBoundedCreateConfirmation(pending) {
+            pending.confirmDeadline = Date.now() + PENDING_CONFIRM_TIMEOUT_MS;
+            const tick = async () => {
+                if (pending.generation !== operationGeneration || pending.timedOut) return;
+                try { await refresh(); } catch (_) { /* keep polling within bound */ }
+                if (pending.generation !== operationGeneration || pending.timedOut) return;
+                if (Date.now() >= pending.confirmDeadline) {
+                    pending.timedOut = true;
+                    pendingNotice = { generation: pending.generation, text: "Result unconfirmed: the create request may have reached the server. Refresh to see the current status." };
+                    releasePending(pending.generation);
+                    if (typeof renderInstanceStatusPanel === "function") renderInstanceStatusPanel();
+                    if (typeof renderInstanceActions === "function") renderInstanceActions();
                     return;
                 }
-                alert(e.message || e);
-            }
+                setTimeout(tick, PENDING_CONFIRM_INTERVAL_MS);
+            };
+            setTimeout(tick, PENDING_CONFIRM_INTERVAL_MS);
         }
 
         function showBudgetError(body) {
@@ -8166,37 +8876,119 @@
             return n + " B";
         }
 
+        // Unified Stop operation (T23). Returns {ok} on success or
+        // convergence, {ok:false, error} for caller feedback. Duplicate
+        // clicks merge into the in-flight promise; every completion
+        // point re-checks generation / selection before side effects.
+        async function stopOperation(stoppedId) {
+            if (!stoppedId) return { ok: false };
+            const acquired = acquirePending({ id: stoppedId, action: "stop" });
+            if (!acquired.isNew) return acquired.pending.promise;
+            const pending = acquired.pending;
+            const stoppedInst = state.instances.find(i => i.id === stoppedId);
+            const promise = (async () => {
+                try {
+                    await api("/api/instances/stop", { method: "POST", body: JSON.stringify({ id: stoppedId }) });
+                    if (pending.timedOut) return { ok: true };
+                    // Release a stopped web-ui instance's cached iframe
+                    // immediately (its backend is gone); otherwise it lingers in
+                    // the DOM until the next tab switch.
+                    if (stoppedInst && WEB_UI_KINDS.includes(stoppedInst.kind)) {
+                        const renderer = (window.KindRenderers || {})[stoppedInst.kind];
+                        if (renderer && typeof renderer.destroyFrame === 'function') renderer.destroyFrame(stoppedId);
+                    }
+                    // Render stop banner immediately before refresh/reload only
+                    // while the instance that requested the stop is still active.
+                    if (state.activeInst === stoppedId) {
+                        const session = getTerminalSession(stoppedId);
+                        if (session && session.term) session.term.write("\r\n\r\n\x1b[41;37m[Process Stopped]\x1b[0m\r\n");
+                    }
+                    await refresh();
+                    return { ok: true };
+                } catch (e) {
+                    if (!isCurrentPending(pending.generation)) return { ok: false };
+                    if (e && e.status === 409) {
+                        // Concurrent convergence: refresh and keep the
+                        // visible state; no alert for a normal race.
+                        await refresh();
+                        return { ok: false, conflict: true };
+                    }
+                    if (e && e.status === 410 && e.body && e.body.error === "instance_replaced" && e.body.new_id) {
+                        await followReplacedInstance(stoppedId, e.body.new_id, pending.generation);
+                        return { ok: true };
+                    }
+                    return { ok: false, error: e };
+                } finally {
+                    releasePending(pending.generation);
+                }
+            })();
+            pending.promise = promise;
+            return promise;
+        }
+
         async function stopInstance() {
             if (!state.activeInst) return;
-            const stoppedId = state.activeInst;
-            const stoppedInst = state.instances.find(i => i.id === stoppedId);
-            try { 
-                await api("/api/instances/stop", { method: "POST", body: JSON.stringify({ id: stoppedId }) }); 
-                // Release a stopped web-ui instance's cached iframe
-                // immediately (its backend is gone); otherwise it lingers in
-                // the DOM until the next tab switch.
-                if (stoppedInst && WEB_UI_KINDS.includes(stoppedInst.kind)) {
-                    const renderer = (window.KindRenderers || {})[stoppedInst.kind];
-                    if (renderer && typeof renderer.destroyFrame === 'function') renderer.destroyFrame(stoppedId);
-                }
-                // Render stop banner immediately before refresh/reload only
-                // while the instance that requested the stop is still active.
-                if (state.activeInst === stoppedId) {
-                    const session = getTerminalSession(stoppedId);
-                    if (session && session.term) session.term.write("\r\n\r\n\x1b[41;37m[Process Stopped]\x1b[0m\r\n");
-                }
-                await refresh(); 
-                // Refresh will trigger re-render, which might re-load logs. 
-                // Ideally loadLog() handles the banner too, so it persists on reload.
-            } catch (e) { alert(e); }
+            const result = await stopOperation(state.activeInst);
+            if (result && result.error) alert(result.error);
         }
+
+        // Unified Restart operation (T23), shared by restartInstance()
+        // and the dsh missing-dependency recovery. On success it refreshes
+        // and selects the response's new ID — never the old ID. Returns
+        // {ok, newID?} / {ok:false, error?}; callers own user feedback.
+        async function restartOperation(requestedID) {
+            if (!requestedID) return { ok: false };
+            const acquired = acquirePending({ id: requestedID, action: "restart" });
+            if (!acquired.isNew) return acquired.pending.promise;
+            const pending = acquired.pending;
+            const promise = (async () => {
+                try {
+                    const res = await api("/api/instances/restart", { method: "POST", body: JSON.stringify({ id: requestedID }) });
+                    if (pending.generation !== operationGeneration) return { ok: false };
+                    await refresh();
+                    // Re-read the live selection after refresh and re-check
+                    // the captured generation: refresh may have released the
+                    // pending via status confirmation, so isCurrentPending
+                    // cannot arbitrate this completion. Only follow the
+                    // response when the page is still on the requested ID
+                    // or refresh already continued to the response ID via
+                    // its replacement handling. Snapshot absence of the
+                    // requested ID proves nothing about who chose the
+                    // current selection: a manual switch during the
+                    // refresh must win even when the requested ID has
+                    // left the snapshot.
+                    if (!pending.timedOut && pending.generation === operationGeneration
+                        && res && res.id
+                        && (state.activeInst === requestedID || state.activeInst === res.id)) {
+                        selectInstance(res.id); // Switch to new instance
+                    }
+                    return { ok: true, newID: res && res.id };
+                } catch (e) {
+                    if (pending.generation !== operationGeneration) return { ok: false };
+                    if (e && e.status === 409) {
+                        await refresh();
+                        return { ok: false, conflict: true };
+                    }
+                    // Issue #167 T22: a 410 means this ID was already replaced
+                    // (e.g. by another browser). Follow the replacement via the
+                    // shared helper instead of alerting as a failure.
+                    if (e && e.status === 410 && e.body && e.body.error === "instance_replaced" && e.body.new_id) {
+                        await followReplacedInstance(requestedID, e.body.new_id, pending.generation);
+                        return { ok: true };
+                    }
+                    return { ok: false, error: e };
+                } finally {
+                    releasePending(pending.generation);
+                }
+            })();
+            pending.promise = promise;
+            return promise;
+        }
+
         async function restartInstance() {
             if (!state.activeInst) return;
-            try {
-                const res = await api("/api/instances/restart", { method: "POST", body: JSON.stringify({ id: state.activeInst }) });
-                await refresh();
-                selectInstance(res.id); // Switch to new instance
-            } catch (e) { alert(e); }
+            const result = await restartOperation(state.activeInst);
+            if (result && result.error) alert(result.error);
         }
         async function deleteInstance() {
             if (!state.activeInst || !confirm("Delete instance?")) return;
@@ -12246,6 +13038,9 @@
         window.isInstanceLiveStatus = isInstanceLiveStatus;
         window.isInstancePendingStatus = isInstancePendingStatus;
         window.isInstanceTerminalStatus = isInstanceTerminalStatus;
+        window.lifecyclePresentation = lifecyclePresentation;
+        window.renderInstanceStatusPanel = renderInstanceStatusPanel;
+        window.renderInstanceActions = renderInstanceActions;
         // NOT published: the cursor sentinels above. kinds/pty.js parses
         // BEFORE this block, so a `window.CURSOR_*` read there could only ever
         // see undefined — the functions above work only because pty.js calls

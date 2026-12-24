@@ -168,11 +168,47 @@ const renameFactory = new Function("deps", `
 // can drive it exactly the way selectWorktree's first click does (review
 // B-F1 — that request is in flight before the rename input even exists).
 const pollFactory = new Function("deps", `
-  const { api, console, document, state, renderSidebar, render, refreshGitChanges, syncActiveWebStatus, reconcileTerminalSessions, getActiveInstance, isInstanceLiveStatus, hasLiveTTYConnection, updateStatus } = deps;
+  const { api, console, window, document, state, renderSidebar, render, refreshGitChanges, syncActiveWebStatus, reconcileTerminalSessions, getActiveInstance, isInstanceLiveStatus, hasLiveTTYConnection, updateStatus, setTimeout, clearTimeout, selectInstance } = deps;
   ${sliceStatement(script, "const MAIN_WT_ID")}
+  ${sliceStatement(script, "const WEB_UI_KINDS")}
+  ${sliceStatement(script, "const WEB_FRAME_CLEANUP_STATUSES")}
+  ${sliceStatement(script, "const PENDING_CONFIRM_TIMEOUT_MS")}
   let refreshInFlight = null;
   let stateVersion = 0;
+  // Issue #167 T22/T23 module state refresh() now reads/writes: the
+  // replacement continuation (pendingReplacementCheck, replacementRetry,
+  // lastKnownByID, refreshSequence) and the unified pending helper
+  // (pendingAction, operationGeneration, pendingConfirmTimer,
+  // pendingNotice). Declared here with the same initializers as index.html.
+  let lastKnownByID = {};
+  let refreshSequence = 0;
+  let pendingReplacementCheck = null;
+  let replacementRetry = null;
+  let replacementCheckFired = null;
+  let pendingAction = null;
+  let pendingConfirmTimer = null;
+  let pendingNotice = null;
+  let operationGeneration = 0;
   ${[
+    // T22/T23 helpers refresh() drives after applying a snapshot. All are
+    // sliced whole from the shipped source; selectInstance (reached only
+    // when a replacements target is present in the snapshot) and the
+    // document/timer plumbing are injected deps, never exercised by the
+    // /api/instances mock below (it returns no replacements).
+    "function pendingReplacementFor",
+    "function teardownReplacedRenderer",
+    "function cancelReplacementRetry",
+    "function scheduleReplacementRetry",
+    "function fireReplacementRetry",
+    "function handleReplacementContinuation",
+    "function pendingIdentityMatches",
+    "function acquirePending",
+    "function isCurrentPending",
+    "function releasePending",
+    "function syncPendingButtons",
+    "function checkPendingConfirmed",
+    "function reconcileTrackedWebFrames",
+    "function pruneLastKnown",
     "async function refresh()",
     "async function fetchDiverge()",
     "async function fetchDivergeSingle(id)",
@@ -471,6 +507,7 @@ function pollHarness({ renamingWT = null } = {}) {
   const api_ = pollFactory({
     api,
     console,
+    window: {},
     document: { getElementById: (id) => (id === "connection-overlay" ? overlay : null) },
     state,
     renderSidebar: () => { calls.renderSidebar.push({ renamingWT: state.renamingWT }); },
@@ -482,6 +519,12 @@ function pollHarness({ renamingWT = null } = {}) {
     isInstanceLiveStatus: () => false,
     hasLiveTTYConnection: () => false,
     updateStatus: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    // Injected only for handleReplacementContinuation's target-present
+    // path, which the /api/instances mock never reaches (no replacements);
+    // its first observable effect is re-pointing state.activeInst.
+    selectInstance: (id) => { state.activeInst = id; },
   });
 
   return { state, calls, refresh: api_.refresh, fetchDiverge: api_.fetchDiverge, fetchDivergeSingle: api_.fetchDivergeSingle, flush };

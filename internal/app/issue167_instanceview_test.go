@@ -37,3 +37,25 @@ func TestIssue167InstanceViewTerminationAndRecoveryFields(t *testing.T) {
 		t.Error("exit_code present on stopped record")
 	}
 }
+
+// Issue167 C3: instanceView exposes stop_attempt_failed only when true.
+func TestIssue167InstanceViewStopAttemptFailed(t *testing.T) {
+	s := &Server{}
+	failed := s.instanceView(store.ManagedInstance{
+		ID: "y1", Status: "stopping", LastError: "stop signal refused", StopAttemptFailed: true,
+	})
+	if failed["stop_attempt_failed"] != true {
+		t.Errorf("stop_attempt_failed = %v, want true", failed["stop_attempt_failed"])
+	}
+	// A stopping record with only a historical last_error must not
+	// expose the flag.
+	historical := s.instanceView(store.ManagedInstance{
+		ID: "y2", Status: "stopping", LastError: "health probe failed",
+	})
+	if _, ok := historical["stop_attempt_failed"]; ok {
+		t.Error("stop_attempt_failed present from last_error alone")
+	}
+	if historical["last_error"] != "health probe failed" {
+		t.Errorf("last_error diagnostic lost: %v", historical["last_error"])
+	}
+}

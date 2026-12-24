@@ -545,3 +545,9 @@ Node suite 必须直接运行或显式证明未 Skip；Go wrapper 全绿不能�
 ### Phase B / T20（2026-12-24）
 
 - **Delete 真正未知 ID 的 HTTP 行为**：§3.3 当时仅写“既有 not-found 错误”，未记录旧 handler 对未知 ID 实际返回历史幂等 `200`。本批 T18 将其统一为 not-found `404`；这不是对旧行为的事后改写。`docs/API.md` 已同时标明“历史 200 → 本批 404”。其余计划结论不变。
+
+### Phase C（2026-12-24）
+
+- **新增持久化字段 `stop_attempt_failed`**：§4.2 要求 stopping 失败后可 Retry Stop，但 §1.1/§2.3 未规定 attempt 失败的显式标记；`last_error` 在 unhealthy 历史错误与本次 Stop 失败间不可区分。Phase C 差量新增 `ManagedInstance.StopAttemptFailed`（JSON `stop_attempt_failed`）：仅在当前 stopping 期间最近一次 stop attempt 明确失败时为真，`enterStoppingOnce`/终态/恢复收敛清除，retry attempt 在信号前清除；前端 Retry Stop 只认该标志，`last_error` 仅作诊断。此为 §2.3 合同的最小补全，不改变七态与终止意图语义。
+- **`docs/API.md` 陈旧表述修正**：Phase B 文档称 refresh-first 浏览器接续“remain Phase C work”；Phase C 落地后已改为已实现表述，并新增 `stop_attempt_failed` 字段说明。实现结论未变。
+- **评审残留已闭合**：双评审首轮发现的迟到完成覆盖手动选择（Create/Restart/410）、后台 load/error 覆盖当前实例、renderer 第二套 elapsed、重复 `start-instance-btn` id、wrapper 自检假绿等，及 delta 复审的 Restart 快照缺席推断与 retry attempt 标志不清，均已修复并以差量断言/定点变异复核；最终双 APPROVE。真实浏览器与 OS 进程证据仍属 Phase D，未验证。

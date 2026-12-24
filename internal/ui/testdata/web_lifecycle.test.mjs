@@ -1558,7 +1558,7 @@ contract("contract: seven-state action button matrix and Retry Stop state", "T21
       }
       for (const lastError of ["", "synthetic stop failed"]) {
         const id = `retry-${kind === "dsh-web" ? "ds" : "oc"}-${lastError ? "error" : "attempt"}`;
-        h.seed([makeInstance(id, kind, "stopping", { last_error: lastError })]);
+        h.seed([makeInstance(id, kind, "stopping", lastError ? { last_error: lastError, stop_attempt_failed: true } : {})]);
         await h.select(id);
         const problems = actionMatrixProblems(collectActionButtons(h), "stopping", lastError);
         checker.check(() => assert.deepEqual(problems, [], `${kind}/stopping/${lastError ? "failure" : "attempt"}: ${problems.join("; ")}`));
@@ -2568,7 +2568,10 @@ contract("contract: dsh missing dependency recovery uses unified operation pendi
     extra.catch(() => {});
     await settle(5);
     checker.check(() => assert.equal(countRequests(npx, "POST", "/api/instances/restart"), 1, "duplicate recovery Restart merges into the same pending operation"));
-    npx.setSnapshot([successor, other], {}, 2);
+    // A committed Restart always persists the replacement alias, so
+    // the post-restart snapshot carries it (the refresh continuation,
+    // not a snapshot-absence inference, moves selection to the new ID).
+    npx.setSnapshot([successor, other], { [old.id]: successor.id }, 2);
     restart.resolve({ id: successor.id, status: "starting" });
     await promise;
     await settle();
@@ -2606,7 +2609,7 @@ contract("contract: dsh missing dependency recovery uses unified operation pendi
     checker.check(() => assert.ok(installPending.action === "restart" || installPending.action === "start", `install restart pending action is restart or start (got ${String(installPending.action)})`));
     checker.check(() => assert.ok(installPending.createPending === false, "install restart pending is not createPending"));
     checker.check(() => assert.ok(installPending.generation !== null && installPending.generation !== undefined, "install restart pending carries a generation"));
-    install.setSnapshot([successor, other], {}, 2);
+    install.setSnapshot([successor, other], { [old.id]: successor.id }, 2);
     restart.resolve({ id: successor.id, status: "starting" });
     await second;
     await settle();
@@ -2617,4 +2620,318 @@ contract("contract: dsh missing dependency recovery uses unified operation pendi
     install.dispose();
     await settle(10);
   }
+});
+
+// Contract owner: C1 (fix round 1)
+contract("contract: Create and Restart completions blocked in refresh do not override manual switch", "C1", async () => {
+  const checker = makeChecker();
+
+  // Create: refresh is held while the user switches away; the late
+  // create completion must not select the probe's new ID.
+  {
+    const h = await createHarness();
+    try {
+      h.call("isRemoteAccess = () => false");
+      const prev = makeInstance("c1-create-prev", "dsh-web", "running");
+      const other = makeInstance("c1-create-other", "opencode-web", "running");
+      const created = makeInstance("c1-create-probe-new", "dsh-web", "starting");
+      h.seed([prev, other], prev.id);
+      await h.select(prev.id);
+      setStartTab(h, "dsh-web");
+      const create = h.controller.holdNext("POST", "/api/instances");
+      const promise = h.call("doStartInstance()");
+      promise.catch(() => {});
+      await settle(5);
+      checker.check(() => assert.equal(countRequests(h, "POST", "/api/instances"), 1, "C1 create: create POST issued"));
+      const refreshHold = h.controller.holdNext("GET", "/api/instances");
+      h.setSnapshot([prev, other, created], {}, 2);
+      create.resolve({ id: created.id, status: "starting" });
+      await settle(10);
+      checker.check(() => assert.ok(refreshHold.requestRecord, "C1 create: refresh is in flight and held"));
+      await h.select(other.id);
+      checker.check(() => assert.equal(h.get("state.activeInst"), other.id, "C1 create: manual switch takes effect during refresh"));
+      refreshHold.resolve(h.controller.instancesSnapshot);
+      await promise;
+      await settle();
+      checker.check(() => assert.equal(h.get("state.activeInst"), other.id, "C1 create: late completion must not select the probe new ID"));
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+
+  // Restart: refresh is held while the user switches away (requested ID
+  // stays in the snapshot, so refresh itself cannot correct the choice).
+  {
+    const h = await createHarness();
+    try {
+      const old = makeInstance("c1-restart-old", "dsh-web", "stopped");
+      const other = makeInstance("c1-restart-other", "opencode-web", "running");
+      const replacement = makeInstance("c1-restart-probe-new", "dsh-web", "starting");
+      h.seed([old, other], old.id);
+      await h.select(old.id);
+      const restart = h.controller.holdNext("POST", "/api/instances/restart");
+      const promise = h.call("restartInstance()");
+      promise.catch(() => {});
+      await settle(5);
+      const refreshHold = h.controller.holdNext("GET", "/api/instances");
+      h.setSnapshot([old, other, replacement], {}, 2);
+      restart.resolve({ id: replacement.id, status: "starting" });
+      await settle(10);
+      checker.check(() => assert.ok(refreshHold.requestRecord, "C1 restart: refresh is in flight and held"));
+      await h.select(other.id);
+      refreshHold.resolve(h.controller.instancesSnapshot);
+      await promise;
+      await settle();
+      checker.check(() => assert.equal(h.get("state.activeInst"), other.id, "C1 restart: late completion must not select the probe new ID"));
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+
+  // 410 after the pending was already released (confirm timeout): the
+  // late follow must not jump back to the replacement.
+  {
+    const h = await createHarness();
+    try {
+      const old = makeInstance("c1-410-old", "dsh-web", "stopped");
+      const other = makeInstance("c1-410-other", "opencode-web", "running");
+      const successor = makeInstance("c1-410-new", "dsh-web", "starting");
+      h.seed([old, other], old.id);
+      await h.select(old.id);
+      const restart = h.controller.holdNext("POST", "/api/instances/restart");
+      const promise = h.call("restartInstance()");
+      promise.catch(() => {});
+      await settle(5);
+      await h.select(other.id);
+      for (let i = 0; i < 40 && h.readPending().present; i++) {
+        h.clock.advance(1000);
+        await settle(3);
+      }
+      checker.check(() => assert.equal(h.readPending().present, false, "C1 410: pending is released before the late response"));
+      h.setSnapshot([successor, other], { [old.id]: successor.id }, 2);
+      restart.resolve({ error: "instance_replaced", id: old.id, new_id: successor.id }, 410);
+      await promise;
+      await settle();
+      checker.check(() => assert.equal(h.get("state.activeInst"), other.id, "C1 410: released-pending late completion must not jump back"));
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+  checker.assertClean("C1 late completion generation/selection guards");
+});
+
+// Contract owner: D1 (fix round 3)
+contract("contract: Restart completion blocked in refresh does not override manual switch when requested ID leaves snapshot", "D1", async () => {
+  const checker = makeChecker();
+  const h = await createHarness();
+  try {
+    const old = makeInstance("d1-restart-old", "dsh-web", "stopped");
+    const other = makeInstance("d1-restart-other", "opencode-web", "running");
+    const deltaNew = makeInstance("d1-delta-new", "dsh-web", "starting");
+    h.seed([old, other], old.id);
+    await h.select(old.id);
+    const restart = h.controller.holdNext("POST", "/api/instances/restart");
+    const promise = h.call("restartInstance()");
+    promise.catch(() => {});
+    await settle(5);
+    checker.check(() => assert.equal(countRequests(h, "POST", "/api/instances/restart"), 1, "D1: restart POST issued"));
+    const refreshHold = h.controller.holdNext("GET", "/api/instances");
+    // Normal (non-410) restart snapshot: the requested ID has left and
+    // the replacement alias points at the new ID.
+    h.setSnapshot([deltaNew, other], { [old.id]: deltaNew.id }, 2);
+    restart.resolve({ id: deltaNew.id, status: "starting" });
+    await settle(10);
+    checker.check(() => assert.ok(refreshHold.requestRecord, "D1: refresh is in flight and held"));
+    await h.select(other.id);
+    checker.check(() => assert.equal(h.get("state.activeInst"), other.id, "D1: manual switch takes effect during refresh"));
+    refreshHold.resolve(h.controller.instancesSnapshot);
+    await promise;
+    await settle();
+    checker.check(() => assert.equal(h.get("state.activeInst"), other.id, "D1: late completion must not select delta-new over the manual switch"));
+  } finally {
+    h.dispose();
+    await settle(10);
+  }
+  checker.assertClean("D1 restart manual-switch guard when requested ID leaves snapshot");
+});
+
+// Contract owner: C2 (fix round 1)
+contract("contract: background frame load and error do not touch current instance frame or overlay", "C2", async () => {
+  const checker = makeChecker();
+  for (const kind of ["dsh-web", "opencode-web"]) {
+    const h = await createHarness();
+    try {
+      const a = makeInstance(`c2-${kind}-a`, kind, "running");
+      const b = makeInstance(`c2-${kind}-b`, kind, "running");
+      const infoFor = (id) => ({ iframe_src: `/synthetic/c2-${kind}-${id}/`, host: "", port: "19099", version: "1.4.0" });
+      if (kind === "dsh-web") { h.controller.dshInfoByID[a.id] = infoFor(a.id); h.controller.dshInfoByID[b.id] = infoFor(b.id); }
+      else { h.controller.ocInfoByID[a.id] = infoFor(a.id); h.controller.ocInfoByID[b.id] = infoFor(b.id); }
+      h.seed([a, b]);
+      await h.select(a.id, 600);
+      const aFrame = h.currentFrame(kind, a.id);
+      checker.check(() => assert.ok(aFrame && aFrame.isConnected, `${kind}/C2: A frame is tracked`));
+      await h.select(b.id, 600);
+      const bFrame = h.currentFrame(kind, b.id);
+      const overlayId = kind === "dsh-web" ? "dsh-loading" : "opencode-loading";
+      const overlay = h.document.getElementById(overlayId);
+      checker.check(() => assert.ok(bFrame && bFrame !== aFrame, `${kind}/C2: B has its own frame`));
+      checker.check(() => assert.ok(aFrame && aFrame.hidden === true, `${kind}/C2: switching hides A frame`));
+      checker.check(() => assert.ok(overlay && !overlay.hidden, `${kind}/C2: B overlay is shown while B loads`));
+      fireFrameEvent(aFrame, "load");
+      await settle();
+      checker.check(() => assert.equal(h.renderers[kind]._navStateFor(a.id), "ready", `${kind}/C2: background load still updates A's own nav state`));
+      checker.check(() => assert.ok(aFrame.hidden === true, `${kind}/C2: background load keeps A hidden`));
+      checker.check(() => assert.ok(overlay && !overlay.hidden, `${kind}/C2: background load must not hide B overlay`));
+      fireFrameEvent(aFrame, "error");
+      await settle();
+      checker.check(() => assert.ok(overlay && !overlay.hidden, `${kind}/C2: background error must not hide or replace B overlay`));
+      checker.check(() => assert.doesNotMatch(overlay ? overlay.textContent : "", /Interface failed to load/, `${kind}/C2: background error must not paint its failure on B overlay`));
+      fireFrameEvent(bFrame, "load");
+      await settle();
+      checker.check(() => assert.ok(overlay && overlay.hidden === true, `${kind}/C2: current instance's own load hides its overlay`));
+      checker.check(() => assert.ok(bFrame.hidden === false, `${kind}/C2: current instance's own load shows its frame`));
+      checker.check(() => assert.ok(aFrame.hidden === true, `${kind}/C2: A stays hidden after B readies`));
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+  checker.assertClean("C2 background load/error isolation");
+});
+
+// Contract owner: C4 (fix round 1)
+contract("contract: renderer polling repaint uses created_at presentation not activation elapsed", "C4", async () => {
+  const checker = makeChecker();
+  for (const kind of ["dsh-web", "opencode-web"]) {
+    const h = await createHarness();
+    try {
+      const createdAt = new RealDateForData(BASE_NOW - 23000).toISOString();
+      const starting = makeInstance(`c4-${kind}-start`, kind, "starting", { created_at: createdAt });
+      if (kind === "dsh-web") h.controller.dshInfoByID[starting.id] = { iframe_src: "", host: "", port: "19099", version: "0.2.0" };
+      else h.controller.ocInfoByID[starting.id] = { iframe_src: "", host: "", port: "", version: "1.4.0" };
+      h.seed([starting]);
+      await h.select(starting.id);
+      const overlayId = kind === "dsh-web" ? "dsh-loading" : "opencode-loading";
+      const overlayText = () => { const el = h.document.getElementById(overlayId); return el ? el.textContent : ""; };
+      checker.check(() => assert.match(overlayText(), /elapsed:\s*23s/, `${kind}/C4: overlay shows created_at elapsed (23s) on tab switch; got ${overlayText()}`));
+      h.clock.advance(500);
+      await settle();
+      checker.check(() => assert.match(overlayText(), /elapsed:\s*23s/, `${kind}/C4: 500ms poll tick keeps created_at elapsed (23s), not activation elapsed; got ${overlayText()}`));
+      const stopping = makeInstance(starting.id, kind, "stopping", { created_at: createdAt, last_error: "stop-fault-c4-xyz" });
+      h.setSnapshot([stopping], {}, 2);
+      await h.refresh();
+      h.clock.advance(500);
+      await settle();
+      checker.check(() => assert.match(overlayText(), /stop-fault-c4-xyz/, `${kind}/C4: stopping last_error survives the 500ms poll tick; got ${overlayText()}`));
+      checker.check(() => assert.match(overlayText(), /Stopping/, `${kind}/C4: stopping presentation survives the poll tick; got ${overlayText()}`));
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+  checker.assertClean("C4 shared presentation polling repaint");
+});
+
+// Contract owner: C5 (fix round 1)
+contract("contract: modal Start capability gate targets the modal button only", "C5", async () => {
+  const checker = makeChecker();
+  const modalStart = (h) => h.document.getElementById("modal-start-instance").querySelector("#start-instance-btn");
+  const dynamicStart = (h) => h.document.getElementById("instance-actions").querySelectorAll("button")
+    .find((button) => (button.getAttribute("onclick") || "").includes("restartInstance()"));
+
+  const incapable = await createHarness();
+  try {
+    const stopped = makeInstance("c5-stopped", "dsh-web", "stopped");
+    incapable.seed([stopped], stopped.id);
+    await incapable.select(stopped.id);
+    checker.check(() => assert.equal(incapable.document.querySelectorAll("#start-instance-btn").length, 1, "C5: start-instance-btn id is unique"));
+    checker.check(() => assert.ok(modalStart(incapable) && modalStart(incapable).closest("dialog"), "C5: the unique start-instance-btn is the modal Start"));
+    checker.check(() => assert.ok(dynamicStart(incapable), "C5: dynamic instance Start exists for a stopped instance"));
+    incapable.call('state.activeWT = "wt-c5-incapable"');
+    setStartTab(incapable, "dsh-web");
+    incapable.controller.respondOnce("/api/dsh/capability", { remote_capable: false, version: "0.1.0", min_remote_version: "0.2.0" });
+    await incapable.call("updateDshStartAvailability()");
+    await settle();
+    checker.check(() => assert.equal(modalStart(incapable).disabled, true, "C5: remote-incapable disables the modal Start"));
+    checker.check(() => assert.equal(dynamicStart(incapable).disabled, false, "C5: remote-incapable gate must not disable the dynamic instance Start"));
+  } finally {
+    incapable.dispose();
+    await settle(10);
+  }
+
+  const capable = await createHarness();
+  try {
+    const stopped = makeInstance("c5-stopped-capable", "dsh-web", "stopped");
+    capable.seed([stopped], stopped.id);
+    await capable.select(stopped.id);
+    capable.call('state.activeWT = "wt-c5-capable"');
+    setStartTab(capable, "dsh-web");
+    capable.controller.respondOnce("/api/dsh/capability", { remote_capable: true, version: "0.2.0", min_remote_version: "0.2.0" });
+    await capable.call("updateDshStartAvailability()");
+    await settle();
+    checker.check(() => assert.equal(modalStart(capable).disabled, false, "C5: remote-capable enables the modal Start"));
+  } finally {
+    capable.dispose();
+    await settle(10);
+  }
+  checker.assertClean("C5 modal Start capability gate");
+});
+
+// Contract owner: C3 (fix round 2)
+contract("contract: Retry Stop follows stop_attempt_failed, not last_error", "C3", async () => {
+  const checker = makeChecker();
+  const retryButton = (h) => collectActionButtons(h).find((button) => actionLabel(button) === "Retry Stop");
+  for (const kind of ["dsh-web", "opencode-web"]) {
+    const h = await createHarness();
+    try {
+      const id = `c3-${kind}-retry`;
+      // unhealthy carries a historical last_error; entering stopping
+      // without stop_attempt_failed must NOT enable Retry Stop.
+      h.seed([makeInstance(id, kind, "unhealthy", { last_error: "health probe failed" })]);
+      await h.select(id);
+      h.setSnapshot([makeInstance(id, kind, "stopping", { last_error: "health probe failed" })], {}, 2);
+      await h.refresh();
+      checker.check(() => {
+        const button = retryButton(h);
+        assert.ok(!buttonEnabled(button), `${kind}/C3: stopping with historical last_error only must not enable Retry Stop`);
+      });
+      // The explicit flag enables Retry Stop (last_error still shown).
+      h.setSnapshot([makeInstance(id, kind, "stopping", { last_error: "health probe failed", stop_attempt_failed: true })], {}, 3);
+      await h.refresh();
+      checker.check(() => assert.ok(buttonEnabled(retryButton(h)), `${kind}/C3: stop_attempt_failed enables Retry Stop`));
+      // The flag alone (no last_error) also enables Retry Stop.
+      h.setSnapshot([makeInstance(id, kind, "stopping", { stop_attempt_failed: true })], {}, 4);
+      await h.refresh();
+      checker.check(() => assert.ok(buttonEnabled(retryButton(h)), `${kind}/C3: stop_attempt_failed alone enables Retry Stop`));
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+  // Local pending keeps Retry Stop disabled even with the flag set.
+  const pending = await createHarness();
+  try {
+    const id = "c3-pending-retry";
+    pending.seed([makeInstance(id, "dsh-web", "stopping", { last_error: "stop failed", stop_attempt_failed: true })]);
+    await pending.select(id);
+    checker.check(() => assert.ok(buttonEnabled(retryButton(pending)), "C3: Retry Stop enabled before pending"));
+    const handle = pending.controller.holdNext("POST", "/api/instances/stop");
+    const promise = pending.call("stopInstance()");
+    promise.catch(() => {});
+    checker.check(() => assert.equal(pending.readPending().present, true, "C3: stop establishes pendingAction"));
+    checker.check(() => {
+      const button = retryButton(pending);
+      assert.ok(button && !buttonEnabled(button), "C3: pending disables Retry Stop");
+    });
+    handle.resolve({ status: "ok" });
+    await Promise.allSettled([promise]);
+    await settle();
+  } finally {
+    pending.dispose();
+    await settle(10);
+  }
+  checker.assertClean("C3 Retry Stop stop_attempt_failed capability");
 });

@@ -1462,6 +1462,9 @@ func (m *Manager) arbitrateStatus(id string, generation uint64, to Status, lastE
 			return ErrInvalidLifecycleTransition
 		}
 		inst.Status = target.String()
+		if IsTerminal(target) {
+			inst.StopAttemptFailed = false
+		}
 		// Normal same-daemon transitions clear a reconcile-only flag:
 		// this outcome was observed, not inferred after a restart.
 		inst.RecoveryUnconfirmed = false
@@ -1556,6 +1559,7 @@ func (m *Manager) writeExitFact(id string, generation uint64, exitCode int) erro
 			return ErrInvalidLifecycleTransition
 		}
 		if IsTerminal(from) {
+			inst.StopAttemptFailed = false
 			if inst.ExitCode != exitCode {
 				inst.ExitCode = exitCode
 				return nil
@@ -1568,6 +1572,7 @@ func (m *Manager) writeExitFact(id string, generation uint64, exitCode int) erro
 		}
 		inst.Status = target.String()
 		inst.ExitCode = exitCode
+		inst.StopAttemptFailed = false
 		inst.RecoveryUnconfirmed = false
 		inst.StoppedAt = time.Now().UTC().Format(time.RFC3339)
 		return nil
@@ -1585,6 +1590,7 @@ func (m *Manager) writeExitDirect(id string, generation uint64, exitCode int) er
 			return ErrInvalidLifecycleTransition
 		}
 		if IsTerminal(from) {
+			inst.StopAttemptFailed = false
 			if inst.ExitCode != exitCode {
 				inst.ExitCode = exitCode
 				return nil
@@ -1603,6 +1609,7 @@ func (m *Manager) writeExitDirect(id string, generation uint64, exitCode int) er
 			return ErrInvalidLifecycleTransition
 		}
 		inst.ExitCode = exitCode
+		inst.StopAttemptFailed = false
 		inst.RecoveryUnconfirmed = false
 		inst.StoppedAt = time.Now().UTC().Format(time.RFC3339)
 		return nil
@@ -1621,11 +1628,13 @@ func (m *Manager) parkExitPersistFailure(id string, generation uint64, exitCode 
 		}
 		if from == StatusStopping {
 			inst.LastError = cause.Error()
+			inst.StopAttemptFailed = true
 			return nil
 		}
 		inst.Status = StatusStopping.String()
 		inst.ExitCode = exitCode
 		inst.LastError = cause.Error()
+		inst.StopAttemptFailed = true
 		return nil
 	})
 }
@@ -1697,6 +1706,7 @@ func (m *Manager) enterStoppingOnce(id string, generation uint64, intent Termina
 			if lastErr != "" {
 				inst.LastError = lastErr
 			}
+			inst.StopAttemptFailed = false
 			return nil
 		}
 		if !CanTransition(from, StatusStopping) {
@@ -1704,6 +1714,7 @@ func (m *Manager) enterStoppingOnce(id string, generation uint64, intent Termina
 		}
 		inst.Status = StatusStopping.String()
 		inst.TerminationIntent = string(intent)
+		inst.StopAttemptFailed = false
 		if lastErr != "" {
 			inst.LastError = lastErr
 		}

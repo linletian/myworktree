@@ -595,11 +595,39 @@ test("maybeDestroyInactiveStoppedSession keeps a starting instance alive", () =>
 const STOPPED_BANNER = "\r\n\r\n\x1b[41;37m[Process Stopped]\x1b[0m\r\n";
 
 const stopInstanceFactory = new Function("deps", `
-  const { state, terminalSessions, window, api, refresh, alert } = deps;
+  const { state, terminalSessions, window, document, api, refresh, alert,
+          setTimeout, clearTimeout, selectInstance } = deps;
+  // T23: stopInstance now delegates to stopOperation, which runs through the
+  // unified pending helper (acquirePending / isCurrentPending /
+  // releasePending / syncPendingButtons) and the 410 follow path
+  // (followReplacedInstance -> teardownReplacedRenderer). Slice all of
+  // them whole from the shipped source; only the non-exercised 410
+  // selectInstance entry is injected (see stopInstanceHarness), and
+  // document/timers are inert stubs (syncPendingButtons finds no modal
+  // or action buttons; the 30s confirm timer arms via acquirePending but
+  // the inert setTimeout stub never fires it, so its later semantics
+  // are not exercised here).
   ${sliceStatement(inlineScript(indexSource), "const WEB_UI_KINDS")}
-  ${sliceBlock(inlineScript(indexSource), "function getTerminalSession")}
-  ${sliceBlock(inlineScript(indexSource), "function getActiveTerminalSession")}
-  ${sliceBlock(inlineScript(indexSource), "async function stopInstance")}
+  ${sliceStatement(inlineScript(indexSource), "const PENDING_CONFIRM_TIMEOUT_MS")}
+  let pendingAction = null;
+  let operationGeneration = 0;
+  let pendingConfirmTimer = null;
+  let pendingNotice = null;
+  let lastKnownByID = {};
+  ${[
+    "function pendingIdentityMatches",
+    "function acquirePending",
+    "function isCurrentPending",
+    "function releasePending",
+    "function syncPendingButtons",
+    "function pendingReplacementFor",
+    "function teardownReplacedRenderer",
+    "function getTerminalSession",
+    "function getActiveTerminalSession",
+    "async function followReplacedInstance",
+    "async function stopOperation",
+    "async function stopInstance",
+  ].map(h => sliceBlock(inlineScript(indexSource), h)).join("\n\n")}
   return { stopInstance };
 `);
 
@@ -631,9 +659,16 @@ function stopInstanceHarness(kind = "pty") {
     state,
     terminalSessions,
     window,
+    document: { getElementById: () => null },
     api: () => stopResponse,
     refresh: async () => { calls.refreshes++; },
     alert: e => calls.alerts.push(String(e)),
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    // Injected only for followReplacedInstance's 410 path, which these
+    // banner cases never take (the stop POST resolves {}); its first
+    // observable effect is re-pointing state.activeInst.
+    selectInstance: (id) => { state.activeInst = id; },
   });
   return {
     api, state, writes, destroyedFrames, calls,

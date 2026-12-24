@@ -2433,6 +2433,9 @@ func (s *Server) instanceView(it store.ManagedInstance) map[string]any {
 	if it.TerminationIntent != "" {
 		m["termination_intent"] = it.TerminationIntent
 	}
+	if it.StopAttemptFailed {
+		m["stop_attempt_failed"] = true
+	}
 	if it.RecoveryUnconfirmed {
 		m["recovery_unconfirmed"] = true
 	}

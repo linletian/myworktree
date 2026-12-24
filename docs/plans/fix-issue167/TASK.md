@@ -3,7 +3,7 @@
 > **配套计划**：[PLAN.md](PLAN.md)（APPROVED v4）<br>
 > **日期**：2026-12-23<br>
 > **基线**：`25fcc53`（`develop`）<br>
-> **状态**：T01–T20 已完成（Phase 0 设计交付/owner 评审、Phase A0 确定性竞争夹具/合同测试交付，以及 T06–T20 的持久化字段/纯规则、代际仲裁、startOperation、stopOperation、失败 teardown、dsh/opencode driver 接入、daemon stopping 恢复、PTY 适配、Phase A 集成门禁、replacements 存储模型、Spawn 前 Restart 原子替换、单快照与 409/410 全入口矩阵、Web info 就绪门与 Phase B 集成门禁）；T21–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
+> **状态**：T01–T20 已完成（Phase 0 设计交付/owner 评审、Phase A0 确定性竞争夹具/合同测试交付，以及 T06–T20 的持久化字段/纯规则、代际仲裁、startOperation、stopOperation、失败 teardown、dsh/opencode driver 接入、daemon stopping 恢复、PTY 适配、Phase A 集成门禁、replacements 存储模型、Spawn 前 Restart 原子替换、单快照与 409/410 全入口矩阵、Web info 就绪门与 Phase B 集成门禁）；T21–T25 已完成（Phase C）；T26–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
 > **目标**：把 PLAN 的设计、状态机、进程回收、Restart alias、前端接续、真实验收、文档、隐私与清理要求拆成可独立派发、可验证、可返工的任务
 
 ## 0. 执行规则
@@ -78,11 +78,11 @@
 | T18 | 实现 Manager.Snapshot、409/410 与全入口 alias 矩阵 | Phase B | T17 | 已完成 |
 | T19 | 实现 Web info 就绪门与 exited=0 API 表示 | Phase B | T18 | 已完成 |
 | T20 | Phase B 集成门禁及 ARCHITECTURE/API 同步 | 门禁 | T16–T19 | 已完成 |
-| T21 | 建立共享七态 presentation/action 映射和完整重绘 | Phase C | T02、T05、T20 | 未开始 |
-| T22 | 实现 refresh 内 replacements 先接续与元数据回收 | Phase C | T21 | 未开始 |
-| T23 | 实现统一操作 helper、pendingAction 与 createPending | Phase C | T22 | 未开始 |
-| T24 | 实现 iframe 导航代际、超时归属和全量 Web 清理 | Phase C | T23 | 未开始 |
-| T25 | Phase C 前端集成回归及 PRD/ARCHITECTURE 同步 | 门禁 | T21–T24 | 未开始 |
+| T21 | 建立共享七态 presentation/action 映射和完整重绘 | Phase C | T02、T05、T20 | 已完成 |
+| T22 | 实现 refresh 内 replacements 先接续与元数据回收 | Phase C | T21 | 已完成 |
+| T23 | 实现统一操作 helper、pendingAction 与 createPending | Phase C | T22 | 已完成 |
+| T24 | 实现 iframe 导航代际、超时归属和全量 Web 清理 | Phase C | T23 | 已完成 |
+| T25 | Phase C 前端集成回归及 PRD/ARCHITECTURE 同步 | 门禁 | T21–T24 | 已完成 |
 | T26 | 登记沙盒并验收 dsh 慢启动、取消、重复操作和 Restart | Phase D | T15、T20、T25 | 未开始 |
 | T27 | 验收停止重试、失败回收、健康、退出和 daemon 恢复 | Phase D | T26 | 未开始 |
 | T28 | 验收 opencode 共享路径、真实启停与 PTY 回归 | Phase D | T27 | 未开始 |
@@ -789,14 +789,14 @@ git diff --check
 
 **执行步骤**：
 
-- [ ] 建立单一 presentation/action 映射，七态均定义 tab 文本/图形/class/title/aria-label、主面板标题/说明/错误/计时和 Start/Stop/Delete/Retry 能力。
-- [ ] stopped/failed/exited 主操作统一 Start，running/unhealthy 不提供 Restart；starting/running/unhealthy 可 Stop；stopping 禁 Start/Delete，失败可 Retry Stop。
-- [ ] Starting 显示 `Starting <kind>…` 和基于 created_at 的经过时间，Restart 来源可显示 Restarting；Running 区分进程 ready 与文档 loading。
-- [ ] Unhealthy 保留 iframe 和健康错误；Stopping 禁止旧 iframe 交互；Failed 显示原因并保留 dsh missing recovery；Exited 显示包括 0 的退出码。
-- [ ] recovery_unconfirmed 的 stopped/failed 显示“重启前最终结果未确认”，不使用“进程已回收”措辞。
-- [ ] 每次渲染完整覆盖标题、图形、说明、计时、ARIA 和按钮，不依赖旧 DOM 残留；状态不能只靠颜色区分。
-- [ ] 按 T01/T02 设计实现明/暗主题、disabled 和 `prefers-reduced-motion`；新增动画在减少动态效果时停止，不修改冻结机制。
-- [ ] 更新 T05 七态/完整重绘用例转绿，并保留既有 web delete/ghost-select/auth-latch 行为；冲突旧断言须附 A0 基线和 PLAN 决策来源。
+- [x] 建立单一 presentation/action 映射，七态均定义 tab 文本/图形/class/title/aria-label、主面板标题/说明/错误/计时和 Start/Stop/Delete/Retry 能力。
+- [x] stopped/failed/exited 主操作统一 Start，running/unhealthy 不提供 Restart；starting/running/unhealthy 可 Stop；stopping 禁 Start/Delete，失败可 Retry Stop。
+- [x] Starting 显示 `Starting <kind>…` 和基于 created_at 的经过时间，Restart 来源可显示 Restarting；Running 区分进程 ready 与文档 loading。
+- [x] Unhealthy 保留 iframe 和健康错误；Stopping 禁止旧 iframe 交互；Failed 显示原因并保留 dsh missing recovery；Exited 显示包括 0 的退出码。
+- [x] recovery_unconfirmed 的 stopped/failed 显示“重启前最终结果未确认”，不使用“进程已回收”措辞。
+- [x] 每次渲染完整覆盖标题、图形、说明、计时、ARIA 和按钮，不依赖旧 DOM 残留；状态不能只靠颜色区分。
+- [x] 按 T01/T02 设计实现明/暗主题、disabled 和 `prefers-reduced-motion`；新增动画在减少动态效果时停止，不修改冻结机制。
+- [x] 更新 T05 七态/完整重绘用例转绿，并保留既有 web delete/ghost-select/auth-latch 行为；冲突旧断言须附 A0 基线和 PLAN 决策来源。
 
 **最小验证 / 预算**：
 
@@ -826,14 +826,14 @@ go test -count=1 ./internal/ui -run 'WebLifecycle|WebStatusSync|WebDeleteAutoSel
 
 **执行步骤**：
 
-- [ ] 在同一 refresh 快照中读取 instances/replacements/version；维护 `lastKnownByID={id:{kind,worktree_id}}`，active ID 出现在映射中时优先于任何异常残留旧实例行。
-- [ ] 目标存在时，先用 last-known kind deactivate 旧 renderer、destroy 旧 frame，再原子选择 current ID；随后清理不再需要的旧 lastKnown 条目。
-- [ ] 接续发生在 renderTabs 的普通 invalid-selection/auto-select 之前；唯一实例、多实例、连续 Restart 和跨 kind 均不跳无关实例。
-- [ ] 目标缺失时保留本地占位和旧选择，不落入普通选择修正；显示“替换目标暂不可用”并提供手动 Retry。
-- [ ] 登记一次性 replacementRetry，受 active ID 和 refresh 序号保护；当前 refresh 内不得 `await refresh()`，复核只在 finally 清理 refreshInFlight 后调度一次或使用带序号的独立单次查询。
-- [ ] 下一份一致快照恢复目标后完成接续；用户手动切换后取消 retry，迟到响应不得强制跳回。
-- [ ] 提供统一 410 接续 helper 供 T23 操作响应复用，并核对操作 generation；确认 not-found/删除后才走普通选择修正。
-- [ ] alias 随当前实例删除而消失后按 not-found 清理；替换完成、not-found 和 renderer/frame 销毁后均回收 lastKnownByID。
+- [x] 在同一 refresh 快照中读取 instances/replacements/version；维护 `lastKnownByID={id:{kind,worktree_id}}`，active ID 出现在映射中时优先于任何异常残留旧实例行。
+- [x] 目标存在时，先用 last-known kind deactivate 旧 renderer、destroy 旧 frame，再原子选择 current ID；随后清理不再需要的旧 lastKnown 条目。
+- [x] 接续发生在 renderTabs 的普通 invalid-selection/auto-select 之前；唯一实例、多实例、连续 Restart 和跨 kind 均不跳无关实例。
+- [x] 目标缺失时保留本地占位和旧选择，不落入普通选择修正；显示“替换目标暂不可用”并提供手动 Retry。
+- [x] 登记一次性 replacementRetry，受 active ID 和 refresh 序号保护；当前 refresh 内不得 `await refresh()`，复核只在 finally 清理 refreshInFlight 后调度一次或使用带序号的独立单次查询。
+- [x] 下一份一致快照恢复目标后完成接续；用户手动切换后取消 retry，迟到响应不得强制跳回。
+- [x] 提供统一 410 接续 helper 供 T23 操作响应复用，并核对操作 generation；确认 not-found/删除后才走普通选择修正。
+- [x] alias 随当前实例删除而消失后按 not-found 清理；替换完成、not-found 和 renderer/frame 销毁后均回收 lastKnownByID。
 
 **最小验证 / 预算**：
 
@@ -861,15 +861,15 @@ node --test internal/ui/testdata/web_ghost_select.test.mjs internal/ui/testdata/
 
 **执行步骤**：
 
-- [ ] 建立统一 operation helper，已有实例 pending 为 `{id,action,generation}`；第一次点击同步建立并禁用对应提交入口，再进入任何 await。
-- [ ] 普通新建使用 `{createPending:true,worktreeID,action:"create",generation}`，必须早于 dsh capability 等首个 await；deferred 响应下双击只发送一次 POST。
-- [ ] 响应返回后把 createPending 映射到服务器 ID；随后 refresh/select 新 ID，不调用 `selectInstance(oldID)`，Restart 使用响应 new ID。
-- [ ] 响应、明确错误、轮询证明进入目标状态或有界确认超时均可释放 pending；超时只显示“结果未确认”，不推断成功/失败。
-- [ ] 网络不确定的普通创建只做有界确认和刷新，不自动重发 POST；log_buffer_budget 等既有专用错误仍保留。
-- [ ] 每个异步完成点核对 id/action/generation 和当前选择；迟到响应不得禁用/启用新操作、清新错误或强制切回旧实例。
-- [ ] 409 刷新收敛并保留可见状态，410 走 T22 helper；正常并发反馈不使用 alert。Delete 保持现有确认，但遵守七态按钮门。
-- [ ] dsh missing-dsh 的 launch/install 后续 Restart 走同一 helper；安装自身的长任务文案/确认保持，不能绕过 pending。
-- [ ] 两个独立浏览器页的普通 Start 是独立创建意图；测试不得用全局跨页锁把它们合并。
+- [x] 建立统一 operation helper，已有实例 pending 为 `{id,action,generation}`；第一次点击同步建立并禁用对应提交入口，再进入任何 await。
+- [x] 普通新建使用 `{createPending:true,worktreeID,action:"create",generation}`，必须早于 dsh capability 等首个 await；deferred 响应下双击只发送一次 POST。
+- [x] 响应返回后把 createPending 映射到服务器 ID；随后 refresh/select 新 ID，不调用 `selectInstance(oldID)`，Restart 使用响应 new ID。
+- [x] 响应、明确错误、轮询证明进入目标状态或有界确认超时均可释放 pending；超时只显示“结果未确认”，不推断成功/失败。
+- [x] 网络不确定的普通创建只做有界确认和刷新，不自动重发 POST；log_buffer_budget 等既有专用错误仍保留。
+- [x] 每个异步完成点核对 id/action/generation 和当前选择；迟到响应不得禁用/启用新操作、清新错误或强制切回旧实例。
+- [x] 409 刷新收敛并保留可见状态，410 走 T22 helper；正常并发反馈不使用 alert。Delete 保持现有确认，但遵守七态按钮门。
+- [x] dsh missing-dsh 的 launch/install 后续 Restart 走同一 helper；安装自身的长任务文案/确认保持，不能绕过 pending。
+- [x] 两个独立浏览器页的普通 Start 是独立创建意图；测试不得用全局跨页锁把它们合并。
 
 **最小验证 / 预算**：
 
@@ -897,16 +897,16 @@ go test -count=1 ./internal/ui -run 'WebLifecycle|WebRendererAuthLatch|UICopyIsE
 
 **执行步骤**：
 
-- [ ] 为每个 Web session 建立 `{id,navigationGeneration,state=idle/loading/ready/error}`；首次导航、Reload、Retry 均递增代际并在设置新 src 前同步复位 loading。
-- [ ] load/error 回调同时核对实例 ID、iframe 元素身份和 navigationGeneration；初始空文档及旧导航事件不得完成新一次加载。
-- [ ] ready 只表示当前导航 load；error 只来自实际可观察 iframe error 或明确父页代理错误，其他情况保持可解释的 loading/Retry 状态。
-- [ ] 长 loading 显示“界面加载时间较长”并提供 Reload；Reload 使旧代际失效，不改写后端进程状态。
-- [ ] 删除两个 renderer 的独立“实例启动 60 秒失败”结论；后端仍 starting 时持续 Starting/经过时间，可提示慢但无伪百分比/失败。
-- [ ] 后端 ready timeout 是唯一启动失败判定；running 后文档加载只属于 frameState，active-only info/scope 请求预算保持。
-- [ ] 每次 refresh 对所有已跟踪 Web ID 做一次轻量状态对账：进入 stopped/failed/exited 即 destroy frame、停止 ready/scope poll，不要求 active。
-- [ ] stopping 禁止旧 iframe 交互但按设计保留所需视觉；replacement/disappeared 走 T22；网络失败保留最后已知状态，不误判停止。
-- [ ] Web 展示明确区分 unknown/not-found/replaced，不复用 PTY “unknown 即 terminal”生成文案；PTY 现有分类与传输清理保持不变。
-- [ ] 保留 authExpired latch、scope、delete、ghost-select 和 missing-dsh 恢复；终态后无 500ms/1500ms 请求或监听器泄漏。
+- [x] 为每个 Web session 建立 `{id,navigationGeneration,state=idle/loading/ready/error}`；首次导航、Reload、Retry 均递增代际并在设置新 src 前同步复位 loading。
+- [x] load/error 回调同时核对实例 ID、iframe 元素身份和 navigationGeneration；初始空文档及旧导航事件不得完成新一次加载。
+- [x] ready 只表示当前导航 load；error 只来自实际可观察 iframe error 或明确父页代理错误，其他情况保持可解释的 loading/Retry 状态。
+- [x] 长 loading 显示“界面加载时间较长”并提供 Reload；Reload 使旧代际失效，不改写后端进程状态。
+- [x] 删除两个 renderer 的独立“实例启动 60 秒失败”结论；后端仍 starting 时持续 Starting/经过时间，可提示慢但无伪百分比/失败。
+- [x] 后端 ready timeout 是唯一启动失败判定；running 后文档加载只属于 frameState，active-only info/scope 请求预算保持。
+- [x] 每次 refresh 对所有已跟踪 Web ID 做一次轻量状态对账：进入 stopped/failed/exited 即 destroy frame、停止 ready/scope poll，不要求 active。
+- [x] stopping 禁止旧 iframe 交互但按设计保留所需视觉；replacement/disappeared 走 T22；网络失败保留最后已知状态，不误判停止。
+- [x] Web 展示明确区分 unknown/not-found/replaced，不复用 PTY “unknown 即 terminal”生成文案；PTY 现有分类与传输清理保持不变。
+- [x] 保留 authExpired latch、scope、delete、ghost-select 和 missing-dsh 恢复；终态后无 500ms/1500ms 请求或监听器泄漏。
 
 **最小验证 / 预算**：
 
@@ -932,11 +932,11 @@ go test -count=1 ./internal/ui
 
 **执行步骤**：
 
-- [ ] 审查实际前端 diff，核对 PLAN §10 第 7–9 条；接续先于自动选择，pending 覆盖无服务器 ID 的 create，iframe 有导航代际。
-- [ ] 核对 dsh/opencode 共用矩阵、后台终态清理、lastKnown 回收、active-only 请求、missing-dsh helper 和无正常 alert。
-- [ ] 核对 auth-latch/scope/delete/ghost-select/PTY/focus/窄屏既有测试未通过删改断言来规避；旧行为变化必须有 PLAN 来源。
-- [ ] 在 PRD 写七态用户表现、启动取消、慢启动无需二次点击、running 与页面 loading 区别、跨标签接续、正常同 daemon 回收后可 Start 和 crash 恢复能力边界。
-- [ ] 在 ARCHITECTURE 写 status/pendingAction/frameState 三维、refresh 接续顺序、replacementRetry、lastKnown 生命周期、全量 Web 清理和超时归属；不改冻结 iPadOS 机制描述。
+- [x] 审查实际前端 diff，核对 PLAN §10 第 7–9 条；接续先于自动选择，pending 覆盖无服务器 ID 的 create，iframe 有导航代际。
+- [x] 核对 dsh/opencode 共用矩阵、后台终态清理、lastKnown 回收、active-only 请求、missing-dsh helper 和无正常 alert。
+- [x] 核对 auth-latch/scope/delete/ghost-select/PTY/focus/窄屏既有测试未通过删改断言来规避；旧行为变化必须有 PLAN 来源。
+- [x] 在 PRD 写七态用户表现、启动取消、慢启动无需二次点击、running 与页面 loading 区别、跨标签接续、正常同 daemon 回收后可 Start 和 crash 恢复能力边界。
+- [x] 在 ARCHITECTURE 写 status/pendingAction/frameState 三维、refresh 接续顺序、replacementRetry、lastKnown 生命周期、全量 Web 清理和超时归属；不改冻结 iPadOS 机制描述。
 
 **验证命令 / 预算**：
 
@@ -1373,3 +1373,13 @@ git diff --check
 - **完成证据与未验证项**：所有命令真实全绿；T04 后端合同无预期 RED；主文档与实现一致。未验证：真实跨标签/浏览器接续仍留 Phase C/D，不提前宣称；`cmd.Start` 后 daemon 崩溃残留窗口始终未覆盖。
 - **隐私与敏感信息检查**：对两份文档与 `TASK.md` diff、commit message 逐文件扫描 token 及前后缀、`sk-`/`Bearer `、API key、密码、私钥、私网/VPN/Tailscale IP、本机主机名/账户名、含用户名的绝对路径、邮箱/手机号、真实会话/PTY/浏览器 URL 证据，均为 0 命中；测试与文档仅用合成 ID 与合成路径，不读真实认证文件。
 - **进程、端口、缓存与临时资源清理**：全程未启动 daemon、浏览器、listener 或长期进程；验证用自建 `GOCACHE`/`TMPDIR`/隔离 `HOME`/`XDG_CONFIG_HOME` 已全部删除；自有进程 0。
+
+### Phase C 执行记录（T21–T25，2026-12-24）
+
+- **基线 / worktree**：基线 `6e75efa`（Phase B 已提交）；在当前专用 worktree `issue167-web-ui-lifecycle` 内串行实现（T21→T22→T23→T24，含切片回归修复与 seq 补强），随后 T25 文档同步。未新建 worktree，未启动浏览器或 daemon（Phase C 门禁为 Node/Go UI 测试；真实浏览器/沙盒 daemon 属 Phase D/T26–T29）。
+- **实际修改文件（21 个）**：`internal/ui/static/index.html`、`internal/ui/static/kinds/{dsh_web,opencode_web}.js`；`internal/ui/testdata/{sidebar_default_worktree,sidebar_wt_rename,terminal_status,web_status_sync,web_lifecycle}.test.mjs`、`internal/ui/{ui_test,web_lifecycle_test}.go`；C3 差量：`internal/store/state.go`（新增 `stop_attempt_failed`）、`internal/framework/{operations,manager,methods}.go`、`internal/framework/issue167_stop_attempt_failed_test.go`（新增）、`internal/app/app.go`、`internal/app/issue167_instanceview_test.go`、`internal/store/state_test.go`；文档：`docs/{PRD,ARCHITECTURE,API}.md`。无后端驱动、PTY、Portal、认证改动。
+- **实现摘要**：T21 单一 `lifecyclePresentation` 七态映射驱动 tab/面板/按钮完整重绘；T22 refresh 同快照 replacements 先接续 + `lastKnownByID`/`replacementRetry`（seq 保护）；T23 统一 operation helper + `pendingAction`/`createPending`；T24 iframe `navigationGeneration`/`frameState` + 全量 Web 终态对账、删除独立 60 秒启动失败结论；C3 `stop_attempt_failed` 持久化标志驱动 Retry Stop（`recordStopFailure`/`parkExitPersistFailure` 置真，`enterStoppingOnce`/终态/恢复清除，retry attempt 信号前清除）。
+- **验证**：独立 tester（隔离沙盒）PASS：`node --test web_lifecycle.test.mjs` 32 pass/0 fail/0 skip（修复轮后 26 合同 + 6 自检）、其余四套 60/0/0、`go test -count=1 ./internal/ui` exit 0。主线程最终门禁：`go test -count=1 ./internal/framework ./internal/store ./internal/app ./internal/ui ./internal/instance/dsh_web ./internal/instance/opencode_web ./internal/instance/pty` 七包 exit 0；Node 生命周期 32/0/0、回归四套 60/0/0；`git diff --check` exit 0。
+- **评审**：双评审首轮评审1 REQUEST_CHANGES（C1–C5）、评审2 APPROVE；仲裁 7 项全部 VALID、方向 SOUND。修复轮 1–3 后 delta 复审双 APPROVE（D1/D2/R2-01/R2-02/R3-01 已闭合，评审2 以定点变异证实断言承重）。未做五轮方向检查（未达 5 轮）。
+- **未验证**：真实浏览器、沙盒 daemon、约 20 秒慢启动、OS PID/端口/进程树、明暗主题与窄屏实测——全部留 Phase D（T26–T29）；`cmd.Start` 后 daemon 崩溃的 OS 残留窗口仍为 PLAN §2.5 未覆盖风险。
+- **清理**：各轮自建 `GOCACHE`/`TMPDIR`/`HOME`/`XDG_CONFIG_HOME` 缓存已删除，仅保留 `/var/tmp/issue167-*` evidence 日志；自有进程 0，未触碰生产 daemon 与真实认证文件。
