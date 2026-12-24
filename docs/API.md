@@ -437,7 +437,15 @@ Response:
 { "instances": [ {"id":"...","worktree_id":"...","worktree_name":"...","tag_id":"...","name":"build-server","pid":123,"status":"running"} ], "version": 7 }
 ```
 
-- `version`: monotonically increasing state version. Incrementing `SaveWithVersion` calls cause this to grow. Clients should track it and send it back on operations that modify state (e.g., reorder) to detect concurrent modifications.
+Common lifecycle fields on instance objects returned by List, Start, Restart, and Rename:
+
+- `status`: `starting`, `running`, `unhealthy`, `stopping`, `stopped`, `failed`, or `exited`. `stopping` is a real state, not an alias for `stopped`; only `stopped`/`failed`/`exited` are Start-able through Restart.
+- `termination_intent` (optional): the persisted final intent `user_stop`, `start_cancel`, or `failure_teardown`. It is written before a stop signal, decides whether a stopping exit becomes `stopped` or `failed`, and may remain on the resulting record. Clients must not infer it from `last_error`.
+- `recovery_unconfirmed` (optional): present only as `true` when daemon startup reconcile converged a stale record without observing the pre-restart final result. `last_error` carries the fixed diagnostic. This flag describes record recovery only; it is not proof of OS-process reclamation.
+- `exit_code`: always present when `status` is `exited`, **including `0`**. Other statuses retain the existing omission rule: a zero value is omitted, while a nonzero recorded value may be present.
+- `last_error`, `stopped_at`, `restarted_from`, and `restarted_to` retain their optional-field behavior. In particular, recovery diagnostics do not turn `last_error` into a lifecycle control field.
+
+`version` is the monotonically increasing state version. Incrementing `SaveWithVersion` calls cause this to grow; clients track it for optimistic-locking operations such as reorder. **Phase A consistency limit:** the handler currently reads instances and `version` in two separate Store loads, so their combination is not yet an atomic snapshot guarantee.
 
 ### Start
 `POST /api/instances`
@@ -463,7 +471,7 @@ Response (201):
 { "id":"...","pid":123,"status":"starting","created_at":"...","kind":"pty" }
 ```
 
-**`status` is `starting`, not `running`.** Start returns as soon as the process is spawned; the record is persisted as `starting` and flipped to `running` on the kind's ready signal by a separate goroutine, so the `201` body — and any `GET /api/instances` issued immediately afterwards — legitimately reports `starting`. The full status vocabulary is `starting` / `running` / `unhealthy` / `stopping` / `stopped` / `failed` / `exited` (`internal/framework/status.go`); see `docs/ARCHITECTURE.md` §5.3 for how the UI buckets them. Clients MUST NOT treat "not `running`" as "stopped": a `starting` instance is alive and accepts I/O.
+**`status` is `starting`, not `running`.** The server registers a start operation and persists the `starting` record before driver Spawn; readiness is committed separately through the generation-bound lifecycle arbiter. The `201` body — and any `GET /api/instances` issued immediately afterwards — can therefore legitimately report `starting`. This state covers preStart/version checks and post-Spawn readiness work, so it does **not** promise that a process already exists or accepts I/O. Clients MUST NOT treat "not `running`" as "stopped": poll for the backend state, and use Stop to cancel an in-flight start rather than issuing another create. The full status vocabulary is `starting` / `running` / `unhealthy` / `stopping` / `stopped` / `failed` / `exited` (`internal/framework/status.go`); see `docs/ARCHITECTURE.md` §5.3 for the existing terminal-transport buckets.
 
 **Error: log buffer budget exceeded (`503 Service Unavailable`)**
 
@@ -542,6 +550,22 @@ Body:
 { "id": "<instanceId>" }
 ```
 
+Operation preconditions and state semantics:
+
+- `starting`, `running`, and `unhealthy` accept Stop. For `starting`, this cancels the in-flight start; the visible record first becomes `stopping` with `termination_intent=start_cancel`. Running/unhealthy user stops use `user_stop`.
+- `stopping` accepts a retry/join of the existing operation; it is not Start-able. `stopped`, `failed`, and `exited` retain idempotent Stop success. A visible `starting` record without its operation owner is an error, not a no-op success.
+- The initial `stopping + termination_intent` save happens before any signal. If it fails, the request returns an error and no signal is sent. On the normal managed path, `200 OK` with `{ "status": "ok" }` means the attempt reached its trusted terminal outcome (or the record was already terminal).
+
+Stop waits are bounded independently of driver teardown. The default public wait is **one second**. If the operation is still running when that wait expires, the response is `409 Conflict`; the record remains `stopping` and the single background owner continues after the HTTP request returns:
+
+```json
+{ "error": "stop_in_progress", "id": "<instanceId>", "status": "stopping" }
+```
+
+This response neither asserts failure nor grants completion. Poll the instance for the final state. Concurrent Stop calls join the current attempt; after a failed attempt, calling Stop again explicitly starts the next sequenced attempt on the same still-live handle. A driver `Kind.Stop` error is propagated (currently as HTTP `400`), leaves `stopping + termination_intent + last_error` visible, and is never converted into a false `stopped` success. The same bounded-409 contract applies to MCP `instance_stop`.
+
+**Kind Stop contract (driver/framework boundary):** Stop is called once per stop attempt. After success, the framework does not call it again; after an error, an explicit retry may call Stop again on the same still-alive handle. Drivers must be re-entrant and duplicate-signal-safe, and must return signal/reap/resource-cleanup errors. An already-exited handle receives cleanup/final persistence without another signal.
+
 ### Restart
 `POST /api/instances/restart`
 
@@ -550,9 +574,9 @@ Body:
 { "id": "<instanceId>" }
 ```
 
-- Creates a new instance with the same worktree + tag/command.
-- If the old instance is not running, it will be deleted automatically.
-- The old instance record is linked to the new one via `restarted_to` / `restarted_from`.
+- Restart is the Start capability for an existing record and accepts only `stopped`, `failed`, or `exited`. `starting`, `running`, `unhealthy`, and `stopping` are rejected; these invalid-state errors currently use the existing HTTP `400` mapping rather than a structured lifecycle-conflict response.
+- Response `201` contains a **new instance ID**, initialized from the old record's worktree/tag/name/kind inputs. Clients must select and use the returned new ID.
+- In the current Phase A sequence, the new Start completes before the old record is removed and `restarted_from` is written best-effort on the new record; this is not yet an atomic old/new record replacement. The old record is not retained as a query alias, and `restarted_to` is not an old-ID continuation mechanism. On an uncertain response, refresh the list rather than issuing another create/restart blindly.
 
 ### Send input
 `POST /api/instances/input`
@@ -1206,7 +1230,7 @@ Body:
 { "id": "<instanceId>" }
 ```
 
-Deletes a stopped (non-running) instance record. The instance's in-memory log buffer is also released, decrementing the global log-buffer accounting.
+Delete is intended for a terminal (`stopped` / `failed` / `exited`) instance record after Stop has completed; do not use it to cancel startup or interrupt `stopping`. The current handler refuses an instance with a registered running handle (HTTP `400`), while full structured invalid-state conflict handling remains a later API phase. The instance's in-memory log buffer is released, decrementing the global log-buffer accounting.
 
 ### Log replay (tail / incremental)
 `GET /api/instances/log?id=<instanceId>[&since=<byteOffset>][&preamble=1]`

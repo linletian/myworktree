@@ -56,6 +56,7 @@ It does **not** analyze project code or prevent concurrent write conflicts insid
 ### 3.2 State model
 - Worktree: id, name, path, branch, baseRef, createdAt
 - Instance: id, worktreeId, tagId, command, cwd, env (sanitized), kind (`pty` / `opencode-web` / `dsh-web`; empty means `pty`), pid, status, timestamps
+  - **Lifecycle fields (Issue #167 Phase A)**: `status` uses the seven wire values `starting / running / unhealthy / stopping / stopped / failed / exited`. Optional `termination_intent` persists the final intent of a stop (`user_stop`, `start_cancel`, or `failure_teardown`); optional `recovery_unconfirmed` marks startup-reconciled records whose pre-restart outcome was not observed. Both are omitted when empty/false. `exit_code` retains the process exit fact; although its persisted field is `omitempty`, the HTTP representation always includes it for `exited`, including zero.
   - **Schema note (v0.4.0)**: the legacy `log_path` field was removed when PTY logs moved to memory. `state.json` files written by older versions still load cleanly — the field is silently ignored by JSON decoding. External tools reading `state.json` should drop their dependency on `log_path`.
   - **Schema note (kind)**: the `kind` field is `omitempty`, so pre-existing instances serialize without it; missing `kind` decodes as `pty`, so no migration is needed. A persisted `kind: "reasonix"` is **legacy data only**: that kind is no longer registered, and `store.KindReasonix` survives solely so startup can recognise and retire those records (issue #160, §4.2).
 - TabOrder (at State level): map of worktree_id to ordered list of instance IDs
@@ -93,13 +94,74 @@ The sidebar shows a pinned **Main Workspace** item at the top (purple accent), f
 - Fallback path remains available: HTTP input `POST /api/instances/input` + replay/SSE logs (`GET /api/instances/log`, `GET /api/instances/log/stream`).
 - UI shows transport state (`websocket/sse/polling`) and supports manual WS reconnect.
 - PTY output is captured into a per-instance **in-memory ring buffer**; no disk I/O is involved on the steady state. The buffer feeds the HTTP/SSE/WS replay endpoints and the MCP `instance_log_tail` tool. See §4.1 for sizing, eviction, and budget rules.
-- On server startup, stale persisted `running` records are reconciled to `stopped` because in-memory stdin/stdout bindings cannot be resumed after process restart. The same startup pass also calls `Manager.PurgeOrphanLogFiles()` to remove dead `.log` files left behind by pre-buffer versions; missing or empty `logs/` directories are not an error.
-  - **`RestartSurvivor` re-attach (no kind uses it today)**: `ReconcileRunningOnStartup` keeps a persisted `running` record alive only when its kind implements the optional `RestartSurvivor` interface (`kind.go`; the reconcile branch is in `methods.go`). Reasonix was the only implementor and it is removed (issue #160, §4.2), so no shipped kind re-attaches: every stale persisted `running` record is reconciled to `stopped`. The interface and the reconcile branch stay as framework machinery for a future kind.
+- On server startup, stale persisted `starting`, `running`, `unhealthy`, and `stopping` records are reconciled to terminal management states because ordinary in-memory handles cannot be resumed after a daemon restart. Converged records carry `recovery_unconfirmed=true` and a fixed diagnostic; `stopping` resolves by its persisted `termination_intent`. This pass also calls `Manager.PurgeOrphanLogFiles()` to remove dead `.log` files left behind by pre-buffer versions; missing or empty `logs/` directories are not an error. The recovery boundary and its uncovered crash window are specified below.
+  - **`RestartSurvivor` re-attach (no kind uses it today)**: for stale live states (`starting` / `running` / `unhealthy`), `ReconcileRunningOnStartup` keeps the record alive only when its kind implements the optional `RestartSurvivor` interface and re-attach succeeds (`kind.go`; the reconcile branch is in `methods.go`). Reasonix was the only implementor and it is removed (issue #160, §4.2), so no shipped kind re-attaches. A persisted `stopping` record never takes this branch: it converges by intent. The interface and live-state reconcile branch remain framework machinery for a future kind.
 - **Tag semantics (restored for all kinds)**: starting an instance with a `tag_id` resolves the tag exactly like the pre-kind-refactor Manager — `tag.Env` is merged into the spawned process environment, `tag.preStart` runs right before spawn with the same environment the process will get (aborting Start on failure), `tag.Command` is sent as the PTY initial input (an ad-hoc `command` without a tag likewise), and `tag.Cwd` is joined onto the worktree path. `tag.Command` is ignored by the web kinds (`opencode-web`, `dsh-web`), which run their own fixed command. The resolved values are persisted on the instance record (`command` / `cwd` / `env`), and the record's `tag_id` stores the effective id (`<tag>` / `adhoc` / `idle`).
 - **Rename**: `PATCH /api/instances` updates an instance's display name (`name` field). The rename takes effect immediately in the UI and persists to `state.json`.
 - **Tab ordering**: `PATCH /api/instances/reorder` persists per-worktree tab order to `state.json` (`tab_order` map + array order in `State.Instances`). Uses **optimistic locking** — the client sends the `version` observed from `GET /api/instances`. If the state has been modified since (e.g., another user started an instance), the server returns HTTP 409 Conflict and the client refreshes and retries.
 - **Resource monitoring**: A clickable transport status bar in the bottom-right of the workspace opens a resource monitor modal. The modal shows per-instance CPU%, memory RSS, ring buffer usage (actual / capacity), and connection type (WebSocket/SSE) grouped by worktree, with subtotals and a global summary. The global totals include the mw daemon process itself (`daemon_cpu_percent`, `daemon_memory_bytes`). Data is fetched via `GET /api/instances/stats` (1-second polling when open, stops when closed). CPU% uses delta calculation from `process.Times()` with a per-PID baseline stored in the `Collector` struct. The UI includes a disclaimer that grandchild processes spawned inside instances are not individually tracked.
 - **Browser close protection**: The frontend registers a `beforeunload` event handler that unconditionally triggers a browser-native confirmation dialog on any page close/refresh/navigation attempt. This is purely a client-side UX safeguard — backend instances are unaffected and continue running.
+
+### Managed lifecycle arbitration and teardown (Issue #167 Phase A)
+
+This is the implemented backend contract for operations managed by one daemon. The process owner is `internal/framework.Manager`; browser requests and kind callbacks do not independently decide lifecycle outcomes.
+
+**Seven states and operation gates.**
+
+```text
+stopped / failed / exited -- Start (Restart capability) --> starting
+starting --> running <--> unhealthy
+starting / running / unhealthy -- Stop --> stopping
+starting -- failure provably before process creation --> failed
+starting / running / unhealthy -- spontaneous process exit --> exited
+stopping -- user_stop / start_cancel --> stopped
+stopping -- failure_teardown --> failed
+```
+
+- Only `stopped`, `failed`, and `exited` are Start-able. `starting`, `running`, and `unhealthy` accept Stop; Stop of `starting` means cancel startup. `stopping` is a real, pollable state from which Stop may be retried, not a fresh Start/Delete state.
+- `unhealthy` retains the process, handle, and Stop capability; a later healthy observation returns it to `running`.
+- Entering `stopping` persists `termination_intent` **before any process signal**. `user_stop` and `start_cancel` finish as `stopped`; automatic `failure_teardown` finishes as `failed`. A process-exit callback while stopping follows that intent and never exposes an intermediate, misleading `exited`. The intent is control data and is never inferred from `last_error`.
+- A failure in which a process may exist must first complete bounded teardown before becoming Start-able `failed`. Only a failure provably before process creation may write `failed` directly. On the normal same-daemon path, `stopped` means requested stop/cancel completed, while `exited` means an exit without a stop intent and retains its exit code, including zero.
+
+**Generation-bound arbitration.**
+
+- Every Start allocates an in-memory lifecycle generation. The `runningInstance`, `startOperation`, and `kindPublisher` all carry `{id, generation}`. Ready/MarkRunning, Publisher callbacks, health polls, process exit, ready timeout, Stop finalization, and PID/kind-blob writes pass through generation- and source-state-aware arbitration; daemon reconcile revalidates the current persisted record inside its own mutation.
+- `MarkRunning` accepts only the current generation's `starting → running`. A late ready, health, exit, or auxiliary write from a stale generation cannot clear a newer error, remove a newer handle, or revive a terminal record. Terminal facts close the generation's `done` signal so its ready wait and lifecycle watcher end instead of waiting for the ready timer.
+- Exit facts are single-flight per generation. The Web and PTY drivers record `cmd.Wait` and the exit code before publishing the fact, and a fact observed before Publisher binding is replayed from cached driver state/status rather than assumed to have been delivered exactly once.
+
+**Startup cancellation window, short locks, and ownership.**
+
+- A `startOperation` is registered before the `starting` record becomes visible and owns a context independent of the HTTP request. The same generation covers record commit, driver preStart/version/overlay work, Spawn, and post-Spawn handle registration. Pre-commit failure has one idempotent abort path that cancels the context, closes `done`, wakes waiters, and removes the registration before any Spawn. A post-commit failure cannot discard the visible record or leave it ownerless.
+- After Spawn returns, cancellation is checked again before Publisher/proxy publication. A cancelled or late handle goes only to the unique reclaim path. If Spawn remains blocked after cancellation, Stop waits only within its public bound; the original Start owner remains responsible for the eventual late handle rather than Stop creating a second reaper.
+- Manager locks protect claims, generation checks, and registry changes only. They are not held across cancel, Spawn, HTTP, signals, `Kind.Stop`, process waits, startup completion, or `wg.Wait()`. Consequently a Publisher or process-wait callback may re-enter arbitration while a driver Stop is in flight without self-deadlock.
+
+**Bounded Stop and `stopAttempt` retry.**
+
+- A visible Start/Stop claim first persists `stopping + termination_intent`; if that initial save fails, no signal is sent and the failed claim may be resubmitted. Once a handle is registered, one `stopOperation` is the sole background teardown owner for that generation.
+- The owner executes sequential `stopAttempt{sequence, done, error}` values. Concurrent Stop calls during an attempt join that attempt and do not add signals. An error retains `stopping`, the handle, `termination_intent`, and visible `last_error`; a later explicit Stop notifies the same owner to run the next sequence on the same still-live handle. A successful Kind Stop is never called again. An already-exited handle needs cleanup/final persistence only, not another signal.
+- The public Stop wait is bounded to one second by default. Expiry does not mean success or failure and does not cancel the background owner. Driver teardown itself has a grace period followed by a bounded post-SIGKILL reap wait; signal, reap, and proxy-close errors are returned rather than converted into a false terminal success. Final resource cleanup and owner completion are exactly-once.
+- The shared Kind contract is therefore: **Stop is called once per attempt; after success it is not called again, but after an error the framework may retry the same still-alive handle.** The dsh-web, opencode-web, and PTY drivers implement re-entrant, duplicate-signal-safe Stop under this contract.
+
+**Independent failure teardown and final persistence retry.**
+
+- The backend's 60-second ready timeout and driver/proxy failure facts enter `stopping + failure_teardown` whenever the process may be alive. An independent teardown owner performs the Stop protocol; `runLifecycle` only publishes/watches facts and never waits on itself. `failed` becomes visible only after that owner has reclaimed the process (or established the exit fact). Late ready/status events remain generation-bound.
+- If final-state persistence fails after the process fact is known, the record is kept out of the Start-able terminal set (`stopping` plus a visible persistence error) and the exit/finalization evidence is retained. One persistence retry owner per generation merges final write jobs and retries with bounded exponential backoff from 100 ms to 2 s. It completes cleanup/persistence without spawning another process or repeating an already-successful signal; other callbacks supplement facts rather than creating competing retry loops.
+
+**Daemon recovery and the uncovered crash window.**
+
+- Startup reconcile treats `starting`, `running`, `unhealthy`, and `stopping` as stale. Successful `RestartSurvivor` re-attach is available only to live states; no shipped kind implements it. Other live states conservatively become `stopped`. A stale `stopping` record becomes `stopped` for `user_stop`/`start_cancel`, or `failed` for `failure_teardown`; a missing or damaged intent conservatively becomes `stopped` with an explicit diagnostic and is never guessed from `last_error`.
+- Every record converged by this recovery receives `recovery_unconfirmed=true`, a `stopped_at` timestamp, and the fixed diagnostic `daemon 重启前最终结果未确认` appended to any existing error. Normal same-daemon outcomes clear the recovery flag. Recovery changes management records only: it is not evidence that an OS process was reaped.
+- **Uncovered risk:** if the daemon crashes after `cmd.Start` succeeds but before Manager registers the handle, an unrecognized child process may remain. There is no PID/process-tree scan, cross-platform recovery, or reattach for that window. A recovery-produced `stopped`/`failed` record must not be presented as proof that such a residual process is gone, and a later Start is not guaranteed to be the only surviving OS process from that crash window.
+
+**List snapshot boundary (not yet Phase B).**
+
+The current Phase A `GET /api/instances` handler obtains rows through `Manager.List()` and then performs a second `Store.Load()` for `version`. Those values are therefore **not yet guaranteed to come from one consistent snapshot**. The single-load snapshot response and its error-propagation contract remain Phase B work; no current client should infer atomicity from having both fields in one JSON object.
+
+**Current frontend boundary and Phase C ownership.**
+
+The backend seven-state record is the process-lifecycle source of truth, but the unified frontend lifecycle design is not yet implemented. The current page combines that status with renderer-local operation/loading state; it does not yet have the planned three orthogonal layers `status` (backend process state), `pendingAction` (browser operation identity/generation), and `frameState` (iframe navigation identity/generation). Those layers and their stale-response guards belong to Phase C.
+
+Likewise, `syncActiveWebStatus()` currently reconciles only the active Web instance; it does not provide terminal cleanup for every tracked background Web iframe. The opencode and dsh renderers also retain independent, per-activation 60-second polling overlays titled `Startup timed out (60s)`, even though backend ready-timeout teardown is now generation-bound. Full tracked-Web cleanup and sole backend ownership of startup-failure timeout decisions are Phase C work, not Phase A claims. Existing PTY transport buckets in §5.3 remain in force and must not be mistaken for the future shared Web presentation matrix.
 
 ### 4.1 Instance log buffer (in-memory)
 

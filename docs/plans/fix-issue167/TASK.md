@@ -3,7 +3,7 @@
 > **配套计划**：[PLAN.md](PLAN.md)（APPROVED v4）<br>
 > **日期**：2026-12-23<br>
 > **基线**：`25fcc53`（`develop`）<br>
-> **状态**：T01–T14 已完成（Phase 0 设计交付/owner 评审、Phase A0 确定性竞争夹具/合同测试交付，以及 T06–T14 的持久化字段/纯规则、代际仲裁、startOperation、stopOperation、失败 teardown、dsh/opencode driver 接入、daemon stopping 恢复与 PTY 适配）；T15–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
+> **状态**：T01–T15 已完成（Phase 0 设计交付/owner 评审、Phase A0 确定性竞争夹具/合同测试交付，以及 T06–T15 的持久化字段/纯规则、代际仲裁、startOperation、stopOperation、失败 teardown、dsh/opencode driver 接入、daemon stopping 恢复、PTY 适配与 Phase A 集成门禁）；T16–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
 > **目标**：把 PLAN 的设计、状态机、进程回收、Restart alias、前端接续、真实验收、文档、隐私与清理要求拆成可独立派发、可验证、可返工的任务
 
 ## 0. 执行规则
@@ -72,7 +72,7 @@
 | T12 | opencode-web 接入启动上下文、有界 Stop 和退出事实 | Phase A | T10 | 已完成 |
 | T13 | daemon 启动恢复 stopping、termination_intent 与未确认诊断 | Phase A | T10 | 已完成 |
 | T14 | PTY 最小适配新 Kind 合同并完成共享回归 | Phase A | T10 | 已完成 |
-| T15 | Phase A 集成门禁及 ARCHITECTURE/API 同步 | 门禁 | T03、T04、T11–T14 | 未开始 |
+| T15 | Phase A 集成门禁及 ARCHITECTURE/API 同步 | 门禁 | T03、T04、T11–T14 | 已完成 |
 | T16 | 实现 replacements 存储模型、单跳改写和删除回收原语 | Phase B | T15 | 未开始 |
 | T17 | 实现 Spawn 前 Restart 原子替换与操作串行化 | Phase B | T16 | 未开始 |
 | T18 | 实现 Manager.Snapshot、409/410 与全入口 alias 矩阵 | Phase B | T17 | 未开始 |
@@ -1315,3 +1315,16 @@ git diff --check
 - **未验证事项 / 范围外发现**：T15（Phase A 集成门禁与 ARCHITECTURE/API 同步）未做；T16–T19 replacements/Snapshot/410-409 全入口矩阵/Web info 就绪门未实现，13 条 A0 合同继续预期 RED；未运行真实 daemon/浏览器端到端流程，`cmd.Start` 后 daemon 崩溃的 OS 残留窗口仍按 PLAN §2.5 标为未覆盖风险；真实 dsh/opencode 二进制与 npx 模式真实进程组回收未验证。
 - **隐私与敏感信息检查**：对全部产品/测试文件、`TASK.md` diff 与 commit message 逐文件扫描 token 及前后缀、`sk-`/`Bearer `、API key、密码、私钥、私网/VPN/Tailscale IP、本机主机名/账户名、含用户名的绝对路径、邮箱/手机号、真实会话/PTY/浏览器 URL 证据，均为 0 命中，并以本机已知敏感串 `grep -F` 固定串复核 0 命中；测试仅用合成 ID 与合成路径，不读真实认证文件。
 - **进程、端口、缓存与临时资源清理**：全程未启动 daemon、浏览器、listener 或长期进程；验证用自建 `GOCACHE`/`TMPDIR`/隔离 `HOME`/`XDG_CONFIG_HOME` 与评审阶段的 ignored 证据目录已全部删除；自有进程 0；真实认证文件元数据前后一致（`auth.json` mtime 2026-11-09 18:11:33、大小 54 字节，`auth/` 目录不存在，未读内容）。
+
+### T15 执行记录（2026-12-24）
+
+- **任务 ID / 基线 / worktree**：T15；基线 `be8b0eb`（T11–T14 原子提交后的分支 `plan/issue167-web-ui-lifecycle`）；在当前专用 worktree `issue167-web-ui-lifecycle` 内由主集成者执行集成门禁并同步主文档，未新建其他 worktree；全部 `go test` 用任务自有隔离 `GOCACHE`/`TMPDIR`/`HOME`/`XDG_CONFIG_HOME`，未使用生产配置根或真实认证文件。
+- **实际修改文件**：`docs/ARCHITECTURE.md`（新增“Managed lifecycle arbitration and teardown (Issue #167 Phase A)”节、修正启动恢复描述为 `starting`/`running`/`unhealthy`/`stopping` 四态收敛并附 `recovery_unconfirmed` 诊断、补充生命周期字段说明）、`docs/API.md`（补充 `termination_intent`、`recovery_unconfirmed`、`exited` 恒含 `exit_code` 含 0、Stop/Restart 前置状态与有界等待/后台进行语义、`409 stop_in_progress`、Kind Stop 合同；如实注明列表与 version 尚非原子快照、Restart 非法状态当前仍为 400，未虚构全入口 409/410 或 replacements）、本文件（T15 看板、状态行、§9 记录）。产品文件零改动；`docs/PRD.md` 与 `CHANGELOG.md` 按阶段归属未动（Phase C/D）。
+- **集成门禁审查**：对照 PLAN §10 第 1–4、10 条逐项核实 T06–T14 实际 diff：全部状态写入经代际仲裁（ready/Publisher/健康轮询/进程 wait/timeout/Stop/reconcile），锁不跨等待（claim/代际检查/所有权提交/注册表变更），Start/Stop/失败路径各只有一个 owner（startOperation、stopOperation、唯一 persistence retry owner），ready 超时与健康阈值未放宽，`cmd.Start` 后 daemon 崩溃残留窗口始终标为未覆盖风险，无无关 PTY/认证/Portal 改动；`exited` 的 `exit_code` 含 0 已接入 API 表示（T19 的全矩阵仍未完成）。
+- **执行的命令、退出码与关键结果**（隔离环境，主集成者独立复核）：
+  1. `go test -count=1 ./internal/framework ./internal/store ./internal/app ./internal/instance/dsh_web ./internal/instance/opencode_web ./internal/instance/pty` → 退出码 1（预期）：失败集合恰为 13 条 T16–T19 合同（framework 7：Restart/replacements/crash-recovery；store 2：replacements round-trip/旧 JSON 降级；app 4：单快照/Conflict 与 Replaced 错误 JSON/入口矩阵/alias 目标恢复），无其他失败。
+  2. `go test -race -count=1 ./internal/framework -run '^TestIssue167'` → 退出码 1 仅上述 7 条 T16/T17 预期 RED，`DATA RACE` 命中 0。
+  3. `git diff --check` → 退出码 0。
+- **完成证据与未验证项**：命令真实执行且失败集合已逐条归因到 T16–T19；T03 的 Phase A 合同用例（T06–T14 承接部分）已全部转绿；文档与代码一致（写入前对照 `lifecycle.go`、`manager.go`、`operations.go`、`methods.go`、`kind.go`、`app.go` 及三个实际 driver 核对口径）。未验证：T16–T19 的 replacements/Snapshot/409-410 全入口矩阵与 Web info 就绪门、Phase C 前端能力、Phase D 真实 daemon/浏览器/真实 dsh/opencode/npx 进程组验收；`cmd.Start` 后 daemon 崩溃残留窗口始终未覆盖。
+- **隐私与敏感信息检查**：对两份文档与 `TASK.md` diff、commit message 逐文件扫描 token 及前后缀、`sk-`/`Bearer `、API key、密码、私钥、私网/VPN/Tailscale IP、本机主机名/账户名、含用户名的绝对路径、邮箱/手机号、真实会话/PTY/浏览器 URL 证据，均为 0 命中；测试与文档仅用合成 ID 与合成路径，不读真实认证文件。
+- **进程、端口、缓存与临时资源清理**：全程未启动 daemon、浏览器、listener 或长期进程；验证用自建 `GOCACHE`/`TMPDIR`/隔离 `HOME`/`XDG_CONFIG_HOME` 已全部删除；自有进程 0。
