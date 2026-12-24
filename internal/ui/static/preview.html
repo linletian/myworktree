@@ -486,15 +486,11 @@
         };
     }
 
-    function svgSmilAttributeNames() {
-        return {
-            begin: true, end: true, dur: true, repeatcount: true, repeatdur: true,
-            values: true, keytimes: true, keypoints: true, calcmode: true,
-            additive: true, attributename: true, attributetype: true,
-            targetelement: true, type: true
-        };
-    }
-
+    // No global SMIL attribute-name stripping: names such as `type` and
+    // `values` are also legitimate static attributes on allowed filter
+    // elements (feColorMatrix, feFunc*, feTurbulence, ...). SMIL animation
+    // elements themselves are removed by the element allowlist below, so
+    // their timing attributes never survive on an allowed element either.
     function svgBannedAttributeNames() {
         return {
             ping: true, formaction: true, action: true, background: true,
@@ -583,10 +579,6 @@
                 continue;
             }
             if (nameLower.indexOf('xmlns:') === 0 && nameLower !== 'xmlns:xlink') {
-                removeSvgAttribute(el, attr);
-                continue;
-            }
-            if (svgSmilAttributeNames()[local]) {
                 removeSvgAttribute(el, attr);
                 continue;
             }

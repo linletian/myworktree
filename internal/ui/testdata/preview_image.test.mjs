@@ -398,7 +398,6 @@ function makeImageUnits(document, FakeURL, fileName, deps = {}) {
     ${sliceBlock(script, "function isRasterImageFile(")}
     ${sliceBlock(script, "function isImageFileType(")}
     ${sliceBlock(script, "function svgAllowedElementNames(")}
-    ${sliceBlock(script, "function svgSmilAttributeNames(")}
     ${sliceBlock(script, "function svgBannedAttributeNames(")}
     ${sliceBlock(script, "function svgElementName(")}
     ${sliceBlock(script, "function svgAttributeLocalName(")}
@@ -655,6 +654,71 @@ test("issue #178 round 2: benign static SVG survives sanitization and re-parses 
   assert.ok(out.includes("<circle") && out.includes("<path") && out.includes("Hi &amp; bye") && out.includes("radialGradient"));
   const doc = new StubDOMParser().parseFromString(out, "image/svg+xml");
   assert.equal(doc.documentElement.localName, "svg");
+});
+
+// Round 3 (PR #181): `type` / `values` are legitimate static attributes on
+// allowed filter elements. The former global SMIL attribute-name stripping
+// deleted them from feColorMatrix etc. Animation elements are still removed
+// by the element allowlist (see the round-2 SMIL test above), so no
+// attribute-name branch is needed to keep them inert.
+test("issue #178 round 3: sanitizeSvgText retains feColorMatrix type/values and filter structure", () => {
+  const u = makeImageUnits(makeDocument(), makeFakeURL({ created: [], revoked: [] }), "gray.svg");
+  const out = u.sanitizeSvgText(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">' +
+    '<defs><filter id="gray" x="0" y="0" width="100%" height="100%">' +
+    '<feColorMatrix type="saturate" values="0"/></filter></defs>' +
+    '<rect width="10" height="10" filter="url(#gray)"/></svg>',
+  );
+  assert.ok(out.includes("<filter"), `filter structure must survive: ${out}`);
+  assert.ok(out.includes('<feColorMatrix type="saturate" values="0"/>'),
+    `feColorMatrix type/values must survive: ${out}`);
+  assert.ok(out.includes('filter="url(#gray)"'), `filter reference must survive: ${out}`);
+  assert.equal(u.sanitizeSvgText(out), out);
+});
+
+test("issue #178 round 3: static type attributes survive on feFunc* and feTurbulence (table-driven)", () => {
+  const u = makeImageUnits(makeDocument(), makeFakeURL({ created: [], revoked: [] }), "filter.svg");
+  const cases = [
+    // [element markup, required substrings]
+    ['<feComponentTransfer><feFuncR type="gamma" gamma="2.2" exponent="1" offset="0"/></feComponentTransfer>',
+      ['<feFuncR type="gamma" gamma="2.2"']],
+    ['<feComponentTransfer><feFuncG type="discrete" tableValues="0 0.5 1"/></feComponentTransfer>',
+      ['<feFuncG type="discrete" tableValues="0 0.5 1"']],
+    ['<feComponentTransfer><feFuncB type="linear" slope="1.5" intercept="0.1"/></feComponentTransfer>',
+      ['<feFuncB type="linear" slope="1.5"']],
+    ['<feComponentTransfer><feFuncA type="table" tableValues="0.2 0.4 0.6 0.8"/></feComponentTransfer>',
+      ['<feFuncA type="table" tableValues="0.2 0.4 0.6 0.8"']],
+    ['<feTurbulence type="fractalNoise" baseFrequency="0.8" numOctaves="2" seed="3"/>',
+      ['<feTurbulence type="fractalNoise" baseFrequency="0.8" numOctaves="2"']],
+    ['<feTurbulence type="turbulence" baseFrequency="0.05"/>',
+      ['<feTurbulence type="turbulence" baseFrequency="0.05"']],
+  ];
+  for (const [inner, needles] of cases) {
+    const out = u.sanitizeSvgText(
+      '<svg xmlns="http://www.w3.org/2000/svg"><defs><filter id="f">' + inner + '</filter></defs>' +
+      '<rect width="4" height="4" filter="url(#f)"/></svg>',
+    );
+    for (const needle of needles) {
+      assert.ok(out.includes(needle), `static filter attribute lost for ${inner}: ${out}`);
+    }
+    assert.ok(out.includes("<filter") && out.includes("<rect"), `filter structure must survive: ${out}`);
+  }
+});
+
+test("issue #178 round 3: sanitizeSvgBlob retains feColorMatrix type/values in the sanitized Blob", async () => {
+  const u = makeImageUnits(makeDocument(), makeFakeURL({ created: [], revoked: [] }), "gray.svg");
+  const raw = new Blob([
+    '<svg xmlns="http://www.w3.org/2000/svg">' +
+    '<defs><filter id="gray"><feColorMatrix type="saturate" values="0"/></filter></defs>' +
+    '<rect width="10" height="10" filter="url(#gray)"/></svg>',
+  ], { type: "image/svg+xml" });
+  const clean = await u.sanitizeSvgBlob(raw);
+  assert.notEqual(clean, raw);
+  assert.equal(clean.type, "image/svg+xml");
+  const text = await clean.text();
+  assert.ok(text.includes('<feColorMatrix type="saturate" values="0"/>'),
+    `sanitized Blob must retain feColorMatrix type/values: ${text}`);
+  assert.ok(text.includes("<filter"), `sanitized Blob must retain filter structure: ${text}`);
 });
 
 test("issue #178 round 2: sanitizeSvgText fails closed on malformed, non-SVG and empty input", () => {
