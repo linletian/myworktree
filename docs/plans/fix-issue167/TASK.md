@@ -289,12 +289,12 @@ go test -count=1 ./internal/ui -run '^TestWebLifecycleHandling$'
 
 **执行步骤**：
 
-- [ ] 保留七态字符串与旧 state 兼容；为 `ManagedInstance` 增加 `termination_intent` 持久化字段，取值严格限定 `user_stop/start_cancel/failure_teardown`。
+- [x] 保留七态字符串与旧 state 兼容；为 `ManagedInstance` 增加 `termination_intent` 持久化字段，取值严格限定 `user_stop/start_cancel/failure_teardown`。
 - [ ] 增加最小 `recovery_unconfirmed` 布尔诊断字段并在后续 API/UI 使用固定文案；不得用 `last_error` 猜测停止意图或把恢复诊断冒充进程回收证明。
-- [ ] 定义纯迁移规则：仅 stopped/failed/exited 可 Start；starting/running/unhealthy 可 Stop；unhealthy ⇄ running；终态拒绝迟到 ready/健康写入。
-- [ ] 定义停止中退出仲裁：user_stop/start_cancel → stopped，failure_teardown → failed；无停止意图的自行退出 → exited。
-- [ ] 明确“进程从未创建”与“可能已经创建”的失败分类入口；后者只能进入 stopping + failure_teardown，不能直接成为可 Start 的 failed。
-- [ ] 覆盖合法/非法迁移、源状态检查、未知/空 intent、历史记录缺字段和 round-trip；同步修正本任务触及的旧注释。
+- [x] 定义纯迁移规则：仅 stopped/failed/exited 可 Start；starting/running/unhealthy 可 Stop；unhealthy ⇄ running；终态拒绝迟到 ready/健康写入。
+- [x] 定义停止中退出仲裁：user_stop/start_cancel → stopped，failure_teardown → failed；无停止意图的自行退出 → exited。
+- [x] 明确“进程从未创建”与“可能已经创建”的失败分类入口；后者只能进入 stopping + failure_teardown，不能直接成为可 Start 的 failed。
+- [x] 覆盖合法/非法迁移、源状态检查、未知/空 intent、历史记录缺字段和 round-trip；同步修正本任务触及的旧注释。
 
 **最小验证 / 预算**：
 
@@ -320,14 +320,14 @@ go test -count=1 ./internal/framework ./internal/store -run '^(TestIssue167|Test
 
 **执行步骤**：
 
-- [ ] 每次 Start 分配内存 `lifecycleGeneration`；`runningInstance`、`kindPublisher` 和后续启动操作都绑定 `{id,generation}`，Restart 通过 new ID 隔离旧代际。
-- [ ] 仲裁写入同时核对 ID、代际、当前状态和允许的源状态；MarkRunning 只接受当前代际 starting → running，stopping/终态后的 ready 仅记录非敏感诊断。
-- [ ] MarkFailed/MarkExited/Status 对账读取同一 termination_intent；旧回调不得清新错误、删新句柄、复活实例或把停止中退出先暴露成 exited。
-- [ ] Publisher 的 SetPID/UpdateKindBlob 也按代际隔离；绑定前事件通过 ReadySignal、退出事实和下一次 Status 对账，不假设一次性推送必达。
-- [ ] 任一终态事实结束对应 ready 等待和 watcher；`runLifecycle` 只发布事件，不调用会等待自身 `wg` 的 Stop。
-- [ ] 将全局/按实例锁收窄到 claim、代际检查、所有权提交和注册表变更；锁内禁止 cancel、信号、Kind.Stop、Spawn、HTTP、进程等待、启动完成等待和 `wg.Wait()`。
-- [ ] 状态保存错误返回操作所有者；最终状态保存失败保留退出事实且禁止 Start，具体唯一 retry owner 由 T10 完成。
-- [ ] 用同步 Publisher、timeout-vs-ready、failure-vs-Stop 和旧代际回调测试证明无死锁、无自等待、无迟到覆盖。
+- [x] 每次 Start 分配内存 `lifecycleGeneration`；`runningInstance`、`kindPublisher` 和后续启动操作都绑定 `{id,generation}`，Restart 通过 new ID 隔离旧代际。
+- [x] 仲裁写入同时核对 ID、代际、当前状态和允许的源状态；MarkRunning 只接受当前代际 starting → running，stopping/终态后的 ready 仅记录非敏感诊断。
+- [x] MarkFailed/MarkExited/Status 对账读取同一 termination_intent；旧回调不得清新错误、删新句柄、复活实例或把停止中退出先暴露成 exited。
+- [x] Publisher 的 SetPID/UpdateKindBlob 也按代际隔离；绑定前事件通过 ReadySignal、退出事实和下一次 Status 对账，不假设一次性推送必达。
+- [x] 任一终态事实结束对应 ready 等待和 watcher；`runLifecycle` 只发布事件，不调用会等待自身 `wg` 的 Stop。
+- [x] 将全局/按实例锁收窄到 claim、代际检查、所有权提交和注册表变更；锁内禁止 cancel、信号、Kind.Stop、Spawn、HTTP、进程等待、启动完成等待和 `wg.Wait()`。
+- [x] 状态保存错误返回操作所有者；最终状态保存失败保留退出事实且禁止 Start，具体唯一 retry owner 由 T10 完成。
+- [x] 用同步 Publisher、timeout-vs-ready、failure-vs-Stop 和旧代际回调测试证明无死锁、无自等待、无迟到覆盖。
 
 **最小验证 / 预算**：
 
@@ -354,15 +354,15 @@ go test -race -count=1 ./internal/framework -run '^TestIssue167'
 
 **执行步骤**：
 
-- [ ] 在 `starting` 记录可见前注册按 ID 可查的 startOperation，包含独立 context/cancel、generation、done、完成状态和迟到句柄归属。
-- [ ] 操作 context 不直接使用浏览器断开即取消的 HTTP request context；启动清理/完成不得意外杀掉已经成功运行且已移交的进程。
-- [ ] 将普通 Start 明确拆为 prepare → pre-commit persist → Spawn → post-Spawn register/complete；全链路使用同一 ID/generation。
-- [ ] Spawn 返回后、句柄注册前再次检查取消；已取消的句柄只进入唯一回收路径，不发布 running、不注册可导航 proxy。
-- [ ] 若取消后 Spawn 仍阻塞，Stop 可有界返回，但原 Start owner 在后台继续等待并回收最终迟到句柄；不得由 Stop 创建第二回收 owner。
-- [ ] 实现唯一幂等 `abortBeforeCommit/complete`：普通 Start 首次保存失败和其他 pre-commit 返回取消 context、关闭 done、唤醒 waiter、移除注册项；此时尚未 Spawn。
-- [ ] 记录提交后的 preStart/版本/overlay/cmd.Start 等失败不得 abort 可见记录；按退出/取消事实经仲裁落 failed 或 stopped 后再 complete。
-- [ ] 重试 Stop 在 startOperation 阶段只重新 cancel 并等待同一 done；后续操作不得认领旧 generation。
-- [ ] 反复 pre-commit 失败后断言 operation map、goroutine、context、done 和 waiter 无泄漏；post-commit 失败始终有可见终态 owner。
+- [x] 在 `starting` 记录可见前注册按 ID 可查的 startOperation，包含独立 context/cancel、generation、done、完成状态和迟到句柄归属。
+- [x] 操作 context 不直接使用浏览器断开即取消的 HTTP request context；启动清理/完成不得意外杀掉已经成功运行且已移交的进程。
+- [x] 将普通 Start 明确拆为 prepare → pre-commit persist → Spawn → post-Spawn register/complete；全链路使用同一 ID/generation。
+- [x] Spawn 返回后、句柄注册前再次检查取消；已取消的句柄只进入唯一回收路径，不发布 running、不注册可导航 proxy。
+- [x] 若取消后 Spawn 仍阻塞，Stop 可有界返回，但原 Start owner 在后台继续等待并回收最终迟到句柄；不得由 Stop 创建第二回收 owner。
+- [x] 实现唯一幂等 `abortBeforeCommit/complete`：普通 Start 首次保存失败和其他 pre-commit 返回取消 context、关闭 done、唤醒 waiter、移除注册项；此时尚未 Spawn。
+- [x] 记录提交后的 preStart/版本/overlay/cmd.Start 等失败不得 abort 可见记录；按退出/取消事实经仲裁落 failed 或 stopped 后再 complete。
+- [x] 重试 Stop 在 startOperation 阶段只重新 cancel 并等待同一 done；后续操作不得认领旧 generation。
+- [x] 反复 pre-commit 失败后断言 operation map、goroutine、context、done 和 waiter 无泄漏；post-commit 失败始终有可见终态 owner。
 
 **最小验证 / 预算**：
 
@@ -389,14 +389,14 @@ go test -race -count=1 ./internal/framework -run '^TestIssue167.*(Start|Spawn|Ca
 
 **执行步骤**：
 
-- [ ] Stop 在短锁内通过 startOperation/running handle 联合注册表认领当前代际；visible starting 找不到操作时按 not-found/终态规则返回，不能 no-op 成功。
-- [ ] 发送任何信号前先持久化 `stopping + termination_intent`；初始保存失败不信号，当前 attempt 以错误结束并释放尚未生效的 owner，后续 Stop 可重新首次提交。
-- [ ] 句柄已注册时创建或加入唯一 stopOperation；其生命周期内包含顺序化 `stopAttempt{sequence,done,error}`，整体 done 只在可信终态关闭。
-- [ ] attempt 进行中并发 Stop 只等待当前 attempt；失败后保留 stopOperation 和句柄，显式 Retry 通过同一 owner 开启下一 sequence 并再次调用 Kind.Stop，并发 Retry 合入下一 attempt。
-- [ ] 每次 attempt 先核对进程退出事实；已退出只完成清理/落盘，不重复信号。user_stop/start_cancel 成功落 stopped，failure_teardown 成功落 failed。
-- [ ] 修改 Kind 合同注释为“Stop 成功后不再调用；返回错误允许同一存活句柄重试”，并确保 Manager 不再吞错后写 stopped。
-- [ ] HTTP 请求只做有界等待；超时返回结构化 409（至少 `error/id/status`），记录保持 stopping，后台 owner 不随单个请求返回而取消。
-- [ ] 操作锁在 Kind.Stop 前释放；进程 wait/Publisher 可报告事实，不需要获取 Stop 跨等待持有的锁；资源清理和最终状态提交各只执行一次。
+- [x] Stop 在短锁内通过 startOperation/running handle 联合注册表认领当前代际；visible starting 找不到操作时按 not-found/终态规则返回，不能 no-op 成功。
+- [x] 发送任何信号前先持久化 `stopping + termination_intent`；初始保存失败不信号，当前 attempt 以错误结束并释放尚未生效的 owner，后续 Stop 可重新首次提交。
+- [x] 句柄已注册时创建或加入唯一 stopOperation；其生命周期内包含顺序化 `stopAttempt{sequence,done,error}`，整体 done 只在可信终态关闭。
+- [x] attempt 进行中并发 Stop 只等待当前 attempt；失败后保留 stopOperation 和句柄，显式 Retry 通过同一 owner 开启下一 sequence 并再次调用 Kind.Stop，并发 Retry 合入下一 attempt。
+- [x] 每次 attempt 先核对进程退出事实；已退出只完成清理/落盘，不重复信号。user_stop/start_cancel 成功落 stopped，failure_teardown 成功落 failed。
+- [x] 修改 Kind 合同注释为“Stop 成功后不再调用；返回错误允许同一存活句柄重试”，并确保 Manager 不再吞错后写 stopped。
+- [x] HTTP 请求只做有界等待；超时返回结构化 409（至少 `error/id/status`），记录保持 stopping，后台 owner 不随单个请求返回而取消。
+- [x] 操作锁在 Kind.Stop 前释放；进程 wait/Publisher 可报告事实，不需要获取 Stop 跨等待持有的锁；资源清理和最终状态提交各只执行一次。
 
 **最小验证 / 预算**：
 
@@ -422,14 +422,14 @@ go test -race -count=1 ./internal/framework -run '^TestIssue167.*(Stop|Attempt|R
 
 **执行步骤**：
 
-- [ ] 复用并按需扩展 T03 的 ready timeout/timer seam（生产默认值不变），使 timeout、等待和 100ms–2s 退避都可确定验证，不等待真实墙钟。
-- [ ] ready timeout/proxy failure 等可能存活路径写入失败原因并进入 `stopping + failure_teardown`，由独立 teardown owner 复用 T09 的 stopAttempt/资源清理，完成后才 failed。
-- [ ] 只有明确在进程创建前失败的 Spawn 可直接 failed；部分启动结果不明一律按可能存活处理。
-- [ ] 自然退出发布进程事实并提前结束 ready 等待/watcher；无停止意图落 exited，停止中按 intent 落 stopped/failed，退出码包括 0 均保留。
-- [ ] 初始 stopping 保存失败不得信号；最终状态保存失败保留退出证据、保持 stopping + visible error 并禁止 Start。
-- [ ] 每代际最多一个 persistence retry owner，复用既有轮询或 100ms–2s 有界退避；其他回调只补充事实，不创建恢复循环，持续故障不热重试。
-- [ ] 进程已退出但落盘失败时，重试 Stop/Status 对账只清理和落盘，不再次 Spawn、不重复信号。
-- [ ] 验证 failure-vs-Stop、failure-vs-Restart、迟到 ready/Status、reap timeout 和唯一后台 owner，无 `runLifecycle` 自等待。
+- [x] 复用并按需扩展 T03 的 ready timeout/timer seam（生产默认值不变），使 timeout、等待和 100ms–2s 退避都可确定验证，不等待真实墙钟。
+- [x] ready timeout/proxy failure 等可能存活路径写入失败原因并进入 `stopping + failure_teardown`，由独立 teardown owner 复用 T09 的 stopAttempt/资源清理，完成后才 failed。
+- [x] 只有明确在进程创建前失败的 Spawn 可直接 failed；部分启动结果不明一律按可能存活处理。
+- [x] 自然退出发布进程事实并提前结束 ready 等待/watcher；无停止意图落 exited，停止中按 intent 落 stopped/failed，退出码包括 0 均保留。
+- [x] 初始 stopping 保存失败不得信号；最终状态保存失败保留退出证据、保持 stopping + visible error 并禁止 Start。
+- [x] 每代际最多一个 persistence retry owner，复用既有轮询或 100ms–2s 有界退避；其他回调只补充事实，不创建恢复循环，持续故障不热重试。
+- [x] 进程已退出但落盘失败时，重试 Stop/Status 对账只清理和落盘，不再次 Spawn、不重复信号。
+- [x] 验证 failure-vs-Stop、failure-vs-Restart、迟到 ready/Status、reap timeout 和唯一后台 owner，无 `runLifecycle` 自等待。
 
 **最小验证 / 预算**：
 
@@ -456,14 +456,14 @@ go test -race -count=1 ./internal/framework -run '^TestIssue167.*(Timeout|Failur
 
 **执行步骤**：
 
-- [ ] preStart、`probeAndGate`/版本探测、`verifyOverlay`/dump-config 和其他启动阻塞步骤响应传入 ctx，并保留原有 `preStartTimeout` 等超时；不得使用 `context.Background()` 绕过取消。
-- [ ] 区分启动操作 context 与进程运行 context；startOperation.complete 的清理不能成为已移交运行进程的隐式 kill。
-- [ ] `cmd.Start` 后若已取消，返回/报告句柄给原 Start owner 的迟到回收路径，不自行再创建一个竞争 owner。
-- [ ] Stop 可重入、重复信号安全，返回 SIGTERM/SIGKILL/reap/proxy close 的真实错误；SIGKILL 后等待仍有界，不忽略关键错误后返回 nil。
-- [ ] wait 先记录 OS 退出和 exit code，再向当前代际 Publisher 报告；`h.exited` 的关闭不得被最终 Store 持久化成功无限阻塞，停止意图由框架仲裁。
-- [ ] proxy listener death 走 failure_teardown，不先暴露可 Start 的 failed；旧 wait/ready/health 回调不得清除新状态或关闭新 proxy。
-- [ ] 保持 npx process-group kill 和 proxy cleanup exactly once；增加第一次 Stop 失败第二次成功、取消后迟到 ready、同步 wait/Publisher 和 reap timeout 测试。
-- [ ] 用测试 helper 进程覆盖取消、ready timeout/failure teardown、Stop retry 后再次 Start，记录 old/new PID 和进程树，证明 failed/stopped 前旧进程已回收且新旧进程不并存。
+- [x] preStart、`probeAndGate`/版本探测、`verifyOverlay`/dump-config 和其他启动阻塞步骤响应传入 ctx，并保留原有 `preStartTimeout` 等超时；不得使用 `context.Background()` 绕过取消。
+- [x] 区分启动操作 context 与进程运行 context；startOperation.complete 的清理不能成为已移交运行进程的隐式 kill。
+- [x] `cmd.Start` 后若已取消，返回/报告句柄给原 Start owner 的迟到回收路径，不自行再创建一个竞争 owner。
+- [x] Stop 可重入、重复信号安全，返回 SIGTERM/SIGKILL/reap/proxy close 的真实错误；SIGKILL 后等待仍有界，不忽略关键错误后返回 nil。
+- [x] wait 先记录 OS 退出和 exit code，再向当前代际 Publisher 报告；`h.exited` 的关闭不得被最终 Store 持久化成功无限阻塞，停止意图由框架仲裁。
+- [x] proxy listener death 走 failure_teardown，不先暴露可 Start 的 failed；旧 wait/ready/health 回调不得清除新状态或关闭新 proxy。
+- [x] 保持 npx process-group kill 和 proxy cleanup exactly once；增加第一次 Stop 失败第二次成功、取消后迟到 ready、同步 wait/Publisher 和 reap timeout 测试。
+- [x] 用测试 helper 进程覆盖取消、ready timeout/failure teardown、Stop retry 后再次 Start，记录 old/new PID 和进程树，证明 failed/stopped 前旧进程已回收且新旧进程不并存。
 
 **最小验证 / 预算**：
 
@@ -490,13 +490,13 @@ go test -race -count=1 ./internal/instance/dsh_web -run 'Issue167|Stop|Spawn|Wai
 
 **执行步骤**：
 
-- [ ] preStart 使用可取消的命令上下文，版本探测和其他启动阻塞步骤响应传入 ctx；保留已有运行超时并区分启动/运行 context。
-- [ ] `cmd.Start` 后取消只由原 Start owner 回收迟到句柄；complete 不杀已移交进程，不发布 running/proxy。
-- [ ] Stop 可重入、重复信号安全，透传信号/reap 真实结果；SIGKILL 后等待有界，不以“SIGKILL 必然立即回收”替代实际退出证据。
-- [ ] wait 报告退出码和进程事实，用户停止/失败回收由框架按 intent 仲裁；`h.exited` 不被最终 Store 写入卡住。
-- [ ] pumpAndWatch、healthLoop、wait 的旧事件均经代际 Publisher；迟到 ready/Status 不覆盖 stopping/terminal，不删除新句柄。
-- [ ] 增加启动取消、第一次 Stop 失败第二次成功、自然退出 0/非 0、迟到 ready、同步 Publisher 和 reap timeout 测试。
-- [ ] 用测试 helper 进程覆盖取消、ready timeout/failure teardown、Stop retry 后再次 Start，记录 old/new PID 和进程树，证明 failed/stopped 前旧进程已回收且新旧进程不并存。
+- [x] preStart 使用可取消的命令上下文，版本探测和其他启动阻塞步骤响应传入 ctx；保留已有运行超时并区分启动/运行 context。
+- [x] `cmd.Start` 后取消只由原 Start owner 回收迟到句柄；complete 不杀已移交进程，不发布 running/proxy。
+- [x] Stop 可重入、重复信号安全，透传信号/reap 真实结果；SIGKILL 后等待有界，不以“SIGKILL 必然立即回收”替代实际退出证据。
+- [x] wait 报告退出码和进程事实，用户停止/失败回收由框架按 intent 仲裁；`h.exited` 不被最终 Store 写入卡住。
+- [x] pumpAndWatch、healthLoop、wait 的旧事件均经代际 Publisher；迟到 ready/Status 不覆盖 stopping/terminal，不删除新句柄。
+- [x] 增加启动取消、第一次 Stop 失败第二次成功、自然退出 0/非 0、迟到 ready、同步 Publisher 和 reap timeout 测试。
+- [x] 用测试 helper 进程覆盖取消、ready timeout/failure teardown、Stop retry 后再次 Start，记录 old/new PID 和进程树，证明 failed/stopped 前旧进程已回收且新旧进程不并存。
 
 **最小验证 / 预算**：
 
@@ -524,11 +524,11 @@ go test -race -count=1 ./internal/instance/opencode_web -run 'Issue167|Stop|Spaw
 
 **执行步骤**：
 
-- [ ] 把 persisted stopping 纳入 stale sweep；user_stop/start_cancel → stopped，failure_teardown → failed。
-- [ ] 缺少/损坏 intent 的 stopping 按现有保守恢复策略处理并写明原因，不根据 last_error 猜测。
-- [ ] 对 stale starting/running/unhealthy/stopping 的收敛记录设置 `recovery_unconfirmed=true`，保留原终止原因并附固定“daemon 重启前最终结果未确认”诊断。
-- [ ] 成功 reattach 的 RestartSurvivor 分支保持原语义；当前 shipped kinds 无实现，测试不得借此宣称真实 OS 回收。
-- [ ] API 输出新字段供 UI 显示，其他状态的 omitempty 规则不变；最终正常同 daemon Stop/Restart 清除不再适用的恢复标记。
+- [x] 把 persisted stopping 纳入 stale sweep；user_stop/start_cancel → stopped，failure_teardown → failed。
+- [x] 缺少/损坏 intent 的 stopping 按现有保守恢复策略处理并写明原因，不根据 last_error 猜测。
+- [x] 对 stale starting/running/unhealthy/stopping 的收敛记录设置 `recovery_unconfirmed=true`，保留原终止原因并附固定“daemon 重启前最终结果未确认”诊断。
+- [x] 成功 reattach 的 RestartSurvivor 分支保持原语义；当前 shipped kinds 无实现，测试不得借此宣称真实 OS 回收。
+- [x] API 输出新字段供 UI 显示，其他状态的 omitempty 规则不变；最终正常同 daemon Stop/Restart 清除不再适用的恢复标记。
 - [ ] 覆盖三种 intent、缺失 intent、崩溃发生在 Restart 原子提交前/后、alias 保留（T17/T18 后补完整矩阵）和保存冲突。
 
 **最小验证 / 预算**：
@@ -556,10 +556,10 @@ go test -count=1 ./internal/framework ./internal/app -run 'Issue167|Reconcile'
 
 **执行步骤**：
 
-- [ ] 审计 PTY Spawn/preStart/Stop/wait 与新 Kind 合同的差异；只接必要的启动取消、代际 Publisher 和 Stop 错误返回。
-- [ ] 保持 PTY ready-immediate、进程组终止、日志 ring 和现有 stopped/failed/exited 前端分类；若某差异由框架统一处理，避免 driver 双重实现。
-- [ ] 确保 Stop 成功后不再调用、失败可重试的合同不会破坏 PTY 现有异步 wait/资源清理。
-- [ ] 运行 PTY Start/Stop/Restart/Delete、自然退出、buffer cleanup、Tail/EndOffset/ReadSince、input/resize 的直接回归。
+- [x] 审计 PTY Spawn/preStart/Stop/wait 与新 Kind 合同的差异；只接必要的启动取消、代际 Publisher 和 Stop 错误返回。
+- [x] 保持 PTY ready-immediate、进程组终止、日志 ring 和现有 stopped/failed/exited 前端分类；若某差异由框架统一处理，避免 driver 双重实现。
+- [x] 确保 Stop 成功后不再调用、失败可重试的合同不会破坏 PTY 现有异步 wait/资源清理。
+- [x] 运行 PTY Start/Stop/Restart/Delete、自然退出、buffer cleanup、Tail/EndOffset/ReadSince、input/resize 的直接回归。
 - [ ] 核对 `instanceView` 新字段不改变 PTY stream 协议；旧 alias 在 PTY input/log/WS/SSE 的行为留给 T18 矩阵验证。
 
 **最小验证 / 预算**：
@@ -586,11 +586,11 @@ go test -count=1 ./internal/instance/pty ./internal/framework
 
 **执行步骤**：
 
-- [ ] 审查 T06–T14 实际 diff，核对 PLAN §10 第 1–4、10 条；确认所有状态写入经过仲裁，锁不跨等待，Start/Stop/失败路径只有一个 owner。
-- [ ] 核对启动取消、卡住 Spawn、同步 Publisher、Stop retry、termination_intent、最终落盘失败、自然退出和 daemon 恢复都有直接测试，而非仅靠顺序 happy path。
-- [ ] 检查没有放宽 ready/health 阈值、没有 crash-after-cmd.Start 回收承诺、没有无关 PTY/认证/Portal 改动。
-- [ ] 在 ARCHITECTURE 写七态迁移、代际仲裁、启动取消全窗口、短锁、stopAttempt/retry、失败 teardown、持久化 intent、唯一 retry owner、恢复边界和未覆盖风险。
-- [ ] 在 API 写操作前置状态、Stop 有界等待/后台继续语义、结构化冲突、termination_intent/recovery_unconfirmed；本阶段不提前描述尚未完成的 replacements。
+- [x] 审查 T06–T14 实际 diff，核对 PLAN §10 第 1–4、10 条；确认所有状态写入经过仲裁，锁不跨等待，Start/Stop/失败路径只有一个 owner。
+- [x] 核对启动取消、卡住 Spawn、同步 Publisher、Stop retry、termination_intent、最终落盘失败、自然退出和 daemon 恢复都有直接测试，而非仅靠顺序 happy path。
+- [x] 检查没有放宽 ready/health 阈值、没有 crash-after-cmd.Start 回收承诺、没有无关 PTY/认证/Portal 改动。
+- [x] 在 ARCHITECTURE 写七态迁移、代际仲裁、启动取消全窗口、短锁、stopAttempt/retry、失败 teardown、持久化 intent、唯一 retry owner、恢复边界和未覆盖风险。
+- [x] 在 API 写操作前置状态、Stop 有界等待/后台继续语义、结构化冲突、termination_intent/recovery_unconfirmed；本阶段不提前描述尚未完成的 replacements。
 
 **验证命令 / 预算**：
 
