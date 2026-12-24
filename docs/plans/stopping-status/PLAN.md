@@ -105,3 +105,17 @@ go test ./internal/framework -count=1
 - `Driver.Stop`：进程组 SIGTERM → 等待 `exited`，上限为 `graceSeconds`（默认 5 秒）→ 超时后对同一进程组 SIGKILL → 再等 `exited`，上限 2 秒（reap 上限）。
 - KILL 投递失败或 reap 超时返回 error；Manager 保持 best-effort：记日志并最终写 `stopped`，不永久停在 `stopping`。因此停止失败例外下，`stopped` 不保证进程已退出。
 - 测试（`internal/instance/pty/driver_test.go`，真实 helper-process + 真实 PTY）：TERM 后正常退出并快速返回、忽略 TERM 后 grace 期满 KILL 并 reap、调用 Stop 前进程已退出时立即收敛、KILL/reap 超时返回 error（通过可注入的包级变量 `stopGraceDefault` / `stopReapTimeout` 缩短，不依赖真实 5 秒等待）。
+
+## 7. 执行记录
+
+### 7.1 `29181d4`（评审修复，终态 `stopped` 写失败仅 log）
+
+- `internal/framework/manager.go` 的 `Manager.Stop` 终态 `setStatus(id, StatusStopped.String(), "")` 失败时仅 `logf("Stop(%s): stopped write failed: %v", ...)`，不重试、不改变 `Stop` 返回 `nil` 的语义、不改变 API 错误语义；`k.Stop → ri.cancel → ri.wg.Wait → stopped` 写入与运行句柄删除的清理顺序不变。
+- `docs/API.md` 与 `docs/ARCHITECTURE.md` 的收敛表述限定为终态写成功时才收敛为 `stopped`（"when the final `stopped` write succeeds"），不再无条件承诺收敛。
+- 评审修复偏差：补 `#instance-state-text` 三条设计 CSS（`color: var(--text-secondary)`、`font-size: 12px`、`white-space: nowrap`，`internal/ui/static/index.html`），属评审阶段补齐原计划 §2.3 前端不改边界之外的样式细节，非原计划实现范围。
+- delta 双评审：APPROVE。
+
+### 7.2 第四轮评审仲裁修复（本轮，未提交）
+
+- 发现 1（低）：新增同形状的 `failStoppedStore`（`manager_stopping_test.go`），拒绝携带 `stopped` 记录的保存、`starting`/`running`/`stopping` 放行，钉住 `stopped write failed` 日志路径：`TestStoppingFailedStoppedWriteLeavesStoppingAndCleansHandle` 断言日志含 `stopped write failed`、`mgr.Get(id).Status == "stopping"`、`waitStopDone` 接受 `nil` 且 `hasRunningHandle == false`。
+- 发现 2（低）：`docs/API.md` 与 `docs/ARCHITECTURE.md` 补失败残差句：`stopping` 已持久化但终态写失败时记录停在 `stopping`、清理后 web UI 无操作按钮；存储恢复可写后，下一次 daemon 启动对账为自动恢复路径（不绝对化为所有持久性存储故障必然恢复，也不将 UI 无按钮扩大为 API 不可操作）。

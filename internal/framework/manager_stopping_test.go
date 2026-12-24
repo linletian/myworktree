@@ -10,9 +10,11 @@ package framework
 // instead of racing a SIGTERM that returns immediately.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"path/filepath"
 	"reflect"
@@ -331,6 +333,57 @@ func TestStoppingWriteFailureDoesNotSkipCleanup(t *testing.T) {
 	k.release()
 	waitStopDone(t, done)
 	assertStoppedFinal(t, mgr, k, inst)
+}
+
+// failStoppedStore rejects saves carrying a "stopped" record,
+// simulating a transient final stopped-write failure. When targetID
+// is set only that instance's "stopped" saves are rejected; an empty
+// targetID rejects any "stopped" record. starting/running/stopping
+// saves always pass through.
+type failStoppedStore struct {
+	inner    InstanceStore
+	targetID string
+}
+
+func (s *failStoppedStore) Load() (store.State, error) { return s.inner.Load() }
+
+func (s *failStoppedStore) SaveWithVersion(st store.State, expected int64) error {
+	for _, inst := range st.Instances {
+		if inst.Status == StatusStopped.String() && (s.targetID == "" || inst.ID == s.targetID) {
+			return errors.New("injected stopped save failure")
+		}
+	}
+	return s.inner.SaveWithVersion(st, expected)
+}
+
+// 4b. A failed final "stopped" write is logged, leaves the record
+// "stopping", but still cleans up the running handle and returns nil.
+func TestStoppingFailedStoppedWriteLeavesStoppingAndCleansHandle(t *testing.T) {
+	t.Parallel()
+	k := newStoppingKind("fake-stopping-stoppedwritefail")
+	mgr, fs := newStoppingManager(t, k)
+	mgr.Store = &failStoppedStore{inner: fs}
+	var logBuf bytes.Buffer
+	mgr.Logger = log.New(&logBuf, "", 0)
+	inst := stoppingStartRunning(t, mgr, k.manifest.Name)
+
+	done := startBlockingStop(t, mgr, k, inst.ID)
+	k.release()
+	waitStopDone(t, done) // best-effort: nil despite the failed final write
+
+	if !strings.Contains(logBuf.String(), "stopped write failed") {
+		t.Errorf("log %q does not contain %q", logBuf.String(), "stopped write failed")
+	}
+	got, err := mgr.Get(inst.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Status != StatusStopping.String() {
+		t.Errorf("status after failed stopped write = %q, want stopping", got.Status)
+	}
+	if hasRunningHandle(mgr, inst.ID) {
+		t.Errorf("running handle still present after Stop with failed stopped write")
+	}
 }
 
 // seedStoppingRecord writes a single stopping record directly to fs.
