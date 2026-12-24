@@ -187,6 +187,13 @@ function harness() {
     ${sliceBlock(indexSource, "function isInstancePendingStatus")}
     ${sliceBlock(indexSource, "function isInstanceTerminalStatus")}
     ${sliceBlock(indexSource, "function instanceStatusLabel")}
+    // Issue #176: renderWorkspace now projects instance actions via these;
+    // the action buttons are absent from this harness, so the projection
+    // early-returns and the panel contract below is unaffected.
+    ${sliceStatement(indexSource, "const INSTANCE_TERMINAL_ACTION_STATUSES")}
+    ${sliceStatement(indexSource, "const instanceActionInFlight")}
+    ${sliceBlock(indexSource, "function getInstanceActionModel")}
+    ${sliceBlock(indexSource, "function projectInstanceActions")}
     ${sliceBlock(indexSource, "function hideWebPanels")}
     ${sliceBlock(indexSource, "function renderWorkspace")}
     // Reduced on purpose: the shipped render() also runs renderSidebar /

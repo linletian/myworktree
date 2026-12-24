@@ -1,12 +1,18 @@
 package pty
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
+	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/creack/pty"
 
 	"myworktree/internal/framework"
 )
@@ -1327,6 +1333,203 @@ func TestBroadcast_DropOldestParallel(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+// --- Driver.Stop: TERM → grace → KILL → reap ---------------------------------
+//
+// These tests re-exec the test binary as a helper process inside a real
+// PTY (pty.Start, the same primitive Spawn uses) and drive the real
+// Driver.Stop against it. No mock stands in for process-exit semantics:
+// the helper installs its own SIGTERM disposition and Stop must observe
+// the genuine exit/reap via Handle.exited.
+
+// TestHelperProcess is the helper-process entry point. With
+// PTY_HELPER_MODE unset (normal `go test` runs) it returns immediately.
+func TestHelperProcess(t *testing.T) {
+	switch os.Getenv("PTY_HELPER_MODE") {
+	case "exit-now":
+		os.Exit(0)
+	case "delayed-term":
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGTERM)
+		fmt.Println("READY")
+		<-ch
+		time.Sleep(300 * time.Millisecond)
+		os.Exit(0)
+	case "ignore-term":
+		signal.Ignore(syscall.SIGTERM)
+		fmt.Println("READY")
+		select {}
+	default:
+		return
+	}
+}
+
+// readReady consumes PTY output until the helper prints READY, which it
+// does only after its SIGTERM disposition is installed.
+func readReady(t *testing.T, ptmx *os.File) {
+	t.Helper()
+	if err := ptmx.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	defer ptmx.SetReadDeadline(time.Time{})
+	var seen []byte
+	buf := make([]byte, 64)
+	for !strings.Contains(string(seen), "READY") {
+		n, err := ptmx.Read(buf)
+		if n > 0 {
+			seen = append(seen, buf[:n]...)
+			if strings.Contains(string(seen), "READY") {
+				return
+			}
+		}
+		if err != nil {
+			t.Fatalf("waiting for helper READY: %v (got %q)", err, seen)
+		}
+	}
+}
+
+// spawnHelperHandle starts a helper process in a real PTY with the same
+// wait-goroutine shape as Spawn, returning the raw and wrapped handles.
+func spawnHelperHandle(t *testing.T, mode string) (*Handle, framework.Handle) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperProcess$", "-test.v", "--", mode)
+	cmd.Env = append(os.Environ(), "PTY_HELPER_MODE="+mode)
+	ptmx, err := pty.Start(cmd)
+	if err != nil {
+		t.Fatalf("pty.Start helper %q: %v", mode, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	wg := &sync.WaitGroup{}
+	wg.Add(1)
+	h := &Handle{
+		id:     "stop-test-" + mode,
+		cmd:    cmd,
+		ptmx:   ptmx,
+		buf:    framework.NewRingBuffer(1024),
+		modes:  newModeTracker(),
+		cancel: cancel,
+		wg:     wg,
+		exited: make(chan struct{}),
+	}
+	go h.wait(ctx)
+	if mode != "exit-now" {
+		readReady(t, ptmx)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-h.exited:
+		default:
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Errorf("helper %q wait goroutine did not finish during cleanup", mode)
+		}
+		_ = ptmx.Close()
+	})
+	return h, framework.NewHandle("pty", h)
+}
+
+func TestDriver_Stop_TermExitsAndWaits(t *testing.T) {
+	h, handle := spawnHelperHandle(t, "delayed-term")
+	start := time.Now()
+	if err := (Driver{}).Stop(handle, 5); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	elapsed := time.Since(start)
+	// The helper delays 300ms after TERM; Stop must wait for that exit
+	// instead of returning as soon as the signal is delivered.
+	if elapsed < 250*time.Millisecond {
+		t.Fatalf("Stop returned after %s, before the helper's delayed exit", elapsed)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("Stop took %s, want it to return promptly after exit", elapsed)
+	}
+	select {
+	case <-h.exited:
+	default:
+		t.Fatal("exited not closed when Stop returned")
+	}
+	if st, _ := (Driver{}).Status(handle); st != framework.StatusExited {
+		t.Fatalf("Status after Stop = %v, want exited", st)
+	}
+}
+
+func TestDriver_Stop_IgnoresTermEscalatesToKill(t *testing.T) {
+	h, handle := spawnHelperHandle(t, "ignore-term")
+	start := time.Now()
+	if err := (Driver{}).Stop(handle, 1); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed < 900*time.Millisecond {
+		t.Fatalf("Stop returned after %s, before the 1s grace expired", elapsed)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("Stop took %s, want grace + prompt KILL reap", elapsed)
+	}
+	select {
+	case <-h.exited:
+	default:
+		t.Fatal("exited not closed when Stop returned after SIGKILL")
+	}
+	if st, _ := (Driver{}).Status(handle); st != framework.StatusExited {
+		t.Fatalf("Status after Stop = %v, want exited", st)
+	}
+}
+
+func TestDriver_Stop_AlreadyExitedReturnsImmediately(t *testing.T) {
+	_, handle := spawnHelperHandle(t, "exit-now")
+	// Wait until the wait goroutine has reaped the child, i.e. Stop is
+	// called after the process already exited.
+	select {
+	case <-handle.Unwrap().(*Handle).exited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("helper did not exit in time")
+	}
+	start := time.Now()
+	if err := (Driver{}).Stop(handle, 5); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("Stop on already-exited process took %s, want immediate convergence", elapsed)
+	}
+}
+
+func TestDriver_Stop_KillReapTimeoutReturnsError(t *testing.T) {
+	// Fabricated handle: a real PTY helper process, but no wait
+	// goroutine and an exited channel nobody closes, so the reap can
+	// never complete even after SIGKILL. Stop must give up after the
+	// (shrunk) reap timeout and report an error instead of hanging.
+	oldGrace, oldReap := stopGraceDefault, stopReapTimeout
+	stopGraceDefault, stopReapTimeout = 100*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() { stopGraceDefault, stopReapTimeout = oldGrace, oldReap })
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperProcess$", "-test.v", "--", "ignore-term")
+	cmd.Env = append(os.Environ(), "PTY_HELPER_MODE=ignore-term")
+	ptmx, err := pty.Start(cmd)
+	if err != nil {
+		t.Fatalf("pty.Start helper: %v", err)
+	}
+	readReady(t, ptmx)
+	h := &Handle{cmd: cmd, ptmx: ptmx, exited: make(chan struct{})}
+	defer func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+		_ = ptmx.Close()
+	}()
+
+	start := time.Now()
+	if err := (Driver{}).Stop(framework.NewHandle("pty", h), 0); err == nil {
+		t.Fatal("Stop returned nil despite an unreapable process, want error")
+	}
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("Stop took %s, want it to give up after grace + reap timeout", elapsed)
+	}
 }
 
 func readWithTimeout(t *testing.T, ch <-chan string, d time.Duration) string {
