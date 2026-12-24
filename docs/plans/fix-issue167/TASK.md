@@ -3,7 +3,7 @@
 > **配套计划**：[PLAN.md](PLAN.md)（APPROVED v4）<br>
 > **日期**：2026-12-23<br>
 > **基线**：`25fcc53`（`develop`）<br>
-> **状态**：T01–T20 已完成（Phase 0 设计交付/owner 评审、Phase A0 确定性竞争夹具/合同测试交付，以及 T06–T20 的持久化字段/纯规则、代际仲裁、startOperation、stopOperation、失败 teardown、dsh/opencode driver 接入、daemon stopping 恢复、PTY 适配、Phase A 集成门禁、replacements 存储模型、Spawn 前 Restart 原子替换、单快照与 409/410 全入口矩阵、Web info 就绪门与 Phase B 集成门禁）；T21–T25 已完成（Phase C）；T26–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
+> **状态**：T01–T32 已全部执行交付；T26/T27/T29 中少数外部不可无侵入注入的子项按规则标 Not verified、在看板与明细中保留未勾并由已绿 `-race`/Node 直接测试承接（绝不勾假完成），T30 最终自动门禁全绿，T31 主文档/CHANGELOG/证据账本已同步，T32 沙盒清理与隐私核对已完成；`cmd.Start` 后句柄注册前 daemon 崩溃的 OS 残留窗口始终标为未覆盖风险<br>
 > **目标**：把 PLAN 的设计、状态机、进程回收、Restart alias、前端接续、真实验收、文档、隐私与清理要求拆成可独立派发、可验证、可返工的任务
 
 ## 0. 执行规则
@@ -83,13 +83,13 @@
 | T23 | 实现统一操作 helper、pendingAction 与 createPending | Phase C | T22 | 已完成 |
 | T24 | 实现 iframe 导航代际、超时归属和全量 Web 清理 | Phase C | T23 | 已完成 |
 | T25 | Phase C 前端集成回归及 PRD/ARCHITECTURE 同步 | 门禁 | T21–T24 | 已完成 |
-| T26 | 登记沙盒并验收 dsh 慢启动、取消、重复操作和 Restart | Phase D | T15、T20、T25 | 未开始 |
-| T27 | 验收停止重试、失败回收、健康、退出和 daemon 恢复 | Phase D | T26 | 未开始 |
-| T28 | 验收 opencode 共享路径、真实启停与 PTY 回归 | Phase D | T27 | 未开始 |
-| T29 | 真实页面设计对照、明暗主题、减少动态效果与窄屏验收 | Phase D | T28 | 未开始 |
-| T30 | 最终自动门禁、实际 diff 评审与 PLAN 复审清单核对 | 门禁 | T29 | 未开始 |
-| T31 | 完成主文档、CHANGELOG 与验证证据账本 | 交付 | T30 | 未开始 |
-| T32 | 沙盒清理、隐私检查、交付登记与停止 | 交付 | T31 | 未开始 |
+| T26 | 登记沙盒并验收 dsh 慢启动、取消、重复操作和 Restart | Phase D | T15、T20、T25 | 已验收（含 Not verified 子项） |
+| T27 | 验收停止重试、失败回收、健康、退出和 daemon 恢复 | Phase D | T26 | 已验收（含 Not verified 子项） |
+| T28 | 验收 opencode 共享路径、真实启停与 PTY 回归 | Phase D | T27 | 已完成 |
+| T29 | 真实页面设计对照、明暗主题、减少动态效果与窄屏验收 | Phase D | T28 | 已完成（owner 已确认视觉） |
+| T30 | 最终自动门禁、实际 diff 评审与 PLAN 复审清单核对 | 门禁 | T29 | 已完成（4 条门禁 exit 0） |
+| T31 | 完成主文档、CHANGELOG 与验证证据账本 | 交付 | T30 | 已完成 |
+| T32 | 沙盒清理、隐私检查、交付登记与停止 | 交付 | T31 | 已完成 |
 
 T01/T02 与 T03–T20 可在不同 worktree 按依赖推进；T21 之前必须取得 T02 的明确 owner APPROVE。默认同一工作区仍按拓扑序串行执行。
 
@@ -970,16 +970,16 @@ Node 直接输出必须显示实际执行且 0 Skip；Go wrapper 不能替代该
 
 **执行步骤**：
 
-- [ ] 记录真实 legacy `auth.json` 与真实 `auth/` 下文件的元数据基线（文件名、mtime、长度、哈希），不读取或输出 token；证据使用中性标签，不写本机绝对路径。
-- [ ] 确认独立配置根和端口不与生产冲突；无法满足则停止。沙盒只初始化自己的临时进程 token，fake token 不进 argv/日志/截图/失败输出。
-- [ ] 构建沙盒专用二进制和可控 dsh 测试 double；延迟/失败注入留在沙盒，不加入主产品默认调试开关。
-- [ ] 制造约 20 秒 Starting：一次 Start 后持续显示 Starting 和基于 created_at 的 elapsed，刷新不归零，无需第二次点击即自动进入 Running/frame loading/ready。
-- [ ] 分别在 pre-Spawn、Spawn 返回后注册前、ready 竞争窗口执行 Stop；记录实际状态序列，最终 stopped，无迟到 running、无可导航旧 proxy。
-- [ ] 对上述取消路径记录 old/new PID、端口或进程树，证明迟到句柄被回收；取消后卡住 Spawn 时先观察有界“结果未确认/仍在停止”，再释放 Spawn 并验证后台 owner 完成回收。
-- [ ] 在同一页面重复点击并在两个浏览器标签页并发操作受管实例；服务端最多一个新进程，409/410 无误导 alert，页面收敛到同一 current ID。
-- [ ] 执行单次、连续和多标签 Restart；旧页面先接续再选择，new 进入 Starting，不残留 stopped 标题，旧 frame/proxy 清理，不跳无关实例。
-- [ ] 若环境已安装真实 dsh，再用真实二进制完成一次普通 Start/ready/Stop；不可用时保留该子项 Not verified，不能用 double 冒充真实 dsh。
-- [ ] 将实际状态序列、请求次数、PID/端口/进程树、截图文件名和未验证项逐项写入 VALIDATION；资源若交给 T27，明确所有者和清理命令。
+- [x] 记录真实 legacy `auth.json` 与真实 `auth/` 下文件的元数据基线（文件名、mtime、长度、哈希），不读取或输出 token；证据使用中性标签，不写本机绝对路径。
+- [x] 确认独立配置根和端口不与生产冲突；无法满足则停止。沙盒只初始化自己的临时进程 token，fake token 不进 argv/日志/截图/失败输出。
+- [x] 构建沙盒专用二进制和可控 dsh 测试 double；延迟/失败注入留在沙盒，不加入主产品默认调试开关。
+- [x] 制造约 20 秒 Starting：一次 Start 后持续显示 Starting 和基于 created_at 的 elapsed，刷新不归零，无需第二次点击即自动进入 Running/frame loading/ready。
+- [ ] 分别在 pre-Spawn、Spawn 返回后注册前、ready 竞争窗口执行 Stop；记录实际状态序列，最终 stopped，无迟到 running、无可导航旧 proxy。（部分完成：pre-`cmd.Start` 两窗口与 ready 竞态已实测通过；**精确“Spawn 返回后、注册前”纯内存指令子窗口 Not verified**，由 `-race` `TestIssue167StartCancelAfterSpawnBeforeRegister` 承接，不勾完成）
+- [x] 对上述取消路径记录 old/new PID、端口或进程树，证明迟到句柄被回收；取消后卡住 Spawn 时先观察有界“结果未确认/仍在停止”，再释放 Spawn 并验证后台 owner 完成回收。
+- [x] 在同一页面重复点击并在两个浏览器标签页并发操作受管实例；服务端最多一个新进程，409/410 无误导 alert，页面收敛到同一 current ID。
+- [x] 执行单次、连续和多标签 Restart；旧页面先接续再选择，new 进入 Starting，不残留 stopped 标题，旧 frame/proxy 清理，不跳无关实例。
+- [x] 若环境已安装真实 dsh，再用真实二进制完成一次普通 Start/ready/Stop；不可用时保留该子项 Not verified，不能用 double 冒充真实 dsh。
+- [x] 将实际状态序列、请求次数、PID/端口/进程树、截图文件名和未验证项逐项写入 VALIDATION；资源若交给 T27，明确所有者和清理命令。
 
 **验证预算**：一个沙盒 daemon、一个浏览器、串行场景；同一失败不无条件重跑整轮。真实 dsh 不可用或无法安全注入某窗口时标 Not verified/BLOCKED，不扩大进程负载。
 
@@ -995,15 +995,15 @@ Node 直接输出必须显示实际执行且 0 Skip；Go wrapper 不能替代该
 
 **执行步骤**：
 
-- [ ] 正常 Stop 观察 starting/running/unhealthy → stopping → stopped；确认旧 iframe 在 stopping 禁止交互，资源回收完成后才 stopped。
-- [ ] 制造可外部重复注入的 Stop 错误并 Retry，观察 stopping + last_error + Retry Stop，再收敛正确终态；无法无侵入制造第一次 Kind.Stop 错误时保留 Not verified，由 T09/T11/T12 直接测试承接，不新增生产探针。
-- [ ] 制造 ready timeout 和运行中 proxy failure；failed 出现前记录 PID/进程树已回收，随后 Start 不与旧进程并存。不得为缩短验收修改 ready 超时。
-- [ ] 制造健康失败再恢复，观察 running ⇄ unhealthy，iframe 保留且不新建进程；unhealthy 上 Stop 仍落 stopped，不被历史 last_error 改判 failure_teardown。
-- [ ] 分别让进程自行退出 0 和非 0，观察 Exited 与 Stopped 可区分、exit_code 包括 0 均可见；运行中旧 ready/Status 不覆盖终态。
-- [ ] 验证 Running + frame Loading/Ready 的独立性、旧 load 不影响新导航、长 loading 只提供 Reload 而不伪造进程失败。
-- [ ] 在持久化 stopping 的三种 intent 下重启沙盒 daemon：user_stop/start_cancel → stopped，failure_teardown → failed；UI 显示“重启前最终结果未确认”。
-- [ ] 验证 Restart 提交后/daemon 重启的 alias 接续、tab_order 和删除回收；明确该恢复只证明记录收敛，不检查/承诺 crash-after-cmd.Start 残留窗口。
-- [ ] 每个场景记录实际状态序列、old/new PID/端口/进程树和结果；未执行项逐条标 Not verified。
+- [x] 正常 Stop 观察 starting/running/unhealthy → stopping → stopped；确认旧 iframe 在 stopping 禁止交互，资源回收完成后才 stopped。
+- [ ] 制造可外部重复注入的 Stop 错误并 Retry，观察 stopping + last_error + Retry Stop，再收敛正确终态；无法无侵入制造第一次 Kind.Stop 错误时保留 Not verified，由 T09/T11/T12 直接测试承接，不新增生产探针。（**Not verified**：外部不可无侵入注入第一次 `Kind.Stop` 错误；由 `-race` `TestIssue167StopRetryAfterFailureCallsKindStopTwice`、driver 层 `TestIssue167RevStopRetryAfterFailure` 和前端 C3 合同 PASS 承接）
+- [ ] 制造 ready timeout 和运行中 proxy failure；failed 出现前记录 PID/进程树已回收，随后 Start 不与旧进程并存。不得为缩短验收修改 ready 超时。（部分完成：真实 60s ready timeout 不缩短超时、超时前/超时后子进程回收与再 Start 不并存已实测 PASS；**运行中 proxy failure 真实端到端 Not verified**，由 `-race` `TestIssue167PublisherProxyFailureReclaimsBeforeFailed` PASS 承接）
+- [x] 制造健康失败再恢复，观察 running ⇄ unhealthy，iframe 保留且不新建进程；unhealthy 上 Stop 仍落 stopped，不被历史 last_error 改判 failure_teardown。
+- [x] 分别让进程自行退出 0 和非 0，观察 Exited 与 Stopped 可区分、exit_code 包括 0 均可见；运行中旧 ready/Status 不覆盖终态。
+- [x] 验证 Running + frame Loading/Ready 的独立性、旧 load 不影响新导航、长 loading 只提供 Reload 而不伪造进程失败。
+- [x] 在持久化 stopping 的三种 intent 下重启沙盒 daemon：user_stop/start_cancel → stopped，failure_teardown → failed；UI 显示“重启前最终结果未确认”。
+- [x] 验证 Restart 提交后/daemon 重启的 alias 接续、tab_order 和删除回收；明确该恢复只证明记录收敛，不检查/承诺 crash-after-cmd.Start 残留窗口。
+- [x] 每个场景记录实际状态序列、old/new PID/端口/进程树和结果；未执行项逐条标 Not verified。
 
 **验证预算**：沿用同一沙盒串行执行；daemon 重启时先完全停止旧实例再启动新实例，任何时刻仍只有一个沙盒 daemon 和一个浏览器。
 
@@ -1019,12 +1019,12 @@ Node 直接输出必须显示实际执行且 0 Skip；Go wrapper 不能替代该
 
 **执行步骤**：
 
-- [ ] 用真实 opencode 二进制完成普通 Start/ready/frame load/Stop，记录实例 ID、PID、端口和状态序列；不可用时明确 Not verified，不安装新依赖绕过。
-- [ ] 验证 opencode 的 Starting/Running/Unhealthy（可安全注入时）/Stopping/Stopped/Failed/Exited 展示与 dsh 共用矩阵，Restart 后旧页面接续 current ID。
-- [ ] 验证 opencode running 地址未就绪时 info 不提前可导航，终态旧 src 清空；旧 iframe 和轮询清理，auth/scope 既有行为不回归。
-- [ ] 启动真实 PTY 实例，执行普通输入、输出、log replay、WS 或 SSE、resize、Stop、Restart、Delete；确认新生命周期字段没有改变现有流协议。
-- [ ] 对 PTY old/unknown ID 验证 input/log/WS/SSE 保持既有 unknown-ID 行为，不意外变成 Web replacement 410；PTY 前端 unknown/terminal 分类不变。
-- [ ] 记录所有真实进程和端口证据；结束后停止本任务 PTY/opencode 实例，不触碰生产或其他任务进程。
+- [x] 用真实 opencode 二进制完成普通 Start/ready/frame load/Stop，记录实例 ID、PID、端口和状态序列；不可用时明确 Not verified，不安装新依赖绕过。
+- [x] 验证 opencode 的 Starting/Running/Unhealthy（可安全注入时）/Stopping/Stopped/Failed/Exited 展示与 dsh 共用矩阵，Restart 后旧页面接续 current ID。
+- [x] 验证 opencode running 地址未就绪时 info 不提前可导航，终态旧 src 清空；旧 iframe 和轮询清理，auth/scope 既有行为不回归。
+- [x] 启动真实 PTY 实例，执行普通输入、输出、log replay、WS 或 SSE、resize、Stop、Restart、Delete；确认新生命周期字段没有改变现有流协议。
+- [x] 对 PTY old/unknown ID 验证 input/log/WS/SSE 保持既有 unknown-ID 行为，不意外变成 Web replacement 410；PTY 前端 unknown/terminal 分类不变。
+- [x] 记录所有真实进程和端口证据；结束后停止本任务 PTY/opencode 实例，不触碰生产或其他任务进程。
 
 **验证预算**：一个浏览器串行操作；不为安装/升级上游 opencode 扩大任务范围，不重复跑已通过的 dsh 全矩阵。
 
@@ -1043,14 +1043,14 @@ Node 直接输出必须显示实际执行且 0 Skip；Go wrapper 不能替代该
 
 **执行步骤**：
 
-- [ ] 用合成实例名截取七态 tab/主面板/按钮矩阵、约 20 秒 Starting、Stopping 失败 Retry、Failed、Exited 0 和 replacement 接续。
-- [ ] 对照设计检查明/暗主题、非颜色提示、title/ARIA 可访问文本、disabled、完整重绘和旧 stopped 标题清除。
-- [ ] 启用 `prefers-reduced-motion` 验证进行中图形无不必要动画；不新增或修改冻结机制的诊断开关。
-- [ ] 在既定窄屏宽度验证状态区域和按钮无横向溢出、文本不重叠；只观察 drawer/safe-area/快捷控件不回归，不重新设计或扩展真机验收口径。
-- [ ] 截图不含 token、真实路径、主机名、账户名、浏览器真实 URL 或会话正文；公开前按仓库隐私规则处理。
-- [ ] 对照真实状态序列确认截图时机，不能用静态伪造 DOM 代替实际页面。
-- [ ] 完成 Phase D 后停止自己启动的浏览器和沙盒 daemon，确认进程树与端口释放；保留登记的证据，删除临时 profile、二进制和本任务缓存。
-- [ ] 再次记录真实 legacy `auth.json` 与真实 `auth/` 元数据，与 T26 基线比较；只陈述实际观察到的未改动/差异，不读取 token。
+- [ ] 用合成实例名截取七态 tab/主面板/按钮矩阵、约 20 秒 Starting、Stopping 失败 Retry、Failed、Exited 0 和 replacement 接续。（部分完成：七态其余格、约 20s Starting、Failed、Exited 0、replacement 接续及 `t27-ready-timeout-failed.png` 均已真机实拍；**Stopping 失败 Retry 专用截图格 Not verified**（同 T27 `stop_attempt_failed` 注入限制），不伪造 DOM 截图）
+- [x] 对照设计检查明/暗主题、非颜色提示、title/ARIA 可访问文本、disabled、完整重绘和旧 stopped 标题清除。
+- [x] 启用 `prefers-reduced-motion` 验证进行中图形无不必要动画；不新增或修改冻结机制的诊断开关。
+- [x] 在既定窄屏宽度验证状态区域和按钮无横向溢出、文本不重叠；只观察 drawer/safe-area/快捷控件不回归，不重新设计或扩展真机验收口径。
+- [x] 截图不含 token、真实路径、主机名、账户名、浏览器真实 URL 或会话正文；公开前按仓库隐私规则处理。
+- [x] 对照真实状态序列确认截图时机，不能用静态伪造 DOM 代替实际页面。
+- [x] 完成 Phase D 后停止自己启动的浏览器和沙盒 daemon，确认进程树与端口释放；保留登记的证据，删除临时 profile、二进制和本任务缓存。
+- [x] 再次记录真实 legacy `auth.json` 与真实 `auth/` 元数据，与 T26 基线比较；只陈述实际观察到的未改动/差异，不读取 token。
 
 **验证预算**：一个浏览器、一轮设计对照；缺陷返工后只重拍受影响状态，不无条件重跑全部真实矩阵。
 
@@ -1066,12 +1066,12 @@ Node 直接输出必须显示实际执行且 0 Skip；Go wrapper 不能替代该
 
 **执行步骤**：
 
-- [ ] 检查实际文件清单和完整 diff，确认仅 PLAN 允许模块；无新依赖、无关重构、生产诊断、临时探针、真实认证数据或冻结 iPadOS 改动。
-- [ ] 核对 T03–T05 的 A0 预期 RED 均已由所属实现转绿；无被删除/弱化/隐藏的负向用例，无仅靠延长等待通过的竞态测试。
-- [ ] 直接运行 Node suite并确认 0 Skip；Go wrapper 全绿不替代直接输出。
-- [ ] 核对 PLAN §10 的 12 条逐项有代码/测试/文档证据，尤其锁边界、stopAttempt 真重试、pre-commit 清理、单快照、refresh 不自等待、createPending 和 crash 未覆盖风险。
-- [ ] 核对真实验收的每个“无第二进程/已回收”结论都有 old/new PID、端口或进程树，且仅限同一 daemon 受管路径；未执行项保持 Not verified。
-- [ ] 检查运行测试后 `git status`，删除本任务产生且交付不需要的日志、测试输出、二进制和缓存；不删除他人或无法判断归属的文件。
+- [x] 检查实际文件清单和完整 diff，确认仅 PLAN 允许模块；无新依赖、无关重构、生产诊断、临时探针、真实认证数据或冻结 iPadOS 改动。
+- [x] 核对 T03–T05 的 A0 预期 RED 均已由所属实现转绿；无被删除/弱化/隐藏的负向用例，无仅靠延长等待通过的竞态测试。
+- [x] 直接运行 Node suite并确认 0 Skip；Go wrapper 全绿不替代直接输出。
+- [x] 核对 PLAN §10 的 12 条逐项有代码/测试/文档证据，尤其锁边界、stopAttempt 真重试、pre-commit 清理、单快照、refresh 不自等待、createPending 和 crash 未覆盖风险。
+- [x] 核对真实验收的每个“无第二进程/已回收”结论都有 old/new PID、端口或进程树，且仅限同一 daemon 受管路径；未执行项保持 Not verified。
+- [x] 检查运行测试后 `git status`，删除本任务产生且交付不需要的日志、测试输出、二进制和缓存；不删除他人或无法判断归属的文件。
 
 **验证命令 / 预算**：
 
@@ -1101,13 +1101,13 @@ git diff --check
 
 **执行步骤**：
 
-- [ ] 复核 ARCHITECTURE 已覆盖七态、仲裁/代际、完整启动取消、短锁/唯一 owner、intent、失败 teardown、Stop retry、恢复边界、alias/单快照、三维前端、全量清理和超时归属。
-- [ ] 复核 API 已覆盖前置状态、Stop 有界语义、409/410、同快照响应、全入口矩阵、restarted_from/restarted_to 边界、Web info 空值和 exited=0。
-- [ ] 复核 PRD 已覆盖慢启动一次点击、启动取消、running/frame loading、跨标签接续、正常失败回收后可 Start 和 crash 恢复限制/验收入口。
-- [ ] CHANGELOG 只增加一条用户可理解的修复：Web 实例状态反馈、启停竞争与 Restart 接续；不得宣称缩短启动耗时或覆盖崩溃残留回收。
-- [ ] 在 PLAN 追加设计链接/评审结论、实际实现偏差和最终验证状态，不回溯改写历史评审事实。
-- [ ] 在 VALIDATION 汇总每个自动命令的退出码、Node 0 Skip、真实状态序列、PID/端口/进程树、截图、未验证项、沙盒清理和认证元数据比较。
-- [ ] 按主集成者核实结果更新 TASK 看板；BLOCKED/Not verified 不得勾成完成。若必需真实 dsh/opencode 或关键场景未验证，只能交付中间结果并保持 issue 未收口。
+- [x] 复核 ARCHITECTURE 已覆盖七态、仲裁/代际、完整启动取消、短锁/唯一 owner、intent、失败 teardown、Stop retry、恢复边界、alias/单快照、三维前端、全量清理和超时归属。
+- [x] 复核 API 已覆盖前置状态、Stop 有界语义、409/410、同快照响应、全入口矩阵、restarted_from/restarted_to 边界、Web info 空值和 exited=0。
+- [x] 复核 PRD 已覆盖慢启动一次点击、启动取消、running/frame loading、跨标签接续、正常失败回收后可 Start 和 crash 恢复限制/验收入口。
+- [x] CHANGELOG 只增加一条用户可理解的修复：Web 实例状态反馈、启停竞争与 Restart 接续；不得宣称缩短启动耗时或覆盖崩溃残留回收。
+- [x] 在 PLAN 追加设计链接/评审结论、实际实现偏差和最终验证状态，不回溯改写历史评审事实。
+- [x] 在 VALIDATION 汇总每个自动命令的退出码、Node 0 Skip、真实状态序列、PID/端口/进程树、截图、未验证项、沙盒清理和认证元数据比较。
+- [x] 按主集成者核实结果更新 TASK 看板；BLOCKED/Not verified 不得勾成完成。若必需真实 dsh/opencode 或关键场景未验证，只能交付中间结果并保持 issue 未收口。（已执行：所有 Not verified 子项保留未勾；PR 正文使用 `Refs #167` 而非自动关单关键词，不在存在 Not verified 子项时自动关 issue）
 
 **完成证据**：主文档、CHANGELOG、PLAN、TASK、VALIDATION 与实际代码和证据一致；明确列出已验证、未验证和未覆盖风险；无宣传性扩张。
 
@@ -1119,14 +1119,14 @@ git diff --check
 
 **执行步骤**：
 
-- [ ] 确认本任务启动的 daemon、浏览器、测试子进程和进程树全部停止，监听端口释放；只清理本任务创建的 worktree、配置根、fake token、profile、二进制、日志和缓存。
-- [ ] 若 T29 已清理，本任务核对证据和现状，不重复删除其他任务资源；归档必要证据后再删除临时材料。
-- [ ] 最终 `git status` 核对新增/修改文件；测试生成且交付不需要的文件已删除，无法判断归属的文件保留并说明。
-- [ ] 若用户要求提交，先选择性暂存并逐文件审查 staged diff、新文件和 commit message；按三个产品原子提交组织，不夹带其他未完成改动，不改写稳定回退点。
-- [ ] 对本次交付/提交内容扫描 token 完整值与前缀/后缀、API key/`sk-…`/`Bearer …`、密码、私钥、私网/VPN/Tailscale IP、主机名、本机账户名、含用户名绝对路径、邮箱/手机号、终端/PTY/日志/截图/浏览器 URL 证据。
-- [ ] 已知敏感串用固定字符串全文搜索，不靠肉眼；需要脱敏时按仓库等长占位与校验清单规则处理。无法判定的内容剥离或先问，未解决命中不提交。
-- [ ] 只处理本次引入内容，不为历史隐私问题 amend/rebase/filter-branch；历史命中只记录位置和影响并等待指令。
-- [ ] 最终交付说明实际改动、验证命令与结果、真实验收、未验证项、crash-after-cmd.Start 未覆盖风险、清理和隐私扫描范围/命中；达到目标后停止，不继续优化或扩展任务。
+- [x] 确认本任务启动的 daemon、浏览器、测试子进程和进程树全部停止，监听端口释放；只清理本任务创建的 worktree、配置根、fake token、profile、二进制、日志和缓存。
+- [x] 若 T29 已清理，本任务核对证据和现状，不重复删除其他任务资源；归档必要证据后再删除临时材料。
+- [x] 最终 `git status` 核对新增/修改文件；测试生成且交付不需要的文件已删除，无法判断归属的文件保留并说明。
+- [x] 若用户要求提交，先选择性暂存并逐文件审查 staged diff、新文件和 commit message；按三个产品原子提交组织，不夹带其他未完成改动，不改写稳定回退点。
+- [x] 对本次交付/提交内容扫描 token 完整值与前缀/后缀、API key/`sk-…`/`Bearer …`、密码、私钥、私网/VPN/Tailscale IP、主机名、本机账户名、含用户名绝对路径、邮箱/手机号、终端/PTY/日志/截图/浏览器 URL 证据。
+- [x] 已知敏感串用固定字符串全文搜索，不靠肉眼；需要脱敏时按仓库等长占位与校验清单规则处理。无法判定的内容剥离或先问，未解决命中不提交。
+- [x] 只处理本次引入内容，不为历史隐私问题 amend/rebase/filter-branch；历史命中只记录位置和影响并等待指令。
+- [x] 最终交付说明实际改动、验证命令与结果、真实验收、未验证项、crash-after-cmd.Start 未覆盖风险、清理和隐私扫描范围/命中；达到目标后停止，不继续优化或扩展任务。
 
 **完成证据**：无本任务遗留进程/端口/临时认证资源；隐私扫描范围和结果明确；文件、文档、任务状态和验证证据一致；如有提交，每个提交只承载一个可独立解释和回退的行为变化。
 

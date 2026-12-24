@@ -125,17 +125,17 @@
 
 ### 7.1 Web instance 生命周期展示与接续（issue #167 Phase C）
 
-`dsh-web` 与 `opencode-web` 共用后端七态事实源和前端展示/操作矩阵。实例 tab 同时提供图形、英文状态文本、`title` 与 `aria-label`，不只靠颜色区分；每次状态重绘完整更新标题、说明、计时和按钮。
+`dsh-web` 与 `opencode-web` 共用后端七态事实源和前端展示/操作矩阵。实例 tab 显示经典 8px 状态圆点、kind 徽章与实例名（不附文字状态标签），英文状态文本保留在 `title` 与 `aria-label`；主面板标题明确写出状态文字，主面板状态卡图标统一为同一圆环线条家族（loading 转弧、静态终态图标不转且无背景盒），图标位置相对页面高度锁定在固定网格行轨、不随下方文字行数增减上下跳动，不只靠颜色区分；每次状态重绘完整更新标题、说明、计时和按钮。（2026-12-24 owner 设计修订，见 `docs/plans/fix-issue167/design/status-icon-family.png` 与 PLAN §5.1 修订记录。）
 
 | 后端状态 | 用户可见表现 | 可用操作 |
 |---|---|---|
-| `starting` | 蓝色进行图形与 **Starting**；主面板显示 Starting/Restarting 和从 `created_at` 计算的经过时间 | Stop（即取消启动）；禁止 Start/Delete |
-| `running` | 绿色实心点与 **Running**；iframe 文档就绪后直接显示，文档仍在加载时显示界面加载提示 | Stop；禁止 Start/Delete |
-| `unhealthy` | 黄色警示图形与 **Unhealthy**；保留 iframe，并显示健康异常/`last_error` | Stop；禁止 Start/Delete |
-| `stopping` | 蓝色进行图形与 **Stopping**；旧页面不可交互，失败时显示原因 | 禁止 Start/Delete；停止尝试失败后可 Retry Stop |
-| `stopped` | 灰色空心点与 **Stopped** 及明确的已停止面板 | Start、Delete |
-| `failed` | 红色图形与 **Failed** 及失败原因；保留缺失 dsh 的恢复流程 | Start、Delete |
-| `exited` | 深灰图形与 **Exited**，显示自行退出及包括 `0` 在内的退出码 | Start、Delete |
+| `starting` | tab 蓝色圆点＋实例名；主面板显示 Starting/Restarting、同一圆环旋转弧图标和从 `created_at` 计算的经过时间 | Stop（即取消启动）；禁止 Start/Delete |
+| `running` | tab 绿色圆点＋实例名；iframe 文档就绪后直接显示，文档仍在加载时显示同一圆环弧加载提示 | Stop；禁止 Start/Delete |
+| `unhealthy` | tab 琥珀色圆点＋实例名；保留 iframe，上方为左图标右文字（含 `last_error`）的琥珀警示横幅 | Stop；禁止 Start/Delete |
+| `stopping` | tab 蓝色圆点＋实例名；保留旧页时上方为左图标右文字横幅、下方旧页压暗不可交互（无旧页时居中状态卡），失败时显示 `last_error` | 禁止 Start/Delete；停止尝试失败后可 Retry Stop |
+| `stopped` | tab 灰色圆点＋实例名；已停止面板配静态空心圆环图标（不转圈、无底座） | Start、Delete |
+| `failed` | tab 红色圆点＋实例名；失败面板配静态环＋叉图标与失败原因；保留缺失 dsh 的恢复流程 | Start、Delete |
+| `exited` | tab 深灰圆点＋实例名；退出面板配静态环＋箭头图标，显示自行退出及包括 `0` 在内的退出码 | Start、Delete |
 
 - **启动取消与慢启动**：`starting` 的 Stop 进入有界停止/取消流程，正常同 daemon 路径完成回收后收敛为 `stopped`。第一次 Create/Start/Restart/Stop 点击同步建立浏览器本地 pending 并禁用对应提交入口，同一页面同一操作的重复提交合并；普通新建即使在 dsh 能力检查或响应 deferred 期间也不重复 POST。后端仍为 `starting` 时持续显示启动中和经过时间，不以前端独立计时伪造失败或百分比，也无需第二次点击来让就绪页面出现。Create 网络结果不确定时只做有界刷新确认并显示“结果未确认”，不自动重发 Create。不同浏览器标签页分别点击普通 Create 仍是两个独立创建意图，不跨页面合并。
 - **`running` 不等于 iframe 文档已加载**：进程状态与页面 `loading/ready/error` 相互独立。文档加载较慢只提示加载时间较长并提供 Reload；Reload 使旧导航事件失效，不把实例改为失败。`ready` 仅表示当前导航触发 load，不证明上游应用内部 WebSocket 正常；iframe error 也不被扩展解释为所有 HTTP 失败均可识别。

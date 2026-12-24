@@ -289,19 +289,22 @@ Restart 与 Delete/Stop 交叉时由同一操作锁和持久化状态判定先�
 
 ### 4.2 统一展示与操作矩阵
 
-| 状态 | 标签与可访问文本 | 主面板 | 操作 |
+| 状态 | 标签与可访问文本（2026-12-24 owner 修订） | 主面板 | 操作 |
 |---|---|---|---|
-| `starting` | 蓝色进行中图形＋Starting | `Starting <kind>…`，基于 `created_at` 的经过时间；Restart 来源可显示 Restarting | Stop；禁止 Start/Delete |
-| `running` | 绿色实心点＋Running | iframe ready 后直显；文档 loading 时显示界面加载中 | Stop；禁止 Start/Delete |
-| `unhealthy` | 黄色警示图形＋Unhealthy | 保留 iframe，显示健康异常与 `last_error` | Stop；禁止 Start/Delete |
-| `stopping` | 进行中图形＋Stopping | 禁止旧 iframe 交互；失败显示原因 | 禁止 Start/Delete；失败可重试 Stop |
-| `stopped` | 灰色空心点＋Stopped | 明确的已停止面板 | Start、Delete |
-| `failed` | 红色图形＋Failed | 显示失败原因；保留缺失 dsh 恢复流程 | Start、Delete |
-| `exited` | 深灰图形＋Exited | 显示自行退出及包括 0 在内的退出码 | Start、Delete |
+| `starting` | tab 蓝色圆点＋实例名（`title`/`aria-label` 含 Starting） | `Starting <kind>…`，基于 `created_at` 的经过时间与旋转圆环弧图标（无底色框） | Stop；禁止 Start/Delete |
+| `running` | tab 绿色圆点＋实例名（`title`/`aria-label` 含 Running） | iframe ready 后直显；文档 loading 时显示同一圆环弧界面加载中图标 | Stop；禁止 Start/Delete |
+| `unhealthy` | tab 琥珀色圆点＋实例名（`title`/`aria-label` 含 Unhealthy） | 保留 iframe，顶部琥珀色警示横幅（左 22px 环＋感叹号图标＋右侧左对齐标题/说明与 `last_error`，不含 `instance:` 行，不盖 iframe 遮罩）；无存活 iframe 时回退全屏居中状态卡 | Stop；禁止 Start/Delete |
+| `stopping` | tab 蓝色圆点＋实例名（`title`/`aria-label` 含 Stopping） | 保留旧 iframe 时顶部浅蓝横幅（左 22px 环＋方块图标＋右侧左对齐标题/不可交互说明与可选 `last_error`），下方旧 iframe 压暗（`opacity: 0.55`）且 `pointer-events: none`；无存活 iframe 时回退全屏居中静态环＋方块卡 | 禁止 Start/Delete；失败可重试 Stop（按 `stop_attempt_failed`） |
+| `stopped` | tab 灰色圆点＋实例名（`title`/`aria-label` 含 Stopped） | 明确的已停止面板＋同环几何的静态空心环图标（绝不旋转、无底座框） | Start、Delete |
+| `failed` | tab 红色圆点＋实例名（`title`/`aria-label` 含 Failed） | 显示失败原因、静态环＋叉图标；保留缺失 dsh 恢复流程 | Start、Delete |
+| `exited` | tab 深灰圆点＋实例名（`title`/`aria-label` 含 Exited） | 显示自行退出、静态环＋箭头图标及包括 0 在内的退出码 | Start、Delete |
 
 共同要求：
 
-- 状态不能只靠颜色区分；tab 提供文本/`title`/`aria-label`。
+- 按 owner 2026-12-24 复测指令，tab 可见内容恢复经典“状态圆点＋kind 徽章＋实例名”（不显示文字状态标签；圆点尺寸 8px，`starting`/`stopping`/`unhealthy` 均补齐背景色变量不再透明缺失）；英文状态文本提供在 tab `title`/`aria-label`，主面板标题明确写出状态文本，不仅靠颜色区分。
+- **保留 iframe 时的横幅版式（owner 2026-12-25 确认，`status-banner-layout.png`）**：有 iframe 保留的 `unhealthy` / `stopping` 不用全屏居中样式，顶部横幅为“左 22px 圆环图标 + 右侧左对齐文字块”（第一行粗体标题+浅色说明同行，失败时第二行等宽 `last_error`），横幅内不含 `instance:` ID 行、不重复放操作按钮（沿用右上角按钮）。后端只持久化 `stop_attempt_failed` 布尔值而无 attempt 次数计数，因此横幅不硬编码 `Attempt N` 数字以免伪造次数。
+- 主面板全屏状态卡共用一套 36px 圆环线条图标（`viewBox 40`、`r=16.25`、`stroke-width 3.6`、`currentColor`、无背景填充与边框盒）：只有 `starting`/文档加载弧旋转（`prefers-reduced-motion` 下静帧为弧），`stopping`/`stopped`/`failed`/`exited`/`unhealthy` 分别为静态环＋方块、空心环、环＋叉、环＋箭头、环＋感叹号。契约见 [status-icon-family.png](design/status-icon-family.png)。
+- **图标位置锁定（owner 2026-12-24 补充指令）**：整屏状态卡使用固定网格行轨 `minmax(0, 22%) 36px auto auto auto minmax(0, 1fr)`——图标钉在固定高度的第 2 轨（标题、详情、Reload 依次钉在第 3–5 轨），底部 `1fr` 弹性行先吸收剩余高度；下方说明/`last_error`/`exit_code`/恢复诊断行数变化不再触发整堆居中重排，图标相对页面/卡片高度的纵向位置恒定。文本极端超长时卡片内滚动（`overflow-y: auto`＋`align-content: start`），紧凑横幅仍用 flex。
 - 每次渲染完整覆盖标题、图标、说明、计时和按钮，不能残留上一状态。
 - daemon 恢复得到的 stopped/failed 显示“重启前最终结果未确认”的诊断，不使用“进程已回收”措辞；其未覆盖风险按 §2.5 展示。
 - 后端执行相同操作矩阵；409/410 是并发收敛路径，不用 `alert()` 作为正常反馈。
@@ -343,14 +346,17 @@ Restart 与 Delete/Stop 交叉时由同一操作锁和持久化状态判定先�
 
 设计源文件与导出图必须同步；视觉变更后实际重新打开源文件并导出检查。
 
-**最终设计链接**（T01 实际产物，2026-12-23）：
+**最终设计链接**（T01 实际产物，2026-12-23 初版评审通过；2026-12-24 经 owner 指令修订后已同步重出，当前源文件为 6 页 / 1295 节点）：
 
-- [instance-lifecycle.figcraft](design/instance-lifecycle.figcraft)：可编辑源文件（5 页 / 1216 节点 / `missingFonts=[]`）
-- [instance-lifecycle.png](design/instance-lifecycle.png)：七态总览
+- [instance-lifecycle.figcraft](design/instance-lifecycle.figcraft)：可编辑源文件（7 页，含第 6 页图标/圆点合同与第 7 页横幅版式）
+- [instance-lifecycle.png](design/instance-lifecycle.png)：七态总览（已含修订后标签圆点与图标图例）
 - [starting-slow.png](design/starting-slow.png)：慢启动、经过时间与取消入口
 - [stopping-retry.png](design/stopping-retry.png)：停止、失败原因与 Retry Stop
 - [failure-exit.png](design/failure-exit.png)：unhealthy / failed / exited 差异与 `last_error`、`exit_code` 层级
 - [replacement-continuation.png](design/replacement-continuation.png)：replacement alias 接续与禁止残留旧标题/旧 frame 的反例
+- [status-icon-family.png](design/status-icon-family.png)：圆环主面板图标家族与 8px 标签圆点合同画板（第 6 页）
+- [status-banner-layout.png](design/status-banner-layout.png)：2026-12-25 owner 确认的 Unhealthy/Stopping 保留 iframe 时“左图标+右文字”横幅版式画板（第 7 页 `7 Banner layout v3`）
+- [validation/README.md](design/validation/README.md)：T29 真实页面验收截图索引（25 张，全部在当前最终版式代码上实拍或不受影响状态实拍）
 
 **评审结论**（T02，2026-12-23）：
 
@@ -364,9 +370,14 @@ Restart 与 Delete/Stop 交叉时由同一操作锁和持久化状态判定先�
 - 门禁：视觉实现门禁解除，T21–T29 可在各自依赖满足后开始；真实页面对照、明暗主题与窄屏实测仍属 T29。
 - 临时评审稿按 owner 指示在记录完成后删除，不作为验收账本。
 
+**设计修订记录（2026-12-24，owner 在 T26 沙盒复测后直接指令修改设计稿与实现）**：
+
+- 取代上方 T02“tab 增加可见英文状态标签”的取舍：owner 明确要求改设计稿、tab 只保留以前那样的“图形＋名字”，不要文字状态。实现同时去掉 T21 引入的 Unicode 字符 glyph（`.status-*` 是背景色类，套在字符上会产生色块底色），恢复经典 8px `.tab-status` 圆点＋kind 徽章＋实例名；owner 回忆“老的图标只是 starting 缺显示”经核对 `25fcc53` 属实（基线缺 `.status-starting` 背景规则），现七态 `.status-*` 背景变量齐备。状态英文文本保留在 tab `title` 与 `aria-label`。
+- 取代主面板“Stopped 底座徽章 vs 旧 loading 光杆圈”两套风格：owner 指出二者风格与底色不统一，要求都按 UI 设计重做。新图标合同（新增第 6 页 `StatusCardIcons` / `status-icon-family.png`）统一为 36px 槽位、`viewBox 40`、`r=16.25`、`stroke 3.6` 的平面描边圆环家族，无背景盒；只有 loading 弧旋转（减少动态效果下静帧），`stopping`/`stopped`/`failed`/`exited`/`unhealthy` 分别用静态环＋方块、空心环、环＋叉、环＋箭头、环＋感叹号。`.figcraft` 已经 `figcraft-cli run` 写回并经 `info` 重开与实际 `render`/`export` 重出全部 6 张 PNG。
+
 ### 5.2 必须覆盖的画面
 
-1. 七态的 tab 图形、文本、颜色、主面板标题和按钮矩阵。
+1. 七态的 tab 圆点颜色、实例名、`title`/`aria-label`、主面板标题和按钮矩阵（标签可见文字按 2026-12-24 修订不含状态词）。
 2. stopped → Start → 约 20 秒 starting → running/frame loading → ready，包括取消启动入口。
 3. running/starting/unhealthy → stopping → stopped，以及停止失败重试。
 4. unhealthy、failed、exited 的差异和 `last_error/exit_code` 层级。
@@ -551,3 +562,17 @@ Node suite 必须直接运行或显式证明未 Skip；Go wrapper 全绿不能�
 - **新增持久化字段 `stop_attempt_failed`**：§4.2 要求 stopping 失败后可 Retry Stop，但 §1.1/§2.3 未规定 attempt 失败的显式标记；`last_error` 在 unhealthy 历史错误与本次 Stop 失败间不可区分。Phase C 差量新增 `ManagedInstance.StopAttemptFailed`（JSON `stop_attempt_failed`）：仅在当前 stopping 期间最近一次 stop attempt 明确失败时为真，`enterStoppingOnce`/终态/恢复收敛清除，retry attempt 在信号前清除；前端 Retry Stop 只认该标志，`last_error` 仅作诊断。此为 §2.3 合同的最小补全，不改变七态与终止意图语义。
 - **`docs/API.md` 陈旧表述修正**：Phase B 文档称 refresh-first 浏览器接续“remain Phase C work”；Phase C 落地后已改为已实现表述，并新增 `stop_attempt_failed` 字段说明。实现结论未变。
 - **评审残留已闭合**：双评审首轮发现的迟到完成覆盖手动选择（Create/Restart/410）、后台 load/error 覆盖当前实例、renderer 第二套 elapsed、重复 `start-instance-btn` id、wrapper 自检假绿等，及 delta 复审的 Restart 快照缺席推断与 retry attempt 标志不清，均已修复并以差量断言/定点变异复核；最终双 APPROVE。真实浏览器与 OS 进程证据仍属 Phase D，未验证。
+
+### Phase D 与最终交付（2026-12-25）
+
+- **owner 视觉设计修订（均已在源文件 `.figcraft` 落地并导出同步）**：
+  1. 标签恢复经典 8px 状态圆点＋kind 徽章＋实例名，不显示文字状态标签（`title`/`aria-label` 保留英文状态）；`25fcc53` 缺 `.status-starting` 背景色的历史缺口已补齐（七态 `.status-*` 背景 token 全部存在）。取代 T02“tab 增加可见英文状态标签”。
+  2. 主面板图标统一为无背景底座的圆环线条家族（`viewBox 40`、`r=16.25`、`stroke-width 3.6`、`currentColor`）：仅 Starting/Loading 弧旋转（`prefers-reduced-motion` 下静帧），`stopping`/`stopped`/`failed`/`exited`/`unhealthy` 用同环静态符号图标；全屏状态卡用固定网格行轨 `minmax(0, 22%) 36px auto auto auto minmax(0, 1fr)` 锁定图标位置，实测不同文字行数下 `top` 差值 `0.00px`。
+  3. 有保留 iframe 的 `unhealthy` / `stopping` 采用顶部“左 22px 图标 + 右侧 14px 基线对齐文字块”横幅（`status-banner-layout.png`），有 `last_error` 时才显示第二行（自适应 1～2 行，owner 确认保留此自适应规则），标题与说明统一 `14px/20px` 并以 `align-self: baseline` 对齐；下方旧 iframe 在 Stopping 时 `opacity: 0.55` 且 `pointer-events: none`。全屏 Starting/Stopped/Failed/Exited 卡维持居中不动。设计稿全稿 19 处面板标题图标已同步做垂直中心对齐。
+- **Phase D 真实验收暴露并修复的 T24 缺陷**（不在原 Phase C 合同预料内，均为真实浏览器取证）：
+  - 远程嵌入跨源时 `reloadFrame` 读取 `contentWindow.location.reload` 抛 `SecurityError`：改为 `try/catch` 并在跨源拒绝时回退重赋 iframe `src`。
+  - 5s 长加载 Reload 提示与按钮会被周期重绘覆盖、loading 中 iframe 被强显：新增按代际复位/清除的 `session.longLoading` 保持提示与 `Reload`，共享展示下不再强行露出未 `ready` 的 iframe。两代际真实竞态（旧 8s 慢文档 `8010ms` 完成、新代际 `6089ms` 先 ready）实测旧回调零覆盖。
+  - 远程 `iframe_src` 参数为 `?mw_lease=`（T45 后端），前端 `_tokenizeIframeSrc` 旧代码只查 `token=` 造成永久“缺凭证”误报：改为识别 `[?&](?:mw_lease|token)=`，并保留无凭证负向对照测试。
+- **不硬编码 `Attempt N` 数字**：后端只持久化 `stop_attempt_failed` 布尔值而无 attempt 次数计数器，横幅不显示伪计数；失败反馈由 `last_error` 行和按 `stop_attempt_failed` 启用的 `Retry Stop` 提供。
+- **范围外基线观察（未顺手修改）**：`GET /api/instances` 的 `instances` 按 `st.Instances` 切片顺序返回（Restart 在切片中删旧添新，UI 标签条视觉顺序移至末尾，持久化 `tab_order` 字段本身已原位替换）；`Delete` 不从 `st.TabOrder` 移除历史 ID。两者经核对在基线 `25fcc53` 完全相同，不在本 issue 修改，留后续独立议题。
+- **最终验证与边界**：T30 四条门禁命令全部 exit `0`，Node 生命周期套件 40/40 pass / 0 skipped，`-race` 下 0 DATA RACE。外部不可无侵入注入的少数子项保留 **Not verified**（不勾完成、不用单测冒名顶替）：第一次 `Kind.Stop` 真实报错的端到端 Retry（及对应专用截图格）、reverse proxy listener 意外死亡的端到端 proxy failure、真实缺依赖环境三选一弹窗完整端到端、精确“Spawn 返回后句柄注册前”纯内存微秒指令子窗口取消；均有本轮新跑且全绿的 `-race`/driver/Node 直接测试承接（明细见 `VALIDATION.md`）。`cmd.Start` 成功后句柄注册前 daemon 崩溃的 OS 残留窗口始终为未覆盖风险；daemon 重启恢复只证明管理记录收敛，不证明 OS 进程已回收。由于仍保留上述明示 Not verified 子项，PR 使用 `Refs #167` 关联而不使用自动关单关键词，是否关闭 issue 由 owner 决定。
