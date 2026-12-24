@@ -360,30 +360,44 @@ func (s *failStoppedStore) SaveWithVersion(st store.State, expected int64) error
 // "stopping", but still cleans up the running handle and returns nil.
 func TestStoppingFailedStoppedWriteLeavesStoppingAndCleansHandle(t *testing.T) {
 	t.Parallel()
-	k := newStoppingKind("fake-stopping-stoppedwritefail")
-	mgr, fs := newStoppingManager(t, k)
-	mgr.Store = &failStoppedStore{inner: fs}
+	kTarget := newStoppingKind("fake-stopping-stoppedwritefail-target")
+	kOther := newStoppingKind("fake-stopping-stoppedwritefail-other")
+	reg := NewRegistry()
+	reg.Register(kTarget)
+	reg.Register(kOther)
+	mgr, fs := newTestManager(t, reg, t.TempDir())
+	wrapper := &failStoppedStore{inner: fs}
+	mgr.Store = wrapper
 	var logBuf bytes.Buffer
 	mgr.Logger = log.New(&logBuf, "", 0)
-	inst := stoppingStartRunning(t, mgr, k.manifest.Name)
+	target := stoppingStartRunning(t, mgr, kTarget.manifest.Name)
+	other := stoppingStartRunning(t, mgr, kOther.manifest.Name)
+	wrapper.targetID = target.ID // only the target instance's "stopped" saves are rejected
 
-	done := startBlockingStop(t, mgr, k, inst.ID)
-	k.release()
+	done := startBlockingStop(t, mgr, kTarget, target.ID)
+	kTarget.release()
 	waitStopDone(t, done) // best-effort: nil despite the failed final write
 
 	if !strings.Contains(logBuf.String(), "stopped write failed") {
 		t.Errorf("log %q does not contain %q", logBuf.String(), "stopped write failed")
 	}
-	got, err := mgr.Get(inst.ID)
+	got, err := mgr.Get(target.ID)
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
 	if got.Status != StatusStopping.String() {
 		t.Errorf("status after failed stopped write = %q, want stopping", got.Status)
 	}
-	if hasRunningHandle(mgr, inst.ID) {
+	if hasRunningHandle(mgr, target.ID) {
 		t.Errorf("running handle still present after Stop with failed stopped write")
 	}
+
+	// Non-target instance's "stopped" save passes through: it converges
+	// to stopped normally.
+	done2 := startBlockingStop(t, mgr, kOther, other.ID)
+	kOther.release()
+	waitStopDone(t, done2)
+	assertStoppedFinal(t, mgr, kOther, other)
 }
 
 // seedStoppingRecord writes a single stopping record directly to fs.

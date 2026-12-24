@@ -115,7 +115,7 @@ go test ./internal/framework -count=1
 - 评审修复偏差：补 `#instance-state-text` 三条设计 CSS（`color: var(--text-secondary)`、`font-size: 12px`、`white-space: nowrap`，`internal/ui/static/index.html`），属评审阶段补齐原计划 §2.3 前端不改边界之外的样式细节，非原计划实现范围。
 - delta 双评审：APPROVE。
 
-### 7.2 第四轮评审仲裁修复（本轮，未提交）
+### 7.2 第四轮评审仲裁修复（提交 `9efa780`）
 
 - 发现 1（低）：新增同形状的 `failStoppedStore`（`manager_stopping_test.go`），拒绝携带 `stopped` 记录的保存、`starting`/`running`/`stopping` 放行，钉住 `stopped write failed` 日志路径：`TestStoppingFailedStoppedWriteLeavesStoppingAndCleansHandle` 断言日志含 `stopped write failed`、`mgr.Get(id).Status == "stopping"`、`waitStopDone` 接受 `nil` 且 `hasRunningHandle == false`。
 - 发现 2（低）：`docs/API.md` 与 `docs/ARCHITECTURE.md` 补失败残差句：`stopping` 已持久化但终态写失败时记录停在 `stopping`、清理后 web UI 无操作按钮；存储恢复可写后，下一次 daemon 启动对账为自动恢复路径（不绝对化为所有持久性存储故障必然恢复，也不将 UI 无按钮扩大为 API 不可操作）。
