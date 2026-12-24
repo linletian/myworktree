@@ -1253,6 +1253,9 @@ func (m *Manager) arbitrateStatus(id string, generation uint64, to Status, lastE
 			} else if to == StatusRunning {
 				inst.LastError = ""
 			}
+			// A normal same-daemon outcome supersedes any stale
+			// reconcile diagnostic on this record.
+			inst.RecoveryUnconfirmed = false
 			return nil
 		} else if !IsTerminal(to) && !CanTransition(from, to) {
 			// Non-terminal moves follow the pure table strictly
@@ -1263,6 +1266,9 @@ func (m *Manager) arbitrateStatus(id string, generation uint64, to Status, lastE
 			return ErrInvalidLifecycleTransition
 		}
 		inst.Status = target.String()
+		// Normal same-daemon transitions clear a reconcile-only flag:
+		// this outcome was observed, not inferred after a restart.
+		inst.RecoveryUnconfirmed = false
 		if lastErr != "" {
 			inst.LastError = lastErr
 		} else if target == StatusRunning {
@@ -1366,6 +1372,7 @@ func (m *Manager) writeExitFact(id string, generation uint64, exitCode int) erro
 		}
 		inst.Status = target.String()
 		inst.ExitCode = exitCode
+		inst.RecoveryUnconfirmed = false
 		inst.StoppedAt = time.Now().UTC().Format(time.RFC3339)
 		return nil
 	})
@@ -1400,6 +1407,7 @@ func (m *Manager) writeExitDirect(id string, generation uint64, exitCode int) er
 			return ErrInvalidLifecycleTransition
 		}
 		inst.ExitCode = exitCode
+		inst.RecoveryUnconfirmed = false
 		inst.StoppedAt = time.Now().UTC().Format(time.RFC3339)
 		return nil
 	})

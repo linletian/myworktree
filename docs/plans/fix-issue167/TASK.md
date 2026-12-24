@@ -3,7 +3,7 @@
 > **配套计划**：[PLAN.md](PLAN.md)（APPROVED v4）<br>
 > **日期**：2026-12-23<br>
 > **基线**：`25fcc53`（`develop`）<br>
-> **状态**：T01–T10 已完成（Phase 0 设计交付/owner 评审、Phase A0 确定性竞争夹具/合同测试交付，以及 T06–T10 的持久化字段/纯规则、代际仲裁、startOperation、stopOperation 与失败 teardown）；T11–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
+> **状态**：T01–T14 已完成（Phase 0 设计交付/owner 评审、Phase A0 确定性竞争夹具/合同测试交付，以及 T06–T14 的持久化字段/纯规则、代际仲裁、startOperation、stopOperation、失败 teardown、dsh/opencode driver 接入、daemon stopping 恢复与 PTY 适配）；T15–T32 未开始；本清单只拆解执行责任，不代表任何产品行为已经实现<br>
 > **目标**：把 PLAN 的设计、状态机、进程回收、Restart alias、前端接续、真实验收、文档、隐私与清理要求拆成可独立派发、可验证、可返工的任务
 
 ## 0. 执行规则
@@ -68,10 +68,10 @@
 | T08 | 实现普通 Start 的 startOperation 与完整取消窗口 | Phase A | T07 | 已完成 |
 | T09 | 实现 stopOperation、stopAttempt/retry 与有界停止 | Phase A | T08 | 已完成 |
 | T10 | 实现失败 teardown、自然退出仲裁与唯一落盘重试 owner | Phase A | T09 | 已完成 |
-| T11 | dsh-web 接入启动上下文、有界 Stop 和退出事实 | Phase A | T10 | 未开始 |
-| T12 | opencode-web 接入启动上下文、有界 Stop 和退出事实 | Phase A | T10 | 未开始 |
-| T13 | daemon 启动恢复 stopping、termination_intent 与未确认诊断 | Phase A | T10 | 未开始 |
-| T14 | PTY 最小适配新 Kind 合同并完成共享回归 | Phase A | T10 | 未开始 |
+| T11 | dsh-web 接入启动上下文、有界 Stop 和退出事实 | Phase A | T10 | 已完成 |
+| T12 | opencode-web 接入启动上下文、有界 Stop 和退出事实 | Phase A | T10 | 已完成 |
+| T13 | daemon 启动恢复 stopping、termination_intent 与未确认诊断 | Phase A | T10 | 已完成 |
+| T14 | PTY 最小适配新 Kind 合同并完成共享回归 | Phase A | T10 | 已完成 |
 | T15 | Phase A 集成门禁及 ARCHITECTURE/API 同步 | 门禁 | T03、T04、T11–T14 | 未开始 |
 | T16 | 实现 replacements 存储模型、单跳改写和删除回收原语 | Phase B | T15 | 未开始 |
 | T17 | 实现 Spawn 前 Restart 原子替换与操作串行化 | Phase B | T16 | 未开始 |
@@ -1300,3 +1300,18 @@ git diff --check
 - **未验证事项 / 范围外发现**：T11 dsh-web 与 T12 opencode-web driver 接入（启动上下文、有界 Stop、退出事实、helper-process PID/进程树证明）、T13 daemon stopping 恢复（`recovery_unconfirmed` 写入点）、T14 PTY 适配均未实现；T16–T19 replacements/Snapshot/410-409 全矩阵未实现，11 条 A0 合同继续预期 RED；未运行真实 daemon/浏览器/真实子进程验收，`cmd.Start` 后 daemon 崩溃的 OS 残留窗口仍按 PLAN §2.5 标为未覆盖风险。
 - **隐私与敏感信息检查**：对全部产品/测试文件、`TASK.md` diff 与 commit message 逐文件扫描 token 及前后缀、`sk-`/`Bearer `、API key、密码、私钥、私网/VPN/Tailscale IP、本机主机名/账户名、含用户名的绝对路径、邮箱/手机号、真实会话/PTY/浏览器 URL 证据，均为 0 命中，并以本机已知敏感串 `grep -F` 固定串复核 0 命中；测试仅用合成 ID 与合成路径，不读真实认证文件。
 - **进程、端口、缓存与临时资源清理**：全程未启动 daemon、浏览器、listener 或长期进程；验证用自建 `GOCACHE`/`TMPDIR`/隔离 `HOME`/`XDG_CONFIG_HOME` 与评审阶段的 ignored 证据目录已全部删除；自有进程 0。
+
+### T11–T14 执行记录（2026-12-24）
+
+- **任务 ID / 基线 / worktree**：T11+T12+T13+T14；基线 `36504a9`（T08–T10 原子提交后的分支 `plan/issue167-web-ui-lifecycle`）；在当前专用 worktree `issue167-web-ui-lifecycle` 内串行实现与验证；全部 `go test` 用任务自有隔离 `GOCACHE`/`TMPDIR`/`HOME`/`XDG_CONFIG_HOME`，未使用生产配置根或真实认证文件。
+- **实际修改文件**：新增 `internal/instance/dsh_web/issue167_driver_test.go`、`issue167_rev_test.go`、`issue167_r2_test.go`、`internal/instance/opencode_web/issue167_driver_test.go`、`issue167_rev_test.go`、`issue167_r2_test.go`、`internal/instance/pty/issue167_rev_test.go`、`issue167_r2_test.go`、`internal/app/issue167_instanceview_test.go`；修改 `internal/instance/dsh_web/driver.go`、`proxy.go`（最小扩大已仲裁批准：closeFn 返回真实错误）、`internal/instance/opencode_web/driver.go`、`internal/instance/pty/driver.go`、`internal/framework/methods.go`（ReconcileRunningOnStartup 纳入 stopping 并在 mutation 内按当前 intent 重算）、`internal/framework/manager.go`、`internal/framework/manager_unhealthy_test.go`（T13 intent 矩阵与冲突注入）、`internal/app/app.go`（仅 instanceView：termination_intent/recovery_unconfirmed 输出、exited 恒输出 exit_code 含 0——该窄提前接入经仲裁裁定可接受保留，不代表 T19 已完成）；本文件（T11–T14 看板、状态行、§9 记录）。
+- **实现摘要**：两个 Web driver 的启动阻塞步骤（preStart、版本探测、verifyOverlay/dump-config）响应传入 ctx 并保留原有超时；Stop 可重入、重复信号安全，返回 SIGTERM/SIGKILL/reap/proxy close 的真实错误（`errors.Join` 汇合），SIGKILL 后有界等待；wait 统一为 `cmd.Wait → 记录 reap/exit code/reapErr → close(h.exited) → Publisher 报告`，退出事实缓存并由 SetPublishers/Status 恰好一次补报；proxy 关闭拆为 closeStarted/closeFinished + starterInFlight 登记临界区仲裁；markProxyDead 只更新 blob 并报告 MarkFailed，不再自行发信号；PTY 最小适配（preStart ctx 化、Stop 有界、publisher atomic、wait 报告退出码）。T13：stopping 按 intent 收敛（user_stop/start_cancel→stopped、failure_teardown→failed），缺失/损坏 intent 保守 stopped 且不猜 last_error，stale 四态收敛记录 `recovery_unconfirmed=true` 并附固定诊断，正常同 daemon 终态清除该标记。
+- **执行的命令、退出码与关键结果**（最终冻结对象上由双评审独立复算）：
+  1. `go test -count=1 ./internal/instance/dsh_web ./internal/instance/opencode_web ./internal/instance/pty` → 三包均 exit 0；`go test -race -count=1 ./internal/instance/dsh_web -run 'Issue167|Stop|Spawn|Wait'` 与 opencode_web 同款、pty 整包 `-race` → 均 exit 0，0 DATA RACE。
+  2. `go test -count=1 ./internal/framework ./internal/app -run 'Issue167|Reconcile'` → exit 1，仅 11 条 T16–T19 预期 RED（framework 7 + app 4）。
+  3. 六包整包 `go test -count=1 ./internal/framework ./internal/store ./internal/app ./internal/instance/dsh_web ./internal/instance/opencode_web ./internal/instance/pty` → 失败集合恰为 13 条 T16–T19 合同（framework 7、store 2、app 4），无其他失败。
+  4. `gofmt -l` 空；`git diff --check` 退出码 0；`go vet` 干净。
+- **评审与返工归因**：双评审首轮均为 REQUEST_CHANGES（评审1 REV1-F01~F07、评审2 F-01~F-07，含变异测试）；仲裁（kimi-cn/k3.1-pro，独立探针复现）裁定 REV1-F01~F07 全部 VALID、评审2 F-01/F-02/F-03/F-05/F-06 VALID，批准最小扩大至 `dsh_web/proxy.go`，F-04（exited=0 提前）INVALID 驳回保留。随后经历七轮差量修复与复审：第一轮修复退出事实缓存与恰好一次补报、h.exited 顺序、proxy 交接、reconcile mutation 内重算 intent、错误汇合、markProxyDead 去信号与 driver 级测试补齐；第二轮修复 proxy closeStarted/closeFinished 与 starter 登记临界区、进程树证据、PTY Stop 契约与信号探测语义；第三轮修复 close/starter 临界区仲裁与非空后代集合证据；第四轮修复 PTY signalGroup 的 ESRCH 兜底与 hermetic cleanup；第五轮修复信号投递判定的有界缺席等待（独立 shell/marker）；双评审最终均为 APPROVE。剩余已知残余：`p.Signal` 自身失败返回真实错误的非特权构造限制（R5-04，记录为已知残余）；T18 合同 `TestIssue167APIConflictAndReplacedErrorJSON` 偶发通过的间歇假绿（Phase B 范围外，不掩盖）。
+- **未验证事项 / 范围外发现**：T15（Phase A 集成门禁与 ARCHITECTURE/API 同步）未做；T16–T19 replacements/Snapshot/410-409 全入口矩阵/Web info 就绪门未实现，13 条 A0 合同继续预期 RED；未运行真实 daemon/浏览器端到端流程，`cmd.Start` 后 daemon 崩溃的 OS 残留窗口仍按 PLAN §2.5 标为未覆盖风险；真实 dsh/opencode 二进制与 npx 模式真实进程组回收未验证。
+- **隐私与敏感信息检查**：对全部产品/测试文件、`TASK.md` diff 与 commit message 逐文件扫描 token 及前后缀、`sk-`/`Bearer `、API key、密码、私钥、私网/VPN/Tailscale IP、本机主机名/账户名、含用户名的绝对路径、邮箱/手机号、真实会话/PTY/浏览器 URL 证据，均为 0 命中，并以本机已知敏感串 `grep -F` 固定串复核 0 命中；测试仅用合成 ID 与合成路径，不读真实认证文件。
+- **进程、端口、缓存与临时资源清理**：全程未启动 daemon、浏览器、listener 或长期进程；验证用自建 `GOCACHE`/`TMPDIR`/隔离 `HOME`/`XDG_CONFIG_HOME` 与评审阶段的 ignored 证据目录已全部删除；自有进程 0；真实认证文件元数据前后一致（`auth.json` mtime 2026-11-09 18:11:33、大小 54 字节，`auth/` 目录不存在，未读内容）。

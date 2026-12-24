@@ -62,6 +62,7 @@ const (
 	healthTimeout        = 3 * time.Second
 	scanMaxLineBytes     = 1 << 20 // 1 MiB
 	stopGrace            = 5 * time.Second
+	reapBound            = 5 * time.Second // bound on the post-SIGKILL wait; SIGKILL is not proof of reap
 	preStartTimeout      = 2 * time.Minute
 	versionProbeTimeout  = 5 * time.Second
 	overlayVerifyTimeout = 90 * time.Second // npx mode may download the pinned package on first run
@@ -158,10 +159,10 @@ type Handle struct {
 	cancel context.CancelFunc
 	wg     *sync.WaitGroup
 
-	// exited closes after the serve process has been reaped AND the
-	// kind's final store write (MarkExited) has completed. Stop waits on
-	// it so that when Stop returns, no goroutine can still be persisting
-	// state for this instance.
+	// exited closes as soon as the serve process has been reaped
+	// (F02: before any Publisher report). Stop waits on it for the
+	// reap fact; final persistence is the framework arbitrator's
+	// unique retry owner, never a driver-side wait.
 	exited chan struct{}
 
 	mu    sync.Mutex
@@ -176,22 +177,238 @@ type Handle struct {
 	// <-h.ready.Channel() (bootstrap.go) are ordered after the write by
 	// the ready close (write-once, read-after-ready); the lock makes
 	// the discipline race-free for every other call timing.
-	auth       *upstreamAuth
-	proxyHost  string
-	proxyPort  string
-	proxyClose func() // idempotent (proxyOnce)
-	proxyOnce  sync.Once
+	auth      *upstreamAuth
+	proxyHost string
+	proxyPort string
+	// Proxy close handover (F03/F03R): closeStarted/closeFinished
+	// are distinct — a requester waits for the in-flight starter or
+	// close to finish (bounded) instead of returning success early.
+	// A close requested before the starter returns is remembered
+	// and installing the closeFn then closes it immediately.
+	proxyMu              sync.Mutex
+	proxyCloseFn         func()
+	proxyCloseRequested  bool
+	proxyCloseStarted    bool
+	proxyCloseFinished   bool
+	proxyCloseDoneCh     chan struct{}
+	proxyStarterInFlight bool
+	proxyStarterDoneCh   chan struct{}
+	proxyCloseErr        error
 	// proxyDead marks the instance failed because the per-instance
-	// reverse-proxy listener died on its own (proxy.go). deathReason
-	// carries the failure for wait() to persist alongside the exit.
-	proxyDead   bool
-	deathReason string
+	// reverse-proxy listener died on its own (proxy.go). The
+	// failure reason is reported via MarkFailed only (cached in
+	// pendingFailure until a Publisher binds, D-07).
+	proxyDead bool
+	// Cached pending failure (D-07): set by markProxyDead before
+	// any Publisher binds, reported exactly once on binding.
+	failMu          sync.Mutex
+	pendingFailure  string
+	failureReported bool
 	// watch is the driver-level SessionWatch (foreign-activity
 	// advisory); the proxy and bootstrap report own-traffic to it.
 	watch     *SessionWatch
 	blob      Blob
 	failCount atomic.Int32
 	publisher atomic.Pointer[framework.Publisher]
+	// Cached OS exit fact (F01): wait records it under exitMu before
+	// closing exited; SetPublishers/wait claim exactly one
+	// MarkExited report for it, whenever the publisher binds.
+	exitMu       sync.Mutex
+	exitSet      bool
+	exitCode     int
+	reapErr      error
+	exitReported bool
+}
+
+func (h *Handle) recordExitFact(code int, err error) {
+	h.exitMu.Lock()
+	h.exitSet, h.exitCode, h.reapErr = true, code, err
+	h.exitMu.Unlock()
+}
+
+func (h *Handle) exitFactSnapshot() (int, error, bool) {
+	h.exitMu.Lock()
+	defer h.exitMu.Unlock()
+	return h.exitCode, h.reapErr, h.exitSet
+}
+
+// reportExitIfReady claims and performs the single MarkExited for a
+// cached exit fact once a Publisher is bound. Safe for concurrent
+// wait/SetPublishers/Status callers: exactly one reports.
+func (h *Handle) reportExitIfReady() {
+	h.exitMu.Lock()
+	if !h.exitSet || h.exitReported {
+		h.exitMu.Unlock()
+		return
+	}
+	p := h.loadPublisher()
+	if p == nil {
+		// Publisher not bound yet: leave unreported for
+		// SetPublishers to claim exactly once.
+		h.exitMu.Unlock()
+		return
+	}
+	h.exitReported = true
+	code := h.exitCode
+	h.exitMu.Unlock()
+	_ = p.MarkExited(code)
+}
+
+// unexpectedReapErr reports a cmd.Wait error that is not a normal
+// process exit (a *exec.ExitError carries the exit code, not an
+// infrastructure failure).
+func (h *Handle) unexpectedReapErr() error {
+	_, err, ok := h.exitFactSnapshot()
+	if !ok || err == nil {
+		return nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return nil
+	}
+	return err
+}
+
+// wrapProxyClose records the real close error on the handle while
+// keeping the external func() contract.
+func (h *Handle) wrapProxyClose(fn func() error) func() {
+	return func() {
+		if err := fn(); err != nil {
+			h.proxyMu.Lock()
+			h.proxyCloseErr = err
+			h.proxyMu.Unlock()
+		}
+	}
+}
+
+const proxyCleanupBound = 2 * time.Second
+
+// beginProxyStarter arbitrates registration against a pending
+// close request under the same proxyMu critical section: if a
+// close was requested first, the starter is forbidden (returns
+// false); if registration wins, closeProxy waits for it.
+func (h *Handle) beginProxyStarter() bool {
+	h.proxyMu.Lock()
+	defer h.proxyMu.Unlock()
+	if h.proxyCloseRequested {
+		return false
+	}
+	h.proxyStarterInFlight = true
+	h.proxyStarterDoneCh = make(chan struct{})
+	return true
+}
+
+func (h *Handle) endProxyStarter() {
+	h.proxyMu.Lock()
+	if h.proxyStarterInFlight {
+		h.proxyStarterInFlight = false
+		if h.proxyStarterDoneCh != nil {
+			close(h.proxyStarterDoneCh)
+		}
+	}
+	h.proxyMu.Unlock()
+}
+
+func (h *Handle) finishProxyClose() {
+	h.proxyMu.Lock()
+	h.proxyCloseFinished = true
+	if h.proxyCloseDoneCh != nil {
+		close(h.proxyCloseDoneCh)
+	}
+	h.proxyMu.Unlock()
+}
+
+func (h *Handle) runProxyClose(fn func()) error {
+	fn() // wrapper records any real close error on the handle
+	h.finishProxyClose()
+	h.proxyMu.Lock()
+	err := h.proxyCloseErr
+	h.proxyMu.Unlock()
+	return err
+}
+
+func (h *Handle) installProxyClose(fn func()) {
+	h.proxyMu.Lock()
+	if h.proxyCloseFn == nil {
+		h.proxyCloseFn = fn
+	}
+	h.proxyStarterInFlight = false
+	if h.proxyStarterDoneCh != nil {
+		close(h.proxyStarterDoneCh)
+	}
+	if !h.proxyCloseRequested || h.proxyCloseStarted {
+		h.proxyMu.Unlock()
+		return
+	}
+	h.proxyCloseStarted = true
+	h.proxyCloseDoneCh = make(chan struct{})
+	h.proxyMu.Unlock()
+	_ = h.runProxyClose(fn)
+}
+
+// closeProxy closes the proxy exactly once and returns its real
+// error. It waits (bounded by proxyCleanupBound) for an in-flight
+// starter or close to finish before reading proxyCloseErr, and
+// returns a "proxy cleanup in progress" error on timeout instead
+// of reporting success early.
+func (h *Handle) closeProxy() error {
+	for {
+		h.proxyMu.Lock()
+		if h.proxyCloseFinished {
+			err := h.proxyCloseErr
+			h.proxyMu.Unlock()
+			return err
+		}
+		if h.proxyCloseFn == nil {
+			h.proxyCloseRequested = true
+			if !h.proxyStarterInFlight {
+				h.proxyMu.Unlock()
+				return nil
+			}
+			ch := h.proxyStarterDoneCh
+			h.proxyMu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-time.After(proxyCleanupBound):
+				return fmt.Errorf("dsh: proxy cleanup in progress: starter did not return within %s", proxyCleanupBound)
+			}
+		}
+		if h.proxyCloseStarted {
+			ch := h.proxyCloseDoneCh
+			h.proxyMu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-time.After(proxyCleanupBound):
+				return fmt.Errorf("dsh: proxy cleanup in progress: close did not finish within %s", proxyCleanupBound)
+			}
+		}
+		h.proxyCloseStarted = true
+		h.proxyCloseDoneCh = make(chan struct{})
+		fn := h.proxyCloseFn
+		h.proxyMu.Unlock()
+		return h.runProxyClose(fn)
+	}
+}
+
+// reportPendingFailureIfReady claims and performs the single
+// MarkFailed for a cached proxy-death reason once bound.
+func (h *Handle) reportPendingFailureIfReady() {
+	h.failMu.Lock()
+	if h.pendingFailure == "" || h.failureReported {
+		h.failMu.Unlock()
+		return
+	}
+	p := h.loadPublisher()
+	if p == nil {
+		h.failMu.Unlock()
+		return
+	}
+	h.failureReported = true
+	reason := h.pendingFailure
+	h.failMu.Unlock()
+	_ = p.MarkFailed(reason)
 }
 
 // upstreamAuthRelay returns the shared upstream auth relay built by
@@ -230,6 +447,15 @@ func (d *Driver) Manifest() framework.KindInfo {
 func (d *Driver) NeedsOutputBuffer() bool { return false }
 
 func (d *Driver) Spawn(ctx context.Context, params framework.SpawnParams) (framework.Handle, *framework.ReadySignal, error) {
+	// ctx is the startOperation-owned startup context (PLAN §2.1).
+	// Every blocking startup step below derives from it, keeping its
+	// own timeout; nothing here may substitute context.Background().
+	// The child, once started, runs on a separate runCtx so startup
+	// cancellation does not implicitly kill a handed-off process —
+	// the framework's reclaim owner owns late handles.
+	if err := ctx.Err(); err != nil {
+		return framework.Handle{}, nil, err
+	}
 	// Per-instance state dir (restrict overlay + launch.json).
 	stateDir := filepath.Join(d.DataDir, "dsh", params.InstanceID)
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
@@ -260,7 +486,7 @@ func (d *Driver) Spawn(ctx context.Context, params framework.SpawnParams) (frame
 		versionSupported = isSupportedVersion(NpxPin)
 		remoteCapable = isRemoteCapable(NpxPin)
 	} else {
-		got, gerr := d.probeAndGate(exe)
+		got, gerr := d.probeAndGate(ctx, exe)
 		if gerr != nil {
 			return framework.Handle{}, nil, gerr
 		}
@@ -287,7 +513,7 @@ func (d *Driver) Spawn(ctx context.Context, params framework.SpawnParams) (frame
 	// OverlayVerified=false; the frontend warns. In npx mode this also
 	// fails fast when the pinned package cannot be resolved (instead of
 	// a 60s ready-timeout).
-	overlayVerified := d.verifyOverlay(exe, prefix, overlayPath, storagesRoot)
+	overlayVerified := d.verifyOverlay(ctx, exe, prefix, overlayPath, storagesRoot)
 	if !overlayVerified {
 		d.logf("instance %s: restrict overlay NOT verified via --dump-config (rows may have drifted with the dsh version; frontend shows 裁剪失效)", params.InstanceID)
 	}
@@ -298,12 +524,15 @@ func (d *Driver) Spawn(ctx context.Context, params framework.SpawnParams) (frame
 	// (Spawn has not returned, so the framework ready-timeout has not
 	// started either).
 	if strings.TrimSpace(params.PreStart) != "" {
-		preCtx, cancel := context.WithTimeout(context.Background(), preStartTimeout)
+		preCtx, cancel := context.WithTimeout(ctx, preStartTimeout)
 		pre := exec.CommandContext(preCtx, "zsh", "-lc", params.PreStart)
 		pre.Dir = params.WorktreePath
 		pre.Env = buildEnv(params.ExtraEnv)
 		out, err := pre.CombinedOutput()
 		cancel()
+		if ctx.Err() != nil {
+			return framework.Handle{}, nil, ctx.Err()
+		}
 		if preCtx.Err() == context.DeadlineExceeded {
 			return framework.Handle{}, nil, fmt.Errorf("preStart timed out after %s", preStartTimeout)
 		}
@@ -375,6 +604,11 @@ func (d *Driver) SetPublishers(handle framework.Handle, p framework.Publisher) {
 	if h.cmd != nil && h.cmd.Process != nil {
 		_ = p.SetPID(h.cmd.Process.Pid)
 	}
+	// F01: a process that already exited before binding gets its
+	// cached exit fact reported exactly once, here.
+	h.reportExitIfReady()
+	// D-07: a proxy death before binding is reported exactly once.
+	h.reportPendingFailureIfReady()
 }
 
 // loadPublisher returns the Publisher (if any) for this handle.
@@ -391,25 +625,61 @@ func (h *Handle) loadPublisher() framework.Publisher {
 // pid). Stop also closes the per-instance reverse proxy listener and
 // blocks until the process has been reaped and the final store write
 // landed (see opencode_web.Stop for the race this guards).
+func (h *Handle) isExited() bool {
+	select {
+	case <-h.exited:
+		return true
+	default:
+		return false
+	}
+}
+
+// Stop terminates the dsh web process. graceSeconds is the time
+// allowed between SIGTERM and SIGKILL; values <= 0 fall back to the
+// package default. npx mode signals the whole process group (negative
+// pid). Stop is re-entrant and duplicate-signal safe: signalling an
+// already-dead process is ESRCH-tolerated, and an already-reaped
+// handle returns immediately. Signal and reap errors are returned
+// (never swallowed into a nil success); the post-SIGKILL wait is
+// bounded by reapBound rather than assuming SIGKILL reaps instantly.
+func (d *Driver) finishStop(h *Handle, errs []error) error {
+	if err := h.closeProxy(); err != nil {
+		errs = append(errs, fmt.Errorf("dsh: close proxy: %w", err))
+	}
+	if err := h.unexpectedReapErr(); err != nil {
+		errs = append(errs, fmt.Errorf("dsh: reap: %w", err))
+	}
+	return errors.Join(errs...)
+}
+
 func (d *Driver) Stop(handle framework.Handle, graceSeconds int) error {
 	h := mustHandle(handle)
-	if h.cmd == nil || h.cmd.Process == nil {
-		return nil
+	if h.cmd == nil || h.cmd.Process == nil || h.isExited() {
+		return d.finishStop(h, nil)
 	}
 	pid := h.cmd.Process.Pid
 	grace := time.Duration(graceSeconds) * time.Second
 	if grace <= 0 {
 		grace = stopGrace
 	}
-	_ = killPID(sigTarget(pid, h.killGroup), syscall.SIGTERM)
+	var errs []error
+	if err := killPID(sigTarget(pid, h.killGroup), syscall.SIGTERM); err != nil {
+		errs = append(errs, fmt.Errorf("dsh: SIGTERM pid %d: %w", pid, err))
+	}
 	select {
 	case <-h.exited:
+		return d.finishStop(h, errs)
 	case <-time.After(grace):
-		_ = killPID(sigTarget(pid, h.killGroup), syscall.SIGKILL)
-		<-h.exited
 	}
-	h.closeProxy()
-	return nil
+	if err := killPID(sigTarget(pid, h.killGroup), syscall.SIGKILL); err != nil {
+		errs = append(errs, fmt.Errorf("dsh: SIGKILL pid %d: %w", pid, err))
+	}
+	select {
+	case <-h.exited:
+		return d.finishStop(h, errs)
+	case <-time.After(reapBound):
+		return d.finishStop(h, append(errs, fmt.Errorf("dsh: process %d still alive after SIGKILL reap bound %s", pid, reapBound)))
+	}
 }
 
 // sigTarget returns the pid to signal: the process group (negative)
@@ -424,6 +694,12 @@ func sigTarget(pid int, killGroup bool) int {
 // Status reports the dsh-web instance's current state.
 func (d *Driver) Status(handle framework.Handle) (framework.Status, string) {
 	h := mustHandle(handle)
+	// Cached exit fact short-circuit; the exit CODE travels via the
+	// claimed MarkExited report, not via this plain StatusExited.
+	if _, _, ok := h.exitFactSnapshot(); ok {
+		h.reportExitIfReady()
+		return framework.StatusExited, ""
+	}
 	if h.cmd == nil || h.cmd.Process == nil {
 		return framework.StatusExited, ""
 	}
@@ -511,9 +787,10 @@ func buildEnv(tagEnv map[string]string) []string {
 // version ("" for unparseable output — a dev build is logged and
 // tolerated, matching the reasonix gate). FRESH every call: nothing is
 // memoized here, so a binary upgraded in place (the install flow) is
-// seen immediately.
-func (d *Driver) probeVersion(bin string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), versionProbeTimeout)
+// seen immediately. The caller's ctx bounds cancellation while the
+// versionProbeTimeout bounds duration.
+func (d *Driver) probeVersion(parent context.Context, bin string) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, versionProbeTimeout)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, bin, "--version").Output()
 	if err != nil {
@@ -539,7 +816,7 @@ func (d *Driver) probeVersion(bin string) (string, error) {
 // daemon restart, because the memoized version still passes. Accepted
 // pre-existing behavior; ProbeCapability deliberately bypasses the memo.
 
-func (d *Driver) probeAndGate(bin string) (string, error) {
+func (d *Driver) probeAndGate(ctx context.Context, bin string) (string, error) {
 	d.verMu.Lock()
 	if v, ok := d.verMemo[bin]; ok {
 		d.verMu.Unlock()
@@ -547,7 +824,7 @@ func (d *Driver) probeAndGate(bin string) (string, error) {
 	}
 	d.verMu.Unlock()
 
-	got, err := d.probeVersion(bin)
+	got, err := d.probeVersion(ctx, bin)
 	if err != nil {
 		return "", err
 	}
@@ -623,7 +900,7 @@ func (d *Driver) ProbeCapability(worktreePath string) Capability {
 		capab.RemoteCapable = isRemoteCapable(NpxPin)
 		return capab
 	}
-	got, err := d.probeVersion(exe)
+	got, err := d.probeVersion(context.Background(), exe)
 	if err != nil {
 		d.logf("dsh: capability probe: %v", err)
 		return missing()
@@ -636,8 +913,8 @@ func (d *Driver) ProbeCapability(worktreePath string) Capability {
 // verifyOverlay runs the boot-free config dump with our overlay and
 // checks the composed tree for the expected rows (L2, PLAN.md
 // §裁剪有效性兜底). prefix carries the npx preamble in npx mode.
-func (d *Driver) verifyOverlay(exe string, prefix []string, overlayPath, storagesRoot string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), overlayVerifyTimeout)
+func (d *Driver) verifyOverlay(parent context.Context, exe string, prefix []string, overlayPath, storagesRoot string) bool {
+	ctx, cancel := context.WithTimeout(parent, overlayVerifyTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, append(append([]string{}, prefix...), dumpArgs(overlayPath)...)...)
 	out, err := cmd.CombinedOutput()
@@ -646,22 +923,6 @@ func (d *Driver) verifyOverlay(exe string, prefix []string, overlayPath, storage
 		return false
 	}
 	return verifyOverlayDump(string(out), storagesRoot)
-}
-
-// closeProxy closes the per-instance reverse proxy listener exactly
-// once (idempotent across wait() and Stop()). The function pointer is
-// written by pumpAndWatch under h.mu, so the read goes through the
-// same lock (a Stop racing an early ready-line parse must not hit the
-// race detector).
-func (h *Handle) closeProxy() {
-	h.proxyOnce.Do(func() {
-		h.mu.Lock()
-		fn := h.proxyClose
-		h.mu.Unlock()
-		if fn != nil {
-			fn()
-		}
-	})
 }
 
 var listeningAddrRe = regexp.MustCompile(`dsh web: http://([^:\s]+):(\d+)(?:/\?token=([^\s]+))?`)
@@ -745,14 +1006,18 @@ func (d *Driver) pumpAndWatch(ctx context.Context, h *Handle, r io.Reader) {
 		// invoking it under the held mutex would self-deadlock. The
 		// results are written back under h.mu, keeping the same
 		// lock discipline for proxyHost/proxyPort/proxyClose/blob.
-		if starter != nil {
+		if starter != nil && ctx.Err() == nil && h.beginProxyStarter() {
 			ph, pp, closeFn, perr := starter(h, host, port)
+			if perr == nil && closeFn != nil {
+				h.installProxyClose(closeFn)
+			} else {
+				h.endProxyStarter()
+			}
 			h.mu.Lock()
 			if perr != nil {
 				d.logf("instance %s: start reverse proxy: %v (instance runs proxy-less)", h.instanceID, perr)
 			} else {
 				h.proxyHost, h.proxyPort = ph, pp
-				h.proxyClose = func() { closeFn() }
 				h.blob.ProxyHost, h.blob.ProxyPort = ph, pp
 				// Mirror the main listener's TLS in the persisted
 				// iframe URL: handleInstanceDshInfo rebuilds the src
@@ -766,6 +1031,13 @@ func (d *Driver) pumpAndWatch(ctx context.Context, h *Handle, r io.Reader) {
 				h.blob.IframeURL = scheme + "://" + ph + ":" + pp + "/"
 			}
 			h.mu.Unlock()
+		}
+		if ctx.Err() != nil {
+			// Cancelled while parsing/storing (incl. during the
+			// starter): close any installed proxy and do not publish
+			// ready; the framework reclaim path owns the handle.
+			_ = h.closeProxy()
+			return
 		}
 		h.mu.Lock()
 		blob, err := json.Marshal(h.blob)
@@ -820,40 +1092,28 @@ func (d *Driver) healthLoop(ctx context.Context, h *Handle) {
 
 func (d *Driver) wait(ctx context.Context, h *Handle) {
 	defer h.wg.Done()
-	_ = h.cmd.Wait()
+	waitErr := h.cmd.Wait()
 	h.cancel()
+	// F02 order: record the OS reap fact, close exited, then report
+	// once through the generation-bound Publisher. Persistence
+	// retries belong to the framework arbitrator's unique owner.
 	exitCode := -1
 	if h.cmd.ProcessState != nil {
 		exitCode = h.cmd.ProcessState.ExitCode()
 	}
-	h.mu.Lock()
-	deathReason := h.deathReason
-	h.mu.Unlock()
-	if p := h.loadPublisher(); p != nil {
-		_ = p.MarkExited(exitCode)
-		if deathReason != "" {
-			// The child was terminated because the proxy listener died:
-			// keep the failure reason visible (MarkExited only records
-			// the exit code; MarkFailed restores the failed status).
-			_ = p.MarkFailed(deathReason)
-		}
-	}
-	// The upstream is gone; the reverse proxy has nothing to serve.
-	h.closeProxy()
-	// Close AFTER MarkExited: Stop waits on this channel, so by the
-	// time Stop returns the final store write is done and no further
-	// writes for this instance can happen.
+	h.recordExitFact(exitCode, waitErr)
 	close(h.exited)
+	h.reportExitIfReady()
+	// The upstream is gone; the reverse proxy has nothing to serve.
+	_ = h.closeProxy()
 }
 
 // markProxyDead handles an unexpected reverse-proxy listener death
-// (proxy.go): the health loop probes only the upstream, so without
-// this the embed would fail silently while the instance stays
-// "running". Fail loud — log is the caller's job — mark the instance
-// failed, drop the now-dead iframe URL from the blob, and tear the
-// instance down (cancel the loops, close the proxy, terminate the
-// upstream) so nothing leaks. wait() reaps the child and persists the
-// failure reason.
+// (proxy.go): only update the blob and report MarkFailed(reason).
+// It must NOT cancel, close the proxy, or signal the process —
+// teardown is owned solely by the framework stopOperation →
+// Driver.Stop → wait sequence (F06), which arbitrates to failed
+// only after reap.
 func (h *Handle) markProxyDead(reason string) {
 	h.mu.Lock()
 	if h.proxyDead {
@@ -861,21 +1121,18 @@ func (h *Handle) markProxyDead(reason string) {
 		return
 	}
 	h.proxyDead = true
-	h.deathReason = reason
 	h.blob.IframeURL = ""
 	blob, _ := json.Marshal(h.blob)
 	h.mu.Unlock()
+	// Cache the reason (D-07) and report via MarkFailed only; the
+	// pending report fires at binding if no Publisher is bound yet.
+	h.failMu.Lock()
+	h.pendingFailure = reason
+	h.failMu.Unlock()
 	if p := h.loadPublisher(); p != nil {
 		_ = p.UpdateKindBlob(blob)
-		_ = p.MarkFailed(reason)
 	}
-	if h.cancel != nil {
-		h.cancel()
-	}
-	h.closeProxy()
-	if h.cmd != nil && h.cmd.Process != nil {
-		_ = killPID(sigTarget(h.cmd.Process.Pid, h.killGroup), syscall.SIGTERM)
-	}
+	h.reportPendingFailureIfReady()
 }
 
 // probeHealth checks the SPA index: GET / answers 200 on legacy dsh

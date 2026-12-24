@@ -398,3 +398,216 @@ func TestReconcileRunningOnStartupMarksStaleUnhealthyStopped(t *testing.T) {
 	survHandle.cancel()
 	survHandle.wg.Wait()
 }
+
+// TestIssue167ReconcileStoppingByIntent pins T13: persisted stopping is
+// swept by termination_intent (never by LastError), stale
+// starting/running/unhealthy get recovery_unconfirmed, and a missing
+// intent falls back conservatively to stopped with the reason stated.
+// This only proves record convergence, not OS-process reclamation.
+func TestIssue167ReconcileStoppingByIntent(t *testing.T) {
+	t.Parallel()
+	plain := newUnhealthyKind("fake-reconcile-t13")
+	reg := NewRegistry()
+	reg.Register(plain)
+	dir := t.TempDir()
+	fs := store.FileStore{Path: filepath.Join(dir, "state.json")}
+	mk := func(id, status, intent, lastErr string) store.ManagedInstance {
+		return store.ManagedInstance{ID: id, WorktreeID: "wt1", Kind: plain.manifest.Name, Name: id,
+			Status: status, TerminationIntent: intent, LastError: lastErr, CreatedAt: "2020-01-01T00:00:00Z"}
+	}
+	if err := fs.Save(store.State{
+		Worktrees: []store.ManagedWorktree{{ID: "wt1", Name: "wt1", Path: dir}},
+		Instances: []store.ManagedInstance{
+			mk("stop-user", StatusStopping.String(), "user_stop", ""),
+			mk("stop-cancel", StatusStopping.String(), "start_cancel", "startup cancelled"),
+			mk("stop-fail", StatusStopping.String(), "failure_teardown", "ready timeout"),
+			mk("stop-missing", StatusStopping.String(), "", "health probe failed: connection refused"),
+			mk("stop-bogus", StatusStopping.String(), "bogus", ""),
+			mk("stale-run", StatusRunning.String(), "", ""),
+			mk("stale-start", StatusStarting.String(), "", ""),
+			mk("stale-unhealthy", StatusUnhealthy.String(), "", "probe failed"),
+		},
+	}); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+	mgr := NewManager(reg, fs, nil)
+	mgr.DataDir = dir
+	changed, err := mgr.ReconcileRunningOnStartup()
+	if err != nil {
+		t.Fatalf("ReconcileRunningOnStartup: %v", err)
+	}
+	if changed != 8 {
+		t.Fatalf("changed = %d, want 8", changed)
+	}
+	st, err := fs.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"stop-user": "stopped", "stop-cancel": "stopped", "stop-fail": "failed",
+		"stop-missing": "stopped", "stop-bogus": "stopped",
+		"stale-run": "stopped", "stale-start": "stopped", "stale-unhealthy": "stopped",
+	}
+	for _, inst := range st.Instances {
+		if inst.Status != want[inst.ID] {
+			t.Errorf("%s status = %q, want %q", inst.ID, inst.Status, want[inst.ID])
+		}
+		if !inst.RecoveryUnconfirmed {
+			t.Errorf("%s RecoveryUnconfirmed = false, want true", inst.ID)
+		}
+		if !strings.Contains(inst.LastError, recoveryUnconfirmedDiagnostic) {
+			t.Errorf("%s LastError = %q, want fixed unconfirmed diagnostic", inst.ID, inst.LastError)
+		}
+	}
+	byID := map[string]store.ManagedInstance{}
+	for _, inst := range st.Instances {
+		byID[inst.ID] = inst
+	}
+	if !strings.Contains(byID["stop-missing"].LastError, "health probe failed: connection refused") {
+		t.Errorf("missing-intent record lost original LastError: %q", byID["stop-missing"].LastError)
+	}
+	if byID["stop-fail"].TerminationIntent != "failure_teardown" {
+		t.Errorf("failure_teardown intent not retained: %q", byID["stop-fail"].TerminationIntent)
+	}
+}
+
+// conflictStore flips a stopping record's intent and bumps the
+// version on the first SaveWithVersion, then returns a conflict —
+// the reconcile retry must recompute from the CURRENT intent.
+type conflictStore struct {
+	InstanceStore
+	once sync.Once
+	base store.FileStore
+}
+
+func (s *conflictStore) SaveWithVersion(st store.State, expectedVersion int64) error {
+	var firstErr error
+	s.once.Do(func() {
+		cur, err := s.base.Load()
+		if err != nil {
+			firstErr = err
+			return
+		}
+		for i := range cur.Instances {
+			if cur.Instances[i].ID == "conflict-stop" {
+				cur.Instances[i].TerminationIntent = "failure_teardown"
+			}
+		}
+		if err := s.base.SaveWithVersion(cur, cur.Version); err != nil {
+			firstErr = err
+			return
+		}
+		firstErr = store.ErrVersionConflict
+	})
+	if firstErr != nil {
+		err := firstErr
+		firstErr = nil
+		return err
+	}
+	return s.InstanceStore.SaveWithVersion(st, expectedVersion)
+}
+
+func TestIssue167ReconcileConflictRecomputesIntent(t *testing.T) {
+	plain := newUnhealthyKind("fake-reconcile-conflict")
+	reg := NewRegistry()
+	reg.Register(plain)
+	dir := t.TempDir()
+	base := store.FileStore{Path: filepath.Join(dir, "state.json")}
+	if err := base.Save(store.State{
+		Worktrees: []store.ManagedWorktree{{ID: "wt1", Name: "wt1", Path: dir}},
+		Instances: []store.ManagedInstance{{
+			ID: "conflict-stop", WorktreeID: "wt1", Kind: plain.manifest.Name, Name: "c",
+			Status: StatusStopping.String(), TerminationIntent: "user_stop",
+			CreatedAt: "2020-01-01T00:00:00Z",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wrapped := &conflictStore{InstanceStore: base, base: base}
+	mgr := NewManager(reg, wrapped, nil)
+	mgr.DataDir = dir
+	changed, err := mgr.ReconcileRunningOnStartup()
+	if err != nil || changed != 1 {
+		t.Fatalf("changed=%d err=%v, want 1/nil", changed, err)
+	}
+	st, _ := base.Load()
+	if len(st.Instances) != 1 || st.Instances[0].Status != StatusFailed.String() {
+		t.Fatalf("reconciled status = %+v, want failed by CURRENT intent", st.Instances)
+	}
+	if !st.Instances[0].RecoveryUnconfirmed {
+		t.Error("RecoveryUnconfirmed not set on conflict-retry reconcile")
+	}
+}
+
+// terminalizingStore serves a stale Load#1 snapshot, then on the
+// first SaveWithVersion terminalizes the first record on disk and
+// bumps the version, so the reconcile mutation sees it already
+// terminal (ErrLifecycleAlreadyTerminal).
+type terminalizingStore struct {
+	InstanceStore
+	base   store.FileStore
+	snap   store.State
+	loaded int
+	saved  bool
+}
+
+func (s *terminalizingStore) Load() (store.State, error) {
+	s.loaded++
+	if s.loaded == 1 {
+		return s.snap, nil
+	}
+	return s.base.Load()
+}
+
+func (s *terminalizingStore) SaveWithVersion(st store.State, expectedVersion int64) error {
+	if !s.saved {
+		s.saved = true
+		cur, err := s.base.Load()
+		if err == nil {
+			for i := range cur.Instances {
+				if cur.Instances[i].ID == "first-stale" {
+					cur.Instances[i].Status = StatusStopped.String()
+				}
+			}
+			_ = s.base.SaveWithVersion(cur, cur.Version)
+		}
+	}
+	return s.InstanceStore.SaveWithVersion(st, expectedVersion)
+}
+
+// R2-05/R5-02: an already-terminal first record must not abort
+// the whole reconcile; the remaining stale record still converges.
+func TestIssue167ReconcileAlreadyTerminalContinues(t *testing.T) {
+	plain := newUnhealthyKind("fake-reconcile-continue")
+	reg := NewRegistry()
+	reg.Register(plain)
+	dir := t.TempDir()
+	base := store.FileStore{Path: filepath.Join(dir, "state.json")}
+	mk := func(id string) store.ManagedInstance {
+		return store.ManagedInstance{ID: id, WorktreeID: "wt1", Kind: plain.manifest.Name, Name: id,
+			Status: StatusStopping.String(), TerminationIntent: "user_stop", CreatedAt: "2020-01-01T00:00:00Z"}
+	}
+	snap := store.State{
+		Worktrees: []store.ManagedWorktree{{ID: "wt1", Name: "wt1", Path: dir}},
+		Instances: []store.ManagedInstance{mk("first-stale"), mk("second-stale")},
+	}
+	if err := base.Save(snap); err != nil {
+		t.Fatal(err)
+	}
+	wrapped := &terminalizingStore{InstanceStore: base, base: base, snap: snap}
+	mgr := NewManager(reg, wrapped, nil)
+	mgr.DataDir = dir
+	changed, err := mgr.ReconcileRunningOnStartup()
+	if err != nil {
+		t.Fatalf("reconcile error = %v, want nil (already-terminal must continue)", err)
+	}
+	if changed != 1 {
+		t.Fatalf("changed = %d, want 1 (only second-stale)", changed)
+	}
+	st, _ := base.Load()
+	for _, inst := range st.Instances {
+		if inst.ID == "second-stale" && (inst.Status != StatusStopped.String() || !inst.RecoveryUnconfirmed) {
+			t.Errorf("second-stale not converged: %+v", inst)
+		}
+	}
+}

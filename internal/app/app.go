@@ -2425,8 +2425,16 @@ func (s *Server) instanceView(it store.ManagedInstance) map[string]any {
 	if it.LastError != "" {
 		m["last_error"] = it.LastError
 	}
-	if it.ExitCode != 0 {
+	// exited always reports exit_code, including 0 (PLAN §3.3); other
+	// statuses keep the omitempty rule.
+	if it.Status == "exited" || it.ExitCode != 0 {
 		m["exit_code"] = it.ExitCode
+	}
+	if it.TerminationIntent != "" {
+		m["termination_intent"] = it.TerminationIntent
+	}
+	if it.RecoveryUnconfirmed {
+		m["recovery_unconfirmed"] = true
 	}
 	if it.RestartedFrom != "" {
 		m["restarted_from"] = it.RestartedFrom

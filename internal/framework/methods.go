@@ -246,54 +246,127 @@ func (m *Manager) ReorderInstances(worktreeID string, orderIDs []string, expecte
 	return m.Store.SaveWithVersion(st, expectedVersion)
 }
 
+// recoveryUnconfirmedDiagnostic is the fixed diagnostic appended to
+// records converged by daemon-startup reconcile (PLAN §2.5). It marks
+// the pre-restart final result as unconfirmed; it is NOT proof that a
+// process was reaped (the cmd.Start-then-crash window is uncovered).
+const recoveryUnconfirmedDiagnostic = "daemon 重启前最终结果未确认"
+
+func isStaleOnStartup(s Status) bool {
+	switch s {
+	case StatusRunning, StatusStarting, StatusUnhealthy, StatusStopping:
+		return true
+	default:
+		return false
+	}
+}
+
 // ReconcileRunningOnStartup marks stale "running" / "starting" /
-// "unhealthy" instances as "stopped". The previous server's PIDs are
-// dead — with one exception: kinds implementing RestartSurvivor may
-// keep a live subprocess across restarts, so the framework asks the
-// kind to re-attach; on success the record stays "running" and gets an
-// in-memory handle, on failure it is marked stopped like any other.
-// "unhealthy" is swept too (issue #159 R2): batch 1 persists it while
-// the process is still alive, so after a restart it is exactly as stale
-// as "running" and would otherwise wedge there forever.
+// "unhealthy" / "stopping" instances terminal. The previous server's
+// PIDs are dead — with one exception: kinds implementing
+// RestartSurvivor may keep a live subprocess across restarts, so the
+// framework asks the kind to re-attach; on success the record stays
+// "running" and gets an in-memory handle, on failure it is marked
+// stopped like any other. "unhealthy" is swept too (issue #159 R2):
+// batch 1 persists it while the process is still alive, so after a
+// restart it is exactly as stale as "running" and would otherwise
+// wedge there forever. "stopping" is swept by persisted
+// termination_intent (user_stop/start_cancel → stopped,
+// failure_teardown → failed); a missing or damaged intent falls back
+// to the existing conservative stopped policy without guessing from
+// LastError. Every converged record gets recovery_unconfirmed=true
+// and the fixed diagnostic appended, preserving any prior LastError.
+// This only converges management records; it does not scan PIDs,
+// reattach, or prove OS-process reclamation.
 func (m *Manager) ReconcileRunningOnStartup() (int, error) {
 	// No state lock is held across Reattach, generation allocation or
 	// handle registration: a blocked Reattach must not stall short
-	// lock operations. Stale writes go through the same arbitrator as
-	// every other status write. stopping and recovery_unconfirmed
-	// handling belong to T13 and are deliberately not included here.
+	// lock operations. Generation 0: no in-memory generation exists yet
+	// for a freshly started daemon.
 	st, err := m.Store.Load()
 	if err != nil {
 		return 0, err
 	}
 	changed := 0
 	for _, inst := range st.Instances {
-		if inst.Status != StatusRunning.String() &&
-			inst.Status != StatusStarting.String() &&
-			inst.Status != StatusUnhealthy.String() {
+		from, perr := ParseStatus(inst.Status)
+		if perr != nil || !isStaleOnStartup(from) {
 			continue
 		}
-		kindName := inst.Kind
-		if kindName == "" {
-			kindName = "pty"
-		}
-		if k, kerr := m.Registry.Get(kindName); kerr == nil {
-			if rs, ok := k.(RestartSurvivor); ok {
-				handle, ready, rerr := rs.Reattach(context.Background(), inst.ID)
-				if rerr == nil {
-					m.registerReattached(inst, handle, ready)
-					continue
+		// RestartSurvivor re-attach applies only to live states; a
+		// stopping record is already on its way out and must converge.
+		if from != StatusStopping {
+			kindName := inst.Kind
+			if kindName == "" {
+				kindName = "pty"
+			}
+			if k, kerr := m.Registry.Get(kindName); kerr == nil {
+				if rs, ok := k.(RestartSurvivor); ok {
+					handle, ready, rerr := rs.Reattach(context.Background(), inst.ID)
+					if rerr == nil {
+						m.registerReattached(inst, handle, ready)
+						continue
+					}
 				}
 			}
 		}
-		// Generation 0: no in-memory generation exists yet for a
-		// freshly started daemon; the arbitrator's persisted source
-		// status check still gates the write.
-		if err := m.arbitrateStatus(inst.ID, 0, StatusStopped, ""); err != nil {
+		// The terminal write recomputes target/diagnostic from the
+		// CURRENT record inside the mutation (including version
+		// conflict retries), so an intent changed before the first
+		// save wins — never the stale snapshot above.
+		if err := m.reconcileStaleToTerminal(idString(inst)); err != nil {
+			if errors.Is(err, ErrLifecycleAlreadyTerminal) {
+				// Already converged (e.g. a concurrent write
+				// terminalized it): skip this record and keep
+				// sweeping the remaining stale records.
+				continue
+			}
 			return changed, err
 		}
 		changed++
 	}
 	return changed, nil
+}
+
+func idString(inst store.ManagedInstance) string { return inst.ID }
+
+// reconcileStaleToTerminal is the reconcile-only arbitration write:
+// inside one updateStore mutation it re-validates staleness,
+// recomputes the target from the current persisted
+// termination_intent, and sets recovery_unconfirmed plus the fixed
+// diagnostic in the same save. It deliberately bypasses
+// arbitrateStatus, which clears the recovery flag on normal writes.
+func (m *Manager) reconcileStaleToTerminal(id string) error {
+	return m.updateStore(id, func(inst *store.ManagedInstance) error {
+		from, perr := ParseStatus(inst.Status)
+		if perr != nil || !isStaleOnStartup(from) {
+			return ErrLifecycleAlreadyTerminal
+		}
+		target := StatusStopped
+		diagnostic := recoveryUnconfirmedDiagnostic
+		if from == StatusStopping {
+			if intent, ierr := ParseTerminationIntent(inst.TerminationIntent); ierr == nil {
+				if resolved, rerr := ResolveStoppingExit(intent); rerr == nil {
+					target = resolved
+				}
+			} else {
+				// Missing/damaged intent: conservative stopped,
+				// reason stated — never inferred from LastError.
+				diagnostic = recoveryUnconfirmedDiagnostic + "（termination_intent 缺失或损坏，按保守策略收敛为 stopped，未根据 last_error 猜测）"
+			}
+		}
+		inst.Status = target.String()
+		inst.RecoveryUnconfirmed = true
+		inst.StoppedAt = time.Now().UTC().Format(time.RFC3339)
+		if !strings.Contains(inst.LastError, recoveryUnconfirmedDiagnostic) {
+			if inst.LastError != "" {
+				inst.LastError = inst.LastError + "; " + diagnostic
+			} else {
+				inst.LastError = diagnostic
+			}
+		}
+		return nil
+	})
 }
 
 // StopAllKind best-effort stops every in-memory running instance of
