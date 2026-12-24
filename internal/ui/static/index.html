@@ -5273,118 +5273,6 @@
             container.addEventListener("touchcancel", endTouchScroll, { passive: true });
         }
 
-        // issue #177 T8: when mouse reporting is on, a primary-button mouse
-        // drag is forwarded to the application and xterm builds no local
-        // selection, so Copy has nothing to consume. The down is
-        // intercepted (so the application receives no partial report) but
-        // selects nothing; a move into a different cell builds the
-        // selection with term.select, and a plain click is replayed as a
-        // synthetic mousedown/mouseup pair on pointerup so the application
-        // still sees its click. none/x10 and touch/pen keep the native path.
-        function initTerminalMouseSelect() {
-            if (typeof document === "undefined") return;
-            const container = document.getElementById("terminal-container");
-            if (!container) return;
-            let drag = null;
-            const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
-            // The .xterm frame carries padding, so cells map onto the
-            // .xterm-screen rect; fall back to the frame rect only when
-            // the screen element is unavailable.
-            const screenRect = (term) => {
-                if (!term || !term.element) return null;
-                if (typeof term.element.querySelector === "function") {
-                    const screen = term.element.querySelector(".xterm-screen");
-                    if (screen && typeof screen.getBoundingClientRect === "function") {
-                        return screen.getBoundingClientRect();
-                    }
-                }
-                if (typeof term.element.getBoundingClientRect === "function") {
-                    return term.element.getBoundingClientRect();
-                }
-                return null;
-            };
-            const cellFromEvent = (term, e) => {
-                if (!term || !term.buffer || !term.buffer.active) return null;
-                if (!(term.cols > 0) || !(term.rows > 0)) return null;
-                const rect = screenRect(term);
-                if (!rect || !(rect.width > 0) || !(rect.height > 0)) return null;
-                const col = clamp(Math.floor((e.clientX - rect.left) / (rect.width / term.cols)), 0, term.cols - 1);
-                const row = clamp(Math.floor((e.clientY - rect.top) / (rect.height / term.rows)), 0, term.rows - 1);
-                return { x: col, y: term.buffer.active.viewportY + row };
-            };
-            const shouldIntercept = (term, e) => {
-                if (!term || e.pointerType !== "mouse" || e.button !== 0) return false;
-                if (typeof term.select !== "function") return false;
-                if (!term.element || typeof term.element.getBoundingClientRect !== "function") return false;
-                const mode = term.modes && term.modes.mouseTrackingMode;
-                return mode === "vt200" || mode === "drag" || mode === "any";
-            };
-            const activeTerm = () => {
-                const session = getActiveTerminalSession();
-                return session && session.term;
-            };
-            container.addEventListener("pointerdown", (e) => {
-                const term = activeTerm();
-                if (!shouldIntercept(term, e)) return;
-                const cell = cellFromEvent(term, e);
-                if (!cell) return;
-                e.preventDefault();
-                e.stopPropagation();
-                if (typeof term.focus === "function") term.focus();
-                if (typeof container.setPointerCapture === "function") {
-                    try { container.setPointerCapture(e.pointerId); } catch (err) { /* capture is a safety net, not a gate */ }
-                }
-                drag = { pointerId: e.pointerId, term, startX: cell.x, startY: cell.y, downClientX: e.clientX, downClientY: e.clientY, downShiftKey: !!e.shiftKey, downCtrlKey: !!e.ctrlKey, downAltKey: !!e.altKey, downMetaKey: !!e.metaKey, selected: false };
-            }, true);
-            container.addEventListener("pointermove", (e) => {
-                if (!drag) return;
-                if (e.pointerId !== drag.pointerId || e.pointerType !== "mouse" || !(e.buttons & 1)) return;
-                if (activeTerm() !== drag.term) { drag = null; return; }
-                e.preventDefault();
-                e.stopPropagation();
-                const cell = cellFromEvent(drag.term, e);
-                if (!cell) return;
-                if (cell.x === drag.startX && cell.y === drag.startY) return;
-                let sx = drag.startX;
-                let sy = drag.startY;
-                let ex = cell.x;
-                let ey = cell.y;
-                if (ey < sy || (ey === sy && ex < sx)) {
-                    const tx = sx; sx = ex; ex = tx;
-                    const ty = sy; sy = ey; ey = ty;
-                }
-                const length = (ey - sy) * drag.term.cols + (ex - sx) + 1;
-                drag.selected = true;
-                drag.term.select(sx, sy, length);
-            }, true);
-            const handlePointerUp = (e) => {
-                if (!drag || e.pointerId !== drag.pointerId) return;
-                const finished = drag;
-                drag = null;
-                e.preventDefault();
-                e.stopPropagation();
-                if (finished.selected) return; // keep the selection; send nothing
-                // Plain click: replay the intercepted press/release through
-                // term.element's existing MouseEvent entry, at the recorded
-                // down coordinates and the release coordinates.
-                const el = finished.term && finished.term.element;
-                if (el && typeof el.dispatchEvent === "function" && typeof MouseEvent === "function") {
-                    el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: finished.downClientX, clientY: finished.downClientY, shiftKey: finished.downShiftKey, ctrlKey: finished.downCtrlKey, altKey: finished.downAltKey, metaKey: finished.downMetaKey }));
-                    el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, button: 0, buttons: 0, clientX: e.clientX, clientY: e.clientY, shiftKey: !!e.shiftKey, ctrlKey: !!e.ctrlKey, altKey: !!e.altKey, metaKey: !!e.metaKey }));
-                }
-            };
-            const endDrag = (e) => {
-                if (drag && e.pointerId === drag.pointerId) drag = null;
-            };
-            container.addEventListener("pointerup", handlePointerUp, true);
-            container.addEventListener("pointercancel", endDrag, true);
-            // Safety net: a pointerup/cancel outside the container still
-            // runs the up/cancel logic when capture failed. The first
-            // capture-phase invocation wins because it clears drag.
-            document.addEventListener("pointerup", handlePointerUp, true);
-            document.addEventListener("pointercancel", endDrag, true);
-        }
-
         // --- Terminal quick-keys panel (issue #100 input gap, R18–R20) ---
 
         // R20 byte table (PRD-CHANGE §3.6): the built-in key set v1. The
@@ -6590,8 +6478,6 @@
             initVisualViewportHandling();
             // R17: terminal touch-scroll mapping + the touchmove page lock.
             initTerminalTouchScroll();
-            // issue #177 T8: mouse drag selection while mouse reporting is on.
-            initTerminalMouseSelect();
             // issue #116: the same page lock, extended past #terminal-container.
             initShellScrollLock();
             refresh();

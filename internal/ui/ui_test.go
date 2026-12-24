@@ -2519,13 +2519,6 @@ func TestQuickKeysAnchors(t *testing.T) {
 	if !strings.Contains(viewportFn, "term.buffer.active") || !strings.Contains(viewportFn, "translateToString(true)") {
 		t.Fatal("GET / extractViewportText must read term.buffer.active and translateToString(true) (issue #100 R22)")
 	}
-	// issue #177 T8: mouse drag selection while mouse reporting is on.
-	if !strings.Contains(bodyText, "function initTerminalMouseSelect") {
-		t.Fatal("GET / should include function initTerminalMouseSelect (issue #177 T8)")
-	}
-	if !strings.Contains(bodyText, "initTerminalMouseSelect();") {
-		t.Fatal("GET / init() must call initTerminalMouseSelect() (issue #177 T8)")
-	}
 }
 
 // TestIndexHTMLHasNoReasonixEntryPoint pins the issue #160 UI removal: the
