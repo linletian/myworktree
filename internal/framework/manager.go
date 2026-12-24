@@ -407,6 +407,12 @@ func (m *Manager) Stop(id string) error {
 	if !ok {
 		return nil
 	}
+	// Best-effort: persist "stopping" before signalling the kind so API
+	// clients observe the intermediate state. A failed write must not
+	// skip the signal, cancel, wait, or final "stopped" cleanup below.
+	if err := m.setStatus(id, StatusStopping.String(), ""); err != nil {
+		m.logf("Stop(%s): stopping write failed: %v", id, err)
+	}
 	k, err := m.Registry.Get(ri.handle.KindName)
 	if err == nil {
 		if err := k.Stop(ri.handle, m.stopGraceSeconds); err != nil {
@@ -742,6 +748,16 @@ func (m *Manager) persistNewInstance(inst store.ManagedInstance) error {
 
 func (m *Manager) setStatus(id, status, lastErr string) error {
 	return m.updateStore(id, func(inst *store.ManagedInstance) error {
+		// Stopping guard: once Stop has persisted "stopping", a
+		// concurrent watcher/probe must not resurrect the record as
+		// starting/running/unhealthy. Check the freshly loaded record
+		// on every optimistic-concurrency retry, not just at entry.
+		// Terminal writes (stopped/failed/exited) still land; Manager.Stop
+		// converges the record to "stopped" last.
+		if inst.Status == StatusStopping.String() &&
+			(status == StatusStarting.String() || status == StatusRunning.String() || status == StatusUnhealthy.String()) {
+			return fmt.Errorf("setStatus(%s): refusing %q while instance is stopping", id, status)
+		}
 		inst.Status = status
 		if lastErr != "" {
 			inst.LastError = lastErr

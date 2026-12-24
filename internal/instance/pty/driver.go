@@ -80,6 +80,14 @@ type Handle struct {
 
 	cancel context.CancelFunc
 	wg     *sync.WaitGroup
+
+	// exited is closed by wait() once cmd.Wait() returns, i.e. once the
+	// child has exited and been reaped. Stop selects on it instead of
+	// returning after signalling, so the persisted "stopping" state
+	// (framework.Manager.Stop) spans the real process-exit window.
+	// Spawn always initialises it; handles built outside Spawn leave it
+	// nil and Stop falls back to signal-and-return.
+	exited chan struct{}
 }
 
 // blob is the persisted blob schema. PTY has no kind-private state
@@ -148,6 +156,7 @@ func (d Driver) Spawn(ctx context.Context, params framework.SpawnParams) (framew
 		modes:  newModeTracker(),
 		cancel: cancel,
 		wg:     wg,
+		exited: make(chan struct{}),
 	}
 
 	ready := framework.NewReadySignal()
@@ -211,19 +220,85 @@ func (h *Handle) SendInput(input string) error {
 	return err
 }
 
-// Stop terminates the PTY's process.
+// Stop timeouts. Package-level variables (not constants) so tests can
+// shrink them without waiting out the production grace/reap windows;
+// production values are the contract documented in docs/API.md and
+// docs/ARCHITECTURE.md.
+var (
+	// stopGraceDefault bounds the SIGTERM grace when graceSeconds <= 0.
+	// Manager passes its configured grace (5s by default), which takes
+	// precedence; this only guards a zero/negative caller.
+	stopGraceDefault = 5 * time.Second
+	// stopReapTimeout bounds the wait for exited after SIGKILL. SIGKILL
+	// cannot be caught, so this only covers pathological reap stalls.
+	stopReapTimeout = 2 * time.Second
+)
+
+// signalProcessGroup sends sig to the child's process group (pty.Start
+// makes the child a session/process-group leader, so -pid reaches its
+// descendants too), falling back to the child pid alone. ESRCH means
+// the target is already gone and is reported as such rather than as a
+// failure to fall back on.
+func signalProcessGroup(pid int, sig syscall.Signal) error {
+	if err := syscall.Kill(-pid, sig); err == nil {
+		return nil
+	} else if errors.Is(err, syscall.ESRCH) {
+		return err
+	} else if p, perr := os.FindProcess(pid); perr == nil {
+		if serr := p.Signal(sig); serr == nil {
+			return nil
+		} else if errors.Is(serr, syscall.ESRCH) {
+			return serr
+		} else {
+			return fmt.Errorf("pty: signal %v to pid %d: %w", sig, pid, serr)
+		}
+	} else {
+		return fmt.Errorf("pty: signal %v to pid %d: %w", sig, pid, err)
+	}
+}
+
+// Stop terminates the PTY's process and waits for it to exit.
+//
+// Sequence: SIGTERM to the process group, then wait up to the grace
+// period (graceSeconds, falling back to stopGraceDefault) for exited.
+// On grace expiry, SIGKILL to the same process group, then wait up to
+// stopReapTimeout for the reap. A KILL delivery failure or a reap
+// timeout returns an error; framework.Manager.Stop logs it best-effort
+// and still converges the record to "stopped", so a returned error
+// does NOT guarantee the process has exited. A nil exited channel
+// (handle built outside Spawn) preserves the old signal-and-return
+// behaviour since there is no wait goroutine to observe.
 func (d Driver) Stop(handle framework.Handle, graceSeconds int) error {
 	h := mustHandle(handle)
 	if h.cmd == nil || h.cmd.Process == nil {
 		return nil
 	}
 	pid := h.cmd.Process.Pid
-	if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
-		if p, perr := os.FindProcess(pid); perr == nil {
-			_ = p.Signal(syscall.SIGTERM)
-		}
+	if h.exited == nil {
+		_ = signalProcessGroup(pid, syscall.SIGTERM)
+		return nil
 	}
-	return nil
+	// Delivery errors on TERM (including ESRCH: already gone) are not
+	// fatal: the exited wait below settles whether the process left.
+	_ = signalProcessGroup(pid, syscall.SIGTERM)
+	grace := stopGraceDefault
+	if graceSeconds > 0 {
+		grace = time.Duration(graceSeconds) * time.Second
+	}
+	select {
+	case <-h.exited:
+		return nil
+	case <-time.After(grace):
+	}
+	if err := signalProcessGroup(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return fmt.Errorf("pty: SIGKILL to pid %d: %w", pid, err)
+	}
+	select {
+	case <-h.exited:
+		return nil
+	case <-time.After(stopReapTimeout):
+		return fmt.Errorf("pty: pid %d not reaped within %s after SIGKILL", pid, stopReapTimeout)
+	}
 }
 
 // Status reports the PTY's current state.
@@ -356,6 +431,12 @@ func (h *Handle) pumpLogs() {
 func (h *Handle) wait(ctx context.Context) {
 	defer h.wg.Done()
 	_ = h.cmd.Wait()
+	// Signal Stop that the child is exited and reaped. wait runs exactly
+	// once per handle (Spawn), so this close is exactly-once; nil-guarded
+	// for handles built outside Spawn.
+	if h.exited != nil {
+		close(h.exited)
+	}
 	h.cancel()
 }
 

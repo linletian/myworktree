@@ -463,7 +463,7 @@ Response (201):
 { "id":"...","pid":123,"status":"starting","created_at":"...","kind":"pty" }
 ```
 
-**`status` is `starting`, not `running`.** Start returns as soon as the process is spawned; the record is persisted as `starting` and flipped to `running` on the kind's ready signal by a separate goroutine, so the `201` body — and any `GET /api/instances` issued immediately afterwards — legitimately reports `starting`. The full status vocabulary is `starting` / `running` / `unhealthy` / `stopping` / `stopped` / `failed` / `exited` (`internal/framework/status.go`); see `docs/ARCHITECTURE.md` §5.3 for how the UI buckets them. Clients MUST NOT treat "not `running`" as "stopped": a `starting` instance is alive and accepts I/O.
+**`status` is `starting`, not `running`.** Start returns as soon as the process is spawned; the record is persisted as `starting` and flipped to `running` on the kind's ready signal by a separate goroutine, so the `201` body — and any `GET /api/instances` issued immediately afterwards — legitimately reports `starting`. The full status vocabulary is `starting` / `running` / `unhealthy` / `stopping` / `stopped` / `failed` / `exited` (`internal/framework/status.go`); see `docs/ARCHITECTURE.md` §5.3 for how the UI buckets them. `stopping` is also a persisted transitional state: after Stop locates an in-memory running handle and before teardown converges to `stopped`, `GET /api/instances` can return `stopping`. Clients MUST NOT treat "not `running`" as "stopped": a `starting` instance is alive and accepts I/O, and a `stopping` instance is pending rather than terminal until its final state is persisted.
 
 **Error: log buffer budget exceeded (`503 Service Unavailable`)**
 
@@ -542,6 +542,17 @@ Body:
 { "id": "<instanceId>" }
 ```
 
+- When the instance has an in-memory running handle, the manager best-effort persists `stopping` before invoking the kind's Stop, then cancels and waits for the lifecycle before persisting `stopped` and removing the handle. With no running handle, Stop returns successfully without a status write.
+- While teardown is in progress, `GET /api/instances` can report `stopping`. This is a pending state, not confirmation that the process has exited; the same record subsequently converges to `stopped`, including when the process exits during the Stop call.
+- A kind Stop error is logged and teardown still proceeds best-effort to `stopped`. Failure to persist the intermediate `stopping` write likewise does not skip signaling or cleanup.
+- PTY Stop itself waits for the process: it sends SIGTERM to the process group, waits up to the grace period (5 seconds by default), escalates to SIGKILL, and then waits up to 2 seconds for the reap. If SIGKILL delivery or the reap fails, the kind Stop returns an error — but teardown still converges to `stopped`, so a `stopped` record after a failed PTY Stop does not guarantee the process has exited. Other kinds keep their own Stop semantics.
+- Observing `stopping` requires a read to overlap the teardown window, which for PTY now spans the real exit/reap wait rather than a single signal; a process that exits instantly on SIGTERM can still settle between polls.
+
+Response (200):
+```json
+{ "status": "ok" }
+```
+
 ### Restart
 `POST /api/instances/restart`
 
@@ -550,8 +561,9 @@ Body:
 { "id": "<instanceId>" }
 ```
 
+- `running`, `starting`, `unhealthy`, and `stopping` instances are rejected with HTTP 400 before Start/Spawn; no replacement process is created. In particular, wait for a `stopping` instance to reach `stopped` before retrying Restart.
 - Creates a new instance with the same worktree + tag/command.
-- If the old instance is not running, it will be deleted automatically.
+- After an allowed Restart succeeds, the old instance is deleted automatically.
 - The old instance record is linked to the new one via `restarted_to` / `restarted_from`.
 
 ### Send input
