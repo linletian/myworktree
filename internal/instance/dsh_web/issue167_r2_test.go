@@ -197,7 +197,7 @@ func buildForkingDshWrapper(t *testing.T, mockBin string) string {
 func TestIssue167R2ManagerRestartReapsOldTree(t *testing.T) {
 	mockBin := buildMockDsh(t)
 	wrapper := buildForkingDshWrapper(t, mockBin)
-	mgr, _ := newTestManager(t, wrapper)
+	mgr, wtPath := newTestManager(t, wrapper)
 	inst, err := mgr.Start(context.Background(), framework.StartParams{
 		WorktreeID: "wt1", Kind: "dsh-web", Name: "r2-tree",
 	})
@@ -232,11 +232,18 @@ func TestIssue167R2ManagerRestartReapsOldTree(t *testing.T) {
 		t.Fatalf("second Start: %v", err)
 	}
 	// LIFO: this cleanup runs before the t.TempDir cleanups. It
-	// waits for the new leader AND every captured descendant, and
-	// retains a leader-only path if newDesc was never captured.
+	// waits for both leaders AND every captured descendant, retains
+	// a leader-only path if newDesc was never captured, and removes
+	// the store/driver temp dirs with a bounded retry before
+	// t.TempDir's own RemoveAll runs. That absorbs late background
+	// state.json.lock / state.json.tmp writes (SaveWithVersion uses
+	// os.MkdirAll + temp rename) after leader/descendant reap under
+	// cold-cache parallel load, which otherwise race RemoveAll's
+	// readdir/rmdir into ENOTEMPTY.
 	var newPID int
 	var newDesc []int
 	t.Cleanup(func() {
+		_ = mgr.Stop(inst.ID)
 		if newPID == 0 {
 			if g, gerr := mgr.Get(inst2.ID); gerr == nil {
 				newPID = g.PID
@@ -247,6 +254,27 @@ func TestIssue167R2ManagerRestartReapsOldTree(t *testing.T) {
 			waitDead167(t, newPID)
 			for _, d := range newDesc {
 				waitDead167(t, d)
+			}
+		}
+		// Pre-remove t.TempDir-managed store/data dirs within a bounded
+		// window; t.TempDir's subsequent RemoveAll on an absent path is a no-op.
+		for _, dir := range []string{mgr.DataDir, filepath.Dir(wtPath)} {
+			if dir == "" {
+				continue
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				err := os.RemoveAll(dir)
+				if err == nil {
+					if _, statErr := os.Stat(dir); os.IsNotExist(statErr) {
+						break
+					}
+				}
+				if time.Now().After(deadline) {
+					t.Logf("cleanup: %s still settling after 3s (last err=%v)", dir, err)
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
 			}
 		}
 	})
