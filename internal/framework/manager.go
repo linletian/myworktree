@@ -478,27 +478,32 @@ func (m *Manager) spawnCommitted(inst store.ManagedInstance, op *startOperation,
 	// watcher ends without waiting for ready/timeout.
 	m.recheckTerminalDone(id, ri)
 
-	// A Stop may have entered stopping in the window between the
-	// cancellation check and registration. If so, hand the handle
-	// to the stopOperation instead of letting the watcher race it.
+	// A Stop or failure teardown may have entered stopping — or an early
+	// exit/failure fact may have already landed a terminal row — in the
+	// window before handle registration / SetPublishers. If so, hand the
+	// handle to the unique stopOperation instead of letting a watcher run
+	// on an already-leaving/terminal row and drop a still-live handle.
 	if current, gerr := m.Get(id); gerr == nil {
-		if st, perr := ParseStatus(current.Status); perr == nil && st == StatusStopping {
-			intent := TerminationIntent(current.TerminationIntent)
-			if !intent.IsValid() {
-				// Exit-park placeholder (empty intent): an exit
-				// fact already occurred for this generation, so
-				// never invent a user_stop signal on it.
-				ri.cancel()
-				m.removeRunning(id, ri)
-				op.complete(m)
-				_ = m.convergeParkedStoppingExit(id)
-				return inst, nil
-			}
-			if sop, _, serr := m.ensureStopOperation(id, op.generation, handle, intent, "", ri, false); serr == nil {
-				_ = m.waitFirstAttempt(sop)
+		if st, perr := ParseStatus(current.Status); perr == nil && (st == StatusStopping || IsTerminal(st)) {
+			// Hand the handle (and ri) to the unique stopOperation: never
+			// remove/drop a non-zero handle without reclaiming it.
+			// runStopAttempt checks k.Status(handle) first — already-exited
+			// handle skips Kind.Stop and finalizes cleanly; still-live handle
+			// is reclaimed by Kind.Stop. Persisted stopping intent is kept
+			// (empty-intent park finalizes via writeExitDirect). Never
+			// swallow attempt errors or return stale starting status.
+			sop, serr := m.ensureReclaimOnCurrentRecord(id, op.generation, handle, ri, TerminationIntent(current.TerminationIntent), "")
+			var attemptErr error
+			if serr != nil {
+				attemptErr = serr
+			} else {
+				attemptErr = m.waitFirstAttempt(sop)
 			}
 			op.complete(m)
-			return inst, nil
+			if fresh, ferr := m.Get(id); ferr == nil {
+				inst = fresh
+			}
+			return inst, attemptErr
 		}
 	}
 
@@ -779,12 +784,21 @@ func (m *Manager) Stop(id string) error {
 	ri, ok := m.running[id]
 	m.mu.Unlock()
 	unlock()
-	// Exit-persist park (stopping with missing/invalid intent): the
-	// process has already exited and only the final state write is
-	// unconfirmed. Complete or bounded-wait that write via the unique
-	// persist-retry owner — never signal or Spawn again (PLAN §1.3).
+	// Exit-persist park (stopping with missing/invalid intent). Never assume
+	// the process is gone solely from the marker: if a handle is still
+	// registered, hand it to the stopOperation (k.Status-gated reclaim) so a
+	// live handle is stopped and an exited handle gets zero signals. Only a
+	// park with NO handle and NO in-flight startOperation (checked above)
+	// uses pure persist convergence — never signalling or Spawning again.
 	if cur, gerr := m.Get(id); gerr == nil {
 		if st, perr := ParseStatus(cur.Status); perr == nil && st == StatusStopping && !TerminationIntent(cur.TerminationIntent).IsValid() {
+			if ok && ri != nil {
+				sop, serr := m.ensureReclaimOnCurrentRecord(id, ri.generation, ri.handle, ri, "", "")
+				if serr != nil {
+					return serr
+				}
+				return m.waitFirstAttemptBounded(sop)
+			}
 			return m.convergeParkedStoppingExit(id)
 		}
 	}

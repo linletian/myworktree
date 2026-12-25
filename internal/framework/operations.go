@@ -118,46 +118,44 @@ func (m *Manager) stopStartOperation(op *startOperation) error {
 			return ErrStopInProgress
 		}
 	}
+	parkedIntent := false
 	if inst, gerr := m.Get(op.id); gerr == nil && inst.Status == StatusStopping.String() &&
 		!TerminationIntent(inst.TerminationIntent).IsValid() {
-		// Exit-park placeholder committed while Spawn was still in
-		// flight: cancel the start context, never map the empty intent
-		// to a fresh user_stop signal, and converge the exit persist.
-		op.cancelOp()
-		return m.convergeParkedStoppingExit(op.id)
+		// Exit-persist park committed while startOperation is still
+		// registered: NEVER write terminal directly here. Spawn may still
+		// return a live late handle; the Start owner keeps handover
+		// responsibility (PLAN §2.2). Cancel and bound-wait <-op.done below.
+		parkedIntent = true
 	}
-	if intent, ierr := m.intentForStop(op.id); ierr == nil {
-		if err := m.enterStoppingOnce(op.id, op.generation, intent, ""); err != nil &&
-			!errors.Is(err, ErrLifecycleAlreadyTerminal) &&
-			!errors.Is(err, ErrStaleLifecycleGeneration) {
-			if !errors.Is(err, ErrInvalidLifecycleTransition) {
-				return err
-			}
-			// A concurrent teardown / Stop may have committed stopping
-			// with a different valid intent while this Start cancel was
-			// in flight. Persisted intent wins: fall through to cancel
-			// and bounded-join that teardown below (never retry its
-			// failed attempt from this join). Non-stopping states and
-			// unreadable records surface a structured invalid-state 409
-			// rather than a bare ErrInvalidLifecycleTransition.
-			inst, gerr := m.Get(op.id)
-			if gerr != nil {
-				return err
-			}
-			if st, perr := ParseStatus(inst.Status); perr != nil || st != StatusStopping {
-				return &InvalidInstanceStateError{ID: op.id, Status: inst.Status}
-			}
-			if !TerminationIntent(inst.TerminationIntent).IsValid() {
-				op.cancelOp()
-				return m.convergeParkedStoppingExit(op.id)
+	if !parkedIntent {
+		if intent, ierr := m.intentForStop(op.id); ierr == nil {
+			if err := m.enterStoppingOnce(op.id, op.generation, intent, ""); err != nil &&
+				!errors.Is(err, ErrLifecycleAlreadyTerminal) &&
+				!errors.Is(err, ErrStaleLifecycleGeneration) {
+				if !errors.Is(err, ErrInvalidLifecycleTransition) {
+					return err
+				}
+				// A concurrent teardown / Stop may have committed stopping
+				// with a different intent (valid or empty park) while this
+				// Start cancel was in flight. Persisted intent wins: fall
+				// through to cancel and bounded handover below (never retry
+				// its failed attempt from this join). Non-stopping states
+				// and unreadable records surface structured 409.
+				inst, gerr := m.Get(op.id)
+				if gerr != nil {
+					return err
+				}
+				if st, perr := ParseStatus(inst.Status); perr != nil || st != StatusStopping {
+					return &InvalidInstanceStateError{ID: op.id, Status: inst.Status}
+				}
 			}
 		}
 	}
 	op.cancelOp()
 	select {
 	case <-op.done:
-		// done only means Start handover ended (and the Start owner
-		// already waited on the first reclaim attempt). Report THAT
+		// done means Start handover ended (the Start owner already waited
+		// on the first reclaim attempt for any late handle). Report THAT
 		// attempt's outcome — never send retryCh here, which would
 		// turn a first Kind.Stop failure into an unrequested second
 		// signal (PLAN §2.3: only an explicit Stop retry after a
@@ -168,16 +166,24 @@ func (m *Manager) stopStartOperation(op *startOperation) error {
 		if inst, gerr := m.Get(op.id); gerr == nil {
 			if st, perr := ParseStatus(inst.Status); perr == nil && st == StatusStopping {
 				intent := TerminationIntent(inst.TerminationIntent)
-				if !intent.IsValid() {
-					return m.convergeParkedStoppingExit(op.id)
-				}
 				m.mu.Lock()
 				ri, ok := m.running[op.id]
 				m.mu.Unlock()
-				if ok && ri.generation == op.generation {
-					if sop, _, serr := m.ensureStopOperation(op.id, op.generation, ri.handle, intent, "", ri, false); serr == nil {
-						return m.waitFirstAttemptBounded(sop)
+				if ok && ri != nil && ri.generation == op.generation {
+					// Handle registered and handover ended: run through
+					// stopOperation (k.Status-gated) for both valid intent
+					// and empty-intent exit park.
+					sop, serr := m.ensureReclaimOnCurrentRecord(op.id, op.generation, ri.handle, ri, intent, "")
+					if serr != nil {
+						return serr
 					}
+					return m.waitFirstAttemptBounded(sop)
+				}
+				if !intent.IsValid() {
+					// op.done closed (no late handle can still come from
+					// startOperation) and no handle registered: pure
+					// exit-persist convergence is safe now.
+					return m.convergeParkedStoppingExit(op.id)
 				}
 			}
 		}
@@ -490,6 +496,17 @@ func (m *Manager) runStopAttempt(op *stopOperation, att *stopAttempt) error {
 }
 
 func (m *Manager) finalizeStopAttempt(op *stopOperation) error {
+	// Exit-persist park: a stopping record with empty/invalid persisted
+	// intent cannot be resolved by arbitrateStatus (ResolveStoppingExit("")
+	// returns an error and ensureFinalizeRetry would retry it forever).
+	// Persist via writeExitDirect instead — it lands exited for an empty
+	// intent park, or resolves by intent if a valid one was committed
+	// meanwhile, and clears StopAttemptFailed on success.
+	if inst, gerr := m.Get(op.id); gerr == nil {
+		if st, perr := ParseStatus(inst.Status); perr == nil && st == StatusStopping && !TerminationIntent(inst.TerminationIntent).IsValid() {
+			return m.finalizeParkedExitPersist(op, inst.ExitCode)
+		}
+	}
 	fallback := StatusStopped
 	if op.intent == TerminationIntentFailureTeardown {
 		fallback = StatusFailed
@@ -525,6 +542,47 @@ func (m *Manager) ensureFinalizeRetry(op *stopOperation, fallback Status) {
 		m.finishStopOperation(op)
 		return nil
 	})
+}
+
+// finalizeParkedExitPersist persists the terminal exit row for a
+// stopping record that carries the empty-intent park placeholder.
+// A failed persist leaves StopAttemptFailed untouched (false on exit
+// parks — it is not a failed stop-attempt signal) and merges into the
+// single persistence-retry owner, which calls finishStopOperation once
+// the write lands. Success returns nil so runStopOperation joins the
+// watcher (if any) and runs finishStopOperation itself.
+func (m *Manager) finalizeParkedExitPersist(op *stopOperation, exitCode int) error {
+	writeExit := func() error {
+		err := m.writeExitDirect(op.id, op.generation, exitCode)
+		if errors.Is(err, ErrLifecycleAlreadyTerminal) || errors.Is(err, ErrStaleLifecycleGeneration) ||
+			errors.Is(err, ErrInstanceNotFound) {
+			return nil // already terminal / dropped by another path
+		}
+		return err
+	}
+	err := writeExit()
+	if err == nil {
+		m.closeDoneFor(op.id, op.generation)
+		return nil
+	}
+	if errors.Is(err, ErrInvalidLifecycleTransition) {
+		return err // non-retryable source state; never loop on it
+	}
+	m.logf("lifecycle: exit-park finalize persist failed id=%s: %v", op.id, err)
+	m.ensurePersistRetry(op.id, op.generation, func() error {
+		if !m.generationMatches(op.id, op.generation) {
+			return nil
+		}
+		if err := writeExit(); err != nil {
+			if errors.Is(err, ErrInvalidLifecycleTransition) {
+				return nil
+			}
+			return err
+		}
+		m.finishStopOperation(op)
+		return nil
+	})
+	return err
 }
 
 // clearStopAttemptFailed persist-clears StopAttemptFailed before an
@@ -611,6 +669,34 @@ func (m *Manager) beginFailureTeardown(id string, generation uint64, handle Hand
 // published as running and never registered as a navigable proxy.
 // The Start owner waits only for the first teardown attempt; a
 // failed attempt leaves the stopOperation for explicit retry.
+// ensureReclaimOnCurrentRecord hands a non-zero handle to the unique
+// stopOperation for id, choosing intent/needsPersist from the CURRENT
+// persisted record so the handle is never dropped and persist never
+// collides with an already-written stopping intent:
+//   - stopping (valid intent): that persisted intent, needsPersist=false
+//   - stopping (empty/invalid intent, exit-persist park): intent="", needsPersist=false
+//     (runStopAttempt checks k.Status(handle) first — already-exited handle
+//     skips Kind.Stop and lands via writeExitDirect; live handle is stopped)
+//   - already terminal: needsPersist=false with persisted intent — a live
+//     handle still gets Kind.Stop, an exited handle finishes with no signal
+//     and finalizeTerminal is a no-op on terminal records
+//   - any other non-terminal state: fallbackIntent with needsPersist=true
+//     (initial stopping persist must land before any signal).
+func (m *Manager) ensureReclaimOnCurrentRecord(id string, generation uint64, handle Handle, ri *runningInstance, fallbackIntent TerminationIntent, reason string) (*stopOperation, error) {
+	intent := fallbackIntent
+	needsPersist := true
+	if cur, gerr := m.Get(id); gerr == nil {
+		if st, perr := ParseStatus(cur.Status); perr == nil {
+			if st == StatusStopping || IsTerminal(st) {
+				intent = TerminationIntent(cur.TerminationIntent)
+				needsPersist = false
+			}
+		}
+	}
+	sop, _, err := m.ensureStopOperation(id, generation, handle, intent, reason, ri, needsPersist)
+	return sop, err
+}
+
 func (m *Manager) reclaimLateHandle(inst store.ManagedInstance, op *startOperation, handle Handle, returnErr error) (store.ManagedInstance, error) {
 	intent := TerminationIntentFailureTeardown
 	reason := ""
@@ -624,20 +710,34 @@ func (m *Manager) reclaimLateHandle(inst store.ManagedInstance, op *startOperati
 		}
 	}
 	if err := m.enterStoppingOnce(inst.ID, op.generation, intent, reason); err != nil {
-		if errors.Is(err, ErrLifecycleAlreadyTerminal) || errors.Is(err, ErrStaleLifecycleGeneration) {
+		if errors.Is(err, ErrLifecycleAlreadyTerminal) {
+			// The store row is already terminal, but we are holding a
+			// non-zero handle: never drop a possibly-live process here.
+			// stopOperation checks k.Status(handle) — skips Kind.Stop if
+			// the process really exited, signals and reclaims if it is
+			// still alive — and leaves the terminal status untouched.
+			if handle.Unwrap() != nil {
+				if sop, serr := m.ensureReclaimOnCurrentRecord(inst.ID, op.generation, handle, nil, intent, reason); serr == nil {
+					_ = m.waitFirstAttempt(sop)
+				}
+			}
 			op.complete(m)
 			return inst, returnErr
 		}
-		// A concurrent teardown committed stopping with a different
-		// valid intent (e.g. failure_teardown vs start_cancel) before
-		// this late handle handed over. The persisted intent wins and
-		// stopping is already durable — adopt that intent with
-		// needsPersist=false instead of spawning a stopOperation that
-		// retries an impossible mismatched-intent persist forever.
+		if errors.Is(err, ErrStaleLifecycleGeneration) {
+			op.complete(m)
+			return inst, returnErr
+		}
+		// Record is already stopping with a different intent — either a
+		// different valid intent (failure_teardown vs start_cancel) or the
+		// empty-intent exit-park placeholder. Persisted intent wins and
+		// stopping is already durable: adopt via stopOperation with
+		// needsPersist=false (never retry a mismatched persist loop, never
+		// map an empty park intent to a fresh enterStoppingOnce signal).
 		if errors.Is(err, ErrInvalidLifecycleTransition) {
-			if cur, gerr := m.Get(inst.ID); gerr == nil && cur.Status == StatusStopping.String() {
-				if persisted := TerminationIntent(cur.TerminationIntent); persisted.IsValid() {
-					sop, _, serr := m.ensureStopOperation(inst.ID, op.generation, handle, persisted, reason, nil, false)
+			if cur, gerr := m.Get(inst.ID); gerr == nil {
+				if st, perr := ParseStatus(cur.Status); perr == nil && st == StatusStopping {
+					sop, serr := m.ensureReclaimOnCurrentRecord(inst.ID, op.generation, handle, nil, intent, reason)
 					if serr == nil {
 						_ = m.waitFirstAttempt(sop)
 					}
