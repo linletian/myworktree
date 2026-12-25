@@ -3687,3 +3687,139 @@ contract("contract: Restart 400 refreshes and follows replacements to new failed
     }
   }
 });
+// Contract owner: PR review (unified Delete convergence, PLAN §3.3/§4.2, API.md)
+contract("contract: Delete operation disables on pending and converges 409/404/410 without alert or re-delete", "T22+T23", async () => {
+  const checker = makeChecker();
+
+  // 1. Pending dedup + synchronous Delete button disable + confirm=false guard.
+  {
+    const h = await createHarness();
+    try {
+      const a = makeInstance("del-pend-a", "dsh-web", "stopped");
+      const b = makeInstance("del-pend-b", "dsh-web", "running");
+      h.setSnapshot([a, b], {}, 1);
+      h.seed([a, b], a.id);
+      await h.select(a.id);
+
+      h.setConfirmResult(false);
+      await h.call("deleteInstance()");
+      checker.check(() => assert.equal(countRequests(h, "POST", "/api/instances/delete"), 0, "cancelled confirm sends no Delete POST"));
+      checker.check(() => assert.equal(h.readPending().present, false, "cancelled confirm establishes no pending"));
+
+      h.setConfirmResult(true);
+      const handle = h.controller.holdNext("POST", "/api/instances/delete");
+      const p1 = h.call("deleteInstance()");
+      p1.catch(() => {});
+      await settle(5);
+      const pend = h.readPending();
+      checker.check(() => assert.equal(pend.present, true, "confirmed Delete establishes pendingAction"));
+      checker.check(() => assert.ok(pend.action === "delete" && pend.id === a.id, "delete pending carries action delete and target ID"));
+      const delBtn = h.document.getElementById("instance-actions").querySelectorAll("button").find((btn) => (btn.textContent || "").trim() === "Delete");
+      checker.check(() => assert.ok(delBtn && buttonEnabled(delBtn) === false, "Delete button is disabled while delete pending"));
+
+      // Duplicate deleteOperation for same ID while in flight merges into same promise (one POST).
+      const dupResult = h.call(`deleteOperation(${JSON.stringify(a.id)})`);
+      await settle(5);
+      checker.check(() => assert.equal(countRequests(h, "POST", "/api/instances/delete"), 1, "duplicate delete merges into one POST"));
+
+      h.setSnapshot([b], {}, 2);
+      handle.resolve({ status: "ok" });
+      await p1;
+      await dupResult;
+      await settle(20);
+      checker.check(() => assert.equal(h.readPending().present, false, "Delete completion releases pending"));
+      checker.check(() => assert.equal(h.alerts.length, 0, "successful Delete has no alert"));
+      checker.check(() => assert.equal(h.get("state.activeInst"), b.id, "deleted active row auto-selects surviving instance after refresh"));
+      checker.assertClean("Delete pending and confirm guard");
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+
+  // 2. Cross-tab 404 (already deleted elsewhere): refresh convergence, no alert.
+  {
+    const h = await createHarness();
+    try {
+      const a = makeInstance("del-404-a", "dsh-web", "stopped");
+      const b = makeInstance("del-404-b", "dsh-web", "stopped");
+      h.setSnapshot([a, b], {}, 1);
+      h.seed([a, b], a.id);
+      await h.select(a.id);
+      const handle = h.controller.holdNext("POST", "/api/instances/delete");
+      const p = h.call("deleteInstance()");
+      p.catch(() => {});
+      await settle(5);
+      h.setSnapshot([b], {}, 2);
+      const listBefore = countInstanceListGET(h);
+      handle.resolve({ error: "not found" }, 404);
+      await p;
+      await settle(20);
+      checker.check(() => assert.equal(h.alerts.length, 0, "Delete 404 (already deleted) does not alert"));
+      checker.check(() => assert.ok(countInstanceListGET(h) > listBefore, "Delete 404 triggers refresh"));
+      checker.check(() => assert.equal(h.get("state.activeInst"), b.id, "Delete 404 converges selection to surviving row"));
+      checker.assertClean("Delete 404 convergence");
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+
+  // 3. Cross-tab 409 (status changed, e.g. running again): refresh convergence, keep row selected, no alert.
+  {
+    const h = await createHarness();
+    try {
+      const a = makeInstance("del-409-a", "dsh-web", "stopped");
+      h.setSnapshot([a], {}, 1);
+      h.seed([a], a.id);
+      await h.select(a.id);
+      const handle = h.controller.holdNext("POST", "/api/instances/delete");
+      const p = h.call("deleteInstance()");
+      p.catch(() => {});
+      await settle(5);
+      h.setSnapshot([makeInstance(a.id, a.kind, "running")], {}, 2);
+      handle.resolve({ error: "invalid_instance_state", id: a.id, status: "running" }, 409);
+      await p;
+      await settle(20);
+      checker.check(() => assert.equal(h.alerts.length, 0, "Delete 409 does not alert"));
+      checker.check(() => assert.equal(h.get(`state.instances.find(i => i.id === ${JSON.stringify(a.id)}).status`), "running", "Delete 409 applies fresh status"));
+      checker.check(() => assert.equal(h.get("state.activeInst"), a.id, "Delete 409 keeps surviving row selected"));
+      checker.check(() => assert.equal(countRequests(h, "POST", "/api/instances/delete"), 1, "Delete 409 never auto-retries delete"));
+      checker.assertClean("Delete 409 convergence");
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+
+  // 4. Cross-tab 410 (alias replaced by new_id): follow UI selection to current ID,
+  //    never delete new_id, never alert.
+  {
+    const h = await createHarness();
+    try {
+      const oldRow = makeInstance("del-410-old", "dsh-web", "stopped");
+      const other = makeInstance("del-410-other", "dsh-web", "stopped");
+      const newRow = makeInstance("del-410-new", "dsh-web", "stopped");
+      h.setSnapshot([oldRow, other], {}, 1);
+      h.seed([oldRow, other], oldRow.id);
+      await h.select(oldRow.id);
+      const handle = h.controller.holdNext("POST", "/api/instances/delete");
+      const p = h.call("deleteInstance()");
+      p.catch(() => {});
+      await settle(5);
+      h.setSnapshot([newRow, other], { [oldRow.id]: newRow.id }, 2);
+      handle.resolve({ error: "instance_replaced", id: oldRow.id, new_id: newRow.id }, 410);
+      await p;
+      await settle(20);
+      checker.check(() => assert.equal(h.alerts.length, 0, "Delete 410 does not alert"));
+      checker.check(() => assert.equal(h.get("state.activeInst"), newRow.id, "Delete 410 continues UI selection to current replacement ID"));
+      const deletePosts = h.reqs.filter((r) => r.method === "POST" && r.url === "/api/instances/delete");
+      checker.check(() => assert.equal(deletePosts.length, 1, "Delete 410 sends exactly one delete POST"));
+      checker.check(() => assert.equal(JSON.parse(deletePosts[0].body || "{}").id, oldRow.id, "Delete never re-issues delete against new_id (API.md 410 rule)"));
+      checker.assertClean("Delete 410 continuation without re-delete");
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+});

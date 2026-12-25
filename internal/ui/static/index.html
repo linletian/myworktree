@@ -9201,19 +9201,55 @@
             const result = await restartOperation(state.activeInst);
             if (result && result.error) alert(result.error);
         }
+        // Unified Delete operation, sharing pending dedup/button lock and
+        // 409/410/404 convergence (PLAN §3.3, §4.2). Per API.md: 410 is
+        // identity/continuation only — never permission to delete new_id —
+        // 404 means already deleted elsewhere, and 409 means state changed.
+        async function deleteOperation(deletedId) {
+            if (!deletedId) return { ok: false };
+            const acquired = acquirePending({ id: deletedId, action: "delete" });
+            if (!acquired.isNew) return acquired.pending.promise;
+            const pending = acquired.pending;
+            const promise = (async () => {
+                try {
+                    await api("/api/instances/delete", { method: "POST", body: JSON.stringify({ id: deletedId }) });
+                    // Release the deleted web-ui instance's cached iframe so it
+                    // doesn't linger in the DOM / keep the page loaded.
+                    for (const kind of WEB_UI_KINDS) {
+                        const renderer = (window.KindRenderers || {})[kind];
+                        if (renderer && typeof renderer.destroyFrame === 'function') renderer.destroyFrame(deletedId);
+                    }
+                    await refresh();
+                    return { ok: true };
+                } catch (e) {
+                    if (pending.timedOut || !isCurrentPending(pending.generation)) {
+                        try { await refresh(); } catch (_) {}
+                        return { ok: false };
+                    }
+                    if (e && (e.status === 409 || e.status === 404)) {
+                        // 409 invalid_instance_state / 404 already deleted:
+                        // converge on the latest snapshot, never alert.
+                        await refresh();
+                        return { ok: false, conflict: true };
+                    }
+                    if (e && e.status === 410 && e.body && e.body.error === "instance_replaced" && e.body.new_id) {
+                        await followReplacedInstance(deletedId, e.body.new_id);
+                        return { ok: true };
+                    }
+                    return { ok: false, error: e };
+                } finally {
+                    releasePending(pending.generation);
+                }
+            })();
+            pending.promise = promise;
+            return promise;
+        }
+
         async function deleteInstance() {
             if (!state.activeInst || !confirm("Delete instance?")) return;
             const deletedId = state.activeInst;
-            try {
-                await api("/api/instances/delete", { method: "POST", body: JSON.stringify({ id: deletedId }) });
-                // Release the deleted web-ui instance's cached iframe so it
-                // doesn't linger in the DOM / keep the page loaded.
-                for (const kind of WEB_UI_KINDS) {
-                    const renderer = (window.KindRenderers || {})[kind];
-                    if (renderer && typeof renderer.destroyFrame === 'function') renderer.destroyFrame(deletedId);
-                }
-                refresh();
-            } catch (e) { alert(e); }
+            const result = await deleteOperation(deletedId);
+            if (result && result.error) alert(result.error);
         }
         // Terminal Logic (Per Instance)
         let windowHasFocus = true;
