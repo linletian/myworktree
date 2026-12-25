@@ -2706,8 +2706,8 @@ func (s *Server) handleInstanceOpencodeScope(w http.ResponseWriter, r *http.Requ
 // handleInstanceDshInfo returns iframe src and metadata for a dsh-web
 // instance. The iframe loads the per-instance reverse-proxy listener
 // (a dedicated origin — the dsh SPA hardcodes its API base to
-// location.origin + '/api'). Loopback peers get the credential-free proxy
-// URL (matching main withAuth and the proxy's loopback bypass); non-loopback
+// location.origin + '/api'). Loopback peers (main withAuth's isLoopbackRequest
+// predicate on RemoteAddr) get the credential-free proxy URL; non-loopback
 // peers get a one-shot dsh lease query parameter from their main lease
 // when the proxy token gate is on.
 func (s *Server) handleInstanceDshInfo(w http.ResponseWriter, r *http.Request) {
@@ -2801,11 +2801,13 @@ func (s *Server) handleInstanceDshInfo(w http.ResponseWriter, r *http.Request) {
 				scheme = "https"
 			}
 			src := scheme + "://" + net.JoinHostPort(proxyHost, b.ProxyPort) + "/"
-			// Loopback peers skip the gate: both main withAuth and the proxy's
-			// ServeHTTP bypass loopback clients, so when RequireToken=true is set
-			// by a non-loopback main listener a loopback peer without a main lease
-			// still gets the credential-free proxy src (#188). Trust comes from
-			// RemoteAddr via isLoopbackRequest — never X-Forwarded-For.
+			// Loopback peers bypass main withAuth via isLoopbackRequest (RemoteAddr
+			// only, never X-Forwarded-For). When RequireToken=true is set by a
+			// non-loopback main listener, they still get the credential-free proxy
+			// src (#188). For TCP RemoteAddr (IP:port) this covers IPv4 127/8:
+			// identical to main withAuth and narrower than the proxy's loopbackClient
+			// (which also accepts IPv6 loopback), so the proxy's ServeHTTP gate still
+			// bypasses every peer treated as loopback here.
 			//
 			// Non-loopback peers must bootstrap with a one-shot dsh-purpose lease
 			// minted from the caller's MAIN lease (T45 §5.F 第 5 条): the URL carries

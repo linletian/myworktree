@@ -144,7 +144,7 @@ func assertNoCredentialQuery(t *testing.T, src string) {
 	}
 }
 
-func TestIssue188DshInfoLoopbackPeerWithoutMainLease(t *testing.T) {
+func TestIssue188DshInfoLoopbackPeerSrc(t *testing.T) {
 	f := newIssue188Fixture(t, nil)
 
 	srcA, respA := f.info("inst-a", "127.0.0.1:51000", "127.0.0.1:38801", "")
@@ -198,6 +198,15 @@ func TestIssue188DshInfoLoopbackPeerWithoutMainLease(t *testing.T) {
 	if srcCookie != srcA {
 		t.Fatalf("cookies on loopback peer altered credential-free src (got len=%d)", len(srcCookie))
 	}
+
+	// A loopback peer holding a VALID main lease still gets the credential-free
+	// src, byte-identical to the no-cookie src (no dsh lease is minted).
+	validMain := t45MainLogin(t, f.srv, issue188Master)
+	srcWithMain, _ := f.info("inst-a", "127.0.0.1:51005", "127.0.0.1:38801", "", validMain)
+	if srcWithMain != srcA {
+		t.Fatalf("valid main lease on loopback peer altered src (got len=%d, want len=%d)", len(srcWithMain), len(srcA))
+	}
+	assertNoCredentialQuery(t, srcWithMain)
 }
 
 func TestIssue188DshInfoNonLoopbackPeerFailClosedAndLeaseFlow(t *testing.T) {
