@@ -579,6 +579,8 @@ Node suite 必须直接运行或显式证明未 Skip；Go wrapper 全绿不能�
 
 ### PR #182 评审修复轮（2026-12-25）
 
+- **合并 `origin/develop` 冲突处理（含 #175、#176、#178）**：采用普通 merge 合入（未 rebase、未改写任何已推送历史）。后端 #176 的 `stopping` 前置落盘/防复活/禁 Restart/恢复 sweep 已由 #167 状态机原生覆盖；PTY `Driver.Stop` 合并为 #167 的退出事实缓存与 ESRCH/EPERM 精确 `signalGroup` 加 #176 的 `stopGraceDefault`（5s 默认 grace）和 `stopReapTimeout`（2s KILL 后回收上限）常量旋钮，信号/回收错误一律返回仲裁器而不伪报 `stopped`。前端合并为稳定 ID DOM + `projectInstanceActions` 单一投影（`Start` 标签、`Retry Stop` 按 `stop_attempt_failed`、`unknown` 无按钮，叠加 #176 的 `instanceActionInFlight` 同实例跨操作入口锁、焦点回退与首渲染异常零请求保护）；`*Instance()` 包装统一调用 `stopOperation`/`restartOperation`/`deleteOperation` 保持 409/410/404 不弹窗收敛，有界超时同时释放 `instanceActionInFlight` 对应 ID。`manager_stopping_test.go` 与 #176 临时语义冲突的断言按 #167 PLAN/API 适配（并用 `atomic.Bool` 开关取代 `mgr.Store` 重赋值竞争），防复活/乐观重试/零 Spawn/恢复 sweep 等测试意图保留。
+
 本 PR 评审提出并经独立复现确认的边界问题已按原子提交修复；以下口径补充/细化 §1–§4 与 C3 差量（不回溯改写上方历史阶段的当时实现摘要）：
 
 - **`stop_attempt_failed` 与退出落盘停放态**：`parkExitPersistFailure` 仅在记录本就以合法 `termination_intent` 处于 `stopping`（确有停止/teardown attempt 在进行）时保留/置 `stop_attempt_failed=true`；从 live 状态因自然退出落盘失败停放（空 intent）或再次停放空 intent 记录时置 `false`，不再点亮 Retry Stop（符合 `API.md` 对 `stop_attempt_failed` 的定义）。修正 T21 R2-01 对从非 stopping 停放也置 flag 的宽泛预期（同步更新原测试）。`Manager.Stop`（含 `stopStartOperation` 与 Spawn 注册后 handover 分支）遇到空/无效 intent 的 `stopping` 停放记录时改走 `convergeParkedStoppingExit`：不调用 `Kind.Stop`、不 Spawn、不映射成新 `user_stop` 信号，只确保唯一 `persistRetryOwner` 运行并有界等待终态落盘，超时返回 `ErrStopInProgress`（HTTP 409 `stop_in_progress`）；park 写失败记录诊断日志（§1.3）。（该句“遇到停放即走 `convergeParkedStoppingExit`”的适用范围已被下方第二轮句柄感知规则收窄：有注册句柄或在飞 `startOperation` 时改走 `stopOperation` 回收。）

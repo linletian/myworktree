@@ -29,6 +29,8 @@
             --error-bg: #ffebe9;
             --error-text: #cf222e;
             --loading-text: #656d76;
+            --checker-a: #ffffff;
+            --checker-b: #e5e5e5;
         }
         @media (prefers-color-scheme: dark) {
             :root {
@@ -55,6 +57,8 @@
                 --error-bg: #3a1a1a;
                 --error-text: #f85149;
                 --loading-text: #8b949e;
+                --checker-a: #161b22;
+                --checker-b: #2a2f36;
             }
         }
         * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -239,6 +243,23 @@
             background: var(--header-bg); color: var(--text-secondary);
             font-size: 12px; line-height: 1.5;
         }
+        #content .preview-image-wrap {
+            display: flex; align-items: center; justify-content: center;
+            height: 100%; padding: 16px;
+        }
+        #content .preview-image {
+            display: block; max-width: 100%; max-height: 100%;
+            /* Photoshop-style checkerboard behind the image: only
+               transparent pixels reveal it; opaque images are unaffected. */
+            background-color: var(--checker-a);
+            background-image:
+                linear-gradient(45deg, var(--checker-b) 25%, transparent 25%),
+                linear-gradient(-45deg, var(--checker-b) 25%, transparent 25%),
+                linear-gradient(45deg, transparent 75%, var(--checker-b) 75%),
+                linear-gradient(-45deg, transparent 75%, var(--checker-b) 75%);
+            background-size: 16px 16px;
+            background-position: 0 0, 0 8px, 8px -8px, -8px 0px;
+        }
     </style>
 </head>
 <body>
@@ -279,6 +300,8 @@
     var cachedDiff = null;
     var cachedContent = null;
     var cachedContentBytes = 0;
+    var cachedImageBlob = null;
+    var activeImageObjectURL = null;
     var contentFileType = 'text/plain';
     var activeLoadSeq = 0;
     var activeFormattedJob = null;
@@ -332,6 +355,7 @@
 
     // Tab switching
     function switchTab(tab) {
+        if (isRasterImageFile(filePath || fileName) && tab === 'diff') tab = 'formatted';
         activeTab = tab;
         document.querySelectorAll('#tabs button').forEach(function(b) { b.classList.remove('active'); });
         document.getElementById('tab-' + tab).classList.add('active');
@@ -412,6 +436,304 @@
         var dot = String(path || '').lastIndexOf('.');
         var ext = dot > slash ? String(path).substring(dot) : '';
         return extToLang(ext);
+    }
+
+    // Raster images get a single-tab (formatted-only) preview. SVG is
+    // intentionally excluded: it keeps the diff tab and only changes how
+    // the formatted view renders (as an image blob, never inlined markup).
+    function isRasterImageFile(path) {
+        var slash = String(path || '').lastIndexOf('/');
+        var dot = String(path || '').lastIndexOf('.');
+        if (dot <= slash) return false;
+        var ext = String(path).substring(dot).toLowerCase();
+        return ext === '.png' || ext === '.jpg' || ext === '.jpeg' ||
+            ext === '.gif' || ext === '.webp' || ext === '.bmp' ||
+            ext === '.avif' || ext === '.ico';
+    }
+
+    function isImageFileType(fileType) {
+        return String(fileType || '').indexOf('image/') === 0;
+    }
+
+    // SVG sanitization (default-deny allowlist). An SVG rendered through
+    // <img> is inert in the preview page, but the same blob URL can be
+    // navigated to directly as an active same-origin document, where
+    // scripts and event handlers would run. The raw endpoint therefore
+    // cannot be trusted to stay inert, and Content-Disposition on the raw
+    // response does not survive Blob creation. Sanitize before any
+    // createObjectURL: only static, non-executable SVG may be cached or
+    // rendered. Fail closed on parse errors, non-<svg> roots and any
+    // sanitizer exception -- never fall back to the raw Blob.
+    function svgAllowedElementNames() {
+        return {
+            svg: true, g: true, defs: true, title: true, desc: true,
+            path: true, circle: true, rect: true, ellipse: true, line: true,
+            polyline: true, polygon: true, text: true, tspan: true,
+            style: true, use: true, image: true, a: true, symbol: true,
+            marker: true, pattern: true, clippath: true, mask: true,
+            filter: true, lineargradient: true, radialgradient: true,
+            stop: true, switch: true, view: true, colorprofile: true,
+            cursor: true, font: true, glyph: true, 'missing-glyph': true,
+            hkern: true, vkern: true,
+            feblend: true, fecolormatrix: true, fecomponenttransfer: true,
+            fecomposite: true, feconvolvematrix: true, fediffuselighting: true,
+            fedisplacementmap: true, fedistantlight: true, fedropshadow: true,
+            feflood: true, fefunca: true, fefuncb: true, fefuncg: true,
+            fefuncr: true, fegaussianblur: true, feimage: true, femerge: true,
+            femergenode: true, femorphology: true, feoffset: true,
+            fepointlight: true, fespecularlighting: true, fespotlight: true,
+            fetile: true, feturbulence: true
+        };
+    }
+
+    // No global SMIL attribute-name stripping: names such as `type` and
+    // `values` are also legitimate static attributes on allowed filter
+    // elements (feColorMatrix, feFunc*, feTurbulence, ...). SMIL animation
+    // elements themselves are removed by the element allowlist below, so
+    // their timing attributes never survive on an allowed element either.
+    function svgBannedAttributeNames() {
+        return {
+            ping: true, formaction: true, action: true, background: true,
+            dynsrc: true, lowsrc: true, poster: true, longdesc: true,
+            usemap: true, profile: true, codebase: true, code: true,
+            classid: true, data: true, archive: true, manifest: true
+        };
+    }
+
+    function svgElementName(el) {
+        var raw = el.localName || el.tagName || '';
+        return String(raw).toLowerCase();
+    }
+
+    function svgAttributeLocalName(attr) {
+        var raw = attr.localName || attr.name || '';
+        return String(raw).toLowerCase();
+    }
+
+    function unquoteSvgCssValue(value) {
+        var v = String(value === null || value === undefined ? '' : value)
+            .replace(/^[\x00-\x20]+/, '').replace(/[\x00-\x20]+$/, '');
+        if (v.length >= 2) {
+            var first = v.charAt(0);
+            var last = v.charAt(v.length - 1);
+            if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+                v = v.slice(1, -1).replace(/^[\x00-\x20]+/, '').replace(/[\x00-\x20]+$/, '');
+            }
+        }
+        return v;
+    }
+
+    // Only same-document fragments and strictly typed raster data URLs
+    // (png/jpeg/gif/webp/bmp/avif, base64) are allowed. javascript:,
+    // external/navigation URLs and data:image/svg+xml are all blocked.
+    function isAllowedSvgHref(value) {
+        var v = unquoteSvgCssValue(value);
+        if (/^#[\w:.\-]+$/.test(v)) return true;
+        return /^data:image\/(?:png|jpeg|gif|webp|bmp|avif)(?:;[^,;]*)?;base64,[A-Za-z0-9+\/=]+$/.test(v);
+    }
+
+    function svgUrlValueIsDisallowed(value) {
+        var re = /url\s*\(([^)]*)\)/gi;
+        var m;
+        while ((m = re.exec(String(value || ''))) !== null) {
+            if (!isAllowedSvgHref(unquoteSvgCssValue(m[1]))) return true;
+        }
+        return false;
+    }
+
+    function sanitizeCssText(css) {
+        var out = String(css || '');
+        out = out.replace(/@import[^;]*;/gi, '');
+        out = out.replace(/expression\s*\([^)]*\)/gi, '');
+        out = out.replace(/behavior\s*:\s*[^\s;]+/gi, '');
+        out = out.replace(/url\s*\(([^)]*)\)/gi, function(match, inner) {
+            return isAllowedSvgHref(unquoteSvgCssValue(inner)) ? match : 'url(#blocked)';
+        });
+        out = out.replace(/javascript\s*:/gi, '');
+        out = out.replace(/vbscript\s*:/gi, '');
+        return out;
+    }
+
+    function removeSvgAttribute(el, attr) {
+        if (!attr || !attr.name) return;
+        try {
+            if (attr.namespaceURI && typeof el.removeAttributeNS === 'function') {
+                el.removeAttributeNS(attr.namespaceURI, attr.localName || attr.name);
+            }
+        } catch (err) {}
+        try { el.removeAttribute(attr.name); } catch (err2) {}
+    }
+
+    function sanitizeSvgElement(el) {
+        if (!el || !el.tagName) return;
+        var name = svgElementName(el);
+        var attrs = Array.prototype.slice.call(el.attributes || []);
+        for (var i = 0; i < attrs.length; i++) {
+            var attr = attrs[i];
+            var attrName = String(attr.name || '');
+            var nameLower = attrName.toLowerCase();
+            var local = svgAttributeLocalName(attr);
+            var value = String(attr.value || '');
+            if (nameLower.indexOf('on') === 0 || local.indexOf('on') === 0) {
+                removeSvgAttribute(el, attr);
+                continue;
+            }
+            if (nameLower.indexOf('xmlns:') === 0 && nameLower !== 'xmlns:xlink') {
+                removeSvgAttribute(el, attr);
+                continue;
+            }
+            if (svgBannedAttributeNames()[nameLower] || svgBannedAttributeNames()[local]) {
+                removeSvgAttribute(el, attr);
+                continue;
+            }
+            if (local === 'href' || nameLower === 'xlink:href') {
+                if (!isAllowedSvgHref(value)) removeSvgAttribute(el, attr);
+                continue;
+            }
+            if (nameLower === 'style') {
+                if (typeof el.setAttribute === 'function') {
+                    el.setAttribute(attrName, sanitizeCssText(value));
+                }
+                continue;
+            }
+            if (/url\s*\(/i.test(value) && svgUrlValueIsDisallowed(value)) {
+                removeSvgAttribute(el, attr);
+                continue;
+            }
+            var lowered = value.toLowerCase();
+            if (lowered.indexOf('javascript:') >= 0 || lowered.indexOf('vbscript:') >= 0 ||
+                lowered.indexOf('data:text/html') >= 0 || lowered.indexOf('data:image/svg') >= 0 ||
+                lowered.indexOf('expression(') >= 0 || lowered.indexOf('behavior:') >= 0) {
+                removeSvgAttribute(el, attr);
+                continue;
+            }
+        }
+        if (name === 'style' && typeof el.textContent === 'string') {
+            try { el.textContent = sanitizeCssText(el.textContent); } catch (err) {}
+        }
+        var children = Array.prototype.slice.call(el.childNodes || el.children || []);
+        for (var j = 0; j < children.length; j++) {
+            var child = children[j];
+            if (!child) continue;
+            if (child.nodeType === 8 || child.nodeType === 7) {
+                try { el.removeChild(child); } catch (err) {}
+                continue;
+            }
+            if (!child.tagName) continue;
+            if (!svgAllowedElementNames()[svgElementName(child)]) {
+                try { el.removeChild(child); } catch (err) {}
+                continue;
+            }
+            sanitizeSvgElement(child);
+        }
+    }
+
+    function sanitizeSvgText(text) {
+        if (typeof text !== 'string' || text === '') {
+            throw new Error('Invalid SVG: empty document');
+        }
+        if (typeof DOMParser === 'undefined') {
+            throw new Error('SVG sanitizer unavailable');
+        }
+        var doc;
+        try {
+            doc = new DOMParser().parseFromString(text, 'image/svg+xml');
+        } catch (err) {
+            throw new Error('Invalid SVG: ' + (err && err.message ? err.message : String(err)));
+        }
+        if (!doc || !doc.documentElement) {
+            throw new Error('Invalid SVG: missing root element');
+        }
+        if (svgElementName(doc.documentElement) === 'parsererror') {
+            throw new Error('Invalid SVG: parse error');
+        }
+        if (typeof doc.getElementsByTagName === 'function') {
+            try {
+                if (doc.getElementsByTagName('parsererror').length > 0) {
+                    throw new Error('Invalid SVG: parse error');
+                }
+            } catch (err) {
+                if (err && err.message && err.message.indexOf('parse error') >= 0) throw err;
+            }
+        }
+        if (svgElementName(doc.documentElement) !== 'svg') {
+            throw new Error('Invalid SVG: root element is not <svg>');
+        }
+        sanitizeSvgElement(doc.documentElement);
+        if (typeof XMLSerializer === 'undefined') {
+            throw new Error('SVG serializer unavailable');
+        }
+        var out;
+        try {
+            out = new XMLSerializer().serializeToString(doc);
+        } catch (err) {
+            throw new Error('Invalid SVG: serialization failed');
+        }
+        if (typeof out !== 'string' || out.toLowerCase().indexOf('<svg') === -1) {
+            throw new Error('Invalid SVG: sanitized document has no <svg> root');
+        }
+        if (/<(script|foreignobject|animate|animatemotion|animatetransform|set|discard)\b/i.test(out)) {
+            throw new Error('Invalid SVG: executable element survived sanitization');
+        }
+        return out;
+    }
+
+    function sanitizeSvgBlob(blob) {
+        if (!blob || typeof blob.text !== 'function') {
+            return Promise.reject(new Error('Failed to read SVG'));
+        }
+        return blob.text().then(function(text) {
+            var cleanText = sanitizeSvgText(text);
+            if (typeof Blob === 'undefined') {
+                throw new Error('SVG sanitizer unavailable');
+            }
+            return new Blob([cleanText], { type: 'image/svg+xml' });
+        });
+    }
+
+    function revokeActiveImageURL() {
+        if (!activeImageObjectURL) return;
+        var url = activeImageObjectURL;
+        activeImageObjectURL = null;
+        if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+            try { URL.revokeObjectURL(url); } catch (err) {}
+        }
+    }
+
+    function showImagePreview(blob) {
+        if (!blob) return;
+        cancelActiveFormattedRender('replace');
+        formattedRenderCache = null;
+        revokeActiveImageURL();
+        var content = document.getElementById('content');
+        content.innerHTML = '';
+        var wrap = document.createElement('div');
+        wrap.className = 'preview-image-wrap';
+        var img = document.createElement('img');
+        img.className = 'preview-image';
+        img.alt = fileName;
+        // Capture this render's URL before assigning src and register the
+        // load/error handlers first, so a cached image cannot complete
+        // before they exist. Each handler re-checks the captured URL
+        // against activeImageObjectURL: late events from a replaced,
+        // tab-switched or otherwise superseded image are discarded instead
+        // of changing the current image's state or revoking its URL.
+        var imageURL = URL.createObjectURL(blob);
+        activeImageObjectURL = imageURL;
+        content.setAttribute('data-render-state', 'loading');
+        img.addEventListener('load', function() {
+            if (activeImageObjectURL !== imageURL) return;
+            content.setAttribute('data-render-state', 'complete');
+        });
+        img.addEventListener('error', function() {
+            if (activeImageObjectURL !== imageURL) return;
+            // Reuse the content error path: it revokes this URL, clears
+            // the image cache and removes the broken <img>.
+            showContentLoadError(new Error('Failed to decode image'));
+        });
+        img.src = imageURL;
+        wrap.appendChild(img);
+        content.appendChild(wrap);
     }
 
     // Formatting/measurement helpers are deliberately independent of the DOM
@@ -535,6 +857,7 @@
     function loadTab(tab) {
         var content = document.getElementById('content');
         var loadSeq = ++activeLoadSeq;
+        revokeActiveImageURL();
         // Any tab change supersedes an in-flight adaptive render. Its loop
         // checks job.cancelled after every yield and stops before the next
         // chunk, so a late response cannot append into the new tab.
@@ -565,6 +888,13 @@
             return;
         }
 
+        if (cachedImageBlob !== null) {
+            endContentRequest(requestController);
+            if (loadSeq === activeLoadSeq && activeTab === 'formatted') {
+                showImagePreview(cachedImageBlob);
+            }
+            return;
+        }
         if (cachedContent !== null) {
             endContentRequest(requestController);
             if (loadSeq === activeLoadSeq && activeTab === 'formatted') {
@@ -588,17 +918,44 @@
             var ft = resp.headers.get('X-File-Type') || 'text/plain';
             var sizeHeader = parseInt(resp.headers.get('X-File-Size') || '', 10);
             var size = isFinite(sizeHeader) && sizeHeader >= 0 ? sizeHeader : 0;
+            if (isImageFileType(ft)) {
+                if (ft === 'image/svg+xml') {
+                    // Sanitize before caching or any createObjectURL. The
+                    // following .then still applies the seq/tab guard
+                    // before showImagePreview, and a sanitizer rejection
+                    // reaches showContentLoadError without ever caching
+                    // the raw Blob.
+                    return resp.blob().then(function(blob) {
+                        return sanitizeSvgBlob(blob).then(function(cleanBlob) {
+                            return { blob: cleanBlob, fileType: ft, bytes: size || (cleanBlob && cleanBlob.size) || 0 };
+                        });
+                    });
+                }
+                return resp.blob().then(function(blob) {
+                    return { blob: blob, fileType: ft, bytes: size || (blob && blob.size) || 0 };
+                });
+            }
             return resp.text().then(function(t) {
                 return { text: t, fileType: ft, bytes: size || t.length };
             });
         }).then(function(data) {
             endContentRequest(requestController);
-            cachedContent = data.text;
             contentFileType = data.fileType;
             cachedContentBytes = data.bytes;
             formattedRenderCache = null;
+            if (data.blob) {
+                cachedImageBlob = data.blob;
+                cachedContent = null;
+            } else {
+                cachedContent = data.text;
+                cachedImageBlob = null;
+            }
             if (loadSeq !== activeLoadSeq || activeTab !== 'formatted') return;
-            showFormatted(data.text, data.fileType, data.bytes);
+            if (data.blob) {
+                showImagePreview(data.blob);
+            } else {
+                showFormatted(data.text, data.fileType, data.bytes);
+            }
         }).catch(function(err) {
             endContentRequest(requestController);
             if (loadSeq !== activeLoadSeq || activeTab !== 'formatted') return;
@@ -1104,6 +1461,8 @@
 
     function showContentLoadError(err) {
         cancelActiveFormattedRender('error');
+        revokeActiveImageURL();
+        cachedImageBlob = null;
         formattedRenderCache = null;
         var content = document.getElementById('content');
         content.innerHTML = '';
@@ -1268,9 +1627,17 @@
     document.getElementById('tab-diff').addEventListener('click', function() { switchTab('diff'); });
     document.getElementById('tab-formatted').addEventListener('click', function() { switchTab('formatted'); });
 
-    // Init
+    window.addEventListener('pagehide', function() { revokeActiveImageURL(); });
+
+    // Init: raster images are decided from the extension before the first
+    // load, so ?tab=diff never issues a diff request for them.
     renderHeader();
-    if (activeTab === 'formatted') {
+    if (isRasterImageFile(filePath || fileName)) {
+        document.getElementById('tab-diff').style.display = 'none';
+        document.getElementById('tab-diff').classList.remove('active');
+        document.getElementById('tab-formatted').classList.add('active');
+        activeTab = 'formatted';
+    } else if (activeTab === 'formatted') {
         document.getElementById('tab-diff').classList.remove('active');
         document.getElementById('tab-formatted').classList.add('active');
     }

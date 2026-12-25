@@ -1776,6 +1776,12 @@
                 display: flex;
             }
 
+        #instance-state-text {
+            color: var(--text-secondary);
+            font-size: 12px;
+            white-space: nowrap;
+        }
+
         /* Workspace */
         #workspace {
             flex: 1;
@@ -2790,9 +2796,12 @@
                 <div id="tabs-container"></div>
 
                 <div id="instance-actions">
-                    <button onclick="restartInstance()" title="Restart">Restart</button>
-                    <button onclick="stopInstance()" title="Stop">Stop</button>
-                    <button class="danger" onclick="deleteInstance()" title="Delete">Delete</button>
+                    <button id="restart-btn" class="instance-action-start" onclick="restartInstance()" title="Start" hidden>Start</button>
+                    <button id="stop-btn" onclick="stopInstance()" title="Stop" hidden>Stop</button>
+                    <button id="retry-stop-btn" onclick="stopInstance()" title="Retry Stop" hidden disabled>Retry Stop</button>
+                    <button id="delete-btn" class="danger" onclick="deleteInstance()" title="Delete" hidden>Delete</button>
+                    <span id="instance-state-text" hidden></span>
+                    <div id="instance-pending-notice" class="instance-status-detail" hidden></div>
                 </div>
             </div>
 
@@ -3914,6 +3923,55 @@
             return "stopped";
         }
 
+        // Instance-action visibility model (issue #176): the instance status
+        // is the single source of truth for which of Restart / Stop / Delete
+        // is shown; the per-id in-flight set only disables visible buttons.
+        // Terminal actions use an explicit stopped/failed/exited whitelist —
+        // isInstanceTerminalStatus() is the complement of live+pending, so
+        // unknown/absent statuses would otherwise wrongly open Restart+Delete.
+        const INSTANCE_TERMINAL_ACTION_STATUSES = new Set(['stopped', 'failed', 'exited']);
+        const instanceActionInFlight = new Set();
+
+        function getInstanceActionModel(inst, flight) {
+            const model = { Stop: false, Restart: false, Delete: false, disabled: false, stateText: "" };
+            if (!inst) return model;
+            model.disabled = !!(flight && flight.has(inst.id));
+            if (isInstanceLiveStatus(inst.status)) {
+                model.Stop = true;
+            } else if (isInstancePendingStatus(inst.status)) {
+                if (inst.status === 'starting') {
+                    model.Stop = true;
+                    model.stateText = "Starting\u2026";
+                } else if (inst.status === 'stopping') {
+                    model.stateText = "Stopping\u2026";
+                }
+                // Pending only: use the design copy above (capitalised,
+                // single-character ellipsis U+2026), not
+                // instanceStatusLabel's lowercase "starting..."/"stopping..."
+                // wording (kept for Transport/tab) nor its "stopped" default
+                // for unknown/absent statuses.
+            } else if (INSTANCE_TERMINAL_ACTION_STATUSES.has(inst.status)) {
+                model.Restart = true;
+                model.Delete = true;
+            }
+            return model;
+        }
+
+        // Re-check a captured id against the latest state before any request:
+        // the active selection may have moved and the polled status may have
+        // changed since the click. Returns false for unknown/absent records,
+        // disallowed actions, and ids already in flight (fail closed).
+        function instanceActionAllowedForId(action, id) {
+            if (!id || instanceActionInFlight.has(id)) return false;
+            const inst = state.instances.find(i => i.id === id);
+            if (!inst) return false;
+            // Issue #167 C3: Retry Stop on stopping only when a stop attempt failed.
+            if (action === "Stop" && inst.status === "stopping") {
+                return inst.stop_attempt_failed === true;
+            }
+            return getInstanceActionModel(inst, instanceActionInFlight)[action] === true;
+        }
+
         // ---- connection overlay (issue #137) ------------------------------
         // The overlay used to say "backend unreachable, retrying" for EVERY
         // failure, including the one it can never recover from: the client's
@@ -4427,6 +4485,11 @@
                 if (pendingActionsByKey.get(key) !== pending || pending.timedOut) return;
                 pending.timedOut = true;
                 pendingActionsByKey.delete(key);
+                // Release the #176 per-id entry lock too on bounded timeout so
+                // a still-hung POST cannot block an explicit later retry.
+                if (!pending.createPending && typeof instanceActionInFlight !== "undefined") {
+                    instanceActionInFlight.delete(pending.id);
+                }
                 syncPendingActionMirror();
                 // Bounded confirmation elapsed: show an unconfirmed
                 // result only — never infer success or failure.
@@ -7808,40 +7871,12 @@
             };
         }
 
+        // renderInstanceActions delegates to projectInstanceActions so one
+        // stable-DOM projection updates #instance-actions without innerHTML
+        // replacement (keeping fixed IDs and focus fallback intact).
         function renderInstanceActions() {
-            const actions = document.getElementById("instance-actions");
-            if (!actions || !state.activeInst) return;
-            // Issue #167 T22: a missing replacement target is served by
-            // the status panel's manual Retry, not by stale action buttons.
-            if (pendingReplacementFor(state.activeInst)) {
-                actions.innerHTML = "";
-                return;
-            }
-            const inst = state.instances.find(i => i.id === state.activeInst);
-            if (!inst) return;
-            const pres = lifecyclePresentation(inst);
-            // Issue #167 T23: a pending operation on this instance disables
-            // its own submit entry in every repaint (independent per key).
-            const startDisabled = !!findPendingFor(inst.id, ["restart", "start"]);
-            const stopDisabled = !!findPendingFor(inst.id, ["stop"]);
-            const deleteDisabled = !!findPendingFor(inst.id, ["delete"]);
-            const buttons = [];
-            if (pres.actions.start) {
-                buttons.push('<button class="instance-action-start" onclick="restartInstance()" title="Start"' + (startDisabled ? " disabled" : "") + '>Start</button>');
-            }
-            if (pres.actions.stop) {
-                buttons.push('<button onclick="stopInstance()" title="Stop"' + (stopDisabled ? " disabled" : "") + '>Stop</button>');
-            }
-            if (pres.actions.retryStopVisible) {
-                buttons.push('<button onclick="stopInstance()" title="Retry Stop"' + ((pres.actions.retryStop && !stopDisabled) ? "" : " disabled") + '>Retry Stop</button>');
-            }
-            if (pres.actions.delete) {
-                buttons.push('<button class="danger" onclick="deleteInstance()" title="Delete"' + (deleteDisabled ? " disabled" : "") + '>Delete</button>');
-            }
-            if (pendingNotice && (!pendingNotice.id || pendingNotice.id === inst.id)) {
-                buttons.push('<div class="instance-status-detail">' + escapeHtml(pendingNotice.text) + '</div>');
-            }
-            actions.innerHTML = buttons.join("");
+            const inst = state.activeInst ? state.instances.find(i => i.id === state.activeInst) || null : null;
+            projectInstanceActions(inst);
         }
 
         let lifecycleElapsedTimer = null;
@@ -8000,7 +8035,25 @@
           `;
             }).join("");
 
+            // Record before the innerHTML replacement destroys the focused
+            // node whether focus was on the current .tab.active; restore it
+            // on the replacement node below (programmatic focus only, no
+            // new tab stop), mirroring projectInstanceActions' fallback.
+            const focusedEl = document.activeElement;
+            const activeTabHadFocus = !!(focusedEl && focusedEl.classList
+                && typeof focusedEl.classList.contains === "function"
+                && focusedEl.classList.contains("tab")
+                && focusedEl.classList.contains("active"));
+
             container.innerHTML = html;
+
+            if (activeTabHadFocus && typeof container.querySelector === "function") {
+                const activeTab = container.querySelector(".tab.active");
+                if (activeTab && typeof activeTab.focus === "function") {
+                    activeTab.tabIndex = -1;
+                    activeTab.focus({ preventScroll: true });
+                }
+            }
 
             // Auto-select logic
             if (pendingReplacement) {
@@ -8170,6 +8223,81 @@
             if (dshPanel) dshPanel.hidden = true;
         }
 
+        // Project the action model onto #instance-actions. Captures focus on
+        // an action button before hiding it and, only when that button is
+        // hidden by this projection, falls back to the pending state text,
+        // then the active tab, then blur — never stealing focus from other
+        // controls on ordinary re-renders.
+        function projectInstanceActions(inst) {
+            const restartBtn = document.getElementById("restart-btn");
+            const stopBtn = document.getElementById("stop-btn");
+            const deleteBtn = document.getElementById("delete-btn");
+            const stateText = document.getElementById("instance-state-text");
+            if (!restartBtn || !stopBtn || !deleteBtn || !stateText) return;
+            const retryBtn = document.getElementById("retry-stop-btn");
+            const noticeEl = document.getElementById("instance-pending-notice");
+            const focusedAction = [restartBtn, stopBtn, deleteBtn, retryBtn].filter(Boolean).find(b => document.activeElement === b) || null;
+            const pendingRepl = !!(inst && typeof pendingReplacementFor === "function" && pendingReplacementFor(inst.id));
+            if (pendingRepl) {
+                restartBtn.hidden = true;
+                stopBtn.hidden = true;
+                deleteBtn.hidden = true;
+                if (retryBtn) retryBtn.hidden = true;
+                stateText.hidden = true;
+                stateText.textContent = "";
+                if (noticeEl) { noticeEl.hidden = true; noticeEl.textContent = ""; }
+                return;
+            }
+            const model = getInstanceActionModel(inst, instanceActionInFlight);
+            // Merged #176 + #167 contract: status-driven visibility from the
+            // action model, #167 terminal label "Start" (never "Restart"),
+            // #167 Retry Stop on stopping by stop_attempt_failed, and
+            // disabling by BOTH #176's per-id in-flight set and #167's
+            // per-key pending entries. Stable DOM nodes are never rebuilt
+            // via innerHTML, so focus and #176's fallback stay intact.
+            restartBtn.textContent = "Start";
+            restartBtn.setAttribute("title", "Start");
+            const startPending = !!(inst && findPendingFor(inst.id, ["restart", "start"]));
+            const stopPending = !!(inst && findPendingFor(inst.id, ["stop"]));
+            const deletePending = !!(inst && findPendingFor(inst.id, ["delete"]));
+            const projection = [
+                [restartBtn, model.Restart, model.disabled || startPending],
+                [stopBtn, model.Stop, model.disabled || stopPending],
+                [deleteBtn, model.Delete, model.disabled || deletePending],
+            ];
+            for (const [btn, visible, busy] of projection) {
+                btn.hidden = !visible;
+                btn.disabled = !!(visible && busy);
+                btn.setAttribute("aria-busy", String(!!(visible && busy)));
+            }
+            if (retryBtn) {
+                const retryVisible = !!(inst && inst.status === "stopping");
+                const retryCapable = !!(retryVisible && inst.stop_attempt_failed === true);
+                retryBtn.hidden = !retryVisible;
+                retryBtn.disabled = !(retryCapable && !stopPending && !model.disabled);
+                retryBtn.setAttribute("aria-busy", String(!!(retryVisible && (stopPending || model.disabled))));
+            }
+            stateText.hidden = !model.stateText;
+            stateText.textContent = model.stateText;
+            if (noticeEl) {
+                const showNotice = !!(pendingNotice && inst && (!pendingNotice.id || pendingNotice.id === inst.id));
+                noticeEl.hidden = !showNotice;
+                noticeEl.textContent = showNotice ? pendingNotice.text : "";
+            }
+            if (focusedAction && focusedAction.hidden) {
+                const tabsContainer = document.getElementById("tabs-container");
+                const target = model.stateText ? stateText
+                    : (tabsContainer && typeof tabsContainer.querySelector === "function"
+                        ? tabsContainer.querySelector(".tab.active") : null);
+                if (target) {
+                    target.tabIndex = -1;
+                    if (typeof target.focus === "function") target.focus({ preventScroll: true });
+                } else if (typeof focusedAction.blur === "function") {
+                    focusedAction.blur();
+                }
+            }
+        }
+
         function renderWorkspace() {
             const empty = document.getElementById("empty-state");
             const termContainer = document.getElementById("terminal-container");
@@ -8211,6 +8339,7 @@
                     hideWebPanels();
                 }
                 actions.classList.add("visible");
+                projectInstanceActions(inst);
 
                 // Styling for a terminal-bucket instance (terminal kinds only).
                 // A pending instance is greyed out by no means: it is a live
@@ -8238,8 +8367,8 @@
                 if (typeof updateStatus === "function") updateStatus("idle");
                 if (controls) controls.classList.toggle("oc-hidden", true);
                 actions.classList.remove("visible");
+                projectInstanceActions(null);
             }
-            if (typeof renderInstanceActions === "function") renderInstanceActions();
             if (typeof renderInstanceStatusPanel === "function") renderInstanceStatusPanel();
             renderTerminalSessions();
             // R19: derived panel visibility follows every render (instance
@@ -9115,9 +9244,18 @@
         }
 
         async function stopInstance() {
-            if (!state.activeInst) return;
-            const result = await stopOperation(state.activeInst);
-            if (result && result.error) alert(result.error);
+            const stoppedId = state.activeInst;
+            if (!instanceActionAllowedForId("Stop", stoppedId)) return;
+            instanceActionInFlight.add(stoppedId);
+            try {
+                renderWorkspace();
+                const result = await stopOperation(stoppedId);
+                if (result && result.error) alert(result.error);
+            } catch (e) { alert(e); }
+            finally {
+                instanceActionInFlight.delete(stoppedId);
+                renderWorkspace();
+            }
         }
 
         // Unified Restart operation (T23), shared by restartInstance()
@@ -9199,9 +9337,18 @@
         }
 
         async function restartInstance() {
-            if (!state.activeInst) return;
-            const result = await restartOperation(state.activeInst);
-            if (result && result.error) alert(result.error);
+            const restartedId = state.activeInst;
+            if (!instanceActionAllowedForId("Restart", restartedId)) return;
+            instanceActionInFlight.add(restartedId);
+            try {
+                renderWorkspace();
+                const result = await restartOperation(restartedId);
+                if (result && result.error) alert(result.error);
+            } catch (e) { alert(e); }
+            finally {
+                instanceActionInFlight.delete(restartedId);
+                renderWorkspace();
+            }
         }
         // Unified Delete operation, sharing pending dedup/button lock and
         // 409/410/404 convergence (PLAN §3.3, §4.2). Per API.md: 410 is
@@ -9248,10 +9395,19 @@
         }
 
         async function deleteInstance() {
-            if (!state.activeInst || !confirm("Delete instance?")) return;
             const deletedId = state.activeInst;
-            const result = await deleteOperation(deletedId);
-            if (result && result.error) alert(result.error);
+            if (!instanceActionAllowedForId("Delete", deletedId)) return;
+            if (!confirm("Delete instance?")) return; // Cancel: no lock, no request.
+            instanceActionInFlight.add(deletedId);
+            try {
+                renderWorkspace();
+                const result = await deleteOperation(deletedId);
+                if (result && result.error) alert(result.error);
+            } catch (e) { alert(e); }
+            finally {
+                instanceActionInFlight.delete(deletedId);
+                renderWorkspace();
+            }
         }
         // Terminal Logic (Per Instance)
         let windowHasFocus = true;

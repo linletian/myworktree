@@ -857,6 +857,13 @@ func (m *Manager) Stop(id string) error {
 					goto claimed
 				}
 				if !curIntent.IsValid() {
+					if ok && ri != nil {
+						sop, serr := m.ensureReclaimOnCurrentRecord(id, ri.generation, ri.handle, ri, "", "")
+						if serr != nil {
+							return serr
+						}
+						return m.waitFirstAttemptBounded(sop)
+					}
 					return m.convergeParkedStoppingExit(id)
 				}
 				// Join the already-claimed first attempt without sending

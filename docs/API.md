@@ -583,6 +583,8 @@ A terminal or otherwise invalid current state instead uses the structured lifecy
 { "error": "invalid_instance_state", "id": "<instanceId>", "status": "stopped" }
 ```
 
+**PTY driver Stop (driver mechanics under the framework contract):** `Kind.Stop` on PTY sends SIGTERM to the process group, waits up to the grace period (`graceSeconds`, default 5s, `stopGraceDefault` fallback) for the child to be reaped (`Handle.exited` closed), escalates to SIGKILL on grace expiry and waits up to `stopReapTimeout` (2s) for the reap. Delivery/reap-timeout errors are returned as the `Kind.Stop` error above (never converted into a false `stopped`), and re-entrant Stops after the process already exited return promptly without another signal. Observing `stopping` on a particular 2-second UI poll still requires overlapping the teardown window, though for PTY it now spans the real exit/reap wait rather than a single signal.
+
 **Kind Stop contract (driver/framework boundary):** Stop is called once per stop attempt. After success, the framework does not call it again; after an error, an explicit retry may call Stop again on the same still-alive handle. Drivers must be re-entrant and duplicate-signal-safe, and must return signal/reap/resource-cleanup errors. An already-exited handle receives cleanup/final persistence without another signal.
 
 ### Restart

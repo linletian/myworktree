@@ -596,19 +596,22 @@ const STOPPED_BANNER = "\r\n\r\n\x1b[41;37m[Process Stopped]\x1b[0m\r\n";
 
 const stopInstanceFactory = new Function("deps", `
   const { state, terminalSessions, window, document, api, refresh, alert,
-          setTimeout, clearTimeout, selectInstance } = deps;
-  // T23: stopInstance now delegates to stopOperation, which runs through the
-  // unified pending helper (acquirePending / isCurrentPending /
-  // releasePending / syncPendingButtons) and the 410 follow path
-  // (followReplacedInstance -> teardownReplacedRenderer). Slice all of
-  // them whole from the shipped source; only the non-exercised 410
-  // selectInstance entry is injected (see stopInstanceHarness), and
-  // document/timers are inert stubs (syncPendingButtons finds no modal
-  // or action buttons; the 30s confirm timer arms via acquirePending but
-  // the inert setTimeout stub never fires it, so its later semantics
-  // are not exercised here).
+          renderWorkspace, setTimeout, clearTimeout, selectInstance } = deps;
+  // Merged T23 + issue #176 harness: stopInstance delegates to stopOperation
+  // through instanceActionAllowedForId / instanceActionInFlight wrappers and
+  // the unified pending helper; renderWorkspace is an inert stub here (the
+  // DOM projection itself is covered by instance_actions.test.mjs).
   ${sliceStatement(inlineScript(indexSource), "const WEB_UI_KINDS")}
   ${sliceStatement(inlineScript(indexSource), "const PENDING_CONFIRM_TIMEOUT_MS")}
+  ${sliceStatement(inlineScript(indexSource), "const INSTANCE_LIVE_STATUSES")}
+  ${sliceStatement(inlineScript(indexSource), "const INSTANCE_PENDING_STATUSES")}
+  ${sliceBlock(inlineScript(indexSource), "function isInstanceLiveStatus")}
+  ${sliceBlock(inlineScript(indexSource), "function isInstancePendingStatus")}
+  ${sliceBlock(inlineScript(indexSource), "function isInstanceTerminalStatus")}
+  ${sliceStatement(inlineScript(indexSource), "const INSTANCE_TERMINAL_ACTION_STATUSES")}
+  ${sliceStatement(inlineScript(indexSource), "const instanceActionInFlight")}
+  ${sliceBlock(inlineScript(indexSource), "function getInstanceActionModel")}
+  ${sliceBlock(inlineScript(indexSource), "function instanceActionAllowedForId")}
   let pendingAction = null;
   const pendingActionsByKey = new Map();
   let operationGeneration = 0;
@@ -672,6 +675,8 @@ function stopInstanceHarness(kind = "pty") {
     // banner cases never take (the stop POST resolves {}); its first
     // observable effect is re-pointing state.activeInst.
     selectInstance: (id) => { state.activeInst = id; },
+    // stopInstance wrappers re-project actions via renderWorkspace; inert stub here.
+    renderWorkspace: () => {},
   });
   return {
     api, state, writes, destroyedFrames, calls,

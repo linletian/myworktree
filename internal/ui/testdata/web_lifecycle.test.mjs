@@ -1279,7 +1279,7 @@ selfCheck("self-check: shipped sources loaded whole and body markup parsed from 
       "modal-create-wt", "dialog-llm-settings", "modal-import-wt", "modal-start-instance",
       "modal-budget-error", "modal-dsh-missing", "modal-wt-dirty", "modal-monitor",
     ]);
-    assert.deepEqual(h.document.getElementById("instance-actions").querySelectorAll("button").map(actionLabel), ["Restart", "Stop", "Delete"]);
+    assert.deepEqual(h.document.getElementById("instance-actions").querySelectorAll("button").map(actionLabel), ["Start", "Stop", "Retry Stop", "Delete"]);
     assert.equal(h.document.querySelector("#modal-start-instance .modal-tab.active").dataset.tab, "terminal");
   } finally {
     h.dispose();
@@ -1745,7 +1745,7 @@ contract("contract: pending Stop and Restart synchronously disable submit and me
       const id = `pending-${action}-old`;
       const initialStatus = action === "stop" ? "running" : "stopped";
       const instance = makeInstance(id, "dsh-web", initialStatus);
-      h.seed([instance], id);
+      h.seed([instance]);
       await h.select(id);
       checker.check(() => assert.ok(findSubmitButton(h, action), `${action}: a submit button must be available`));
       const path = `/api/instances/${action}`;
@@ -1814,7 +1814,7 @@ contract("contract: late operation response does not overwrite manual switch or 
   const sameID = await createHarness();
   try {
     const instance = makeInstance("same-id-generation", "dsh-web", "stopped");
-    sameID.seed([instance], instance.id);
+    sameID.seed([instance]);
     await sameID.select(instance.id);
     const firstHandle = sameID.controller.holdNext("POST", "/api/instances/restart");
     const first = sameID.call("restartInstance()");
@@ -3838,8 +3838,8 @@ contract("contract: unknown lifecycle status offers neither Start nor Delete in 
       checker.check(() => assert.equal(pres.actions.start, false, `${kind}: unknown must not expose Start`));
       checker.check(() => assert.equal(pres.actions.delete, false, `${kind}: unknown must not expose Delete`));
       checker.check(() => assert.equal(pres.actions.stop, false, `${kind}: unknown must not expose Stop`));
-      const buttons = h.document.getElementById("instance-actions").querySelectorAll("button");
-      checker.check(() => assert.ok(!buttons.some((btn) => /^(Start|Delete)$/.test((btn.textContent || "").trim())), `${kind}: unknown renders no Start/Delete button`));
+      const buttons = h.document.getElementById("instance-actions").querySelectorAll("button").filter((btn) => buttonVisible(btn));
+      checker.check(() => assert.ok(!buttons.some((btn) => /^(Start|Delete)$/.test((btn.textContent || "").trim())), `${kind}: unknown renders no visible Start/Delete button`));
     }
     // Positive control: the three terminal statuses still expose Start + Delete.
     for (const st of ["stopped", "failed", "exited"]) {

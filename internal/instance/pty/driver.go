@@ -85,7 +85,7 @@ type Handle struct {
 	cancel context.CancelFunc
 	wg     *sync.WaitGroup
 	// exited closes as soon as wait() has reaped the child (F02:
-	// before any Publisher report).
+	// before any Publisher report); Stop waits on it for grace/reap bounds.
 	exited chan struct{}
 	// Cached OS exit fact (F01): wait records it under exitMu before
 	// closing exited; SetPublishers/wait claim exactly one
@@ -303,6 +303,19 @@ func (h *Handle) SendInput(input string) error {
 	return err
 }
 
+// Stop timeouts. Package-level variables (not constants) so tests can
+// shrink them without waiting out the production grace/reap windows;
+// production values are the contract documented in docs/API.md and
+// docs/ARCHITECTURE.md. Driver.Stop returns signal/reap errors to the
+// framework, which arbitrates persistence rather than force-writing stopped.
+var (
+	// stopGraceDefault bounds the SIGTERM grace when graceSeconds <= 0.
+	stopGraceDefault = 5 * time.Second
+	// stopReapTimeout bounds the wait for exited after SIGKILL (SIGKILL
+	// cannot be caught, so this covers pathological reap stalls).
+	stopReapTimeout = 2 * time.Second
+)
+
 // probeAlive is the injectable liveness probe for signalGroup
 // (test seam for the ESRCH/EPERM/other-errno branches).
 var probeAlive = func(pid int) error { return syscall.Kill(pid, 0) }
@@ -341,8 +354,8 @@ func signalGroupWith(probe func(int) error, pid int, sig syscall.Signal) error {
 	return nil
 }
 
-// Stop terminates the PTY's process group: SIGTERM, bounded wait for
-// reap, then SIGKILL with a second bounded wait. Re-entrant and
+// Stop terminates the PTY's process group: SIGTERM, grace wait, then SIGKILL
+// and bounded stopReapTimeout reap wait. Re-entrant and
 // duplicate-signal safe; signal and reap errors are returned instead
 // of finalizing while the process may still be alive. Terminal,
 // ring/replay and transport behaviour are untouched.
@@ -363,9 +376,13 @@ func (d Driver) Stop(handle framework.Handle, graceSeconds int) error {
 	default:
 	}
 	pid := h.cmd.Process.Pid
-	grace := time.Duration(graceSeconds) * time.Second
-	if grace <= 0 {
-		grace = 5 * time.Second
+	if h.exited == nil {
+		_ = signalGroup(pid, syscall.SIGTERM)
+		return finish(nil)
+	}
+	grace := stopGraceDefault
+	if graceSeconds > 0 {
+		grace = time.Duration(graceSeconds) * time.Second
 	}
 	var errs []error
 	if err := signalGroup(pid, syscall.SIGTERM); err != nil {
@@ -377,10 +394,10 @@ func (d Driver) Stop(handle framework.Handle, graceSeconds int) error {
 	if err := signalGroup(pid, syscall.SIGKILL); err != nil {
 		errs = append(errs, fmt.Errorf("pty: SIGKILL pid %d: %w", pid, err))
 	}
-	if h.waitExited(grace) {
+	if h.waitExited(stopReapTimeout) {
 		return finish(errs)
 	}
-	return finish(append(errs, fmt.Errorf("pty: process %d still alive after SIGKILL bound %s", pid, grace)))
+	return finish(append(errs, fmt.Errorf("pty: process %d still alive after SIGKILL bound %s", pid, stopReapTimeout)))
 }
 
 // Status reports the PTY's current state.
@@ -528,7 +545,9 @@ func (h *Handle) wait(ctx context.Context) {
 		exitCode = h.cmd.ProcessState.ExitCode()
 	}
 	h.recordExitFact(exitCode, waitErr)
-	close(h.exited)
+	if h.exited != nil {
+		close(h.exited)
+	}
 	h.reportExitIfReady()
 }
 

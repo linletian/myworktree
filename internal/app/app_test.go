@@ -1260,13 +1260,26 @@ func TestDetectFileTypeSupportsKnownAndBlocksUnknown(t *testing.T) {
 		"notes.txt":              "text/plain",
 		"Dockerfile":             "text/x-code",
 		"service.dockerfile":     "text/x-code",
-		"photo.png":              "",
+		"photo.png":              "image/png",
+		"PHOTO.PNG":              "image/png",
+		"photo.jpg":              "image/jpeg",
+		"photo.jpeg":             "image/jpeg",
+		"PHOTO.JPEG":             "image/jpeg",
+		"anim.gif":               "image/gif",
+		"pic.webp":               "image/webp",
+		"pic.bmp":                "image/bmp",
+		"pic.avif":               "image/avif",
+		"favicon.ico":            "image/vnd.microsoft.icon",
+		"FAVICON.ICO":            "image/vnd.microsoft.icon",
+		"icon.svg":               "image/svg+xml",
+		"ICON.SVG":               "image/svg+xml",
 		"archive.tar.gz":         "",
 		"LICENSE_WITHOUT_EXT":    "",
 		"component.tsx":          "text/x-code",
 		"tokens.csv":             "text/plain",
 		"large-changelog.md":     "text/markdown",
 		"missing-extension-file": "",
+		"unknown.xyz":            "",
 	}
 	for path, want := range cases {
 		if got := detectFileType(path); got != want {
@@ -1293,8 +1306,8 @@ func getPreviewContent(t *testing.T, srv *Server, name string) *httptest.Respons
 
 func TestHandleWorktreeFileContentBlocksUnsupportedTypes(t *testing.T) {
 	srv, _ := newIsolatedTestServer(t, store.State{Version: 3})
-	writePreviewFixture(t, srv, "photo.png", []byte{0x89, 'P', 'N', 'G', 0})
-	rec := getPreviewContent(t, srv, "photo.png")
+	writePreviewFixture(t, srv, "archive.tar.gz", []byte{0x89, 'P', 'N', 'G', 0})
+	rec := getPreviewContent(t, srv, "archive.tar.gz")
 	if rec.Code != http.StatusUnsupportedMediaType {
 		t.Fatalf("status = %d, want 415; body=%s", rec.Code, rec.Body.String())
 	}
@@ -1353,5 +1366,110 @@ func TestHandleWorktreeFileContentReportsOversizeWithSizeHeader(t *testing.T) {
 	}
 	if got := rec.Header().Get("X-File-Type"); got != "text/markdown" {
 		t.Fatalf("X-File-Type = %q, want text/markdown", got)
+	}
+}
+
+func TestHandleWorktreeFileContentServesRasterImagesVerbatim(t *testing.T) {
+	srv, _ := newIsolatedTestServer(t, store.State{Version: 3})
+	// NUL byte plus non-UTF-8 bytes: raster images skip both text checks and
+	// must be returned byte-for-byte.
+	body := []byte{0x89, 'P', 'N', 'G', 0x00, 0xff, 0xfe, 0x1a}
+	cases := map[string]string{
+		"photo.png":   "image/png",
+		"PHOTO.PNG":   "image/png",
+		"photo.jpg":   "image/jpeg",
+		"photo.jpeg":  "image/jpeg",
+		"anim.gif":    "image/gif",
+		"pic.webp":    "image/webp",
+		"pic.bmp":     "image/bmp",
+		"pic.avif":    "image/avif",
+		"favicon.ico": "image/vnd.microsoft.icon",
+	}
+	for name, wantType := range cases {
+		writePreviewFixture(t, srv, name, body)
+		rec := getPreviewContent(t, srv, name)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200; body=%s", name, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Content-Type"); got != wantType {
+			t.Errorf("%s: Content-Type = %q, want %q", name, got, wantType)
+		}
+		if got := rec.Header().Get("X-File-Type"); got != wantType {
+			t.Errorf("%s: X-File-Type = %q, want %q", name, got, wantType)
+		}
+		if got := rec.Header().Get("X-File-Size"); got != strconv.Itoa(len(body)) {
+			t.Errorf("%s: X-File-Size = %q, want %d", name, got, len(body))
+		}
+		if !bytes.Equal(rec.Body.Bytes(), body) {
+			t.Errorf("%s: body = %v, want verbatim %v", name, rec.Body.Bytes(), body)
+		}
+	}
+}
+
+func TestHandleWorktreeFileContentSVGStillValidatesText(t *testing.T) {
+	srv, _ := newIsolatedTestServer(t, store.State{Version: 3})
+
+	valid := []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`)
+	writePreviewFixture(t, srv, "ok.svg", valid)
+	rec := getPreviewContent(t, srv, "ok.svg")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid SVG: status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "image/svg+xml" {
+		t.Fatalf("valid SVG: Content-Type = %q, want image/svg+xml", got)
+	}
+	if got := rec.Header().Get("X-File-Type"); got != "image/svg+xml" {
+		t.Fatalf("valid SVG: X-File-Type = %q, want image/svg+xml", got)
+	}
+	// SVG is active content: a direct navigation must download it instead
+	// of rendering (and executing) it in the page origin.
+	if got := rec.Header().Get("Content-Disposition"); got != "attachment" {
+		t.Fatalf("valid SVG: Content-Disposition = %q, want attachment", got)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), valid) {
+		t.Fatalf("valid SVG: body = %q, want verbatim %q", rec.Body.Bytes(), valid)
+	}
+
+	writePreviewFixture(t, srv, "nonutf8.svg", []byte{'<', 's', 'v', 'g', '>', 0xff, 0xfe})
+	rec = getPreviewContent(t, srv, "nonutf8.svg")
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("non-UTF8 SVG: status = %d, want 415; body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("X-File-Type"); got != "non-utf8" {
+		t.Fatalf("non-UTF8 SVG: X-File-Type = %q, want non-utf8", got)
+	}
+
+	writePreviewFixture(t, srv, "nul.svg", []byte("<svg>\x00</svg>"))
+	rec = getPreviewContent(t, srv, "nul.svg")
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("NUL SVG: status = %d, want 415; body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("X-File-Type"); got != "binary" {
+		t.Fatalf("NUL SVG: X-File-Type = %q, want binary", got)
+	}
+}
+
+func TestHandleWorktreeFileContentImageOversizeIs413(t *testing.T) {
+	srv, _ := newIsolatedTestServer(t, store.State{Version: 3})
+	body := []byte(strings.Repeat("x", previewMaxFileBytes+1))
+	writePreviewFixture(t, srv, "too-large.png", body)
+	rec := getPreviewContent(t, srv, "too-large.png")
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413; body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("X-File-Size"); got != strconv.Itoa(previewMaxFileBytes+1) {
+		t.Fatalf("X-File-Size = %q, want %d", got, previewMaxFileBytes+1)
+	}
+	if got := rec.Header().Get("X-File-Type"); got != "image/png" {
+		t.Fatalf("X-File-Type = %q, want image/png", got)
+	}
+}
+
+func TestHandleWorktreeFileContentSensitiveImageIsForbidden(t *testing.T) {
+	srv, _ := newIsolatedTestServer(t, store.State{Version: 3})
+	writePreviewFixture(t, srv, "secret.png", []byte{0x89, 'P', 'N', 'G'})
+	rec := getPreviewContent(t, srv, "secret.png")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403; body=%s", rec.Code, rec.Body.String())
 	}
 }
