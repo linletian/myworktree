@@ -2706,10 +2706,10 @@ func (s *Server) handleInstanceOpencodeScope(w http.ResponseWriter, r *http.Requ
 // handleInstanceDshInfo returns iframe src and metadata for a dsh-web
 // instance. The iframe loads the per-instance reverse-proxy listener
 // (a dedicated origin — the dsh SPA hardcodes its API base to
-// location.origin + '/api'); in remote mode the listener binds a
-// non-loopback host with a mandatory token gate, so the returned
-// iframe_src uses the caller-visible host and the frontend appends the
-// token (PLAN.md §嵌入形态).
+// location.origin + '/api'). Loopback peers (main withAuth's isLoopbackRequest
+// predicate on RemoteAddr) get the credential-free proxy URL; non-loopback
+// peers get a one-shot dsh lease query parameter from their main lease
+// when the proxy token gate is on.
 func (s *Server) handleInstanceDshInfo(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -2771,10 +2771,10 @@ func (s *Server) handleInstanceDshInfo(w http.ResponseWriter, r *http.Request) {
 		resp["port"] = ""
 	}
 
-	// Remote-mode iframe src: the caller-visible host (the listener
-	// binds 0.0.0.0 / the LAN host — never a URL a browser can use
-	// verbatim), scheme mirrors the main listener's TLS. The frontend
-	// appends ?token= when the token gate is on.
+	// Proxy iframe src: the caller-visible host (the listener binds
+	// 0.0.0.0 / the LAN host — never a URL a browser can use verbatim),
+	// scheme mirrors the main listener's TLS. The credential decision
+	// below is server-side because the cookie is HttpOnly on another origin.
 	//
 	// The 0.0.0.0 / :: case must derive the host from the request
 	// (r.Host): those bind addresses are not routable, and r.Host is
@@ -2801,43 +2801,26 @@ func (s *Server) handleInstanceDshInfo(w http.ResponseWriter, r *http.Request) {
 				scheme = "https"
 			}
 			src := scheme + "://" + net.JoinHostPort(proxyHost, b.ProxyPort) + "/"
-			// Remote mode: the per-instance proxy's gate requires the FIRST iframe
-			// navigation to carry a credential (the embed is a dedicated origin —
-			// the main-origin HttpOnly cookie cannot travel to it, and JS can
-			// never read that cookie to append anything itself), so the server
-			// owns both the decision and the value.
+			// Loopback peers bypass main withAuth via isLoopbackRequest (RemoteAddr
+			// only, never X-Forwarded-For). When RequireToken=true is set by a
+			// non-loopback main listener, they still get the credential-free proxy
+			// src (#188). For TCP RemoteAddr (IP:port) this covers IPv4 127/8:
+			// identical to main withAuth and narrower than the proxy's loopbackClient
+			// (which also accepts IPv6 loopback), so the proxy's ServeHTTP gate still
+			// bypasses every peer treated as loopback here.
 			//
-			// T45 (§5.F 第 5 条) replaces T41's ?token= with a one-shot dsh
-			// purpose LEASE minted from the CALLER's own main lease: the URL
-			// carries no master token at all. Audience and expiry are inherited,
-			// never invented — same daemon audience, and the dsh lease's expiry is
-			// the main lease's expiry, so the dsh session can neither outlive the
-			// main session nor renew it (禁止项 "不把主站固定会话续成新 24h").
-			//
-			// Fail-closed, three rows (§5.F 第 1/5 条, T40 divergence kept):
-			//   - the dynamic token is UNKNOWN (last load failed) or empty, or the
-			//     bridge is unwired → no lease, so iframe_src is EMPTY: the remote
-			//     embed stays unavailable and 401s at the gate until a non-empty
-			//     token and a real main lease exist;
-			//   - the request carries no valid MAIN lease (an unauthenticated
-			//     loopback bypass, a superseded token, an expired or foreign
-			//     lease) → empty src: a remote response without a valid main lease
-			//     omits it;
-			//   - a valid main lease whose remaining TTL is under a second →
-			//     authn refuses the mint, and the src is empty.
-			// Loopback mode is untouched: with the gate off no credential is
-			// appended at all, so the local src keeps its pre-T45 shape.
-			//
-			// The read is the gate's OWN bridge Proxy.ClientToken (the same
-			// dynamic source the proxy's checkToken compares against, snapshot
-			// only, no file I/O — §2.2 第 4 条), and like T41 it is a SEPARATE,
-			// NON-ATOMIC read from the gate's later one: a rotation landing in
-			// between leaves the minted lease unverifiable, which RELOADING the
-			// iframe (a fresh info call rebuilding the src) recovers. Neither the
-			// token nor the lease value is ever written to a log or a response
-			// error, and the Director strips both from the query upstream
-			// (§2.2 第 8 条, §5.F 第 9 条).
-			if s.dshDrv != nil && s.dshDrv.Proxy.RequireToken {
+			// Non-loopback peers must bootstrap with a one-shot dsh-purpose lease
+			// minted from the caller's MAIN lease (T45 §5.F 第 5 条): the URL carries
+			// no master token, and audience/expiry are inherited from the main lease.
+			// Fail-closed rows for non-loopback peers (iframe_src = ""):
+			//   - ClientToken bridge unwired, dynamic token UNKNOWN (load failed)
+			//     or empty, or no valid MAIN lease on the request;
+			//   - main lease remaining TTL under a second (mint refused).
+			// ClientToken is the gate's own dynamic bridge (snapshot read, no file
+			// I/O) and remains a separate non-atomic read from the gate's later one:
+			// a rotation in between is recovered by reloading the iframe. Neither
+			// token nor lease is logged, and the Director strips both upstream.
+			if s.dshDrv != nil && s.dshDrv.Proxy.RequireToken && !isLoopbackRequest(r) {
 				lease := ""
 				if s.dshDrv.Proxy.ClientToken != nil {
 					if master, _, loadOK := s.dshDrv.Proxy.ClientToken(); loadOK {
