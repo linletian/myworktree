@@ -197,12 +197,16 @@ func TestIssue167StopAttemptFailedClearedBeforeRetrySignal(t *testing.T) {
 	}
 }
 
-// R2-01: parkExitPersistFailure marks stopping + StopAttemptFailed
-// with the persist failure as the visible last_error.
+// parkExitPersistFailure leaves StopAttemptFailed=true only when the
+// record was already stopping with a valid stop/teardown intent (a real
+// stop attempt is underway); an exit-fact persist park from a live state
+// (or re-park on an empty-intent stopping placeholder) is NOT a failed
+// stop attempt, so the flag is false and Retry Stop is not offered.
 func TestIssue167ParkExitPersistFailureSetsFlag(t *testing.T) {
 	cause := errors.New("exit persist failed")
 
-	// From a live state the record is parked at stopping.
+	// From a live state (spontaneous exit, no stop attempt) the record is
+	// parked at stopping with exit evidence but StopAttemptFailed=false.
 	mgr, _ := seedStopAttemptState(t, store.ManagedInstance{
 		ID: "p1", WorktreeID: "wt1", Kind: "pty", Status: StatusRunning.String(),
 		CreatedAt: "2026-01-01T00:00:00Z",
@@ -212,14 +216,15 @@ func TestIssue167ParkExitPersistFailureSetsFlag(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if got.Status != StatusStopping.String() || !got.StopAttemptFailed || got.LastError != cause.Error() {
-		t.Errorf("park from running: status=%q flag=%v last_error=%q, want stopping/true/%q", got.Status, got.StopAttemptFailed, got.LastError, cause.Error())
+	if got.Status != StatusStopping.String() || got.StopAttemptFailed || got.LastError != cause.Error() {
+		t.Errorf("park from running: status=%q flag=%v last_error=%q, want stopping/false/%q", got.Status, got.StopAttemptFailed, got.LastError, cause.Error())
 	}
 	if got.ExitCode != 7 {
 		t.Errorf("park from running: exit_code=%d, want 7", got.ExitCode)
 	}
 
-	// From stopping it stays stopping and refreshes the failure.
+	// From stopping with a valid stop intent it stays stopping with a
+	// Retry-capable stop flag set.
 	mgr2, _ := seedStopAttemptState(t, store.ManagedInstance{
 		ID: "p2", WorktreeID: "wt1", Kind: "pty", Status: StatusStopping.String(),
 		TerminationIntent: string(TerminationIntentUserStop),
@@ -228,7 +233,20 @@ func TestIssue167ParkExitPersistFailureSetsFlag(t *testing.T) {
 	mgr2.parkExitPersistFailure("p2", 0, 3, cause)
 	got, _ = mgr2.Get("p2")
 	if got.Status != StatusStopping.String() || !got.StopAttemptFailed || got.LastError != cause.Error() {
-		t.Errorf("park from stopping: status=%q flag=%v last_error=%q, want stopping/true/%q", got.Status, got.StopAttemptFailed, got.LastError, cause.Error())
+		t.Errorf("park from stopping (valid intent): status=%q flag=%v last_error=%q, want stopping/true/%q", got.Status, got.StopAttemptFailed, got.LastError, cause.Error())
+	}
+
+	// From an already-parked empty-intent stopping record it never flips
+	// StopAttemptFailed to true (or if stale true, clears it to false).
+	mgr4, _ := seedStopAttemptState(t, store.ManagedInstance{
+		ID: "p4", WorktreeID: "wt1", Kind: "pty", Status: StatusStopping.String(),
+		TerminationIntent: "", ExitCode: 7, StopAttemptFailed: true,
+		CreatedAt: "2026-01-01T00:00:00Z",
+	})
+	mgr4.parkExitPersistFailure("p4", 0, 7, cause)
+	got, _ = mgr4.Get("p4")
+	if got.Status != StatusStopping.String() || got.StopAttemptFailed {
+		t.Errorf("park on empty-intent stopping: status=%q flag=%v, want stopping/false", got.Status, got.StopAttemptFailed)
 	}
 
 	// Terminal records are untouched.

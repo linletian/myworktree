@@ -118,6 +118,14 @@ func (m *Manager) stopStartOperation(op *startOperation) error {
 			return ErrStopInProgress
 		}
 	}
+	if inst, gerr := m.Get(op.id); gerr == nil && inst.Status == StatusStopping.String() &&
+		!TerminationIntent(inst.TerminationIntent).IsValid() {
+		// Exit-park placeholder committed while Spawn was still in
+		// flight: cancel the start context, never map the empty intent
+		// to a fresh user_stop signal, and converge the exit persist.
+		op.cancelOp()
+		return m.convergeParkedStoppingExit(op.id)
+	}
 	if intent, ierr := m.intentForStop(op.id); ierr == nil {
 		if err := m.enterStoppingOnce(op.id, op.generation, intent, ""); err != nil &&
 			!errors.Is(err, ErrLifecycleAlreadyTerminal) &&
@@ -139,14 +147,14 @@ func (m *Manager) stopStartOperation(op *startOperation) error {
 		}
 		if inst, gerr := m.Get(op.id); gerr == nil {
 			if st, perr := ParseStatus(inst.Status); perr == nil && st == StatusStopping {
+				intent := TerminationIntent(inst.TerminationIntent)
+				if !intent.IsValid() {
+					return m.convergeParkedStoppingExit(op.id)
+				}
 				m.mu.Lock()
 				ri, ok := m.running[op.id]
 				m.mu.Unlock()
 				if ok && ri.generation == op.generation {
-					intent := TerminationIntent(inst.TerminationIntent)
-					if !intent.IsValid() {
-						intent = TerminationIntentUserStop
-					}
 					if sop, _, serr := m.ensureStopOperation(op.id, op.generation, ri.handle, intent, "", ri, false); serr == nil {
 						return m.waitFirstAttemptBounded(sop)
 					}

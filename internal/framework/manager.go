@@ -485,7 +485,14 @@ func (m *Manager) spawnCommitted(inst store.ManagedInstance, op *startOperation,
 		if st, perr := ParseStatus(current.Status); perr == nil && st == StatusStopping {
 			intent := TerminationIntent(current.TerminationIntent)
 			if !intent.IsValid() {
-				intent = TerminationIntentUserStop
+				// Exit-park placeholder (empty intent): an exit
+				// fact already occurred for this generation, so
+				// never invent a user_stop signal on it.
+				ri.cancel()
+				m.removeRunning(id, ri)
+				op.complete(m)
+				_ = m.convergeParkedStoppingExit(id)
+				return inst, nil
 			}
 			if sop, _, serr := m.ensureStopOperation(id, op.generation, handle, intent, "", ri, false); serr == nil {
 				_ = m.waitFirstAttempt(sop)
@@ -772,6 +779,15 @@ func (m *Manager) Stop(id string) error {
 	ri, ok := m.running[id]
 	m.mu.Unlock()
 	unlock()
+	// Exit-persist park (stopping with missing/invalid intent): the
+	// process has already exited and only the final state write is
+	// unconfirmed. Complete or bounded-wait that write via the unique
+	// persist-retry owner — never signal or Spawn again (PLAN §1.3).
+	if cur, gerr := m.Get(id); gerr == nil {
+		if st, perr := ParseStatus(cur.Status); perr == nil && st == StatusStopping && !TerminationIntent(cur.TerminationIntent).IsValid() {
+			return m.convergeParkedStoppingExit(id)
+		}
+	}
 	if !ok {
 		inst, err := m.Get(id)
 		if err != nil {
@@ -1619,24 +1635,103 @@ func (m *Manager) writeExitDirect(id string, generation uint64, exitCode int) er
 // parkExitPersistFailure parks the record at stopping (intent
 // left empty as the placeholder marker) with the persist failure
 // as the visible last_error, so it cannot be Started while the
-// final write is unconfirmed.
+// final write is unconfirmed. StopAttemptFailed is true only when
+// a real stop/teardown intent was already stopping (an existing
+// stop attempt that a user Retry can finish); an empty-intent exit
+// park is NOT a failed stop attempt, so the flag stays false and
+// UI does not offer Retry Stop for an already-exited process.
 func (m *Manager) parkExitPersistFailure(id string, generation uint64, exitCode int, cause error) {
-	_ = m.updateStoreOnce(id, func(inst *store.ManagedInstance) error {
+	err := m.updateStoreOnce(id, func(inst *store.ManagedInstance) error {
 		from, perr := ParseStatus(inst.Status)
 		if perr != nil || IsTerminal(from) {
 			return ErrInvalidLifecycleTransition
 		}
 		if from == StatusStopping {
 			inst.LastError = cause.Error()
-			inst.StopAttemptFailed = true
+			inst.StopAttemptFailed = TerminationIntent(inst.TerminationIntent).IsValid()
 			return nil
 		}
 		inst.Status = StatusStopping.String()
 		inst.ExitCode = exitCode
 		inst.LastError = cause.Error()
-		inst.StopAttemptFailed = true
+		inst.StopAttemptFailed = false
 		return nil
 	})
+	if err != nil && !errors.Is(err, ErrInvalidLifecycleTransition) {
+		m.logf("lifecycle: exit persist-failure park write failed id=%s: %v", id, err)
+	}
+}
+
+// convergeParkedStoppingExit handles Stop on a record parked at stopping
+// with an empty/unusable termination_intent after an exit-fact persist
+// failure. The process has already exited, so Stop must neither signal
+// nor Spawn again (PLAN §1.3). It ensures the unique persistence-retry
+// owner is running and waits (bounded by stopWaitBound) until the parked
+// exit fact lands as a terminal status; while still unconfirmed at the
+// bound it returns ErrStopInProgress (structured 409 at HTTP/MCP).
+func (m *Manager) convergeParkedStoppingExit(id string) error {
+	inst, err := m.Get(id)
+	if err != nil {
+		return err
+	}
+	gen := m.currentGeneration(id)
+	landed := func() bool {
+		cur, gerr := m.Get(id)
+		if gerr != nil {
+			return false
+		}
+		st, perr := ParseStatus(cur.Status)
+		if perr != nil || !IsTerminal(st) {
+			return false
+		}
+		m.closeDoneFor(id, gen)
+		m.removeRunningByGeneration(id, gen)
+		return true
+	}
+	if st, perr := ParseStatus(inst.Status); perr == nil && IsTerminal(st) {
+		m.closeDoneFor(id, gen)
+		m.removeRunningByGeneration(id, gen)
+		return nil
+	}
+	if !m.persistRetryActive(id) {
+		exitCode := inst.ExitCode
+		m.ensurePersistRetry(id, gen, func() error {
+			if !m.generationMatches(id, gen) {
+				return nil // superseded generation: drop the retry
+			}
+			if err := m.writeExitDirect(id, gen, exitCode); err != nil {
+				if errors.Is(err, ErrLifecycleAlreadyTerminal) || errors.Is(err, ErrStaleLifecycleGeneration) ||
+					errors.Is(err, ErrInvalidLifecycleTransition) || errors.Is(err, ErrInstanceNotFound) {
+					return nil // terminal already reached by another path
+				}
+				return err
+			}
+			m.closeDoneFor(id, gen)
+			m.removeRunningByGeneration(id, gen)
+			return nil
+		})
+	}
+	bound := m.stopWaitBound
+	if bound <= 0 {
+		bound = time.Second
+	}
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-timer.C:
+			if landed() {
+				return nil
+			}
+			return ErrStopInProgress
+		case <-ticker.C:
+			if landed() {
+				return nil
+			}
+		}
+	}
 }
 
 func (m *Manager) termLock(id string) *sync.Mutex {
