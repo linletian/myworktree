@@ -130,7 +130,7 @@ never swallowed into a daemon started with silently ignored flags.
 
 Flags:
   -auth string
-        this process's initial client auth token; when omitted a per-process token is generated, an explicit empty value means an empty token
+        this process's initial client auth token; when omitted the global token is inherited, an explicit empty value means an empty token
   -listen string
         listen address (default "0.0.0.0:0")
   -open
@@ -189,13 +189,10 @@ func parseStartConfig(prog string, args []string) (app.Config, error) {
 	// NOTE: Default listen changed from 127.0.0.1:0 to 0.0.0.0:0 (breaking change).
 	// This binds to all network interfaces to support remote access.
 	fs.StringVar(&listen, "listen", "0.0.0.0:0", "listen address")
-	// T12a (PLAN §2.1 第 3 条, §2.3 第 1 条): --auth is THIS process's
-	// initial client token. Whether it was provided at all is recorded via
-	// fs.Visit below, so an explicit --auth "" means an explicit EMPTY token
-	// while an absent flag means "generate this process's own token". The
-	// value only ever initializes this daemon's per-process token file; the
-	// legacy global auth.json is not read or written here any more.
-	fs.StringVar(&auth, "auth", "", "this process's initial client auth token; when omitted a per-process token is generated, an explicit empty value means an empty token")
+	// --auth is this process's initial client token. fs.Visit distinguishes an
+	// explicit empty value from an omitted flag; app.New resolves an omitted
+	// flag from the legacy global token before initializing the process file.
+	fs.StringVar(&auth, "auth", "", "this process's initial client auth token; when omitted the global token is inherited, an explicit empty value means an empty token")
 	// T12a (§2.3 第 1 条): the opencode UPSTREAM credential only. Omitted or
 	// empty → app.New generates an independent in-memory random value; this
 	// never touches any client token file and gates nothing.
@@ -276,10 +273,7 @@ func startCmd(logger *log.Logger, prog string, args []string) error {
 	// Print a friendly message with the server URL
 	fmt.Println("Server running at:")
 	fmt.Printf("  %s\n", url)
-	// Never echo any token value: stdout may be captured in terminals,
-	// scrollback or logs. The banner names the per-process daemon ID (not a
-	// secret) and the LOCAL query command only (PLAN §2.3 第 1 条).
-	if authLine := startupAuthTokenBanner(srv.DaemonInstanceID()); authLine != "" {
+	if authLine := startupAuthTokenBanner(srv.AuthnCenter().Snapshot().Token); authLine != "" {
 		fmt.Print(authLine)
 	}
 	fmt.Println("\nPress 'o' + Enter to open browser")
@@ -817,30 +811,18 @@ func readPassword() (string, error) {
 	return string(data), nil
 }
 
-// startupAuthTokenBanner renders the daemon startup line that tells the
-// operator this process runs on its own per-process client token (T12a,
-// PLAN §2.3 第 1 条). It takes the daemon instance ID — explicitly NOT a
-// token — and deliberately never contains any client or opencode token
-// value, not even a prefix/suffix fragment: the banner goes to stdout, which
-// easily ends up in scrollback, terminal capture or logs. The daemonID is
-// printed (it is an opaque random audience, not a credential) together with
-// the LOCAL query command for the operator, including --reveal: get-auth
-// masks by default and a masked value cannot be used for the first browser
-// login, so the banner names the directly usable full-token query (the
-// operator still chooses to run it; the banner itself never prints the
-// token). An empty daemonID (a Server not built by New()) yields an empty
-// string so the line is omitted.
-func startupAuthTokenBanner(daemonID string) string {
-	if daemonID == "" {
+// startupAuthTokenBanner prints the current daemon's client token at startup.
+// An empty token omits the line.
+func startupAuthTokenBanner(token string) string {
+	if token == "" {
 		return ""
 	}
-	return "\nPer-process client auth token in effect (value never printed). Query it locally: mw config get-auth --instance " + daemonID + " --reveal\n"
+	return "\nRemote access token: " + token + "\n"
 }
 
 // generateAuthToken returns a 32-char hex token from crypto/rand. It is the
-// generator behind `mw config regen --instance` (T14); the startup path no
-// longer writes or reads the legacy global auth.json — app.New owns
-// per-process initialization (T12a).
+// generator behind `mw config regen --instance`; app.New owns startup token
+// initialization and global-token inheritance.
 func generateAuthToken() (string, error) {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {

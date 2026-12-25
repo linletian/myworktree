@@ -321,7 +321,7 @@ GitHub Actions（`.github/workflows/go-ci.yml`）会在以下场景运行：
 
 ### 每进程 Token
 
-每次 daemon 启动都会生成新的 64 位小写 hex `daemonID`，并且只初始化 `<os.UserConfigDir()>/myworktree/auth/<daemonID>.json`（`auth/` 为 `0700`，文件为 `0600`）。未提供 `--auth` 时，CLI 生成随机 32 字符 hex 客户端 Token；显式 `--auth` 按原值使用，包括显式空值。启动横幅显示 daemonID 与本地查询命令，绝不显示 Token 或其片段。
+每次 daemon 启动都会生成新的 64 位小写 hex `daemonID`，并且初始化自己的 `<os.UserConfigDir()>/myworktree/auth/<daemonID>.json`（`auth/` 为 `0700`，文件为 `0600`）。未提供 `--auth` 时，启动继承 `<os.UserConfigDir()>/myworktree/auth.json` 中的全局 Token；若全局 Token 为空，先生成并持久化全局值。显式 `--auth` 按原值使用，包括显式空值，且不修改全局文件。解析后的 Token 初始化当前 daemon 的进程文件，daemon 与 Portal 的启动横幅都会直接打印：`Remote access token: <token>`。
 
 ```bash
 mw config get-auth --instance <daemonID>              # 默认掩码
@@ -346,7 +346,7 @@ mw config clear-auth --instance <daemonID>            # 保留 {"auth_token":""}
 
 ### 升级、关闭与残留文件
 
-启动新版本前停止旧 daemon 与旧 Portal；不保证新旧版本混跑时认证域兼容。legacy 全局 `auth.json` 不会被自动导入、清空或删除，其中 Token 不再是客户端 Token 来源；`log_buffer_bytes` 等既有非 auth 配置仍使用该文件。每进程 Token 不能隔离同一 OS 用户下的恶意进程。
+启动新版本前停止旧 daemon 与旧 Portal；不保证新旧版本混跑时认证域兼容。启动默认继承 legacy 全局 `auth.json` 中的 Token，全局值为空时生成并持久化；显式 `--auth` 与实例配置写入不修改全局文件。全局 Token 不会被自动清空或删除，`log_buffer_bytes` 等既有非 auth 配置仍使用该文件。进程级 Token 覆盖不能隔离同一 OS 用户下的恶意进程。
 
 graceful Shutdown 停止新请求、join Token loader 使用方，普通 HTTP 最多等待 5 秒，长连接不等待自然结束。只有成功关闭才删除本 daemon 的 Token 文件；超时/错误或崩溃会留下 0600 文件，graceful 错误路径只记录不含 Token 的警告。操作员确认所属进程已经退出后可清理残留文件，其他 daemon 绝不自动删除。`--portal-port 0` 只关闭 Portal 注册/监听，不改变进程 Token 生命周期。
 
