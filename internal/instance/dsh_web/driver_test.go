@@ -89,25 +89,24 @@ func TestPumpAndWatchParsesSkPrefixedTokenVerbatim(t *testing.T) {
 	h.wg.Wait()
 }
 
-// Given the spawn-gate memo pre-populated with an OLD version (dsh was
-// started before an in-place upgrade), When ProbeCapability runs, Then
-// it reports the binary's CURRENT version — the UI-facing probe is
-// fresh and never served from verMemo.
-func TestProbeCapabilityBypassesStaleMemo(t *testing.T) {
+func TestProbeCapabilityRefreshesInPlaceUpgrade(t *testing.T) {
 	dir := t.TempDir()
 	wt := t.TempDir()
 	bin := filepath.Join(t.TempDir(), "dsh")
-	writeFakeVersionBin(t, bin, "0.2.0-rc.2")
+	writeFakeVersionBin(t, bin, "0.1.9")
 
 	d := &Driver{DataDir: dir, DshBin: bin}
-	d.verMemo = map[string]string{bin: "0.1.9"} // pre-upgrade spawn-gate entry
+	if got := d.ProbeCapability(wt).Version; got != "0.1.9" {
+		t.Fatalf("initial Version = %q, want 0.1.9", got)
+	}
 
+	writeFakeVersionBin(t, bin, "0.2.0-rc.2")
 	c := d.ProbeCapability(wt)
 	if c.Missing {
-		t.Fatalf("Missing = true, want false (binary probes fine)")
+		t.Fatal("Missing = true, want false (binary probes fine)")
 	}
 	if c.Version != "0.2.0" {
-		t.Errorf("Version = %q, want fresh 0.2.0 (memo held 0.1.9)", c.Version)
+		t.Errorf("Version = %q, want fresh 0.2.0", c.Version)
 	}
 	if !c.RemoteCapable {
 		t.Error("RemoteCapable = false, want true for the fresh 0.2.0")
@@ -315,5 +314,74 @@ func TestSpawnNpxModeReportsVersionSupported(t *testing.T) {
 	}
 	if !isSupportedVersion("0.2.0-rc.2") {
 		t.Error("isSupportedVersion(\"0.2.0-rc.2\") = false, want true (raw-prerelease regression)")
+	}
+}
+
+func TestIssue183SpawnRefreshesVersionAfterInPlaceReplacement(t *testing.T) {
+	mockBin := buildMockDsh(t)
+	bin := filepath.Join(t.TempDir(), "dsh")
+	writeVersion := func(version string) {
+		t.Helper()
+		script := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"--version\" ] || [ \"$1\" = \"-V\" ]; then\n" +
+			"  printf '%s\\n' '" + version + "'\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"exec \"$DSH_TEST_MOCK_BIN\" \"$@\"\n"
+		if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("DSH_TEST_MOCK_BIN", mockBin)
+	mgr, _ := newTestManager(t, bin)
+	start := func(name string) (Blob, error) {
+		inst, err := mgr.Start(context.Background(), framework.StartParams{
+			WorktreeID: "wt1",
+			Kind:       "dsh-web",
+			Name:       name,
+		})
+		if err != nil {
+			return Blob{}, err
+		}
+		defer func() {
+			if err := mgr.Stop(inst.ID); err != nil {
+				t.Errorf("Stop %s: %v", name, err)
+			}
+		}()
+		return waitRunning(t, mgr, inst.ID), nil
+	}
+
+	writeVersion("0.2.0-rc.2")
+	got, err := start("issue183-v02")
+	if err != nil {
+		t.Fatalf("Start 0.2.0-rc.2: %v", err)
+	}
+	if got.Version != "0.2.0" || !got.VersionSupported || !got.RemoteCapable {
+		t.Errorf("0.2.0-rc.2 blob = %+v, want Version=0.2.0 supported/remote=true", got)
+	}
+
+	writeVersion("0.3.0-rc.4")
+	got, err = start("issue183-v03")
+	if err != nil {
+		t.Fatalf("Start after in-place upgrade: %v", err)
+	}
+	if got.Version != "0.3.0" || got.VersionSupported || !got.RemoteCapable {
+		t.Errorf("upgraded blob = %+v, want Version=0.3.0 supported=false remote=true", got)
+	}
+
+	writeVersion("0.1.9")
+	if _, err = start("issue183-downgrade"); err == nil {
+		t.Fatal("Start after downgrade below hard floor succeeded, want version gate error")
+	} else if !strings.Contains(err.Error(), "version 0.1.9") {
+		t.Fatalf("downgrade error = %v, want current version 0.1.9", err)
+	}
+
+	writeVersion("dev")
+	got, err = start("issue183-dev")
+	if err != nil {
+		t.Fatalf("Start unparseable dev version: %v", err)
+	}
+	if got.Version != "" || !got.VersionSupported || !got.RemoteCapable {
+		t.Errorf("dev blob = %+v, want empty Version with tolerated support/remote verdicts", got)
 	}
 }

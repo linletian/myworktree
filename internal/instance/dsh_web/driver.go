@@ -138,12 +138,6 @@ type Driver struct {
 	// instance proxy-less (blob has no proxy_* fields). app.New wires
 	// it via ProxyStarterFn().
 	ProxyStarter func(h *Handle, upstreamHost, upstreamPort string) (host, port string, closeFn func(), err error)
-
-	// verMemo memoizes successful version probes per binary path
-	// (reasonix issue-#45 pattern): a gate that already passed does not
-	// re-probe on every instance start.
-	verMu   sync.Mutex
-	verMemo map[string]string
 }
 
 // Handle is the per-instance runtime state owned by the dsh-web kind.
@@ -804,42 +798,20 @@ func (d *Driver) probeVersion(parent context.Context, bin string) (string, error
 	return got, nil
 }
 
-// probeAndGate is the spawn-time gate: a fresh probe plus the hard
-// floor, memoized per binary path so repeated instance starts do not
-// re-probe; failures re-probe every time. The memo goes STALE when the
-// binary is upgraded in place (install flow) until daemon restart —
-// fine for the spawn gate, wrong for the UI-facing capability report
-// (ProbeCapability uses probeVersion directly for that reason).
-//
-// Known memo tradeoff: an in-place DOWNGRADE below the hard floor after
-// a successful probe would bypass this gate on instance restart until
-// daemon restart, because the memoized version still passes. Accepted
-// pre-existing behavior; ProbeCapability deliberately bypasses the memo.
-
+// probeAndGate is the spawn-time gate: every Spawn probes the resolved
+// binary again so an in-place upgrade or downgrade takes effect on the
+// next start and Blob.Version describes the binary being launched.
 func (d *Driver) probeAndGate(ctx context.Context, bin string) (string, error) {
-	d.verMu.Lock()
-	if v, ok := d.verMemo[bin]; ok {
-		d.verMu.Unlock()
-		return v, nil
-	}
-	d.verMu.Unlock()
-
 	got, err := d.probeVersion(ctx, bin)
 	if err != nil {
 		return "", err
 	}
 	if got == "" {
-		return "", nil // dev build: tolerated, and NOT memoized — re-probe each start
+		return "", nil
 	}
 	if !hardVersionOK(got) {
 		return "", fmt.Errorf("dsh: version %s installed, but dsh >= %s required (the embedded web UI relies on the 0.2 slash-style /api/<namespace>/<method> RPC endpoints with {\"args\":{\"request\":…}} payloads, on --port 0, --no-open and on the web profile rows); upgrade @deepseek-ai/dsh or use the pinned npx launch (%s)", got, minVersion, NpxPin)
 	}
-	d.verMu.Lock()
-	if d.verMemo == nil {
-		d.verMemo = map[string]string{}
-	}
-	d.verMemo[bin] = got
-	d.verMu.Unlock()
 	return got, nil
 }
 
@@ -858,10 +830,8 @@ type Capability struct {
 
 // ProbeCapability resolves the worktree's persisted launch mode and
 // reports the dsh capability without spawning anything. Path/install
-// modes get a FRESH probe (probeVersion, bypassing verMemo): this is a
-// UI-driven, infrequent call, and the spawn gate's memo would otherwise
-// keep reporting the pre-upgrade version until daemon restart after an
-// install-flow upgrade. The report is advisory — the hard gate stays
+// modes get a FRESH probe, matching the next Spawn's probeAndGate. The
+// report is advisory — the hard gate stays
 // OUT of this path, so a dsh below minVersion reports its Version with
 // RemoteCapable=false (Missing is reserved for resolution/exec
 // failures, which drive the three-way dialog); the UI decides. npx mode
