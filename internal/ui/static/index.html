@@ -3340,14 +3340,18 @@
         let replacementRetry = null;
         let replacementCheckFired = null;
         let operationGeneration = 0;
-        // Issue #167 T23: single browser-local operation identity. Existing
-        // instances use {id, action, generation}; ordinary creates (no server
-        // ID yet) use {createPending:true, worktreeID, action:"create",
-        // generation}. Established synchronously on the first click, before
-        // any await, so duplicate clicks merge into one POST. Distinct
-        // browser pages have independent copies by construction.
+        // Issue #167 T23: browser-local operation identity per operation key.
+        // Existing-instance operations key on inst:<id>:<action>; ordinary
+        // creates (no server ID yet) key on create:<worktreeID> with
+        // {createPending:true, worktreeID, action:"create", generation}.
+        // Active pendings live in pendingActionsByKey so concurrent operations
+        // on different instances never clear each other's slot, button lock or
+        // 30s confirm timer; pendingAction mirrors the newest live entry for
+        // single-snapshot readers. Established synchronously on the first
+        // click, before any await, so duplicate clicks merge into one POST.
+        // Distinct browser pages have independent copies by construction.
+        const pendingActionsByKey = new Map();
         let pendingAction = null;
-        let pendingConfirmTimer = null;
         let pendingNotice = null;
         const PENDING_CONFIRM_TIMEOUT_MS = 30000;
         const PENDING_CONFIRM_INTERVAL_MS = 2000;
@@ -4361,12 +4365,13 @@
         }
 
         // ---- Issue #167 T23: unified operation pending helper ----
-        // acquirePending is the only place a pendingAction is born; it runs
+        // acquirePending is the only place an active pending is born; it runs
         // synchronously, before any await in the caller. A duplicate click
-        // for the same identity returns the in-flight promise instead of
-        // issuing a second POST. releasePending only clears the pending
-        // whose generation is still current, so a late completion can never
-        // clear or replace a newer operation's identity.
+        // for the same operation key merges into the in-flight promise
+        // instead of issuing a second POST; operations on different keys
+        // coexist independently. releasePending and the timeout callback only
+        // remove the entry when it is still the exact map value for its key,
+        // so a late completion never clears or replaces a newer operation.
         function pendingIdentityMatches(pending, identity) {
             if (!pending || !identity) return false;
             if (identity.createPending) {
@@ -4377,103 +4382,149 @@
                 && pending.action === identity.action;
         }
 
-        function acquirePending(identity) {
-            if (pendingAction && pendingIdentityMatches(pendingAction, identity)) {
-                return { pending: pendingAction, isNew: false };
+        function pendingByGeneration(generation) {
+            if (generation === undefined || generation === null) return null;
+            for (const p of pendingActionsByKey.values()) {
+                if (p.generation === generation) return p;
             }
+            return null;
+        }
+
+        function syncPendingActionMirror() {
+            let latest = null;
+            for (const p of pendingActionsByKey.values()) {
+                if (p.timedOut) continue;
+                if (!latest || p.generation > latest.generation) latest = p;
+            }
+            pendingAction = latest;
+        }
+
+        function findPendingFor(id, actions) {
+            for (const p of pendingActionsByKey.values()) {
+                if (p.timedOut || p.createPending) continue;
+                if (p.id === id && (!actions || actions.includes(p.action))) return p;
+            }
+            return null;
+        }
+
+        function acquirePending(identity) {
+            const key = identity && (identity.createPending || identity.action === "create")
+                ? "create:" + ((identity && identity.worktreeID) || "")
+                : "inst:" + ((identity && identity.id) || "") + ":" + ((identity && identity.action) || "");
+            const existing = pendingActionsByKey.get(key);
+            if (existing && !existing.timedOut) {
+                return { pending: existing, isNew: false };
+            }
+            if (existing && existing.timerID) clearTimeout(existing.timerID);
             const generation = ++operationGeneration;
-            const pending = { ...identity, generation, promise: null, timedOut: false };
+            const pending = { ...identity, generation, promise: null, timedOut: false, key, timerID: null };
             if (pending.createPending) { pending.id = null; }
-            pendingAction = pending;
+            pendingActionsByKey.set(key, pending);
+            syncPendingActionMirror();
             pendingNotice = null;
-            if (pendingConfirmTimer) { clearTimeout(pendingConfirmTimer); pendingConfirmTimer = null; }
-            pendingConfirmTimer = setTimeout(() => {
-                pendingConfirmTimer = null;
-                if (pendingAction && pendingAction.generation === generation) {
-                    pending.timedOut = true;
-                    pendingAction = null;
-                    // Bounded confirmation elapsed: show an unconfirmed
-                    // result only — never infer success or failure.
-                    pendingNotice = { generation, text: "Result unconfirmed: the operation did not confirm within the bounded wait. Refresh to see the current status." };
-                    syncPendingButtons();
-                    if (typeof renderInstanceStatusPanel === "function") renderInstanceStatusPanel();
-                    if (typeof renderInstanceActions === "function") renderInstanceActions();
-                }
+            pending.timerID = setTimeout(() => {
+                pending.timerID = null;
+                if (pendingActionsByKey.get(key) !== pending || pending.timedOut) return;
+                pending.timedOut = true;
+                pendingActionsByKey.delete(key);
+                syncPendingActionMirror();
+                // Bounded confirmation elapsed: show an unconfirmed
+                // result only — never infer success or failure.
+                pendingNotice = { generation, id: pending.createPending ? null : pending.id, text: "Result unconfirmed: the operation did not confirm within the bounded wait. Refresh to see the current status." };
+                syncPendingButtons();
+                if (typeof renderInstanceStatusPanel === "function") renderInstanceStatusPanel();
+                if (typeof renderInstanceActions === "function") renderInstanceActions();
             }, PENDING_CONFIRM_TIMEOUT_MS);
             syncPendingButtons();
             return { pending, isNew: true };
         }
 
         function isCurrentPending(generation) {
-            return !!(pendingAction && pendingAction.generation === generation);
+            const p = pendingByGeneration(generation);
+            return !!(p && !p.timedOut && pendingActionsByKey.get(p.key) === p);
         }
 
         function releasePending(generation) {
-            if (!pendingAction || pendingAction.generation !== generation) return false;
-            if (pendingConfirmTimer) { clearTimeout(pendingConfirmTimer); pendingConfirmTimer = null; }
-            pendingAction = null;
+            const pending = pendingByGeneration(generation);
+            if (!pending || pendingActionsByKey.get(pending.key) !== pending) return false;
+            if (pending.timerID) { clearTimeout(pending.timerID); pending.timerID = null; }
+            pendingActionsByKey.delete(pending.key);
+            syncPendingActionMirror();
             syncPendingButtons();
             return true;
         }
 
-        // Synchronously disable the submit entry for the pending operation
-        // (and re-enable entries when the pending is released). Re-renders
-        // of the action buttons consult pendingAction directly, so the
-        // disabled state survives refresh-driven repaints.
+        // Synchronously disable the submit entry for each pending operation
+        // on the active instance (and re-enable only entries the capability
+        // matrix allows when their pending releases). Re-renders of the action
+        // buttons consult findPendingFor directly, so the disabled state
+        // survives refresh-driven repaints.
         function syncPendingButtons() {
             const modal = document.getElementById("modal-start-instance");
             const modalButtons = modal
                 ? [...modal.querySelectorAll("button")].filter(b => (b.getAttribute("onclick") || "").includes("doStartInstance"))
                 : [];
+            const createPendingActive = [...pendingActionsByKey.values()].some(p => p.createPending && !p.timedOut);
             for (const btn of modalButtons) {
-                if (pendingAction && pendingAction.createPending) btn.disabled = true;
-                else if (!pendingAction) btn.disabled = false;
+                btn.disabled = createPendingActive;
             }
             const actionButtons = document.getElementById("instance-actions");
             if (!actionButtons) return;
-            const pending = pendingAction && !pendingAction.createPending && pendingAction.id === state.activeInst
-                ? pendingAction : null;
+            const activeID = state.activeInst;
+            const inst = activeID && state.instances ? state.instances.find(i => i.id === activeID) : null;
+            const stopPending = !!findPendingFor(activeID, ["stop"]);
+            const startPending = !!findPendingFor(activeID, ["restart", "start"]);
+            const deletePending = !!findPendingFor(activeID, ["delete"]);
             for (const btn of actionButtons.querySelectorAll("button")) {
                 const label = (btn.textContent || "").trim();
                 const onclick = btn.getAttribute("onclick") || "";
                 const isStopEntry = /^(Stop|Retry Stop)$/.test(label) || onclick.includes("stopInstance()");
                 const isStartEntry = label === "Start" || label === "Restart" || onclick.includes("restartInstance()");
-                if (pending && pending.action === "stop" && isStopEntry) btn.disabled = true;
-                else if (pending && (pending.action === "restart" || pending.action === "start") && isStartEntry) btn.disabled = true;
-                else if (!pending && isStartEntry && typeof lifecyclePresentation === "function"
-                    && state.activeInst && state.instances.find(i => i.id === state.activeInst)
-                    && lifecyclePresentation(state.instances.find(i => i.id === state.activeInst)).actions.start) {
+                const isDeleteEntry = label === "Delete" || onclick.includes("deleteInstance()");
+                if (!isStopEntry && !isStartEntry && !isDeleteEntry) continue;
+                if ((isStopEntry && stopPending) || (isStartEntry && startPending) || (isDeleteEntry && deletePending)) {
+                    btn.disabled = true;
+                    continue;
+                }
+                if (inst && typeof lifecyclePresentation === "function") {
+                    const pres = lifecyclePresentation(inst);
+                    if (label === "Retry Stop") btn.disabled = !pres.actions.retryStop;
+                    else if (isStopEntry) btn.disabled = !pres.actions.stop;
+                    else if (isStartEntry) btn.disabled = !pres.actions.start;
+                    else if (isDeleteEntry) btn.disabled = !pres.actions.delete;
+                } else {
                     btn.disabled = false;
                 }
             }
         }
 
         // Called inside refresh() once a fresh snapshot is applied: polling
-        // proof that the operation reached its target state releases the
+        // proof that an operation reached its target state releases its
         // pending before the original POST even responds. No unconfirmed
         // notice is shown on this path.
         function checkPendingConfirmed() {
-            if (!pendingAction || pendingAction.createPending) return;
-            const pending = pendingAction;
-            if (pending.action === "stop") {
-                const inst = state.instances.find(i => i.id === pending.id);
-                if (inst && inst.status === "stopped") releasePending(pending.generation);
-                return;
-            }
-            if (pending.action === "restart" || pending.action === "start") {
-                const targetID = state.replacements && state.replacements[pending.id];
-                const targetPresent = !!(targetID && state.instances.find(i => i.id === targetID));
-                const successorPresent = state.instances.some(i => i.restarted_from === pending.id);
-                if (targetPresent || successorPresent) releasePending(pending.generation);
+            for (const pending of Array.from(pendingActionsByKey.values())) {
+                if (pending.createPending || pending.timedOut) continue;
+                if (pending.action === "stop") {
+                    const inst = state.instances.find(i => i.id === pending.id);
+                    if (inst && inst.status === "stopped") releasePending(pending.generation);
+                    continue;
+                }
+                if (pending.action === "restart" || pending.action === "start") {
+                    const targetID = state.replacements && state.replacements[pending.id];
+                    const targetPresent = !!(targetID && state.instances.find(i => i.id === targetID));
+                    const successorPresent = state.instances.some(i => i.restarted_from === pending.id);
+                    if (targetPresent || successorPresent) releasePending(pending.generation);
+                }
             }
         }
 
         // Unified 410 continuation for operation responses (T23 reuses
-        // this). Only follows when the operation generation is still the
-        // latest and the page is still on the ID the operation targeted.
-        async function followReplacedInstance(requestedID, newID, generation) {
+        // this). Only follows when the page is still on the ID the operation
+        // targeted; manual selection wins both at entry and after refresh,
+        // and refresh's own replacement continuation is respected.
+        async function followReplacedInstance(requestedID, newID) {
             if (!requestedID || !newID || newID === requestedID) return false;
-            if (generation !== undefined && generation !== operationGeneration) return false;
             if (state.activeInst !== requestedID) return false;
             const known = state.instances ? state.instances.find(i => i.id === newID) : null;
             if (known) {
@@ -4482,7 +4533,6 @@
                 return true;
             }
             await refresh();
-            if (generation !== undefined && generation !== operationGeneration) return false;
             if (state.activeInst !== requestedID) return true;
             const after = state.instances ? state.instances.find(i => i.id === newID) : null;
             if (!after) return false;
@@ -7769,11 +7819,10 @@
             if (!inst) return;
             const pres = lifecyclePresentation(inst);
             // Issue #167 T23: a pending operation on this instance disables
-            // its own submit entry in every repaint.
-            const pending = pendingAction && !pendingAction.createPending && pendingAction.id === inst.id
-                ? pendingAction : null;
-            const startDisabled = pending && (pending.action === "restart" || pending.action === "start");
-            const stopDisabled = !!pending && pending.action === "stop";
+            // its own submit entry in every repaint (independent per key).
+            const startDisabled = !!findPendingFor(inst.id, ["restart", "start"]);
+            const stopDisabled = !!findPendingFor(inst.id, ["stop"]);
+            const deleteDisabled = !!findPendingFor(inst.id, ["delete"]);
             const buttons = [];
             if (pres.actions.start) {
                 buttons.push('<button class="instance-action-start" onclick="restartInstance()" title="Start"' + (startDisabled ? " disabled" : "") + '>Start</button>');
@@ -7785,9 +7834,9 @@
                 buttons.push('<button onclick="stopInstance()" title="Retry Stop"' + ((pres.actions.retryStop && !stopDisabled) ? "" : " disabled") + '>Retry Stop</button>');
             }
             if (pres.actions.delete) {
-                buttons.push('<button class="danger" onclick="deleteInstance()" title="Delete">Delete</button>');
+                buttons.push('<button class="danger" onclick="deleteInstance()" title="Delete"' + (deleteDisabled ? " disabled" : "") + '>Delete</button>');
             }
-            if (pendingNotice) {
+            if (pendingNotice && (!pendingNotice.id || pendingNotice.id === inst.id)) {
                 buttons.push('<div class="instance-status-detail">' + escapeHtml(pendingNotice.text) + '</div>');
             }
             actions.innerHTML = buttons.join("");
@@ -8880,13 +8929,13 @@
                         // version, so the version-too-low alert below would
                         // wrongly tell the user to upgrade dsh.
                         if (cap._error) {
-                            if (pending.generation === operationGeneration) {
+                            if (isCurrentPending(pending.generation)) {
                                 alert('Could not check the dsh version for remote access (request failed); remote Start is disabled. Retry, or use dsh from the local 127.0.0.1 environment.');
                             }
                             return;
                         }
                         if (!cap.remote_capable) {
-                            if (pending.generation === operationGeneration) {
+                            if (isCurrentPending(pending.generation)) {
                                 alert('dsh-web managed instances require dsh ≥ ' + (cap.min_remote_version || '0.2.0') + (cap.version ? ' (found ' + cap.version + ')' : '') + ': 0.1.x is no longer supported (0.2 replaced the dotted RPC method names with <namespace>/<method> endpoints and nests every verb argument at payload.args.request). Please upgrade dsh.');
                             }
                             return;
@@ -8920,14 +8969,14 @@
                         };
                     }
                     const res = await api("/api/instances", { method: "POST", body: JSON.stringify(body) });
-                    if (pending.generation !== operationGeneration || pending.timedOut) return;
+                    if (!isCurrentPending(pending.generation) || pending.timedOut) return;
                     closeModal("modal-start-instance");
                     const selectionBeforeRefresh = state.activeInst;
                     await refresh();
                     // Re-check the captured generation (refresh may have
                     // released the pending) and the live selection: a manual
                     // switch during the refresh must win over this create.
-                    if (pending.generation === operationGeneration && !pending.timedOut
+                    if (isCurrentPending(pending.generation) && !pending.timedOut
                         && (state.activeInst === selectionBeforeRefresh || state.activeInst === res.id) && res && res.id) {
                         // Map the pending to the server ID and select it.
                         // Align the active worktree with the created row
@@ -8939,14 +8988,14 @@
                         selectInstance(res.id);
                     }
                 } catch (e) {
-                    if (pending.generation !== operationGeneration) return;
+                    if (!isCurrentPending(pending.generation)) return;
                     if (e && e.status === 503 && e.body && e.body.error === "log_buffer_budget_exceeded") {
                         showBudgetError(e.body);
                         return;
                     }
                     if (e && e.status) {
                         // Explicit server answer: release now, never resend.
-                        if (pending.generation === operationGeneration) alert(e.message || e);
+                        if (isCurrentPending(pending.generation)) alert(e.message || e);
                         return;
                     }
                     // Network-ambiguous create: the POST may already have
@@ -8973,9 +9022,9 @@
         function scheduleBoundedCreateConfirmation(pending) {
             pending.confirmDeadline = Date.now() + PENDING_CONFIRM_TIMEOUT_MS;
             const tick = async () => {
-                if (pending.generation !== operationGeneration || pending.timedOut) return;
+                if (!isCurrentPending(pending.generation) || pending.timedOut) return;
                 try { await refresh(); } catch (_) { /* keep polling within bound */ }
-                if (pending.generation !== operationGeneration || pending.timedOut) return;
+                if (!isCurrentPending(pending.generation) || pending.timedOut) return;
                 if (Date.now() >= pending.confirmDeadline) {
                     pending.timedOut = true;
                     pendingNotice = { generation: pending.generation, text: "Result unconfirmed: the create request may have reached the server. Refresh to see the current status." };
@@ -9038,7 +9087,12 @@
                     await refresh();
                     return { ok: true };
                 } catch (e) {
-                    if (!isCurrentPending(pending.generation)) return { ok: false };
+                    if (pending.timedOut || !isCurrentPending(pending.generation)) {
+                        // A stale/timed-out failure never alerts or forces
+                        // selection, but still converges the snapshot once.
+                        try { await refresh(); } catch (_) {}
+                        return { ok: false };
+                    }
                     if (e && e.status === 409) {
                         // Concurrent convergence: refresh and keep the
                         // visible state; no alert for a normal race.
@@ -9046,7 +9100,7 @@
                         return { ok: false, conflict: true };
                     }
                     if (e && e.status === 410 && e.body && e.body.error === "instance_replaced" && e.body.new_id) {
-                        await followReplacedInstance(stoppedId, e.body.new_id, pending.generation);
+                        await followReplacedInstance(stoppedId, e.body.new_id);
                         return { ok: true };
                     }
                     return { ok: false, error: e };
@@ -9076,27 +9130,32 @@
             const promise = (async () => {
                 try {
                     const res = await api("/api/instances/restart", { method: "POST", body: JSON.stringify({ id: requestedID }) });
-                    if (pending.generation !== operationGeneration) return { ok: false };
+                    if (!isCurrentPending(pending.generation) || pending.timedOut) return { ok: false };
                     await refresh();
-                    // Re-read the live selection after refresh and re-check
-                    // the captured generation: refresh may have released the
-                    // pending via status confirmation, so isCurrentPending
-                    // cannot arbitrate this completion. Only follow the
+                    // Re-read the live selection after refresh: refresh may
+                    // have released this pending via status confirmation
+                    // (checkPendingConfirmed), so isCurrentPending must NOT
+                    // arbitrate this post-refresh completion. Only the
+                    // timeout flag and live selection guard it: follow the
                     // response when the page is still on the requested ID
                     // or refresh already continued to the response ID via
                     // its replacement handling. Snapshot absence of the
                     // requested ID proves nothing about who chose the
                     // current selection: a manual switch during the
                     // refresh must win even when the requested ID has
-                    // left the snapshot.
-                    if (!pending.timedOut && pending.generation === operationGeneration
+                    // left the snapshot. Other instances' pendings never
+                    // block this continuation.
+                    if (!pending.timedOut
                         && res && res.id
                         && (state.activeInst === requestedID || state.activeInst === res.id)) {
                         selectInstance(res.id); // Switch to new instance
                     }
                     return { ok: true, newID: res && res.id };
                 } catch (e) {
-                    if (pending.generation !== operationGeneration) return { ok: false };
+                    if (pending.timedOut || !isCurrentPending(pending.generation)) {
+                        try { await refresh(); } catch (_) {}
+                        return { ok: false };
+                    }
                     if (e && e.status === 409) {
                         await refresh();
                         return { ok: false, conflict: true };
@@ -9105,7 +9164,7 @@
                     // (e.g. by another browser). Follow the replacement via the
                     // shared helper instead of alerting as a failure.
                     if (e && e.status === 410 && e.body && e.body.error === "instance_replaced" && e.body.new_id) {
-                        await followReplacedInstance(requestedID, e.body.new_id, pending.generation);
+                        await followReplacedInstance(requestedID, e.body.new_id);
                         return { ok: true };
                     }
                     return { ok: false, error: e };

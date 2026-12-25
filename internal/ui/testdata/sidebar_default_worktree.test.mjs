@@ -74,7 +74,7 @@ const factory = new Function("deps", `
   // Issue #167 T22/T23 module state refresh() now reads/writes: the
   // replacement continuation (pendingReplacementCheck, replacementRetry,
   // lastKnownByID, refreshSequence) and the unified pending helper
-  // (pendingAction, operationGeneration, pendingConfirmTimer,
+  // (pendingAction, pendingActionsByKey, operationGeneration,
   // pendingNotice). Declared here with the same initializers as index.html.
   let lastKnownByID = {};
   let refreshSequence = 0;
@@ -82,7 +82,7 @@ const factory = new Function("deps", `
   let replacementRetry = null;
   let replacementCheckFired = null;
   let pendingAction = null;
-  let pendingConfirmTimer = null;
+  const pendingActionsByKey = new Map();
   let pendingNotice = null;
   let operationGeneration = 0;
   ${[
@@ -98,6 +98,9 @@ const factory = new Function("deps", `
     "function fireReplacementRetry",
     "function handleReplacementContinuation",
     "function pendingIdentityMatches",
+    "function pendingByGeneration",
+    "function syncPendingActionMirror",
+    "function findPendingFor",
     "function acquirePending",
     "function isCurrentPending",
     "function releasePending",

@@ -610,12 +610,15 @@ const stopInstanceFactory = new Function("deps", `
   ${sliceStatement(inlineScript(indexSource), "const WEB_UI_KINDS")}
   ${sliceStatement(inlineScript(indexSource), "const PENDING_CONFIRM_TIMEOUT_MS")}
   let pendingAction = null;
+  const pendingActionsByKey = new Map();
   let operationGeneration = 0;
-  let pendingConfirmTimer = null;
   let pendingNotice = null;
   let lastKnownByID = {};
   ${[
     "function pendingIdentityMatches",
+    "function pendingByGeneration",
+    "function syncPendingActionMirror",
+    "function findPendingFor",
     "function acquirePending",
     "function isCurrentPending",
     "function releasePending",

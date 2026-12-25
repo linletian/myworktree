@@ -3497,3 +3497,117 @@ contract("contract: retained-iframe Unhealthy and Stopping use left-icon banner 
   }
   checker.assertClean("v3 left-icon banner without instance line and centered full cards unchanged");
 });
+// Contract owner: PR review (cross-instance pending isolation, T23)
+contract("contract: concurrent operations on different instances keep independent pending timers and late errors", "T23", async () => {
+  const checker = makeChecker();
+
+  // Scenario 1: Restart on A hangs; user starts Stop on B, B completes.
+  // A must still hold its pending identity and disabled Start button, and
+  // A's own 30s confirm timer must still fire (never cleared by B).
+  {
+    const h = await createHarness();
+    try {
+      const a = makeInstance("iso-a", "dsh-web", "stopped");
+      const b = makeInstance("iso-b", "dsh-web", "running");
+      h.seed([a, b], a.id);
+      await h.select(a.id);
+
+      const restartA = h.controller.holdNext("POST", "/api/instances/restart");
+      const pa = h.call("restartInstance()");
+      pa.catch(() => {});
+      await settle(5);
+      checker.check(() => assert.equal(countRequests(h, "POST", "/api/instances/restart"), 1, "A restart POST issued once"));
+
+      await h.select(b.id);
+      const stopB = h.controller.holdNext("POST", "/api/instances/stop");
+      const pb = h.call("stopInstance()");
+      pb.catch(() => {});
+      await settle(5);
+      checker.check(() => assert.equal(countRequests(h, "POST", "/api/instances/stop"), 1, "B stop POST issued once"));
+
+      // Finish B's stop while A's restart POST is still hanging.
+      h.setSnapshot([a, makeInstance(b.id, b.kind, "stopped")], {}, 2);
+      stopB.resolve({ status: "ok" });
+      await pb;
+      await settle(20);
+
+      const afterB = h.readPending();
+      checker.check(() => assert.equal(afterB.present, true, "B completion must not clear A's still-pending slot"));
+      checker.check(() => assert.equal(afterB.id, a.id, "remaining pending is A's operation"));
+      checker.check(() => assert.equal(afterB.action, "restart", "A pending action preserved after B settles"));
+
+      await h.select(a.id);
+      h.setSnapshot([a, makeInstance(b.id, b.kind, "stopped")], {}, 3);
+      await h.refresh();
+      await settle();
+      const aStartBtn = findActionButtonAnyState(h, "restart");
+      checker.check(() => assert.ok(aStartBtn && !buttonEnabled(aStartBtn), "A Start/Restart submit stays disabled while A POST is still in flight"));
+
+      // Advance past A's 30s bounded confirmation: A's own timer still fires.
+      for (let i = 0; i < 32 && h.readPending().present; i++) {
+        h.clock.advance(1000);
+        await settle(3);
+      }
+      checker.check(() => assert.equal(h.readPending().present, false, "A's 30s confirm timer was not lost when B started/finished"));
+      const noticeText = mainText(h) + " " + visibleText(h.document.getElementById("instance-actions"));
+      checker.check(() => assert.match(noticeText, /unconfirmed|not confirmed|not yet confirmed/i, "A timeout renders bounded unconfirmed notice"));
+
+      // Cleanup pending A held POST so dispose leaves nothing dangling.
+      h.setSnapshot([makeInstance("iso-a-new", "dsh-web", "starting", { restarted_from: a.id }), makeInstance(b.id, b.kind, "stopped")], { [a.id]: "iso-a-new" }, 4);
+      restartA.resolve({ id: "iso-a-new", status: "starting" });
+      await pa;
+      await settle(10);
+      checker.assertClean("cross-instance pending/timer isolation");
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+
+  // Scenario 2: A restart POST in flight; another operation on B starts (and stays
+  // in flight); A then rejects with explicit 400. A is NOT superseded by B, so its
+  // failure carries .error (not swallowed into bare {ok:false}), and A's late
+  // completion must not release B's still-in-flight pending.
+  {
+    const h = await createHarness();
+    try {
+      const a = makeInstance("iso2-a", "dsh-web", "stopped");
+      const b = makeInstance("iso2-b", "dsh-web", "running");
+      h.seed([a, b], a.id);
+      await h.select(a.id);
+
+      const restartA = h.controller.holdNext("POST", "/api/instances/restart");
+      const pa = h.call(`restartOperation(${JSON.stringify(a.id)})`);
+      pa.catch(() => {});
+      await settle(5);
+
+      const stopB = h.controller.holdNext("POST", "/api/instances/stop");
+      const pb = h.call(`stopOperation(${JSON.stringify(b.id)})`);
+      pb.catch(() => {});
+      await settle(5);
+
+      // A rejects 400 while B's Stop POST is still held.
+      restartA.resolve({ error: "synthetic pre-commit restart failure" }, 400);
+      const ra = await pa;
+      await settle(20);
+      checker.check(() => assert.equal(ra && ra.ok, false, "A failed operation reports ok:false"));
+      checker.check(() => assert.ok(ra && ra.error, "A late explicit 400 failure carries error instead of being silently swallowed"));
+
+      // B's pending must still be alive after A's completion.
+      await h.select(b.id);
+      const bBtn = findActionButtonAnyState(h, "stop");
+      checker.check(() => assert.ok(bBtn && !buttonEnabled(bBtn), "A completion does not re-enable B submit while B POST is in flight"));
+      checker.check(() => assert.equal(countRequests(h, "POST", "/api/instances/stop"), 1, "B stop POST not duplicated"));
+
+      h.setSnapshot([makeInstance(a.id, a.kind, "stopped"), makeInstance(b.id, b.kind, "stopped")], {}, 2);
+      stopB.resolve({ status: "ok" });
+      await pb;
+      await settle(10);
+      checker.check(() => assert.equal(h.alerts.length, 0, "operation-level promises do not alert by themselves"));
+      checker.assertClean("cross-instance independent late failure delivery");
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+});
