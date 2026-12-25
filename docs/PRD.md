@@ -85,6 +85,7 @@
 - **`mw start` 参数分派（issue #139，独立 CLI 修复）**：两种启动形式的 flags 等价与多余位置参数报错须由独立解析测试验证，不与 token 认证行为混作同一完成项。
 - 已实现：worktree/instance 管理、Web UI、API、输出回放、脱敏、认证与可选 HTTPS、MCP tools 列表接口。
 - 已实现：侧栏主工作区/各 worktree 项提供两个快捷入口，可一键在宿主机打开对应目录的 Terminal（zsh）与 Finder 窗口，便于在 Web UI 与本机 GUI/CLI 间快速切换。
+- **已实现：Start Instance 的 Template 并排按钮选择（issue #191）**：Start Instance 弹窗 Terminal 页签的 Template 由下拉框改为 `#tagButtons` 内并排可换行的按钮（`flex-wrap: wrap`），每个 PTY 模板一个按钮，文案仅为模板 `id`（`opencode-web`/`dsh-web` 仍在各自页签启动，不出现在按钮组），悬停 `title` 显示完整命令与 `cwd`/`preStart`/env 摘要。点选按钮即回填 Custom Command（`tag.command`）与 Name（`tag.id`）并以该模板作为提交 `tag_id`；再次点击已选按钮取消选中（`tag_id` 回到 `""`，输入框文字保留）。打开弹窗默认不选中任何模板（`tag_id` 为空时按现有规则走临时命令或普通交互 shell），按钮带 `aria-pressed` 与键盘 `:focus-visible` 焦点框，选中态使用主题 `--active-bg`/`--active-color` 变量并区分明暗主题。2s 轮询触发的 `renderModals()` 在模板列表签名未变时不重建按钮 DOM（保焦点与选中态），已选模板被删除时自动清空选中 `tag_id`；OpenCode-Web / DSH-Web 页签与后端 `/api/tags`、`POST /api/instances` 契约不变，iPadOS 冻结兼容性机制不涉及本弹窗表单区。
 - **已实现 Git Changes 面板暂存/未暂存分离**：侧栏底部 CHANGES 区域拆分为 Staged 和 Unstaged 两个互锁折叠 section。默认展开 Unstaged，点击任一标题栏展开当前 section 并自动折叠另一个。每个 section 独立显示暂存/未暂存的文件列表和行数汇总。
   - 后端 `/api/worktree/status` 并发执行 `git diff --cached --numstat`（暂存）和 `git diff --numstat`（未暂存），复用同一解析器，响应中分别返回 `staged` 和 `unstaged` 两个字段。
 - **已实现 PTY + Web TTY**：instance 通过 PTY 启动，支持真正的交互式终端（vim/htop/less 等 TUI 程序）。

@@ -298,6 +298,15 @@ Tag 会从以下位置合并加载：
 }
 ```
 
+加载时会在文件配置之前先合并内置默认模板（`dev`、`docs`、`review`，以及 Web 类型引用模板 `opencode-web`、`dsh-web`）：全局文件按 `id` 覆盖默认值，项目文件再按 `id` 覆盖全局文件。`GET /api/tags` 返回合并结果并按 `id` 升序排列。
+
+在 **Start Instance → Terminal** 页签中，每个 PTY 模板渲染为一个并排的按钮，按钮文案仅为模板 `id`（`opencode-web` 和 `dsh-web` 不在此显示，分别从各自页签启动）。鼠标悬停按钮可在 `title` 中看到完整命令及 `cwd` / `preStart` / 环境变量名摘要：
+
+- 点选按钮会用模板的 `command` 回填 **Custom Command**、用模板 `id` 回填 **Name**，并以该模板作为提交的 `tag_id`。再次点击已选中的按钮可取消选中回到未选状态（`tag_id` 为空，输入框文字保留，与原下拉框选回 `-- select --` 一致）。
+- 打开弹窗时**默认不选中任何模板**（Custom Command 与 Name 均为空）。若 Custom Command 也保持为空，点击 Start 会提交空 `tag_id` 并打开普通交互式 shell。
+- 当 `tag_id` 非空时，后端使用模板自身的 `command`（及 `cwd`/`preStart`/`env`）启动，请求中手动修改的 `command` 会被忽略。若要运行临时输入的 Custom Command，请先再次点击已选按钮取消模板选中（使 `tag_id` 为空）。
+- **OpenCode-Web** 与 **DSH-Web** 页签不受 Terminal 模板选择影响，始终提交各自的固定 `kind` 与 `tag_id`。
+
 ## 本地测试与 CI
 
 建议在发起 PR 前先执行本地检查：

@@ -423,10 +423,14 @@ Response:
 ### List (merged: global + project)
 `GET /api/tags`
 
+Returns the effective tag map merged from built-in defaults → global `tags.json` → project `tags.json` (later layers override per `id`), sorted by `id` ascending. Each item carries `id`, `command`, `env`, `preStart`, and `cwd`.
+
 Response:
 ```json
-{ "tags": [ {"id":"...","command":"..."} ] }
+{ "tags": [ {"id":"...","command":"...","env":{},"preStart":"","cwd":""} ] }
 ```
+
+In the Start Instance dialog's **Terminal** tab, this list (excluding `opencode-web` and `dsh-web`) is rendered as side-by-side template buttons rather than a dropdown; see *Start* below for the field mapping.
 
 ## 5) Instances
 ### List
@@ -461,9 +465,16 @@ Body:
 
 - `worktree_id` can be a regular worktree ID, or `"__main__"` to run an instance in the main (host) git repository. For `"__main__"`, the instance starts in the main repo root directory.
 - `kind`: `""`/`"pty"` (default) starts a PTY terminal instance; `"opencode-web"` starts an `opencode serve` subprocess embedded via `/__opencode/<id>/` (see section 5.11); `"dsh-web"` starts a `dsh web` subprocess embedded through its per-instance proxy (see section 5.14 and `docs/ARCHITECTURE.md` §9). Any other value — including the retired `"reasonix"` (issue #160) — is refused by the existing unknown-kind path with `400`; no record is created and no process starts.
+- `tag_id` vs `command` precedence (`internal/framework/manager.go`): a non-empty trimmed `tag_id` (except legacy sentinels `"adhoc"` / `"idle"`) loads that tag (unknown id → error) and uses **`tag.Command`** — the request's `command` is **ignored** when `tag_id` is set — together with `tag.Cwd`, `tag.PreStart` and `tag.Env`. An empty `tag_id` runs the trimmed request `command` and records effective `tag_id` as `"adhoc"` (or `"idle"` when the command is also empty). An empty `name` defaults to the effective `tag_id`.
 
 If both `tag_id` and `command` are empty, the server starts an **interactive shell** instance in the worktree.
-If `command` is provided, it is sent to the shell as the initial command and the shell remains available for further input.
+If `command` is provided without a `tag_id`, it is sent to the shell as the initial command and the shell remains available for further input.
+
+Start Instance dialog (web UI, issue #191) mapping to this body:
+
+- **Terminal** tab (`kind: ""`): Template is a row of side-by-side buttons in `#tagButtons` (one per PTY tag, labeled by template `id`). Clicking a button fills `#cmd` from `tag.command` and `#instName` from `tag.id` and sets `tag_id` to the clicked template's id; clicking it again deselects (`tag_id: ""`, `#cmd`/`#instName` left as-is). Opening the dialog resets to no selection (`tag_id: ""`, empty `#cmd`/`#instName`).
+- **OpenCode-Web** tab: sends `kind: "opencode-web"`, `tag_id: "opencode-web"`, `command: ""` and `#instNameOc` (fallback name `"opencode-web"`).
+- **DSH-Web** tab: sends `kind: "dsh-web"`, `tag_id: "dsh-web"`, `command: ""` and `#instNameDsh` (fallback name `"dsh-web"`).
 
 Example (ad-hoc command without tags):
 ```json
