@@ -1,7 +1,7 @@
 # Issue #167 Web UI 实例生命周期状态机与状态展示 — 开发计划（草案 v4）
 
 **日期**：2026-12-23
-**状态**：APPROVED v4；第四轮独立复审结论为 APPROVE，可进入 Phase 0；尚未进入产品实现；Phase 0 设计交付与评审已完成（见 §5.1）
+**状态**：APPROVED v4；第四轮独立复审结论为 APPROVE；Phase 0 设计交付与评审及 Phase A/B/C/D 产品实现与沙盒验收均已落地（见 §5.1、§11 与同目录 `VALIDATION.md`）
 **Issue**：`Refs` [linletian/myworktree#167](https://github.com/linletian/myworktree/issues/167)
 **分支**：`plan/issue167-web-ui-lifecycle`
 **基线**：`25fcc53`（`develop`）
@@ -283,7 +283,7 @@ Restart 与 Delete/Stop 交叉时由同一操作锁和持久化状态判定先�
 | `pendingAction` | 当前浏览器；已有实例为 `{id, action, generation}`，普通新建为 `{createPending:true, worktreeID, action:"create", generation}` | 第一次点击时同步建立并禁用对应提交入口；响应、错误、轮询证明已进入目标状态或有界确认超时都能释放。超时只显示“结果未确认”，不推断成功/失败 |
 | `frameState` | 当前浏览器；`{id, navigationGeneration, state}` | `idle/loading/ready/error`；只描述 iframe 文档，不回写进程状态 |
 
-所有 Start/Restart/Stop 调用，包括 dsh 缺失依赖恢复，必须走同一 operation helper；Restart 成功后使用响应的 new ID，不能再 `selectInstance(oldID)`。
+所有 Start/Restart/Stop/Delete 调用，包括 dsh 缺失依赖恢复，必须走同一 operation helper；Restart 成功后使用响应的 new ID，不能再 `selectInstance(oldID)`。实现中活跃 pending 按操作键存入 `pendingActionsByKey`（`inst:<id>:<action>` 或 `create:<worktreeID>`）避免不同实例互相覆盖槽位与超时定时器，`pendingAction` 保留为最新活跃 pending 的单对象镜像（记录见 §11 PR #182 评审修复轮）。
 
 普通新建 Start 在第一次点击、任何 `await` 之前建立 createPending，因此 deferred 响应期间的双击只发送一次 POST。响应返回后把该 pending 映射到服务器实例 ID；失败或网络不确定时走有界确认和刷新，不自动重发创建请求。不同浏览器标签页分别点击普通 Start 表示两个独立创建意图，本计划不为它们添加跨标签页幂等键；只有同一浏览器的重复提交被合并。
 
@@ -346,7 +346,7 @@ Restart 与 Delete/Stop 交叉时由同一操作锁和持久化状态判定先�
 
 设计源文件与导出图必须同步；视觉变更后实际重新打开源文件并导出检查。
 
-**最终设计链接**（T01 实际产物，2026-12-23 初版评审通过；2026-12-24 经 owner 指令修订后已同步重出，当前源文件为 6 页 / 1295 节点）：
+**最终设计链接**（T01 实际产物，2026-12-23 初版评审通过；2026-12-24/25 经 owner 指令修订后已同步重出，当前源文件经 `figcraft-cli info` 实测为 **7 页 / 1551 节点**）：
 
 - [instance-lifecycle.figcraft](design/instance-lifecycle.figcraft)：可编辑源文件（7 页，含第 6 页图标/圆点合同与第 7 页横幅版式）
 - [instance-lifecycle.png](design/instance-lifecycle.png)：七态总览（已含修订后标签圆点与图标图例）
@@ -373,7 +373,7 @@ Restart 与 Delete/Stop 交叉时由同一操作锁和持久化状态判定先�
 **设计修订记录（2026-12-24，owner 在 T26 沙盒复测后直接指令修改设计稿与实现）**：
 
 - 取代上方 T02“tab 增加可见英文状态标签”的取舍：owner 明确要求改设计稿、tab 只保留以前那样的“图形＋名字”，不要文字状态。实现同时去掉 T21 引入的 Unicode 字符 glyph（`.status-*` 是背景色类，套在字符上会产生色块底色），恢复经典 8px `.tab-status` 圆点＋kind 徽章＋实例名；owner 回忆“老的图标只是 starting 缺显示”经核对 `25fcc53` 属实（基线缺 `.status-starting` 背景规则），现七态 `.status-*` 背景变量齐备。状态英文文本保留在 tab `title` 与 `aria-label`。
-- 取代主面板“Stopped 底座徽章 vs 旧 loading 光杆圈”两套风格：owner 指出二者风格与底色不统一，要求都按 UI 设计重做。新图标合同（新增第 6 页 `StatusCardIcons` / `status-icon-family.png`）统一为 36px 槽位、`viewBox 40`、`r=16.25`、`stroke 3.6` 的平面描边圆环家族，无背景盒；只有 loading 弧旋转（减少动态效果下静帧），`stopping`/`stopped`/`failed`/`exited`/`unhealthy` 分别用静态环＋方块、空心环、环＋叉、环＋箭头、环＋感叹号。`.figcraft` 已经 `figcraft-cli run` 写回并经 `info` 重开与实际 `render`/`export` 重出全部 6 张 PNG。
+- 取代主面板“Stopped 底座徽章 vs 旧 loading 光杆圈”两套风格：owner 指出二者风格与底色不统一，要求都按 UI 设计重做。新图标合同（新增第 6 页 `StatusCardIcons` / `status-icon-family.png`）统一为 36px 槽位、`viewBox 40`、`r=16.25`、`stroke 3.6` 的平面描边圆环家族，无背景盒；只有 loading 弧旋转（减少动态效果下静帧），`stopping`/`stopped`/`failed`/`exited`/`unhealthy` 分别用静态环＋方块、空心环、环＋叉、环＋箭头、环＋感叹号。`.figcraft` 已经 `figcraft-cli run` 写回并经 `info` 重开与实际 `render`/`export` 重出当日全部 6 张 PNG（截至 2026-12-24；2026-12-25 新增第 7 页横幅版式并导出 `status-banner-layout.png` 后，当前导出 PNG 共 **7 张**，与下方列表一一对应）。
 
 ### 5.2 必须覆盖的画面
 
@@ -576,3 +576,14 @@ Node suite 必须直接运行或显式证明未 Skip；Go wrapper 全绿不能�
 - **不硬编码 `Attempt N` 数字**：后端只持久化 `stop_attempt_failed` 布尔值而无 attempt 次数计数器，横幅不显示伪计数；失败反馈由 `last_error` 行和按 `stop_attempt_failed` 启用的 `Retry Stop` 提供。
 - **范围外基线观察（未顺手修改）**：`GET /api/instances` 的 `instances` 按 `st.Instances` 切片顺序返回（Restart 在切片中删旧添新，UI 标签条视觉顺序移至末尾，持久化 `tab_order` 字段本身已原位替换）；`Delete` 不从 `st.TabOrder` 移除历史 ID。两者经核对在基线 `25fcc53` 完全相同，不在本 issue 修改，留后续独立议题。
 - **最终验证与边界**：T30 四条门禁命令全部 exit `0`，Node 生命周期套件 40/40 pass / 0 skipped，`-race` 下 0 DATA RACE。外部不可无侵入注入的少数子项保留 **Not verified**（不勾完成、不用单测冒名顶替）：第一次 `Kind.Stop` 真实报错的端到端 Retry（及对应专用截图格）、reverse proxy listener 意外死亡的端到端 proxy failure、真实缺依赖环境三选一弹窗完整端到端、精确“Spawn 返回后句柄注册前”纯内存微秒指令子窗口取消；均有本轮新跑且全绿的 `-race`/driver/Node 直接测试承接（明细见 `VALIDATION.md`）。`cmd.Start` 成功后句柄注册前 daemon 崩溃的 OS 残留窗口始终为未覆盖风险；daemon 重启恢复只证明管理记录收敛，不证明 OS 进程已回收。由于仍保留上述明示 Not verified 子项，PR 使用 `Refs #167` 关联而不使用自动关单关键词，是否关闭 issue 由 owner 决定。
+
+### PR #182 评审修复轮（2026-12-25）
+
+本 PR 评审提出并经独立复现确认的边界问题已按原子提交修复；以下口径补充/细化 §1–§4 与 C3 差量（不回溯改写上方历史阶段的当时实现摘要）：
+
+- **`stop_attempt_failed` 与退出落盘停放态**：`parkExitPersistFailure` 仅在记录本就以合法 `termination_intent` 处于 `stopping`（确有停止/teardown attempt 在进行）时保留/置 `stop_attempt_failed=true`；从 live 状态因自然退出落盘失败停放（空 intent）或再次停放空 intent 记录时置 `false`，不再点亮 Retry Stop（符合 `API.md` 对 `stop_attempt_failed` 的定义）。修正 T21 R2-01 对从非 stopping 停放也置 flag 的宽泛预期（同步更新原测试）。`Manager.Stop`（含 `stopStartOperation` 与 Spawn 注册后 handover 分支）遇到空/无效 intent 的 `stopping` 停放记录时改走 `convergeParkedStoppingExit`：不调用 `Kind.Stop`、不 Spawn、不映射成新 `user_stop` 信号，只确保唯一 `persistRetryOwner` 运行并有界等待终态落盘，超时返回 `ErrStopInProgress`（HTTP 409 `stop_in_progress`）；park 写失败记录诊断日志（§1.3）。
+- **启动取消与并发 intent 竞争**：`stopStartOperation` 在 `<-startOperation.done` 后对已存在的 `stopOperation` 用 `waitFirstAttemptBounded` 只读取当前首次 attempt 结果——首次 `Kind.Stop` 失败原样返回并保留 `stopping + start_cancel + stop_attempt_failed=true`，绝不发 `retryCh` 自动补打第二次信号；只有后续用户显式 `Stop` 才经 `joinStopOperation` 触发下一 sequence（§2.2/§2.3）。`user_stop`/`start_cancel` 与 `failure_teardown` 并发时 `enterStoppingOnce` 仍拒绝覆盖已持久化的不同 intent（§1.1 规则 5 首写 intent 胜出）；`Manager.Stop`/`stopStartOperation`/`reclaimLateHandle` 捕获该 `ErrInvalidLifecycleTransition` 后重读持久化记录并收敛（已注册 `sop` 只 join 当前 attempt 不发 `retryCh`；尚未注册 `sop` 返回有界 `ErrStopInProgress`；`reclaimLateHandle` 采用持久化 intent 且 `needsPersist=false` 以便回收落盘到 `failure_teardown` 对应的 `failed`）。非 stopping 非法源状态返回 `InvalidInstanceStateError`；`writeStopError`（HTTP Stop 与 MCP `instance_stop` 共用）兜底把残余 `ErrInvalidLifecycleTransition` 映射为结构化 409 `invalid_instance_state`，绝不以裸 400 触发前端 `alert`（§4.2）。Kind.Stop 自身失败与 Stop 未知 ID 保持原 HTTP 400 合同。
+- **`pendingAction` 按键隔离**：活跃 pending 存于 `pendingActionsByKey`（键 `inst:<id>:<action>` / `create:<worktreeID>`），每项持有独立 `timerID` 并以 map 中同一对象身份判断 current；`operationGeneration` 仅用于生成单调递增 generation 序号与最新镜像排序，不再作为跨实例 completion 的互斥开关。`pendingAction` 镜像最新活跃条目以保持 `{id, action, generation}` 读取合同。不同实例并发操作不再互相清槽、提前放开按钮或清掉 30s 确认定时器；失效/超时 pending 的迟到失败只触发一次 best-effort `refresh()`，不 alert、不改选择。`checkPendingConfirmed` 遍历全部活跃非 create pending。
+- **前端 400/404 收敛与 `unknown` 矩阵**：`restartOperation` 对 HTTP 400 先 `await refresh()` 并查同快照 `replacements[requestedID]`：存在目标即接续到新卡（`refresh` 的 `handleReplacementContinuation` 或显式 `selectInstance`），由新卡 `last_error` 展示失败原因，不弹泛化 alert（§3.4/API.md）；无 replacement 的提交前 400 仍返回 `error` 提示。Delete 新增 `deleteOperation`（`acquirePending` action `"delete"` 同步防重并禁用 Delete 按钮；409/404 `refresh()` 收敛不 alert；410 走 `followReplacedInstance` 仅切 UI 选择、绝不对 `new_id` 重发 Delete；其余错误返回 `error` 提示）。`lifecyclePresentation` 对 `unknown` 不再开放 Start/Delete（§1.1 规则 1、§4.4）。
+- **保持不变项（评审非阻断建议的判定结论）**：底部 `instanceStatusLabel`（Transport 文案）按既有 live/pending/terminal 传输桶输出（`failed`/`exited` 与 `stopped` 同属 terminal 桶显示 `stopped`，由 `terminal_status.test.mjs` 与 `ui_test.go` 钉死，且属冻结传输机制）；实例生命周期 `Failed`/`Exited` 继续由 tab `title`/`aria-label` 与主面板七态卡明确区分，不改该桶语义。
+- **本轮修复后门禁**：`node --test` 生命周期套件更新为 **44/44 pass / 0 skip**（38 contracts + 6 self-checks，`web_lifecycle_test.go` 精确钉值同步为 38/44）；`node --test internal/ui/testdata/*.test.mjs` 全量 **660 pass / 0 skip**。

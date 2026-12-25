@@ -157,7 +157,7 @@
 - UI 重连可看到所有已管理对象，并能回放 instance 近期输出。
 - **Web instance 生命周期（issue #167）**：§7.1 是用户行为合同；真实验收入口为 `docs/plans/fix-issue167/PLAN.md` §8.2 与同目录 `TASK.md` T26–T29 的单浏览器沙盒矩阵。
   - 必须分别验收约 20 秒慢启动一次点击后自动出现页面、启动各窗口取消、重复操作与连续/多标签 Restart、`running` 与 frame loading、正常停止/失败重试、健康异常、自行退出、daemon 恢复和删除接续，并记录实际状态序列。凡声称“已回收”或“无第二进程”，必须同时记录 old/new PID、端口或进程树证据，不能只根据 UI 推断。
-  - Phase C 的 Node 源码合同只证明展示、pending、接续、导航代际和清理逻辑，不替代上述真实浏览器、实际启动耗时或 OS 级证据；这些证据本轮仍未验证，不得以局部通过宣称 issue #167 整体验收通过。crash-after-`cmd.Start` 残留进程窗口继续保持未覆盖风险，不写成已通过验收。
+  - Phase D 已在独立沙盒按 T26–T29 完成上述覆盖项的真实浏览器、实际启动耗时与 OS 进程/PID 证据（命令、序列与截图见 `docs/plans/fix-issue167/VALIDATION.md` 与 `design/validation/README.md`）；Node 源码合同只证明展示、pending、接续、导航代际和清理逻辑，不替代这些真实证据。外部条件不可无侵入注入的 `Not verified` 子项（见 `VALIDATION.md` 与 `TASK.md` 未勾选项）仍不得用承接单测冒充端到端通过，crash-after-`cmd.Start` 句柄注册前残留进程窗口继续保持未覆盖风险、不写成已通过验收；因此也不以局部通过宣称 issue #167 无保留整体验收通过。
 - **Fullscreen TUI 退出洪峰（issue #154 Track A）**：
   - 产品验收要求：fullscreen TUI 退出写回整段历史时，输出内容和顺序保持完整，终端模式、reconnect/cursor 与 scrollback 语义不因合批改变；不得用几十秒的全量串行绘制阻塞 shell 返回，也不得以丢弃历史换取耗时达标。
   - 同一独立沙盒的 24,000 行 fullscreen pi 用例（24 条 bash 各 1000 行）要求 Ctrl+D→外层 shell 标记 **≤3s**、xterm write **≤300 次**、24/24 bash 标记和 shell 标记完整且无 reset。最终 HEAD `3284c02` 带埋点运行的候选实测 **1,775.6ms / 235 writes**，基线为 **26,862.9ms / 3,979 writes**；候选 reset=0、WS=1，24/24 bash 与 shell 标记均到达。
