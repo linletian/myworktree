@@ -51,13 +51,11 @@ import (
 
 type Config struct {
 	ListenAddr string
-	// ClientAuthToken is this process's INITIAL client token, used verbatim
+	// ClientAuthToken is this process's initial client token, used verbatim
 	// only when ClientAuthTokenSet is true (the explicit --auth flag, an
 	// explicit empty string included). When ClientAuthTokenSet is false,
-	// New() generates a fresh 32-char hex token for THIS process. Either way
-	// the value is written only to this daemon's own per-process token file
-	// (config.SaveProcessAuth) — never to the legacy global auth.json, and
-	// never read back from it (PLAN §2.1 第 3 条, §2.3 第 1/5 条, §6.B 第 1 条).
+	// New() inherits the legacy global token, generating and persisting it first
+	// when empty. The resolved value initializes this daemon's process file.
 	ClientAuthToken    string
 	ClientAuthTokenSet bool
 	// OpencodeAuthToken is the opencode UPSTREAM credential only
@@ -608,12 +606,10 @@ func newDaemonInstanceIDFrom(r io.Reader) (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-// errProcessAuthInit and errProcessAuthTokenGenerate are the static New()
-// failures of the per-process token initialization (T12a). They deliberately
-// name neither the token, nor its path, nor the account (AGENTS.md §9):
-// config's own sentinel texts are not wrapped for the same reason (the
-// resolved path embeds the account name).
+// Startup token initialization errors are static and deliberately name neither
+// the token, nor its path, nor the account (AGENTS.md §9).
 var (
+	errGlobalAuthInit           = errors.New("app: global auth token initialization failed")
 	errProcessAuthInit          = errors.New("app: per-process auth token initialization failed")
 	errProcessAuthTokenGenerate = errors.New("app: per-process auth token generation failed")
 )
@@ -729,12 +725,6 @@ func newServerWithMint(cfg Config, logger *log.Logger, mint func() (string, erro
 		WorktreesDir: cfg.WorktreesDir,
 		Store:        st,
 	}
-	// T13 rework M6 / T12a §6.B 第 2 条: this load feeds LogBufferBytes ONLY
-	// — it is NOT an authentication decision and the legacy global auth.json
-	// is not an authentication source any more. Every client-token gate
-	// (withAuth, /login, validateSecurity) goes through the authn centre and
-	// its per-process loader, never through here, and nothing here writes the
-	// legacy file.
 	globalCfg, _ := config.Load()
 	isSecure := cfg.TLSCert != "" && cfg.TLSKey != ""
 	// Dedicated kind registry per server: registering into framework.Default
@@ -744,31 +734,23 @@ func newServerWithMint(cfg Config, logger *log.Logger, mint func() (string, erro
 	reg.Register(pty.Driver{})
 	reg.Register(opencode_web.Driver{})
 
-	// T12a (PLAN §2.1 第 3 条, §2.3 第 1 条, §6.B 第 2/5 条): separate the
-	// two startup credentials and initialize THIS process's client token
-	// store right after the daemonID mint.
-	//
-	//   - Client token: the explicit --auth value verbatim when
-	//     ClientAuthTokenSet (an explicit empty string included), otherwise a
-	//     freshly generated 32-char lowercase hex token. Either branch writes
-	//     ONLY this daemon's own per-process file
-	//     (<config>/myworktree/auth/<daemonID>.json via SaveProcessAuth); the
-	//     legacy global auth.json is never read for authentication, never
-	//     imported, never written and never deleted here.
-	//   - Opencode upstream credential: the explicit value when non-empty,
-	//     otherwise an INDEPENDENT in-memory random value. It never reaches a
-	//     token file and no client gate reads it.
-	//
-	// A Save failure returns a static error (no token, no path, no account
-	// name, AGENTS.md §9) before any goroutine of this Server has started, so
-	// the refusal leaves nothing behind.
 	clientToken := cfg.ClientAuthToken
 	if !cfg.ClientAuthTokenSet {
-		t, err := newProcessAuthToken()
+		resolvedCfg, token, err := config.ResolveGlobalAuthToken(func() (string, error) {
+			t, err := newProcessAuthToken()
+			if err != nil {
+				return "", errProcessAuthTokenGenerate
+			}
+			return t, nil
+		})
 		if err != nil {
-			return nil, errProcessAuthTokenGenerate
+			if errors.Is(err, errProcessAuthTokenGenerate) {
+				return nil, err
+			}
+			return nil, errGlobalAuthInit
 		}
-		clientToken = t
+		globalCfg = resolvedCfg
+		clientToken = token
 	}
 	if err := config.SaveProcessAuth(daemonID, clientToken); err != nil {
 		return nil, errProcessAuthInit

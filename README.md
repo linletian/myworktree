@@ -328,7 +328,7 @@ Tagged releases (`v*`) run `.github/workflows/release.yml`, which produces darwi
 
 ### Per-process token
 
-Every daemon startup mints a new 64-lowercase-hex `daemonID` and initializes only `<os.UserConfigDir()>/myworktree/auth/<daemonID>.json` (`auth/` `0700`, file `0600`). If `--auth` is omitted, the CLI generates a random 32-character hex client token; explicit `--auth` uses the supplied value verbatim, including an explicitly empty value. The startup banner shows the daemonID and local query command, never the token or a fragment.
+Every daemon startup mints a new 64-lowercase-hex `daemonID` and initializes its own `<os.UserConfigDir()>/myworktree/auth/<daemonID>.json` (`auth/` `0700`, file `0600`). If `--auth` is omitted, startup inherits the global token from `<os.UserConfigDir()>/myworktree/auth.json`, generating and persisting that global token first when it is empty; explicit `--auth` uses the supplied value verbatim, including an explicitly empty value, without changing the global file. The resolved token initializes the current daemon's process file. The daemon and Portal startup banners print it as `Remote access token: <token>`.
 
 ```bash
 mw config get-auth --instance <daemonID>              # masked by default
@@ -353,7 +353,7 @@ Each command requires exactly one valid `--instance`; missing, repeated or malfo
 
 ### Upgrade, shutdown, and residual files
 
-Stop old daemons and old Portal holders before starting the new version; mixed old/new authentication domains are not guaranteed compatible. Legacy global `auth.json` is not imported, cleared or deleted automatically, and its token is no longer a client-token source; existing non-auth settings such as `log_buffer_bytes` still use that file. Per-process tokens do not isolate a malicious process running as the same OS user.
+Stop old daemons and old Portal holders before starting the new version; mixed old/new authentication domains are not guaranteed compatible. Startup inherits the existing legacy global `auth.json` token by default, generating and persisting one when empty; explicit `--auth` and instance-targeted config writes leave the global file unchanged. The global token is not cleared or deleted automatically, and existing non-auth settings such as `log_buffer_bytes` still use that file. Per-process token overrides do not isolate a malicious process running as the same OS user.
 
 Graceful shutdown stops new requests, joins token-loader consumers, waits at most 5 seconds for ordinary HTTP requests, and closes long connections without waiting for their natural end. Only a successful shutdown deletes the daemon's own token file. A timeout/error or crash leaves the 0600 file in place with a token-free warning on the graceful-error path; after confirming that the owning process has exited, the operator may clean up that residual file. Other daemons never delete it automatically. `--portal-port 0` disables Portal registration/listening only, not process-token lifecycle behavior.
 

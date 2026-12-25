@@ -1,6 +1,6 @@
 # myworktree — PRD (v0.1)
 
-> 定位：单人使用的 **git worktree + coding CLI instance** 管理框架；提供 Web UI 做管理与输出回放；Portal 仪表板全局入口，支持跨仓库运行实例自动发现；默认本机安全运行，可选远程访问（每 daemon 进程独立 Token 与 lease Cookie、可选内置 HTTPS；Portal `/s/` 反向代理与 Tailscale Serve 自动化仍未启用）。
+> 定位：单人使用的 **git worktree + coding CLI instance** 管理框架；提供 Web UI 做管理与输出回放；Portal 仪表板全局入口，支持跨仓库运行实例自动发现；默认本机安全运行，可选远程访问（每 daemon 进程 Token 文件与 lease Cookie、默认继承全局 Token、可选内置 HTTPS；Portal `/s/` 反向代理与 Tailscale Serve 自动化仍未启用）。
 
 ## 1. 背景
 在同一项目中并行多个 AI coding 任务时，常见痛点：
@@ -36,7 +36,7 @@
 - **客户端 master token**：主站、dsh 与当前进程 Portal 共用的进程生命周期凭据，存于 `<os.UserConfigDir()>/myworktree/auth/<daemonID>.json`；不是 opencode 上游密码。
 - **opencode 上游凭据**：仅用于 `opencode serve` 的 `OPENCODE_SERVER_PASSWORD` 与 Go 反代 Basic Auth；由 `--opencode-auth` 显式提供或独立内存随机生成，不写入客户端 token 文件，也不通过任何客户端 gate。
 - **lease Cookie**：以本进程当前 master token 签发的有期限浏览器会话，名称为 `mw_main_<daemonID>_lease`、`mw_dsh_<daemonID>_lease`、`mw_portal_<daemonID>_lease`；purpose、audience 或签名不符均不能认证。
-- **legacy 全局 `auth.json`**：升级前的全局配置文件。其中 token 不再是新 daemon 的客户端认证来源，也不会被自动导入、清空或删除；`log_buffer_bytes` 等既有非 auth 全局配置仍从该文件读取。
+- **legacy 全局 `auth.json`**：升级前的全局配置文件，也是未显式指定 `--auth` 时的默认 Token 来源。启动继承其中的 Token，全局值为空时生成并持久化；显式 `--auth` 与实例配置写入不修改该文件。全局 Token 不会被自动清空或删除，`log_buffer_bytes` 等既有非 auth 全局配置仍从该文件读取；运行期进程 loader 不回退到该文件。
 - **self / external**：Portal `/api/list` 的进程作用域。内容 `instance_id` 等于当前 holder daemonID 的唯一行是 self，保留完整详情；其余进程（包括同 repo 的其他进程）均为 external，只共享名称、scope 与入口端口。
 - **open_port**：Portal 服务端计算的入口元数据，不是 registry 原样端口。只有端口在 `1..65535`、PID 存活且 TCP 探测成功时才等于目标端口，否则为 `0`；self 的 `alive` 与入口可达性独立判断。
 
@@ -52,13 +52,13 @@
 
 ## 6. 安全
 - 默认监听 `0.0.0.0:0`，自动选择端口并持久化；非 loopback 启动必须有成功加载的非空本进程 token，空 token 或读失败时 `validateSecurity` 拒绝监听。loopback 可启动，但不因此放开非 loopback 新会话。
-- **每进程 token 文件**：启动只初始化 `<os.UserConfigDir()>/myworktree/auth/<daemonID>.json`；未提供 `--auth` 时生成 32 字符 hex，显式 `--auth` 按原值初始化（包括显式空值）。`auth/` 初始化/写入目标为 0700、文件必须为 0600；运行期 Load 也接受不含 group/other 权限位的 owner-only 目录（如 0500），但拒绝任何过宽权限。目录与文件须为真实目录/普通文件，拒绝符号链接。启动初始化和显式写入会收紧过宽目录，Save 使用同目录唯一 0600 临时文件原子替换并清理失败残留。
+- **每进程 token 文件**：启动初始化 `<os.UserConfigDir()>/myworktree/auth/<daemonID>.json`；未提供 `--auth` 时继承 legacy 全局 `auth.json` 的 Token，全局值为空时生成并持久化，再写入当前进程文件；显式 `--auth` 按原值初始化（包括显式空值），不修改全局文件。`auth/` 初始化/写入目标为 0700、文件必须为 0600；运行期 Load 也接受不含 group/other 权限位的 owner-only 目录（如 0500），但拒绝任何过宽权限。目录与文件须为真实目录/普通文件，拒绝符号链接。启动初始化和显式写入会收紧过宽目录，Save 使用同目录唯一 0600 临时文件原子替换并清理失败残留。
 - **运行期只读与失败关闭**：loader 只读本进程文件；缺失、损坏、权限过宽、链接或非普通文件均报错，不自动生成、修复或回退到 legacy 文件。非 loopback 新会话统一 fail-closed：main API `401`、浏览器导航 `302` 到 `/login`；`POST /login` 在空 master token 下 `400`、非空下错误 token `401`、读失败 `503`。dsh `RequireToken=true` 时空 token `401`、读失败 `503`；Portal 受保护路由 `401`，`POST /api/auth` 空 token `400`、读失败 `503`。空 token 不签发 lease、不提供服务；保留既有 `401/429/403/400/503` 分流，不新增 `WWW-Authenticate`。
 - **凭据分离**：`--auth` 仅是本进程初始客户端 token；`--opencode-auth` 仅设置 opencode 上游凭据，缺省为独立内存随机值，不落盘。opencode 的 `OPENCODE_SERVER_PASSWORD` 与客户端 master token 不再相等；dsh 上游会话凭据与客户端 token 同样分离。dsh 远程 gate 与 Portal 只读取本进程 authn 中心的当前快照，不保留启动 token 快照。
-- **显式 token 操作**：`mw config get-auth --instance <daemonID> [--reveal]`、`set-auth --instance <daemonID>`、`regen --instance <daemonID>`、`clear-auth --instance <daemonID>` 只作用目标文件；缺少、重复或非法 `--instance` 是用法错误，不猜测当前 repo 或唯一进程。默认掩码，只有 `--reveal` 与 `regen` 输出完整 token；`set-auth` 保持隐藏输入和二次确认。`clear-auth` 原子写入合法 `{"auth_token":""}` 并保留文件，不以删除代替清空；legacy 全局文件不变。
-- **启动横幅与 argv**：横幅可显示 daemonID 和本地 `get-auth --instance <daemonID> --reveal` 查询提示（`get-auth` 默认掩码，完整 token 需显式 `--reveal`），绝不输出 token 或前后缀。显式 `--auth` / `--opencode-auth` 会把凭据暴露给同机可见的 argv，仅为兼容和自动化初始化保留；客户端 token 推荐自动初始化后通过隐藏输入的 `set-auth --instance` 设置，沙盒与证据禁止 token argv。
-- **lease 与撤销**：main/dsh lease 固定 24 小时，Portal 当前 holder lease 滑动 24 小时。成功轮换只增加目标进程代际并撤销其旧 token、lease 与远程连接，不停止实例或 listener，也不影响其他 daemon；重启换 daemonID，默认同时换 token，旧 lease 即使复用相同 master token 也因 audience 改变而失效。
-- **Portal 认证**：登录与受保护路由只接受当前 holder 所属 daemon 的 token/Portal lease，不使用全局 token 或 legacy `mw_token` 建立会话；登录/登出保留 double-submit CSRF。holder A→B 迁移后，A 的旧 Portal lease 因 audience 不符而失效，B 必须用自己的 token 重新登录，并重新计算唯一 self。登出只清当前 Portal lease 和 legacy `mw_token`，不清其他 daemon 的 main/dsh/Portal Cookie。legacy `mw_token` 仅清理、不迁移。
+- **显式 token 操作**：`mw config get-auth --instance <daemonID> [--reveal]`、`set-auth --instance <daemonID>`、`regen --instance <daemonID>`、`clear-auth --instance <daemonID>` 只作用目标文件；缺少、重复或非法 `--instance` 是用法错误，不猜测当前 repo 或唯一进程。默认掩码，`--reveal` 与 `regen` 输出完整 token；`set-auth` 保持隐藏输入和二次确认。`clear-auth` 原子写入合法 `{"auth_token":""}` 并保留文件，不以删除代替清空；legacy 全局文件不变。
+- **启动横幅与 argv**：daemon 与 Portal 的启动横幅从本进程 authn 中心读取并直接输出当前客户端 Token；`get-auth --instance <daemonID> --reveal` 仍可用于后续本地显式查询。显式 `--auth` / `--opencode-auth` 会把凭据暴露给同机可见的 argv，仅为兼容和自动化初始化保留；客户端 token 推荐自动初始化后通过隐藏输入的 `set-auth --instance` 设置，沙盒与证据禁止 token argv。
+- **lease 与撤销**：main/dsh lease 固定 24 小时，Portal 当前 holder lease 滑动 24 小时。成功轮换只增加目标进程代际并撤销其旧 token、lease 与远程连接，不停止实例或 listener，也不影响其他 daemon；重启换 daemonID，未显式指定 `--auth` 时重新继承全局 token，旧 lease 即使 master token 相同也因 audience 改变而失效。
+- **Portal 认证**：登录与受保护路由只接受当前 holder 所属 daemon 的当前进程 Token/Portal lease，默认启动继承的全局值也会先写入该进程文件；不使用 legacy `mw_token` 建立会话。登录/登出保留 double-submit CSRF。holder A→B 迁移后，A 的旧 Portal lease 因 audience 不符而失效，B 必须用自己的 token 重新登录，并重新计算唯一 self。登出只清当前 Portal lease 和 legacy `mw_token`，不清其他 daemon 的 main/dsh/Portal Cookie。legacy `mw_token` 仅清理、不迁移。
 - **Portal 最小元数据与缓存**：self 保留九个详情字段；external 在服务端只序列化 `scope/repo_name/open_port`，PID、路径、repo hash、instance ID、启动时间、alive、raw port/host 与认证状态整字段省略，不能靠 CSS 遮罩代替。`/api/list` 在任何认证或提前返回前设置 `Cache-Control: no-store`，覆盖 200/401/withAuth 503/重复 holder 503，错误 body 不含注册名称或详情。
 - **Portal Open 与目标授权**：Open 只用当前页面 protocol/hostname 和数值 open_port 构造固定 `/` URL，不带 query、fragment、token、lease、handoff 或自动 SSO，并使用 `noopener noreferrer` 与 no-referrer。目标 daemon 是最终授权者；没有目标自己的有效 main lease 时必须独立登录。`-portal-port 0` 不注册也不监听，因此该进程不会出现在其他 Portal 列表中。
 - **Cookie 残余风险**：Cookie 按 host 而非端口发送；同 host 其他端口的恶意 HTTP 服务仍可能收到 `mw_*` lease 并重放给原 daemon。per-daemon 名称与 purpose/audience 只防覆盖、误用和跨 daemon 认证，不提供跨端口保密；更强隔离需要独立 hostname 等部署边界。
@@ -169,7 +169,7 @@
   - token 文件路径与权限符合 §6；运行期缺失/损坏/权限过宽/链接/非普通文件不自动修复，新会话 `503`；Save 原子且只作用目标，Delete 仅在自身成功 Shutdown 后执行。
   - 空 token 下 main API `401`、浏览器 `302→/login`、`POST /login` `400`，dsh `401`，Portal 受保护路由 `401` 与 `/api/auth` `400`；读失败均按入口返回 `503`，loopback 信任模型不变，不新增 `WWW-Authenticate`。
   - `mw config get-auth --instance <daemonID>` 默认掩码，`--reveal` 与 `regen --instance <daemonID>` 才显示完整 token；`set-auth` 隐藏输入并二次确认，`clear-auth` 保留合法空 token JSON；缺少/重复/非法 ID 均失败，B 与 legacy 全局文件不变。
-  - opencode 上游密码不通过 main/dsh/Portal 客户端 gate；dsh 与 Portal 不保留启动 token 快照。启动横幅无 token 值或片段，日志与证据无 token。
+  - opencode 上游密码不通过 main/dsh/Portal 客户端 gate；dsh 与 Portal 不保留启动 token 快照。daemon 与 Portal 启动横幅输出当前进程 token，其他日志与证据不输出 token。
   - 普通 Shutdown 5 秒有界等待、长连接不等待自然结束；成功且 loader 使用方退出后才删自身文件，超时/错误保留并警告。
 - **`mw start` 参数分派**：`mw start <flags>` 与 `mw <flags>` 的 listen/Portal/open/opencode 等 flags 解析结果相同，多余位置参数非零报错；不得静默忽略 `start` 后的 flags。
 - **Portal Dashboard MVP**：

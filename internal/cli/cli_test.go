@@ -2,16 +2,11 @@ package cli
 
 import (
 	"bytes"
-	"go/ast"
-	"go/format"
-	"go/parser"
-	"go/token"
 	"io"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"myworktree/internal/store"
@@ -81,154 +76,17 @@ func captureStdout(t *testing.T) func() string {
 	}
 }
 
-// TestStartupAuthTokenBanner_NamesInstanceCarriesNoToken pins T12a/PLAN §2.3
-// 第 1 条 on the daemon startup banner: it names the per-process daemonID (an
-// opaque random audience, never a credential) and the LOCAL query command,
-// while the banner must never contain a client or opencode token value —
-// checked as exhaustive contiguous windows of a synthetic secret, so a
-// partial echo (first/last chars, separator-broken copy) also fails. The
-// AST guard below additionally proves no fmt print in cli.go can receive the
-// auth value at all.
-func TestStartupAuthTokenBanner_NamesInstanceCarriesNoToken(t *testing.T) {
-	// Synthetic secret standing in for ANY token value. Every 4-char window
-	// contains a letter outside [a-f0-9], so it can never accidentally
-	// collide with the hex daemonID printed by the banner.
-	token := "Zk9qT7wP2xL5nB8mR3vC6yH1jF4sD0gU"
-	daemonID := "0b1a3d5f9f3c1e7b2a4d6c8e0f1e2d3c4b5a69780706050403020100ffeeddcc"
-	line := startupAuthTokenBanner(daemonID)
-	if line == "" {
-		t.Fatal("expected a banner line for a non-empty daemonID, got empty")
-	}
-	if !strings.Contains(line, daemonID) || !strings.Contains(line, "--instance") {
-		t.Fatalf("banner lost the instance locator, got %q", line)
-	}
-	// PR #170 review P2: get-auth masks by default, so a banner command without
-	// --reveal yields a masked value that cannot be used for first login. The
-	// banner must name the directly usable full-token query (still without
-	// printing any token value itself).
-	if want := "mw config get-auth --instance " + daemonID + " --reveal"; !strings.Contains(line, want) {
-		t.Fatalf("banner query is not directly usable (want %q), got %q", want, line)
-	}
-
-	windows := 0
-	for l := 4; l <= len(token); l++ {
-		for i := 0; i+l <= len(token); i++ {
-			windows++
-			if frag := token[i : i+l]; strings.Contains(line, frag) {
-				t.Fatalf("banner leaks token window len=%d %q: %q", l, frag, line)
-			}
-		}
-	}
-	if windows == 0 {
-		t.Fatal("no windows checked; assertion is vacuous")
-	}
-
-	stripped := strings.Map(func(r rune) rune {
-		switch r {
-		case ' ', '\t', '\n', '\r', '-', ':', '/', '.', '(', ')', '<', '>':
-			return -1
-		}
-		return r
-	}, line)
-	compactToken := strings.Map(func(r rune) rune {
-		switch r {
-		case ' ', '\t', '\n', '\r', '-', ':', '/', '.', '(', ')', '<', '>':
-			return -1
-		}
-		return r
-	}, token)
-	if strings.Contains(stripped, compactToken) {
-		t.Fatalf("banner leaks delimiter-stripped token: %q", line)
+func TestStartupAuthTokenBanner_PrintsCurrentProcessToken(t *testing.T) {
+	const token = "Zk9qT7wP2xL5nB8mR3vC6yH1jF4sD0gU"
+	want := "\nRemote access token: " + token + "\n"
+	if got := startupAuthTokenBanner(token); got != want {
+		t.Fatal("startup banner does not print the complete current process token")
 	}
 }
 
-// printFuncs are the fmt output calls checked by the file-wide guard.
-var printFuncs = map[string]bool{
-	"Print": true, "Printf": true, "Println": true,
-	"Fprint": true, "Fprintf": true, "Fprintln": true,
-}
-
-// TestNoFmtPrintTakesAuthToken is a source-level guard (go/ast) for the T82
-// arb item 3 fix: no fmt.Print*/Fprint* call anywhere in cli.go may take the
-// `auth` identifier as an argument (directly or inside a composite
-// expression), so the daemon token cannot reach stdout/stderr through
-// printing. A plain text grep would hit unrelated help text; the scan is
-// AST-based over the whole file, and additionally requires startCmd to call
-// startupAuthTokenBanner so the token is still announced, not printed.
-func TestNoFmtPrintTakesAuthToken(t *testing.T) {
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "cli.go", nil, parser.ParseComments)
-	if err != nil {
-		t.Fatalf("parse cli.go: %v", err)
-	}
-
-	var startCmd *ast.FuncDecl
-	printCalls := 0
-	ast.Inspect(f, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok || !printFuncs[sel.Sel.Name] {
-			return true
-		}
-		if pkg, ok := sel.X.(*ast.Ident); !ok || pkg.Name != "fmt" {
-			return true
-		}
-		printCalls++
-		for _, arg := range call.Args {
-			ast.Inspect(arg, func(a ast.Node) bool {
-				if id, ok := a.(*ast.Ident); ok && id.Name == "auth" {
-					t.Fatalf("cli.go line %d: fmt.%s must not receive the auth token (arg %q)",
-						fset.Position(call.Pos()).Line, sel.Sel.Name, exprString(arg))
-				}
-				return true
-			})
-		}
-		return true
-	})
-	if printCalls == 0 {
-		t.Fatal("no fmt.Print*/Fprint* call found in cli.go; guard is vacuous")
-	}
-
-	for _, d := range f.Decls {
-		fd, ok := d.(*ast.FuncDecl)
-		if ok && fd.Name.Name == "startCmd" && fd.Body != nil {
-			startCmd = fd
-			break
-		}
-	}
-	if startCmd == nil {
-		t.Fatal("startCmd declaration not found in cli.go")
-	}
-	calledBanner := false
-	ast.Inspect(startCmd.Body, func(n ast.Node) bool {
-		if call, ok := n.(*ast.CallExpr); ok {
-			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "startupAuthTokenBanner" {
-				calledBanner = true
-			}
-		}
-		return true
-	})
-	if !calledBanner {
-		t.Fatal("startCmd must call startupAuthTokenBanner so the token is announced, not printed")
-	}
-}
-
-func exprString(n ast.Node) string {
-	var b bytes.Buffer
-	if err := format.Node(&b, token.NewFileSet(), n); err != nil {
-		return "<expr>"
-	}
-	return b.String()
-}
-
-// TestStartupAuthTokenBanner_EmptyDaemonIDOmitsLine: a Server without a
-// minted audience (never New()) prints no auth banner line at all.
-func TestStartupAuthTokenBanner_EmptyDaemonIDOmitsLine(t *testing.T) {
+func TestStartupAuthTokenBanner_EmptyTokenOmitsLine(t *testing.T) {
 	if line := startupAuthTokenBanner(""); line != "" {
-		t.Fatalf("expected no banner line for empty daemonID, got %q", line)
+		t.Fatal("empty token must omit the startup token line")
 	}
 }
 

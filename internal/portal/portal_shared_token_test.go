@@ -13,10 +13,10 @@ package portal
 //	empty centre                            → protected route 401, /api/auth 400
 //	non-empty centre                        → exact verdict, identical to main
 //
-// plus the banner ruling of §4.2.1 (彻底移除 token 值输出, DoD 8: full value
-// AND fragments). CSRF, logout, the sliding cookie parameters and the route
-// scope are deliberately NOT changed here (T50 禁止, T51's lease domain) —
-// TestPortalLogoutSemanticsUnchangedAcrossRotation pins exactly that.
+// plus the startup banner's current-token output. CSRF, logout, the sliding
+// cookie parameters and the route scope are deliberately NOT changed here
+// (T50 禁止, T51's lease domain) — TestPortalLogoutSemanticsUnchangedAcrossRotation
+// pins exactly that.
 
 import (
 	"bytes"
@@ -26,9 +26,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"reflect"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -696,13 +694,7 @@ func TestPortalConcurrentBridgeReadsRaceClean(t *testing.T) {
 
 func byteToString(b byte) string { return string([]byte{b}) }
 
-// TestPortalStartupBannerCarriesNoToken pins PLAN §4.2.1 owner 裁定 and
-// §2.2 DoD 8 on the holder banner: the remote access token value — full
-// value and prefix/suffix fragments — never appears in the banner output,
-// and NO printf in portal.go may reference a token source again. The value
-// now reaches the Portal only through the ClientToken bridge (T20b removed
-// the snapshot field that used to be printed verbatim pre-T50).
-func TestPortalStartupBannerCarriesNoToken(t *testing.T) {
+func TestPortalStartupBannerPrintsCurrentProcessToken(t *testing.T) {
 	const secret = "BANNER-SECRET-a1b2c3d4"
 	p := newTestPortal(Config{
 		PortalPort:  12398,
@@ -721,38 +713,43 @@ func TestPortalStartupBannerCarriesNoToken(t *testing.T) {
 	p.logAccessBanner()
 	out := buf.String()
 	if !strings.Contains(out, "[portal]") {
-		t.Fatalf("banner lost the [portal] prefix: %q", out)
+		t.Fatal("banner lost the [portal] prefix")
 	}
 	if !strings.Contains(out, "Portal dashboard at: http://0.0.0.0:12398/") {
-		t.Fatalf("banner lost the dashboard URL line: %q", out)
+		t.Fatal("banner lost the dashboard URL line")
 	}
-	// DoD 8: no full value, no prefix, no suffix, no middle fragment.
-	for _, frag := range []string{
-		secret,
-		secret[:8],
-		secret[len(secret)-8:],
-		secret[4:16],
-	} {
-		if strings.Contains(out, frag) {
-			t.Fatalf("banner leaked token fragment %q: %q", frag, out)
-		}
+	if !strings.Contains(out, "Remote access token: "+secret) || strings.Count(out, secret) != 1 {
+		t.Fatal("banner must print the complete current process token exactly once")
 	}
+}
 
-	// Structural guarantee: no printf/Println anywhere in the production
-	// source still references a token source (bridge field or any future
-	// snapshot field). Scanning the WHOLE file, not just the banner, so a
-	// future re-print fails here (§2.2 DoD 8). The pattern is deliberately
-	// "Token"-shaped rather than one fixed field name, so it survives T20b's
-	// removal of the snapshot field and still fails if any token value is
-	// ever printed again.
-	src, err := os.ReadFile(filepath.Join(".", "portal.go"))
-	if err != nil {
-		t.Fatalf("read portal.go: %v", err)
-	}
-	printTokenRef := regexp.MustCompile(`(Printf|Println|Print)\([^\n]*[A-Za-z_]Token`)
-	if loc := printTokenRef.FindIndex(src); loc != nil {
-		line := 1 + bytes.Count(src[:loc[0]], []byte("\n"))
-		t.Fatalf("portal.go:%d prints a token source again: %s", line, bytes.TrimRight(src[loc[0]:loc[1]], "\n"))
+func TestPortalStartupBannerOmitsEmptyOrUnavailableToken(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		bridge func() (string, uint64, bool)
+	}{
+		{name: "missing bridge"},
+		{name: "empty", bridge: staticTokenBridge("")},
+		{name: "unavailable", bridge: func() (string, uint64, bool) { return "", 0, false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Portal{cfg: Config{
+				PortalPort:  12398,
+				ClientToken: tc.bridge,
+			}}
+
+			var buf bytes.Buffer
+			origOut := log.Writer()
+			origFlags := log.Flags()
+			log.SetOutput(&buf)
+			log.SetFlags(0)
+			defer func() { log.SetOutput(origOut); log.SetFlags(origFlags) }()
+
+			p.logAccessBanner()
+			if strings.Contains(buf.String(), "Remote access token:") {
+				t.Fatal("empty or unavailable token must omit the startup token line")
+			}
+		})
 	}
 }
 

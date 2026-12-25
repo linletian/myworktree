@@ -446,27 +446,15 @@ func (p *Portal) claimerLoop() {
 	}
 }
 
-// logAccessBanner prints the holder banner of the portal server. T50
-// removed the plaintext remote access token it used to print (PLAN §4.2.1
-// owner 裁定: 彻底移除 token 值输出, and §2.2 第 8 条: the full value AND
-// any fragment must never reach a log). A removal, not an equal-length
-// placeholder, is the deliberate choice here: a placeholder would still leak
-// the token LENGTH, and the whole point of the owner ruling is to drop the
-// "copy the token out of the banner" affordance entirely — the line carries
-// zero token bytes and only ever points at a LOCAL query. Banner
-// structure is pinned by TestPortalStartupBannerCarriesNoToken, which scans
-// both this output and the whole source file for token-printf regressions.
-// T12a (§2.3 第 1/2 条): the pointer moved off the legacy auth.json — the
-// token now lives in this daemon's own per-process store and is queried by
-// instance, so the line names the daemonID (never a secret) and the local
-// query command; it still carries zero token bytes.
 func (p *Portal) logAccessBanner() {
 	log.Printf("[portal] Portal dashboard at: http://0.0.0.0:%d/", p.cfg.PortalPort)
-	if id := p.cfg.InstanceID; id != "" {
-		log.Printf("[portal] remote access token: value not logged; query this process only with: mw config get-auth --instance %s --reveal", id)
+	if p.cfg.ClientToken == nil {
 		return
 	}
-	log.Printf("[portal] remote access token: value not logged; query this process's own token store by instance")
+	token, _, loadOK := p.cfg.ClientToken()
+	if loadOK && token != "" {
+		log.Printf("[portal] Remote access token: %s", token)
+	}
 }
 
 func (p *Portal) newServer() *http.Server {
