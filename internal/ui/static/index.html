@@ -2375,7 +2375,7 @@
                (review M-1). max-width leaves 88px of viewport on the right
                (20px column offset + 44px coarse column + 8px gap + 16px
                left margin), so on a 320px iPhone SE the panel caps at 232px
-               and the 2-column narrow tier keeps every key reachable. */
+               and the unified 3-column grid keeps every key reachable. */
             #quick-keys-panel {
                 position: absolute;
                 top: 0;
@@ -2401,22 +2401,18 @@
             #quick-keys-panel.open {
                 display: block;
             }
-            /* Key grid: EXPLICIT column tiers — repeat(auto-fit/auto-fill,
+            /* Key grid: EXPLICIT columns — repeat(auto-fit/auto-fill,
                minmax(...)) is forbidden (PRD-CHANGE §3.1 guard-rail 3): the
                column count would depend on the panel's shrink-to-fit width
                while the width depends on the columns, resolving max-content-
-               wide and pinning the max-width ceiling. 480px covers every
-               portrait phone (320-430px); phones in landscape and tablets
-               keep 3. */
+               wide and pinning the max-width ceiling. Unified 3 columns at
+               every width (including ≤480px portrait phones, 320-430px):
+               the finalized issue #177 layout (2026-12-25) drops the former
+               narrow-tier 2-column override, so all tiers inherit 3. */
             .quick-keys-grid {
                 display: grid;
                 grid-template-columns: repeat(3, 1fr);
                 gap: 6px;
-            }
-            @media (max-width: 480px) {
-                .quick-keys-grid {
-                    grid-template-columns: repeat(2, 1fr);
-                }
             }
             .quick-key-btn {
                 min-width: 36px;
@@ -2610,15 +2606,15 @@
                             <button class="quick-key-btn" title="Esc" onpointerdown="sendQuickKey('esc', event)">Esc</button>
                             <button class="quick-key-btn" title="Tab" onpointerdown="sendQuickKey('tab', event)">Tab</button>
                             <button class="quick-key-btn" title="Shift+Tab" onpointerdown="sendQuickKey('shift-tab', event)">⇧Tab</button>
-                            <button class="quick-key-btn" title="Up" onpointerdown="sendQuickKey('up', event)">↑</button>
-                            <button class="quick-key-btn" title="Down" onpointerdown="sendQuickKey('down', event)">↓</button>
-                            <button class="quick-key-btn" title="Left" onpointerdown="sendQuickKey('left', event)">←</button>
-                            <button class="quick-key-btn" title="Right" onpointerdown="sendQuickKey('right', event)">→</button>
                             <button class="quick-key-btn" title="Ctrl+C" onpointerdown="sendQuickKey('ctrl-c', event)">^C</button>
                             <button class="quick-key-btn" title="Ctrl+D" onpointerdown="sendQuickKey('ctrl-d', event)">^D</button>
                             <button class="quick-key-btn" title="Ctrl+S" onpointerdown="sendQuickKey('ctrl-s', event)">^S</button>
                             <button class="quick-key-btn" title="Copy" onpointerdown="quickKeyCopy(event)">Copy</button>
+                            <button class="quick-key-btn" title="Up" onpointerdown="sendQuickKey('up', event)">↑</button>
                             <button class="quick-key-btn" title="Paste" onpointerdown="quickKeyPaste(event)">Paste</button>
+                            <button class="quick-key-btn" title="Left" onpointerdown="sendQuickKey('left', event)">←</button>
+                            <button class="quick-key-btn" title="Down" onpointerdown="sendQuickKey('down', event)">↓</button>
+                            <button class="quick-key-btn" title="Right" onpointerdown="sendQuickKey('right', event)">→</button>
                         </div>
                         <!-- Paste fallback state (PRD-CHANGE §3.4 path B):
                              same panel DOM, content switched by the

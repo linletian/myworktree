@@ -2146,7 +2146,8 @@ func TestTerminalTouchScrollAnchors(t *testing.T) {
 // gained the bottom offset + pointer-events:none contract with clickable
 // parts re-enabling their own, the panel carries the left-expansion
 // geometry and size discipline, every action binds pointerdown (never
-// click), and the grid uses explicit column tiers (no auto-fit/auto-fill).
+// click), and the grid uses an explicit, unified 3-column layout at every
+// width (no auto-fit/auto-fill).
 func TestQuickKeysAnchors(t *testing.T) {
 	bodyText := fetchIndexHTML(t)
 
@@ -2204,19 +2205,22 @@ func TestQuickKeysAnchors(t *testing.T) {
 		if n := strings.Count(grid, `class="quick-key-btn"`); n != 12 {
 			t.Fatalf("GET / quick-keys grid should have exactly 12 keys, got %d (issue #177)", n)
 		}
+		// Finalized issue #177 layout (2026-12-25): 3 columns × 4 rows,
+		// inverted-T arrow cluster — Esc/Tab/⇧Tab, ^C/^D/^S,
+		// Copy/↑/Paste, ←/↓/→.
 		ordered := []string{
 			`sendQuickKey('esc', event)`,
 			`sendQuickKey('tab', event)`,
 			`sendQuickKey('shift-tab', event)`,
-			`sendQuickKey('up', event)`,
-			`sendQuickKey('down', event)`,
-			`sendQuickKey('left', event)`,
-			`sendQuickKey('right', event)`,
 			`sendQuickKey('ctrl-c', event)`,
 			`sendQuickKey('ctrl-d', event)`,
 			`sendQuickKey('ctrl-s', event)`,
 			`quickKeyCopy(event)`,
+			`sendQuickKey('up', event)`,
 			`quickKeyPaste(event)`,
+			`sendQuickKey('left', event)`,
+			`sendQuickKey('down', event)`,
+			`sendQuickKey('right', event)`,
 		}
 		prev := -1
 		for _, anchor := range ordered {
@@ -2281,20 +2285,44 @@ func TestQuickKeysAnchors(t *testing.T) {
 	// Visibility derives from the .open class only.
 	assertRuleDecl("#quick-keys-panel.open", "#quick-keys-panel.open {", "display: block;")
 
-	// Grid tiers: explicit 3, narrow 2 — auto-fit/auto-fill forbidden
-	// (§3.1 警戒③).
+	// Grid: unified explicit 3 columns at every width — the finalized
+	// issue #177 layout (2026-12-25) removed the former ≤480px 2-column
+	// override, so the narrow tier inherits the default 3 columns.
+	// auto-fit/auto-fill forbidden (§3.1 警戒③).
 	assertRuleDecl(".quick-keys-grid", "\n            .quick-keys-grid {\n", "grid-template-columns: repeat(3, 1fr);")
-	narrowAt := strings.Index(css, "@media (max-width: 480px) {")
-	if narrowAt < 0 {
-		t.Fatal("GET / lost the narrow-tier quick-keys grid block (quick keys)")
+	for offset := 0; ; {
+		at := strings.Index(css[offset:], "@media (max-width: 480px) {")
+		if at < 0 {
+			break
+		}
+		start := offset + at
+		end := strings.Index(css[start:], "\n            }")
+		if end < 0 {
+			t.Fatalf("GET / narrow-tier block at offset %d has no closing brace (quick keys)", start)
+		}
+		if strings.Contains(css[start:start+end], ".quick-keys-grid") {
+			t.Fatal("GET / narrow tier must not override the quick-keys grid — all tiers inherit 3 columns (quick keys)")
+		}
+		offset = start + end + 1
 	}
-	narrowEnd := strings.Index(css[narrowAt:], "\n            }")
-	if !strings.Contains(css[narrowAt:narrowAt+narrowEnd], "repeat(2, 1fr)") {
-		t.Fatal("GET / narrow tier should drop the quick-keys grid to 2 columns (quick keys)")
+	if n := strings.Count(css, "\n            .quick-keys-grid {\n"); n != 1 {
+		t.Fatalf("GET / quick-keys grid should have exactly one (default 3-column) rule — narrow tier inherits it, got %d (quick keys)", n)
+	}
+	// Format-agnostic guard, scoped to the quick-keys CSS region (the
+	// #quick-keys-panel rule through the end of <style>, where the whole
+	// quick-keys block lives): no 2-column declaration anywhere in it,
+	// even under a non-canonical `@media(max-width:480px)` spelling.
+	// Scoped so an unrelated legitimate repeat(2, 1fr) elsewhere is untouched.
+	qkStart := strings.Index(css, "\n            #quick-keys-panel {\n")
+	if qkStart < 0 {
+		t.Fatal("GET / lost the #quick-keys-panel rule (quick keys)")
+	}
+	if strings.Contains(css[qkStart:], "repeat(2, 1fr)") {
+		t.Fatal("GET / quick-keys CSS must not declare repeat(2, 1fr) — unified 3 columns at every width (quick keys)")
 	}
 	for _, forbidden := range []string{"auto-fit", "auto-fill"} {
 		if strings.Contains(css, forbidden) {
-			t.Fatalf("GET / quick-keys grid must not use %q — column count is tiered by media query (§3.1 警戒③)", forbidden)
+			t.Fatalf("GET / quick-keys grid must not use %q — column count is fixed at 3 (§3.1 警戒③)", forbidden)
 		}
 	}
 	// Coarse pointers get the ≥44px keys (R10 convention). Anchored to the
