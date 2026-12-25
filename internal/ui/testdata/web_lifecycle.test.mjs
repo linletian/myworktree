@@ -3823,3 +3823,32 @@ contract("contract: Delete operation disables on pending and converges 409/404/4
     }
   }
 });
+// Contract owner: PR review (unknown action matrix, PLAN §1.1 rule 1 and §4.4)
+contract("contract: unknown lifecycle status offers neither Start nor Delete in capability matrix or buttons", "T21", async () => {
+  const checker = makeChecker();
+  const h = await createHarness();
+  try {
+    for (const kind of ["dsh-web", "opencode-web"]) {
+      const inst = makeInstance(`unknown-act-${kind}`, kind, "unknown");
+      h.setSnapshot([inst], {}, 1);
+      h.seed([inst]);
+      await h.select(inst.id);
+      const pres = h.get(`lifecyclePresentation(${JSON.stringify(inst)})`);
+      checker.check(() => assert.equal(pres.status, "unknown", `${kind}: unknown status mapped to unknown presentation`));
+      checker.check(() => assert.equal(pres.actions.start, false, `${kind}: unknown must not expose Start`));
+      checker.check(() => assert.equal(pres.actions.delete, false, `${kind}: unknown must not expose Delete`));
+      checker.check(() => assert.equal(pres.actions.stop, false, `${kind}: unknown must not expose Stop`));
+      const buttons = h.document.getElementById("instance-actions").querySelectorAll("button");
+      checker.check(() => assert.ok(!buttons.some((btn) => /^(Start|Delete)$/.test((btn.textContent || "").trim())), `${kind}: unknown renders no Start/Delete button`));
+    }
+    // Positive control: the three terminal statuses still expose Start + Delete.
+    for (const st of ["stopped", "failed", "exited"]) {
+      const pres = h.get(`lifecyclePresentation(${JSON.stringify(makeInstance("pos-" + st, "dsh-web", st))})`);
+      checker.check(() => assert.ok(pres.actions.start && pres.actions.delete && !pres.actions.stop, `${st}: keeps Start + Delete`));
+    }
+    checker.assertClean("unknown capability matrix");
+  } finally {
+    h.dispose();
+    await settle(10);
+  }
+});

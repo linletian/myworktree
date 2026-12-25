@@ -7789,11 +7789,13 @@
             }
             // Actions: stopped/failed/exited -> Start (restart) + Delete;
             // starting/running/unhealthy -> Stop only; stopping -> no
-            // Start/Delete, Retry Stop only after a failed attempt.
+            // Start/Delete, Retry Stop only after a failed attempt. unknown
+            // gets neither Start nor Delete (PLAN §1.1 rule 1 and §4.4: never
+            // apply PTY's "unknown is terminal" classification to actions).
             const actions = {
-                start: ["stopped", "failed", "exited", "unknown"].includes(status),
+                start: ["stopped", "failed", "exited"].includes(status),
                 stop: ["starting", "running", "unhealthy"].includes(status),
-                delete: ["stopped", "failed", "exited", "unknown"].includes(status),
+                delete: ["stopped", "failed", "exited"].includes(status),
                 retryStop: status === "stopping" && inst.stop_attempt_failed === true,
                 retryStopVisible: status === "stopping",
             };
