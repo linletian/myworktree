@@ -1,11 +1,39 @@
 package store
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 )
+
+// TestStateApplyReplacementDoesNotMutateOriginalMap pins REV2-03:
+// ApplyReplacement must rewrite into a fresh map, leaving the map
+// the State held before the call untouched.
+func TestStateApplyReplacementDoesNotMutateOriginalMap(t *testing.T) {
+	original := map[string]string{"hist-1": "cur-1", "hist-2": "cur-1", "other": "cur-2"}
+	st := State{Replacements: original}
+	st.ApplyReplacement("cur-1", "cur-3")
+	if st.Replacements["hist-1"] != "cur-3" || st.Replacements["hist-2"] != "cur-3" ||
+		st.Replacements["cur-1"] != "cur-3" || st.Replacements["other"] != "cur-2" {
+		t.Errorf("rewritten replacements=%v, want all cur-1 targets at cur-3 and other preserved", st.Replacements)
+	}
+	if original["hist-1"] != "cur-1" || original["hist-2"] != "cur-1" || original["other"] != "cur-2" {
+		t.Errorf("original map mutated by ApplyReplacement: %v", original)
+	}
+	if _, present := original["cur-1"]; present {
+		t.Errorf("original map gained cur-1 entry: %v", original)
+	}
+	// A second replacement must not disturb the first rewritten map
+	// either (each call copies again).
+	previous := st.Replacements
+	st.ApplyReplacement("cur-3", "cur-4")
+	if previous["cur-1"] != "cur-3" || previous["hist-1"] != "cur-3" {
+		t.Errorf("second ApplyReplacement mutated previous map: %v", previous)
+	}
+}
 
 func TestFileStorePathRequired(t *testing.T) {
 	fs := FileStore{}
@@ -358,5 +386,33 @@ func TestManagedInstance_KindExtraRoundTrip(t *testing.T) {
 	}
 	if inst.Extra["host"] != "127.0.0.1" {
 		t.Fatalf("Extra[host] = %q, want 127.0.0.1", inst.Extra["host"])
+	}
+}
+
+// TestIssue167StopAttemptFailedJSONRoundTrip pins the wire form:
+// true serializes as stop_attempt_failed and round-trips; false is
+// omitted (omitempty) so legacy records load as false.
+func TestIssue167StopAttemptFailedJSONRoundTrip(t *testing.T) {
+	inst := ManagedInstance{ID: "s1", Status: "stopping", StopAttemptFailed: true}
+	raw, err := json.Marshal(inst)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if !bytes.Contains(raw, []byte(`"stop_attempt_failed":true`)) {
+		t.Errorf("marshaled record missing stop_attempt_failed:true: %s", raw)
+	}
+	var back ManagedInstance
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if !back.StopAttemptFailed {
+		t.Error("round-trip lost StopAttemptFailed")
+	}
+	plain, err := json.Marshal(ManagedInstance{ID: "s2", Status: "stopping"})
+	if err != nil {
+		t.Fatalf("Marshal plain: %v", err)
+	}
+	if bytes.Contains(plain, []byte("stop_attempt_failed")) {
+		t.Errorf("false StopAttemptFailed must be omitted: %s", plain)
 	}
 }

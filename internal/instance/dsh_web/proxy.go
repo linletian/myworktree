@@ -238,7 +238,13 @@ func (d *Driver) ProxyStarterFn() func(h *Handle, upstreamHost, upstreamPort str
 	cfg := d.Proxy
 	logger := d.Logger
 	return func(h *Handle, upstreamHost, upstreamPort string) (string, string, func(), error) {
-		return startProxyListener(h, cfg, upstreamHost, upstreamPort, d.Tracker, logger)
+		host, port, closeFn, err := startProxyListener(h, cfg, upstreamHost, upstreamPort, d.Tracker, logger)
+		if err != nil || closeFn == nil {
+			return host, port, nil, err
+		}
+		// Keep the external func() contract; record the real close
+		// error on the handle so Stop/wait can surface it (F05).
+		return host, port, h.wrapProxyClose(closeFn), nil
 	}
 }
 
@@ -253,7 +259,7 @@ func (d *Driver) ProxyStarterFn() func(h *Handle, upstreamHost, upstreamPort str
 // plus authn's own validation when a lease is signed).
 var observeProxyHandler func(*proxyHandler)
 
-func startProxyListener(h *Handle, cfg ProxyConfig, upstreamHost, upstreamPort string, tracker *ScopeTracker, logger *log.Logger) (string, string, func(), error) {
+func startProxyListener(h *Handle, cfg ProxyConfig, upstreamHost, upstreamPort string, tracker *ScopeTracker, logger *log.Logger) (string, string, func() error, error) {
 	ln, err := net.Listen("tcp", net.JoinHostPort(cfg.BindHost, "0"))
 	if err != nil {
 		return "", "", nil, fmt.Errorf("dsh: proxy listen on %s: %w", cfg.BindHost, err)
@@ -320,11 +326,14 @@ func startProxyListener(h *Handle, cfg ProxyConfig, upstreamHost, upstreamPort s
 			h.markProxyDead("dsh reverse proxy listener died: " + serveErr.Error())
 		}
 	}()
-	closeFn := func() {
+	closeFn := func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(ctx)
+		// Shutdown closes the listener itself; a follow-up ln.Close
+		// only reports "use of closed network connection".
+		err := srv.Shutdown(ctx)
 		_ = ln.Close()
+		return err
 	}
 	return host, port, closeFn, nil
 }

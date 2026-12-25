@@ -2688,7 +2688,8 @@ func TestUICopyIsEnglishOnly(t *testing.T) {
 		"/static/kinds/dsh_web.js": {
 			"dsh is not installed",
 			"Remote access requires authentication",
-			"Startup timed out (60s)",
+			"Loading interface",
+			"The interface is taking a long time to load",
 			"dsh has left the worktree scope",
 			"Operation failed",
 			"Starting dsh server",
@@ -2696,7 +2697,8 @@ func TestUICopyIsEnglishOnly(t *testing.T) {
 		"/static/kinds/opencode_web.js": {
 			"opencode instance stopped",
 			"Starting opencode server",
-			"Startup timed out (60s)",
+			"Loading interface",
+			"The interface is taking a long time to load",
 			"opencode has left the worktree scope",
 		},
 		"/static/framework.js": nil,
@@ -2706,6 +2708,14 @@ func TestUICopyIsEnglishOnly(t *testing.T) {
 		for _, s := range mustContain {
 			if !strings.Contains(body, s) {
 				t.Fatalf("GET %s should include UI copy %q (issue #73)", path, s)
+			}
+		}
+		// Issue #167 T24 (§4.5): the frontend must never render its own
+		// startup-timeout failure; the backend ready timeout is the
+		// only startup-failure verdict.
+		if path == "/static/kinds/dsh_web.js" || path == "/static/kinds/opencode_web.js" {
+			if strings.Contains(body, "'Startup timed out (60s)'") {
+				t.Fatalf("GET %s must not render the removed frontend startup-timeout copy (issue #167 T24)", path)
 			}
 		}
 		for _, r := range []rune(body) {
@@ -3606,8 +3616,16 @@ func TestSidebarWorktreeRenameAnchors(t *testing.T) {
 	// tab PATCH can now be in flight while a SIDEBAR row is being renamed).
 	// It must be guarded on BOTH states, and the guard must sit inside the
 	// .then block, after the unconditional splice (review A-F1, issue #122).
-	if n := strings.Count(index, "if (!state.renamingInst && !state.renamingWT) {"); n != 1 {
-		t.Fatalf("index.html has %d render() rename guards, want exactly 1 (commitRename's success continuation, review A-F1, issue #122)", n)
+	// Two sites by design since issue #167 T22: commitRename's success
+	// continuation above, plus refresh()'s handleReplacementContinuation
+	// guard (a replacement continuation mid-rename must not re-point the
+	// selection under a rename input). A third occurrence must be
+	// enumerated here, not absorbed silently.
+	if n := strings.Count(index, "if (!state.renamingInst && !state.renamingWT) {"); n != 2 {
+		t.Fatalf("index.html has %d render() rename guards, want exactly 2 (commitRename's success continuation, review A-F1, issue #122; refresh() handleReplacementContinuation, issue #167 T22)", n)
+	}
+	if rb := bodyOf("async function refresh() {"); !strings.Contains(rb, "if (!state.renamingInst && !state.renamingWT) {\n                        handleReplacementContinuation(seq);") {
+		t.Fatal("refresh() must guard handleReplacementContinuation with the rename guard (issue #167 T22)")
 	}
 	tabThen := tabCommitBody[strings.Index(tabCommitBody, ".then(updated => {"):strings.Index(tabCommitBody, "}).catch(err => {")]
 	for _, anchor := range []string{"state.instances[idx] = updated;", "if (!state.renamingInst && !state.renamingWT) {", "render();"} {

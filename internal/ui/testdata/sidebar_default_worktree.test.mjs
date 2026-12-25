@@ -58,17 +58,56 @@ const stateInit = sliceStatement(frameworkSource, "window.state = {");
 
 const factory = new Function("deps", `
   const {
-    state, document, localStorage, isRemoteAccess, escapeHtml, loadingActions,
+    state, window, document, localStorage, isRemoteAccess, escapeHtml, loadingActions,
     api, reconcileTerminalSessions, fetchDiverge, fetchDivergeSingle,
     hideConnectionOverlay, reconnectRunningTerminalSessions, syncActiveWebStatus,
     showConnectionFailure, renderTabs, renderWorkspace, renderModals,
     deactivateInstanceRenderer, maybeDestroyInactiveStoppedSession, refreshGitChanges,
-    setInterval, clearInterval,
+    setInterval, clearInterval, setTimeout, clearTimeout, selectInstance,
   } = deps;
   ${sliceStatement(script, "const MAIN_WT_ID")}
+  ${sliceStatement(script, "const WEB_UI_KINDS")}
+  ${sliceStatement(script, "const WEB_FRAME_CLEANUP_STATUSES")}
+  ${sliceStatement(script, "const PENDING_CONFIRM_TIMEOUT_MS")}
   let refreshInFlight = null;
   let gitChangesTimer = null;
+  // Issue #167 T22/T23 module state refresh() now reads/writes: the
+  // replacement continuation (pendingReplacementCheck, replacementRetry,
+  // lastKnownByID, refreshSequence) and the unified pending helper
+  // (pendingAction, pendingActionsByKey, operationGeneration,
+  // pendingNotice). Declared here with the same initializers as index.html.
+  let lastKnownByID = {};
+  let refreshSequence = 0;
+  let pendingReplacementCheck = null;
+  let replacementRetry = null;
+  let replacementCheckFired = null;
+  let pendingAction = null;
+  const pendingActionsByKey = new Map();
+  let pendingNotice = null;
+  let operationGeneration = 0;
   ${[
+    // T22/T23 helpers refresh() drives after applying a snapshot. All are
+    // sliced whole from the shipped source; selectInstance (reached only
+    // when a replacements target is present in the snapshot) and the
+    // document/timer plumbing are injected deps, never exercised by the
+    // /api/instances mock below (it returns no replacements).
+    "function pendingReplacementFor",
+    "function teardownReplacedRenderer",
+    "function cancelReplacementRetry",
+    "function scheduleReplacementRetry",
+    "function fireReplacementRetry",
+    "function handleReplacementContinuation",
+    "function pendingIdentityMatches",
+    "function pendingByGeneration",
+    "function syncPendingActionMirror",
+    "function findPendingFor",
+    "function acquirePending",
+    "function isCurrentPending",
+    "function releasePending",
+    "function syncPendingButtons",
+    "function checkPendingConfirmed",
+    "function reconcileTrackedWebFrames",
+    "function pruneLastKnown",
     "function divergeBadges(id)",
     "function renderSidebar()",
     "function render()",
@@ -142,6 +181,7 @@ function makeHarness({ worktrees = DEFAULT_WORKTREES, instances = [], mainHandle
 
   const apiObj = factory({
     state,
+    window: {},
     document,
     localStorage: storageSpy.proxy,
     isRemoteAccess: () => false,
@@ -164,6 +204,12 @@ function makeHarness({ worktrees = DEFAULT_WORKTREES, instances = [], mainHandle
     refreshGitChanges: () => { calls.refreshGitChanges += 1; },
     setInterval: () => 1,
     clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    // Injected only for handleReplacementContinuation's target-present
+    // path, which the /api/instances mock never reaches (no replacements);
+    // its first observable effect is re-pointing state.activeInst.
+    selectInstance: (id) => { state.activeInst = id; },
   });
   assert.equal(apiObj.MAIN_WT_ID, "__main__", "MAIN_WT_ID matches the pinned row id");
 

@@ -4,17 +4,17 @@
 // Behaviour:
 //   - When activate() is called, show the iframe panel and hide the
 //     PTY terminal container.
-//   - Poll /api/instances/opencode?id=... every 500ms up to 60s. The
-//     endpoint returns the listening address (host + port) once
-//     opencode has finished its 1-3s startup. While port is empty,
-//     show a "starting..." placeholder so the user does not see the
-//     503 JSON body that the /__opencode/<id>/ proxy returns when
-//     not ready.
+//   - Poll /api/instances/opencode?id=... every 500ms for the listening
+//     address (host + port) until the backend reports it ready — the
+//     backend ready timeout alone decides startup failure. While port
+//     is empty, show a "starting..." placeholder so the user does not
+//     see the 503 JSON body that the /__opencode/<id>/ proxy returns
+//     when not ready.
 //   - When port is non-empty, set iframe.src = data.iframe_src. The
 //     iframe loads opencode's official web UI from the proxy and fills
 //     the whole panel (no debug bar — the page owns its own status UI).
-//   - On timeout: show "opencode server failed to start within 60s"
-//     with the last known status, and stop polling.
+//     Frame loading then tracks only the iframe document (navigation
+//     generation, PLAN §4.3); it never implies process failure.
 //   - When the user switches tabs (deactivate), cancel the poll so
 //     it doesn't leak; the next activate() starts a fresh poll.
 //
@@ -43,6 +43,20 @@
 //     (mw-oc/hidden-report) and show a "hiding not effective" danger
 //     bar when the opencode version/dom is out of the supported range.
 
+// Unified main-panel ring icon family (2026-12-24 owner revision,
+// docs/plans/fix-issue167/design/status-icon-family.png): every icon uses
+// the same 36px box and 40 viewBox ring (r=16.25, stroke-width 3.6) and
+// currentColor stroke with no background box. Only spinner carries a
+// rotating class (paused under prefers-reduced-motion).
+const OPENCODE_STATUS_ICON_SVG = {
+    spinner: '<svg class="web-ring-spin" viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round"><path d="M20 3.75 A16.25 16.25 0 1 1 3.75 20"/></svg>',
+    stopping: '<svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="20" cy="20" r="16.25"/><rect x="15" y="15" width="10" height="10" rx="1.2" fill="currentColor" stroke="none"/></svg>',
+    stopped: '<svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="20" cy="20" r="16.25"/></svg>',
+    failed: '<svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="20" cy="20" r="16.25"/><path d="M13.5 13.5 L26.5 26.5 M26.5 13.5 L13.5 26.5"/></svg>',
+    exited: '<svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="20" cy="20" r="16.25"/><path d="M12.5 20 H27.5 M22.5 14.5 L28 20 L22.5 25.5"/></svg>',
+    unhealthy: '<svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="20" cy="20" r="16.25"/><path d="M20 11.5 V20.5 M20 24.5 V25.5"/></svg>',
+};
+
 class OpencodeWebRenderer {
     constructor() {
         this._frames = new Map(); // instance id → iframe element
@@ -57,6 +71,272 @@ class OpencodeWebRenderer {
         // poll-driven self-heal (issue #120) tears the panel down only
         // on ENTRY into the terminal bucket — see syncStatus().
         this._syncPrevStatus = new Map();
+        // Issue #167 T24: per-instance iframe navigation session.
+        // {id, navigationGeneration, state: idle|loading|ready|error}.
+        // frameState describes only the current iframe document; it is
+        // never a process-health verdict (PLAN §4.3/§4.5).
+        this._navSessions = new Map();
+        // iframe element -> {load, error} handler pair bound to one
+        // navigation generation, so a Reload can retire the old pair.
+        this._frameNavHandlers = new Map();
+        // instance id -> timer id for the long-loading Reload hint.
+        this._frameLoadingTimers = new Map();
+    }
+
+    // Shared seven-state presentation (index.html T21) when present;
+    // null in hosts that load this renderer without the inline script.
+    _presentationFor(inst) {
+        return (typeof window !== 'undefined' && typeof window.lifecyclePresentation === 'function' && inst)
+            ? window.lifecyclePresentation(inst) : null;
+    }
+    _isTerminalStatus(status) {
+        return typeof window.isInstanceTerminalStatus === 'function'
+            ? window.isInstanceTerminalStatus(status)
+            : !(status === 'running' || status === 'unhealthy' || status === 'starting' || status === 'stopping');
+    }
+    _navSessionFor(id) {
+        if (!this._navSessions.has(id)) {
+            this._navSessions.set(id, { id, navigationGeneration: 0, state: 'idle' });
+        }
+        return this._navSessions.get(id);
+    }
+    _navStateFor(id) {
+        const session = this._navSessions.get(id);
+        return session ? session.state : 'idle';
+    }
+    _clearFrameLoadingTimer(id) {
+        const timerID = this._frameLoadingTimers.get(id);
+        if (timerID !== undefined) {
+            clearTimeout(timerID);
+            this._frameLoadingTimers.delete(id);
+        }
+    }
+    _removeFrameNavHandlers(frame) {
+        const handlers = this._frameNavHandlers.get(frame);
+        if (!handlers) return;
+        if (typeof frame.removeEventListener === 'function') {
+            frame.removeEventListener('load', handlers.load);
+            frame.removeEventListener('error', handlers.error);
+        }
+        this._frameNavHandlers.delete(frame);
+    }
+    // Start a new navigation generation for `id`: reset to loading
+    // synchronously BEFORE `navigate` assigns the new src, bind fresh
+    // load/error handlers that only accept this generation for this
+    // exact frame element, and arm the long-loading Reload hint.
+    // ready/error only ever reflect this generation's document.
+    _beginNavigation(id, frame, panel, navigate) {
+        if (!frame) return;
+        const session = this._navSessionFor(id);
+        session.navigationGeneration += 1;
+        session.state = 'loading';
+        session.longLoading = false;
+        const generation = session.navigationGeneration;
+        frame.dataset.frameState = 'loading';
+        this._removeFrameNavHandlers(frame);
+        const onLoad = () => {
+            if (session.navigationGeneration !== generation) return;
+            if (this._navSessions.get(id) !== session) return;
+            if (this._frames.get(id) !== frame || !frame.isConnected) return;
+            session.state = 'ready';
+            session.longLoading = false;
+            frame.dataset.frameState = 'ready';
+            this._clearFrameLoadingTimer(id);
+            // A background instance's load only updates its own nav state:
+            // frame visibility and the shared loading overlay belong to
+            // the currently active instance.
+            if (window.state && window.state.activeInst === id && this._currentFrame === frame) {
+                frame.hidden = false;
+                if (panel) this._hideLoading(panel);
+                if (typeof window.renderInstanceStatusPanel === 'function') window.renderInstanceStatusPanel();
+            }
+        };
+        const onError = () => {
+            if (session.navigationGeneration !== generation) return;
+            if (this._navSessions.get(id) !== session) return;
+            if (this._frames.get(id) !== frame || !frame.isConnected) return;
+            session.state = 'error';
+            session.longLoading = false;
+            frame.dataset.frameState = 'error';
+            this._clearFrameLoadingTimer(id);
+            if (window.state && window.state.activeInst === id && this._currentFrame === frame && panel) {
+                this._showLoading(panel, {
+                    title: 'Interface failed to load',
+                    lines: ['instance:  ' + id, 'The embedded interface reported a load error.'],
+                    showReload: true, reloadId: id, icon: 'none',
+                });
+                const failedLive = (window.state.instances || []).find((entry) => entry && entry.id === id);
+                if (failedLive && this._presentationFor(failedLive)) this._showPresentationLoading(panel, failedLive);
+            }
+        };
+        if (typeof frame.addEventListener === 'function') {
+            frame.addEventListener('load', onLoad);
+            frame.addEventListener('error', onError);
+        }
+        this._frameNavHandlers.set(frame, { load: onLoad, error: onError });
+        if (panel) {
+            this._showLoading(panel, {
+                title: 'Loading interface…',
+                lines: ['instance:  ' + id],
+                showReload: false, reloadId: id, icon: 'spinner',
+            });
+        }
+        this._clearFrameLoadingTimer(id);
+        this._frameLoadingTimers.set(id, setTimeout(() => {
+            this._frameLoadingTimers.delete(id);
+            if (session.state === 'loading' && session.navigationGeneration === generation && this._frames.get(id) === frame && frame.isConnected && panel) {
+                session.longLoading = true;
+                if (typeof window !== 'undefined' && typeof window.renderInstanceStatusPanel === 'function' && window.state && window.state.activeInst === id) {
+                    // Route through shared presentation so subsequent 500ms/2s ticks preserve this exact state.
+                    window.renderInstanceStatusPanel();
+                } else {
+                    this._showLoading(panel, {
+                        title: 'Loading interface…',
+                        lines: ['instance:  ' + id, 'The interface is taking a long time to load.'],
+                        showReload: true, reloadId: id, icon: 'spinner',
+                    });
+                }
+            }
+        }, 5000));
+        if (typeof navigate === 'function') navigate();
+        // Shared single-surface rule: an active navigation that is still loading
+        // shows only the loading card; the iframe document loads hidden until its
+        // own generation's load event readies it (never a 50/50 split).
+        if (window.state && window.state.activeInst === id) {
+            const loadingLive = (window.state.instances || []).find((entry) => entry && entry.id === id);
+            if (loadingLive && this._presentationFor(loadingLive) && this._navStateFor(id) !== 'ready') {
+                frame.hidden = true;
+                const framesHost = panel && panel.querySelector('#opencode-frames');
+                if (framesHost) framesHost.hidden = true;
+                if (panel) {
+                    const sessNow = this._navSessions.get(id);
+                    const isLong = !!(sessNow && sessNow.longLoading);
+                    this._showLoading(panel, {
+                        title: 'Loading interface…',
+                        lines: isLong ? ['instance:  ' + id, 'The interface is taking a long time to load.'] : ['instance:  ' + id, 'The interface is still loading.'],
+                        showReload: isLong, reloadId: id, icon: 'spinner',
+                    });
+                }
+            }
+        }
+    }
+    // Manual Reload / Retry: re-acquire the CURRENT tracked iframe and
+    // start a fresh generation. Never writes backend process state.
+    reloadFrame(id) {
+        const frame = this._frames && this._frames.get(id);
+        if (!frame || !frame.isConnected) return;
+        const panel = document.getElementById('opencode-panel');
+        this._beginNavigation(id, frame, panel, () => {
+            // Issue #167 T26 D-RELOAD finding: remote embeds load from a dedicated
+            // proxy origin (cross-origin to the main page), so touching
+            // contentWindow.location.reload throws SecurityError synchronously.
+            // Prefer location.reload() when same-origin, and fall back to
+            // reassigning the iframe's own src attribute (allowed cross-origin)
+            // when Location access is denied or absent.
+            let didReload = false;
+            try {
+                if (frame.contentWindow && frame.contentWindow.location && typeof frame.contentWindow.location.reload === 'function') {
+                    frame.contentWindow.location.reload();
+                    didReload = true;
+                }
+            } catch (_err) {
+                didReload = false;
+            }
+            if (!didReload) {
+                const target = (frame.dataset && frame.dataset.src) || (frame.getAttribute && frame.getAttribute('src')) || frame.src || '';
+                if (target) frame.src = target;
+            }
+        });
+    }
+    _showPresentationLoading(panel, inst) {
+        const pres = this._presentationFor(inst);
+        if (!pres || !panel) return false;
+        const frame = (this._frames && inst && this._frames.get(inst.id)) || null;
+        const framesHost = panel.querySelector('#opencode-frames');
+        const hasLiveSrc = !!(frame && frame.isConnected && frame.dataset && frame.dataset.src);
+        const detailLines = [pres.description, ...(pres.lines || [])].filter(Boolean);
+        const lastErrorLine = pres.lastError ? 'last_error:  ' + pres.lastError : '';
+        if (frame && frame.style) {
+            if (pres.status !== 'stopping') frame.style.pointerEvents = '';
+            if (pres.status !== 'stopping') frame.style.opacity = '';
+        }
+        if (pres.status === 'running') {
+            if (hasLiveSrc) {
+                const navState = this._navStateFor(inst.id);
+                if (navState === 'ready') {
+                    if (framesHost) framesHost.hidden = false;
+                    frame.hidden = false;
+                    this._hideLoading(panel);
+                    return true;
+                }
+                if (framesHost) framesHost.hidden = true;
+                frame.hidden = true;
+                if (navState === 'error') {
+                    this._showLoading(panel, {
+                        title: 'Interface failed to load',
+                        lines: ['instance:  ' + inst.id, 'The embedded interface reported a load error.'],
+                        showReload: true, reloadId: inst.id, icon: 'none',
+                    });
+                } else {
+                    const sessLoading = this._navSessions.get(inst.id);
+                    const isLong = !!(sessLoading && sessLoading.longLoading);
+                    this._showLoading(panel, {
+                        title: 'Loading interface…',
+                        lines: isLong ? ['instance:  ' + inst.id, 'The interface is taking a long time to load.'] : ['instance:  ' + inst.id, 'The interface is still loading.'],
+                        showReload: isLong, reloadId: inst.id, icon: 'spinner',
+                    });
+                }
+                return true;
+            }
+            // Process running, address not delivered yet: single status card.
+            if (framesHost) framesHost.hidden = true;
+            if (frame) frame.hidden = true;
+            this._showLoading(panel, { title: pres.panelTitle, lines: detailLines, icon: 'spinner' });
+            return true;
+        }
+        if (pres.status === 'unhealthy') {
+            if (hasLiveSrc) {
+                // Owner-approved v3 banner (status-banner-layout.png): left 22px
+                // icon + right left-aligned title/desc and last_error; iframe kept below.
+                if (framesHost) framesHost.hidden = false;
+                frame.hidden = false;
+                this._showLoading(panel, {
+                    title: pres.panelTitle, lines: lastErrorLine ? [lastErrorLine] : [],
+                    compact: true, icon: 'unhealthy', bannerTone: 'unhealthy',
+                    bannerDesc: 'The process is still running and can be stopped.',
+                });
+            } else {
+                if (framesHost) framesHost.hidden = true;
+                this._showLoading(panel, { title: pres.panelTitle, lines: detailLines, icon: 'unhealthy' });
+            }
+            return true;
+        }
+        if (pres.status === 'stopping') {
+            if (hasLiveSrc) {
+                if (framesHost) framesHost.hidden = false;
+                frame.hidden = false;
+                frame.style.pointerEvents = 'none';
+                frame.style.opacity = '0.55';
+                this._showLoading(panel, {
+                    title: pres.panelTitle, lines: lastErrorLine ? [lastErrorLine] : [],
+                    compact: true, icon: 'stopping', bannerTone: 'stopping',
+                    bannerDesc: 'The old interface is visible but not interactive.',
+                });
+            } else {
+                if (framesHost) framesHost.hidden = true;
+                if (frame) frame.hidden = true;
+                this._showLoading(panel, { title: pres.panelTitle, lines: detailLines, icon: 'stopping' });
+            }
+            return true;
+        }
+        // starting / stopped / failed / exited / unknown: single full status card,
+        // no iframe shown, one shared ring-family icon slot. Only starting spins.
+        if (framesHost) framesHost.hidden = true;
+        if (frame) frame.hidden = true;
+        const stateIcon = pres.status === 'starting' ? 'spinner'
+            : ((pres.status === 'stopped' || pres.status === 'failed' || pres.status === 'exited') ? pres.status : 'none');
+        this._showLoading(panel, { title: pres.panelTitle, lines: detailLines, icon: stateIcon });
+        return true;
     }
 
     activate(session, container) {
@@ -76,6 +356,10 @@ class OpencodeWebRenderer {
         // its CURRENT status, so a stale prev from a previous activation can
         // never make the next syncStatus() tick re-fire the teardown.
         this._syncPrevStatus.set(session.id, inst ? inst.status : undefined);
+        if (inst && this._isTerminalStatus(inst.status) && this._presentationFor(inst)) {
+            this.teardownStopped(session);
+            return;
+        }
         if (inst && inst.status === 'stopped') {
             this.teardownStopped(session);
             return;
@@ -94,7 +378,7 @@ class OpencodeWebRenderer {
         //     it hasn't navigated yet.
         this._showOnly(frame);
 
-        if (frame.dataset.instance === session.id && frame.dataset.src) {
+        if (frame.dataset.instance === session.id && frame.dataset.src && this._navStateFor(session.id) === 'ready') {
             // Already showing this instance's page — keep it alive.
             // Do NOT reset src (no about:blank) and do not navigate:
             // the page (chat draft, scroll, app state) survives the
@@ -102,15 +386,24 @@ class OpencodeWebRenderer {
             // resolved src actually changes.
             frame.hidden = false;
             this._hideLoading(ocPanel);
+        } else if (frame.dataset.instance === session.id && frame.dataset.src && this._navStateFor(session.id) === 'loading') {
+            frame.hidden = false;
+            this._showLoading(ocPanel, {
+                title: 'Loading interface…',
+                lines: ['instance:  ' + session.id],
+                showReload: false, reloadId: session.id,
+            });
         } else {
             // First activation for this instance: hide until the poll
             // resolves the port, then navigate. Show the loading
             // overlay meanwhile (starting status keeps polling — the
             // instance appears automatically once the server is up).
             frame.hidden = true;
-            this._showLoading(ocPanel, {
-                lines: ['instance:  ' + session.id],
-            });
+            if (!this._showPresentationLoading(ocPanel, inst)) {
+                this._showLoading(ocPanel, {
+                    lines: ['instance:  ' + session.id],
+                });
+            }
         }
 
         if (ocWarning) {
@@ -126,6 +419,7 @@ class OpencodeWebRenderer {
         this._currentFrame = frame;
         this._startPolling(session, ocPanel, frame);
         this._startScopeMonitoring(session, ocPanel, ocWarning);
+        if (inst && this._presentationFor(inst)) this._showPresentationLoading(ocPanel, inst);
     }
 
     // teardownStopped — the single truth for what "this instance is
@@ -156,7 +450,7 @@ class OpencodeWebRenderer {
             ocWarning.textContent = '';
         }
         // Abort the ready-wait poll too (it would otherwise keep
-        // hammering the dead server until its 60s timeout), then the
+        // hammering the dead server), then the
         // scope poll and its message listener.
         if (this._abort) this._abort.aborted = true;
         this._stopScopeMonitoring();
@@ -166,12 +460,17 @@ class OpencodeWebRenderer {
         // terminal bucket — stopped, failed and exited — lands on THIS
         // stopped placeholder, so activate() keeps its exact `'stopped'`
         // match ON PURPOSE: a directly-selected failed instance must keep
-        // its own poll's flow (ready-wait up to the 60s timeout overlay),
+        // its own poll's flow (ready-wait),
         // and activate() re-baselines the sync gate with the current status,
         // so syncStatus never re-fires for it — no flicker. The failed /
         // exited entries that reach here through syncStatus carry their
         // reason instead: ONE extra line in the timeout overlay's format,
         // while a plain `stopped` activation keeps today's exact placeholder.
+        const pres = this._presentationFor(session.instance);
+        if (pres) {
+            this._showPresentationLoading(ocPanel, session.instance);
+            return;
+        }
         const lines = ['instance:  ' + session.id];
         if (session.instance && session.instance.status && session.instance.status !== 'stopped') {
             lines.push('status:    ' + session.instance.status + (session.instance.last_error ? ' — ' + session.instance.last_error : ''));
@@ -203,10 +502,16 @@ class OpencodeWebRenderer {
         const isTerminal = classifyTerminal(inst.status);
         const prev = this._syncPrevStatus.get(inst.id);
         this._syncPrevStatus.set(inst.id, inst.status);
-        if (!isTerminal) return;
+        if (!isTerminal) {
+            if (this._presentationFor(inst)) this._showPresentationLoading(document.getElementById('opencode-panel'), inst);
+            return;
+        }
         const prevTerminal = classifyTerminal(prev);
         const enteringTerminalBucket = prev === undefined || prev === null || !prevTerminal;
-        if (!enteringTerminalBucket) return;
+        if (!enteringTerminalBucket) {
+            if (this._presentationFor(inst)) this._showPresentationLoading(document.getElementById('opencode-panel'), inst);
+            return;
+        }
         // The instance object travels with the session so teardownStopped can
         // put the failure reason on the placeholder (activate() passes its own
         // session, this path only has the polled instance).
@@ -235,10 +540,16 @@ class OpencodeWebRenderer {
         this._stopScopeMonitoring();
         if (this._frames) {
             for (const frame of this._frames.values()) {
+                this._removeFrameNavHandlers(frame);
                 if (frame.isConnected) frame.remove();
             }
             this._frames.clear();
         }
+        if (this._frameLoadingTimers) {
+            for (const timerID of this._frameLoadingTimers.values()) clearTimeout(timerID);
+            this._frameLoadingTimers.clear();
+        }
+        if (this._navSessions) this._navSessions.clear();
         this._currentFrame = null;
     }
 
@@ -249,9 +560,12 @@ class OpencodeWebRenderer {
         if (!this._frames) return;
         const frame = this._frames.get(id);
         if (frame) {
+            this._removeFrameNavHandlers(frame);
             if (frame.isConnected) frame.remove();
             this._frames.delete(id);
         }
+        this._clearFrameLoadingTimer(id);
+        if (this._navSessions) this._navSessions.delete(id);
         if (this._currentFrame === frame) this._currentFrame = null;
     }
 
@@ -276,12 +590,39 @@ class OpencodeWebRenderer {
             el = document.createElement('div');
             el.id = 'opencode-loading';
             el.innerHTML =
-                '<div class="opencode-loading-spinner"></div>' +
-                '<div class="opencode-loading-title">Starting opencode server…</div>' +
+                '<div class="opencode-loading-spinner"></div>\n' +
+                '<div class="opencode-loading-title">Starting opencode server…</div>\n' +
                 '<div class="opencode-loading-info"></div>';
             const frames = ocPanel.querySelector('#opencode-frames');
             if (frames) ocPanel.insertBefore(el, frames);
             else ocPanel.appendChild(el);
+            const reloadBtn = document.createElement('button');
+            reloadBtn.type = 'button';
+            reloadBtn.className = 'web-loading-reload';
+            reloadBtn.textContent = 'Reload';
+            reloadBtn.hidden = true;
+            el.appendChild(reloadBtn);
+        }
+        let iconSlot = el.querySelector('.web-status-icon');
+        if (!iconSlot) {
+            iconSlot = document.createElement('div');
+            iconSlot.className = 'web-status-icon';
+            iconSlot.id = 'opencode-status-icon';
+            iconSlot.setAttribute('aria-hidden', 'true');
+            iconSlot.hidden = true;
+            const titleEl = el.querySelector('.opencode-loading-title');
+            if (titleEl) el.insertBefore(iconSlot, titleEl);
+            else el.appendChild(iconSlot);
+        }
+        let bannerDesc = el.querySelector('.web-banner-desc');
+        if (!bannerDesc) {
+            bannerDesc = document.createElement('div');
+            bannerDesc.className = 'web-banner-desc';
+            bannerDesc.hidden = true;
+            bannerDesc.textContent = '';
+            const infoEl = el.querySelector('.opencode-loading-info');
+            if (infoEl) el.insertBefore(bannerDesc, infoEl);
+            else el.appendChild(bannerDesc);
         }
         return el;
     }
@@ -290,16 +631,63 @@ class OpencodeWebRenderer {
         const el = this._ensureLoading(ocPanel);
         if (!el) return;
         if (info) {
-            if (info.title) el.querySelector('.opencode-loading-title').textContent = info.title;
+            if (typeof info.title === 'string') el.querySelector('.opencode-loading-title').textContent = info.title;
             const infoEl = el.querySelector('.opencode-loading-info');
-            if (infoEl) infoEl.textContent = info.lines ? info.lines.join('\n') : '';
+            if (infoEl && Array.isArray(info.lines)) infoEl.textContent = info.lines.join('\n');
+            const reloadBtn = el.querySelector('.web-loading-reload');
+            if (reloadBtn) {
+                reloadBtn.hidden = !info.showReload;
+                if (info.showReload && info.reloadId) {
+                    const renderer = this;
+                    const panel = ocPanel;
+                    reloadBtn.onclick = () => renderer.reloadFrame(info.reloadId, panel);
+                }
+            }
         }
+        // Shared presentation passes an explicit `icon` key ('spinner' or a static
+        // ring-family key or 'none') and uses ONLY the unified .web-status-icon slot;
+        // legacy hosts without an `icon` key keep their original spinner element.
+        const isSharedIcon = !!(info && Object.prototype.hasOwnProperty.call(info, 'icon'));
+        const iconKey = isSharedIcon && OPENCODE_STATUS_ICON_SVG[info.icon] ? info.icon : '';
+        const iconEl = el.querySelector('.web-status-icon');
+        if (iconEl) {
+            if (iconKey) {
+                iconEl.dataset.icon = iconKey;
+                if (iconEl.dataset.iconKey !== iconKey) {
+                    iconEl.dataset.iconKey = iconKey;
+                    iconEl.innerHTML = OPENCODE_STATUS_ICON_SVG[iconKey];
+                }
+                iconEl.hidden = false;
+            } else if (!iconEl.hidden || iconEl.dataset.icon) {
+                iconEl.hidden = true;
+                delete iconEl.dataset.icon;
+                delete iconEl.dataset.iconKey;
+                iconEl.innerHTML = '';
+            }
+        }
+        el.dataset.compact = (info && info.compact) ? 'true' : 'false';
+        const isCompactShared = !!(info && info.compact === true && isSharedIcon);
+        const bannerDesc = el.querySelector('.web-banner-desc');
+        const infoBlock = el.querySelector('.opencode-loading-info');
+        if (bannerDesc) {
+            const descText = isCompactShared && info && typeof info.bannerDesc === 'string' ? info.bannerDesc : '';
+            bannerDesc.textContent = descText;
+            bannerDesc.hidden = !descText;
+        }
+        if (infoBlock) infoBlock.hidden = isCompactShared ? !String(infoBlock.textContent || '').trim() : false;
+        el.dataset.bannerTone = isCompactShared && info && info.bannerTone ? String(info.bannerTone) : '';
+        const spinnerEl = el.querySelector('.opencode-loading-spinner');
+        if (spinnerEl) spinnerEl.hidden = isSharedIcon ? true : !!(info && info.spinner === false);
         el.hidden = false;
     }
 
     _hideLoading(ocPanel) {
         const el = ocPanel && ocPanel.querySelector('#opencode-loading');
-        if (el) el.hidden = true;
+        if (el) {
+            el.hidden = true;
+            const bd = el.querySelector('.web-banner-desc');
+            if (bd) { bd.textContent = ''; bd.hidden = true; }
+        }
     }
 
     // Get or create the iframe dedicated to this instance. Each
@@ -353,8 +741,11 @@ class OpencodeWebRenderer {
             // reload a running instance.
             const keep = frame.isConnected && (live.has(id) || id === activeId);
             if (!keep) {
+                this._removeFrameNavHandlers(frame);
                 if (frame.isConnected) frame.remove();
                 this._frames.delete(id);
+                this._clearFrameLoadingTimer(id);
+                if (this._navSessions) this._navSessions.delete(id);
                 if (this._currentFrame === frame) this._currentFrame = null;
             }
         }
@@ -366,8 +757,6 @@ class OpencodeWebRenderer {
         this._abort = abort;
 
         const id = session.id;
-        const startedAt = Date.now();
-        const TIMEOUT_MS = 60000;
         const POLL_MS = 500;
 
         const tick = async () => {
@@ -381,18 +770,11 @@ class OpencodeWebRenderer {
             // is the full page load after a re-login, whose fresh activate()
             // builds a fresh iframe and a fresh poll.
             if (window.state && window.state.authExpired === true) return;
-            if (Date.now() - startedAt > TIMEOUT_MS) {
-                const inst = window.state && window.state.instances
-                    ? window.state.instances.find(i => i.id === id)
-                    : null;
-                const status = inst ? inst.status : 'unknown';
-                const lastError = inst ? (inst.last_error || '') : '';
-                this._showLoading(ocPanel, {
-                    title: 'Startup timed out (60s)',
-                    lines: ['instance:  ' + id, 'status:    ' + status + (lastError ? ' — ' + lastError : '')],
-                });
-                return;
-            }
+            // Issue #167 T24 (§4.5): the backend ready timeout is the only
+            // startup-failure verdict. While the backend still reports
+            // starting, keep waiting and let the shared presentation
+            // (created_at) render the status lines — never fabricate a
+            // frontend "Startup timed out" failure here.
             try {
                 const resp = await fetch('/api/instances/opencode?id=' + encodeURIComponent(id));
                 if (abort.aborted) return;
@@ -423,23 +805,37 @@ class OpencodeWebRenderer {
                             // into the iframe URL.
                             const src = data.iframe_src;
                             if (frame.dataset.instance !== id || frame.dataset.src !== src) {
-                                frame.dataset.instance = id;
-                                frame.dataset.src = src;
-                                frame.src = src;
+                                // New navigation generation: reset to
+                                // loading before assigning the new src;
+                                // the frame readies only on its load.
+                                this._beginNavigation(id, frame, ocPanel, () => {
+                                    frame.dataset.instance = id;
+                                    frame.dataset.src = src;
+                                    frame.src = src;
+                                    frame.hidden = false;
+                                });
+                            } else {
+                                if (this._navStateFor(id) === 'ready') {
+                                    frame.hidden = false;
+                                    this._hideLoading(ocPanel);
+                                } else if (!this._presentationFor(((window.state && window.state.instances || []).find((entry) => entry && entry.id === id) || null))) {
+                                    frame.hidden = false;
+                                }
                             }
-                            frame.hidden = false;
                         }
-                        this._hideLoading(ocPanel);
+                        if (typeof window.renderInstanceStatusPanel === 'function') window.renderInstanceStatusPanel();
                         return;
                     }
                 }
             } catch (e) {
                 // network blip; continue polling
             }
-            var elapsed = Math.floor((Date.now() - startedAt) / 1000);
-            this._showLoading(ocPanel, {
-                lines: ['instance:  ' + id, 'elapsed:   ' + elapsed + 's'],
-            });
+            // Elapsed/status lines come only from the shared presentation
+            // (created_at), never from an activation-local startedAt.
+            if (window.state && window.state.activeInst === id && this._currentFrame === frame) {
+                const live = (window.state.instances || []).find((entry) => entry && entry.id === id);
+                if (live && this._presentationFor(live)) this._showPresentationLoading(ocPanel, live);
+            }
             setTimeout(tick, POLL_MS);
         };
         tick();

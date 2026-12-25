@@ -123,6 +123,9 @@ function createHarness(options = {}) {
     el.focus = (opts) => { el.focusCalls++; el._focusOpts = opts; document.activeElement = el; };
     el.blur = () => { el.blurCalls++; if (document.activeElement === el) document.activeElement = null; };
     el.querySelector = (sel) => (sel === ".tab.active" ? el._activeTab : null);
+    // Fixed els[id] buttons in this harness; unified pending helpers call
+    // querySelectorAll during syncPendingButtons.
+    el.querySelectorAll = () => [];
     return el;
   }
   const els = {};
@@ -185,14 +188,33 @@ function createHarness(options = {}) {
     ${sliceBlockQuoted(inlineScript, "function instanceStatusLabel")}
     ${sliceStatement(inlineScript, "const INSTANCE_TERMINAL_ACTION_STATUSES")}
     ${sliceStatement(inlineScript, "const instanceActionInFlight")}
+    ${sliceStatement(inlineScript, "const PENDING_CONFIRM_TIMEOUT_MS")}
+    let pendingAction = null;
+    const pendingActionsByKey = new Map();
+    let operationGeneration = 0;
+    let pendingNotice = null;
+    let lastKnownByID = {};
     ${sliceBlockQuoted(inlineScript, "function getInstanceActionModel")}
     ${sliceBlockQuoted(inlineScript, "function instanceActionAllowedForId")}
     ${sliceBlockQuoted(inlineScript, "function hideWebPanels")}
+    ${sliceBlockQuoted(inlineScript, "function findPendingFor")}
+    ${sliceBlockQuoted(inlineScript, "function pendingByGeneration")}
+    ${sliceBlockQuoted(inlineScript, "function syncPendingActionMirror")}
+    ${sliceBlockQuoted(inlineScript, "function acquirePending")}
+    ${sliceBlockQuoted(inlineScript, "function isCurrentPending")}
+    ${sliceBlockQuoted(inlineScript, "function releasePending")}
+    ${sliceBlockQuoted(inlineScript, "function syncPendingButtons")}
     ${sliceBlockQuoted(inlineScript, "function projectInstanceActions")}
     ${sliceBlockQuoted(inlineScript, "function renderWorkspace")}
     ${sliceBlockQuoted(inlineScript, "function render() {")}
+    ${sliceBlockQuoted(inlineScript, "function pendingReplacementFor")}
+    ${sliceBlockQuoted(inlineScript, "function teardownReplacedRenderer")}
+    ${sliceBlockQuoted(inlineScript, "async function followReplacedInstance")}
+    ${sliceBlockQuoted(inlineScript, "async function stopOperation")}
     ${sliceBlockQuoted(inlineScript, "async function stopInstance")}
+    ${sliceBlockQuoted(inlineScript, "async function restartOperation")}
     ${sliceBlockQuoted(inlineScript, "async function restartInstance")}
+    ${sliceBlockQuoted(inlineScript, "async function deleteOperation")}
     ${sliceBlockQuoted(inlineScript, "async function deleteInstance")}
     ${options.useRealRenderTabs ? `
     ${sliceEscapeHtml(inlineScript)}
@@ -200,6 +222,17 @@ function createHarness(options = {}) {
     ${options.useRealRefresh ? `
     let refreshInFlight = null;
     let stateVersion = 0;
+    let refreshSequence = 0;
+    let pendingReplacementCheck = null;
+    let replacementRetry = null;
+    let replacementCheckFired = null;
+    ${sliceBlockQuoted(inlineScript, "function cancelReplacementRetry")}
+    ${sliceBlockQuoted(inlineScript, "function scheduleReplacementRetry")}
+    ${sliceBlockQuoted(inlineScript, "function fireReplacementRetry")}
+    ${sliceBlockQuoted(inlineScript, "function handleReplacementContinuation")}
+    ${sliceBlockQuoted(inlineScript, "function checkPendingConfirmed")}
+    ${sliceBlockQuoted(inlineScript, "function reconcileTrackedWebFrames")}
+    ${sliceBlockQuoted(inlineScript, "function pruneLastKnown")}
     ${sliceBlockQuoted(inlineScript, "async function refresh")}` : `const refresh = refreshImpl;`}
     return { getInstanceActionModel, instanceActionAllowedForId, instanceActionInFlight,
              projectInstanceActions, renderWorkspace, render, refresh, renderTabs,

@@ -5,16 +5,21 @@ package framework
 // flight and converge to "stopped", the setStatus guard must keep
 // concurrent watcher writes from resurrecting a stopping record, and
 // Restart / startup reconcile must treat stopping as live / stale
-// respectively. The fake kind below blocks in Stop until the test
+// respectively. Where this file's original #176 interim expectations
+// (swallowing Kind.Stop errors into stopped, signalling despite a failed
+// initial stopping persist, terminal setStatus without intent resolution,
+// legacy Restart error text) conflict with issue #167's lifecycle contract
+// (PLAN §1.1–§2.3, API.md), the tests below assert #167 semantics while
+// keeping #176's coverage of stopping visibility, anti-resurrection guards,
+// optimistic-retry guards, zero-Spawn Restart rejection and startup sweep.
+// The fake kind below blocks in Stop until the test
 // releases it, so the intermediate state is observable deterministically
 // instead of racing a SIGTERM that returns immediately.
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
 	"net/http"
 	"path/filepath"
 	"reflect"
@@ -113,7 +118,12 @@ func newStoppingManager(t *testing.T, k *stoppingKind) (*Manager, store.FileStor
 	t.Helper()
 	reg := NewRegistry()
 	reg.Register(k)
-	return newTestManager(t, reg, t.TempDir())
+	mgr, fs := newTestManager(t, reg, t.TempDir())
+	// Issue #167 bounded Stop: default stopWaitBound is 1s, shorter than the
+	// 2s watcher poll window these tests intentionally span before release.
+	// Give the bounded wait a 10s budget matching the helpers' 10s ceilings.
+	mgr.stopWaitBound = 10 * time.Second
+	return mgr, fs
 }
 
 func stoppingStartRunning(t *testing.T, mgr *Manager, name string) store.ManagedInstance {
@@ -170,17 +180,25 @@ func waitStopDone(t *testing.T, done chan error) {
 	}
 }
 
-func assertStoppedFinal(t *testing.T, mgr *Manager, k *stoppingKind, inst store.ManagedInstance) {
+func assertStoppedFinal(t *testing.T, mgr *Manager, k *stoppingKind, inst store.ManagedInstance, wantStops ...int32) {
+	wantCount := int32(1)
+	if len(wantStops) > 0 {
+		wantCount = wantStops[0]
+	}
 	t.Helper()
 	got := waitStoreStatus(t, mgr, inst.ID, StatusStopped.String())
 	if got.StoppedAt == "" {
 		t.Errorf("stopped record has no stopped_at")
 	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && hasRunningHandle(mgr, inst.ID) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if hasRunningHandle(mgr, inst.ID) {
 		t.Errorf("running handle still present after Stop")
 	}
-	if n := k.stopCount.Load(); n != 1 {
-		t.Errorf("kind.Stop called %d times, want exactly 1", n)
+	if n := k.stopCount.Load(); n != wantCount {
+		t.Errorf("kind.Stop called %d times, want %d", n, wantCount)
 	}
 	if n := k.spawnCount.Load(); n != 1 {
 		t.Errorf("kind.Spawn called %d times, want exactly 1", n)
@@ -229,7 +247,10 @@ func TestStoppingStopEndingPathsConvergeToStopped(t *testing.T) {
 		assertStoppedFinal(t, mgr, k, inst)
 	})
 
-	t.Run("KindStopErrorStillNilAndStopped", func(t *testing.T) {
+	// Issue #167 PLAN §2.3 / API.md: a Kind.Stop error is returned to the
+	// caller and keeps stopping + stop_attempt_failed for explicit Retry
+	// rather than being swallowed into a false "stopped" write.
+	t.Run("KindStopErrorPropagatesAndRetrySucceeds", func(t *testing.T) {
 		t.Parallel()
 		k := newStoppingKind("fake-stopping-stoperr")
 		k.mu.Lock()
@@ -240,11 +261,34 @@ func TestStoppingStopEndingPathsConvergeToStopped(t *testing.T) {
 		done := startBlockingStop(t, mgr, k, inst.ID)
 		waitStoreStatus(t, mgr, inst.ID, StatusStopping.String())
 		k.release()
-		waitStopDone(t, done) // best-effort: nil despite kind error
-		assertStoppedFinal(t, mgr, k, inst)
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("Stop returned nil after Kind.Stop failed; want propagated error")
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("first Stop did not return after Kind.Stop failed")
+		}
+		got, gerr := mgr.Get(inst.ID)
+		if gerr != nil || got.Status != StatusStopping.String() || !got.StopAttemptFailed {
+			t.Fatalf("after failed attempt status=%q flag=%v err=%v, want stopping/true", got.Status, got.StopAttemptFailed, gerr)
+		}
+		if !hasRunningHandle(mgr, inst.ID) {
+			t.Fatal("handle dropped after failed attempt; must be kept for retry")
+		}
+		// Clear driver error and run an explicit user Retry.
+		k.mu.Lock()
+		k.stopErr = nil
+		k.mu.Unlock()
+		if err := mgr.Stop(inst.ID); err != nil {
+			t.Fatalf("explicit retry Stop returned error: %v", err)
+		}
+		assertStoppedFinal(t, mgr, k, inst, 2)
 	})
 
-	t.Run("EarlyExitDuringStop", func(t *testing.T) {
+	// Issue #167 PLAN §1.1 rule 3: process exit while stopping resolves by
+	// persisted termination_intent and never exposes an intermediate exited.
+	t.Run("EarlyExitDuringStopResolvesByIntent", func(t *testing.T) {
 		t.Parallel()
 		k := newStoppingKind("fake-stopping-earlyexit")
 		mgr, _ := newStoppingManager(t, k)
@@ -252,11 +296,9 @@ func TestStoppingStopEndingPathsConvergeToStopped(t *testing.T) {
 		done := startBlockingStop(t, mgr, k, inst.ID)
 		waitStoreStatus(t, mgr, inst.ID, StatusStopping.String())
 
-		// Watcher observes the kind exiting before Stop is released:
-		// its terminal write may land first, but Manager.Stop's tail
-		// write must still converge the record to "stopped".
 		k.report(StatusExited, "")
-		waitStoreStatus(t, mgr, inst.ID, StatusExited.String())
+		// Intent user_stop resolves the exit directly to stopped (not exited).
+		waitStoreStatus(t, mgr, inst.ID, StatusStopped.String())
 
 		k.release()
 		waitStopDone(t, done)
@@ -308,28 +350,49 @@ func TestStoppingStopWithoutHandleIsNoOp(t *testing.T) {
 // simulating a transient stopping-write failure.
 type failStoppingStore struct {
 	inner InstanceStore
+	fail  atomic.Bool
 }
 
 func (s *failStoppingStore) Load() (store.State, error) { return s.inner.Load() }
 
 func (s *failStoppingStore) SaveWithVersion(st store.State, expected int64) error {
-	for _, inst := range st.Instances {
-		if inst.Status == StatusStopping.String() {
-			return errors.New("injected stopping save failure")
+	if s.fail.Load() {
+		for _, inst := range st.Instances {
+			if inst.Status == StatusStopping.String() {
+				return errors.New("injected stopping save failure")
+			}
 		}
 	}
 	return s.inner.SaveWithVersion(st, expected)
 }
 
-// 4. A failed "stopping" write does not short-circuit cleanup.
-func TestStoppingWriteFailureDoesNotSkipCleanup(t *testing.T) {
+// 4. Issue #167 PLAN §1.2 / §2.3: if the initial stopping persist fails, NO
+// process signal is sent and the failed owner is released; after storage
+// recovers a subsequent Stop submits a fresh first attempt and converges.
+func TestStoppingWriteFailurePreventsSignalAndAllowsResubmit(t *testing.T) {
 	t.Parallel()
 	k := newStoppingKind("fake-stopping-writefail")
 	mgr, fs := newStoppingManager(t, k)
-	mgr.Store = &failStoppingStore{inner: fs}
+	wrapper := &failStoppingStore{inner: fs}
+	wrapper.fail.Store(true)
+	mgr.Store = wrapper
 	inst := stoppingStartRunning(t, mgr, k.manifest.Name)
 
-	done := startBlockingStop(t, mgr, k, inst.ID) // proves kind.Stop still called
+	err := mgr.Stop(inst.ID)
+	if err == nil {
+		t.Fatal("Stop returned nil while initial stopping persist failed")
+	}
+	if n := k.stopCount.Load(); n != 0 {
+		t.Fatalf("Kind.Stop called %d times despite failed stopping persist, want 0 signals", n)
+	}
+	if got, _ := mgr.Get(inst.ID); got.Status != StatusRunning.String() {
+		t.Fatalf("status after rejected stopping persist = %q, want unchanged running", got.Status)
+	}
+
+	// Restore store via atomic failure switch (never reassign mgr.Store while
+	// watcher/retry goroutines may read it): fresh Stop now succeeds.
+	wrapper.fail.Store(false)
+	done := startBlockingStop(t, mgr, k, inst.ID)
 	k.release()
 	waitStopDone(t, done)
 	assertStoppedFinal(t, mgr, k, inst)
@@ -343,22 +406,28 @@ func TestStoppingWriteFailureDoesNotSkipCleanup(t *testing.T) {
 type failStoppedStore struct {
 	inner    InstanceStore
 	targetID string
+	fail     atomic.Bool
 }
 
 func (s *failStoppedStore) Load() (store.State, error) { return s.inner.Load() }
 
 func (s *failStoppedStore) SaveWithVersion(st store.State, expected int64) error {
-	for _, inst := range st.Instances {
-		if inst.Status == StatusStopped.String() && (s.targetID == "" || inst.ID == s.targetID) {
-			return errors.New("injected stopped save failure")
+	if s.fail.Load() {
+		for _, inst := range st.Instances {
+			if inst.Status == StatusStopped.String() && (s.targetID == "" || inst.ID == s.targetID) {
+				return errors.New("injected stopped save failure")
+			}
 		}
 	}
 	return s.inner.SaveWithVersion(st, expected)
 }
 
-// 4b. A failed final "stopped" write is logged, leaves the record
-// "stopping", but still cleans up the running handle and returns nil.
-func TestStoppingFailedStoppedWriteLeavesStoppingAndCleansHandle(t *testing.T) {
+// 4b. Issue #167 §1.1 rule 6 / §2.3: a failed final terminal persist is
+// returned as an error and leaves stopping (with visible flag/retry state and
+// the stopOperation owner retained); once storage is writable again the
+// unique persistence-retry owner lands stopped and cleans registries. A
+// non-target instance is unaffected by the target-scoped write failure.
+func TestStoppingFailedFinalWriteRetriesToStopped(t *testing.T) {
 	t.Parallel()
 	kTarget := newStoppingKind("fake-stopping-stoppedwritefail-target")
 	kOther := newStoppingKind("fake-stopping-stoppedwritefail-other")
@@ -367,37 +436,52 @@ func TestStoppingFailedStoppedWriteLeavesStoppingAndCleansHandle(t *testing.T) {
 	reg.Register(kOther)
 	mgr, fs := newTestManager(t, reg, t.TempDir())
 	wrapper := &failStoppedStore{inner: fs}
-	mgr.Store = wrapper
-	var logBuf bytes.Buffer
-	mgr.Logger = log.New(&logBuf, "", 0)
+	mgr.Store = wrapper // installed before Start; fail flag starts false
 	target := stoppingStartRunning(t, mgr, kTarget.manifest.Name)
 	other := stoppingStartRunning(t, mgr, kOther.manifest.Name)
-	wrapper.targetID = target.ID // only the target instance's "stopped" saves are rejected
+	wrapper.targetID = target.ID // only target's "stopped" saves fail once armed
+	wrapper.fail.Store(true)
 
 	done := startBlockingStop(t, mgr, kTarget, target.ID)
 	kTarget.release()
-	waitStopDone(t, done) // best-effort: nil despite the failed final write
-
-	if !strings.Contains(logBuf.String(), "stopped write failed") {
-		t.Errorf("log %q does not contain %q", logBuf.String(), "stopped write failed")
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Stop returned nil despite failed final stopped write")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("target Stop did not return after failed final write")
 	}
 	got, err := mgr.Get(target.ID)
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if got.Status != StatusStopping.String() {
-		t.Errorf("status after failed stopped write = %q, want stopping", got.Status)
-	}
-	if hasRunningHandle(mgr, target.ID) {
-		t.Errorf("running handle still present after Stop with failed stopped write")
+	if got.Status != StatusStopping.String() || !got.StopAttemptFailed {
+		t.Errorf("status after failed final write = %q flag=%v, want stopping/true", got.Status, got.StopAttemptFailed)
 	}
 
-	// Non-target instance's "stopped" save passes through: it converges
-	// to stopped normally.
+	// Non-target instance's "stopped" save passes through: converges normally.
 	done2 := startBlockingStop(t, mgr, kOther, other.ID)
 	kOther.release()
 	waitStopDone(t, done2)
 	assertStoppedFinal(t, mgr, kOther, other)
+
+	// Restore writable store: background persistence-retry owner (or retry)
+	// lands stopped and cleans both m.stops and m.running without new Spawn.
+	wrapper.fail.Store(false)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		row, gerr := mgr.Get(target.ID)
+		if gerr == nil && row.Status == StatusStopped.String() && !hasRunningHandle(mgr, target.ID) && mgr.lookupStop(target.ID) == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	got, _ = mgr.Get(target.ID)
+	if got.Status != StatusStopped.String() || hasRunningHandle(mgr, target.ID) || mgr.lookupStop(target.ID) != nil {
+		t.Errorf("after store recovery target status=%q running=%v sop=%v, want stopped and cleaned",
+			got.Status, hasRunningHandle(mgr, target.ID), mgr.lookupStop(target.ID) != nil)
+	}
 }
 
 // seedStoppingRecord writes a single stopping record directly to fs.
@@ -408,7 +492,7 @@ func seedStoppingRecord(t *testing.T, fs store.FileStore, id, lastErr string) {
 		Worktrees: []store.ManagedWorktree{{ID: "wt1", Name: "wt1", Path: dir}},
 		Instances: []store.ManagedInstance{
 			{ID: id, WorktreeID: "wt1", Kind: "fake-stopping-guard", Name: "g",
-				Status: StatusStopping.String(), LastError: lastErr, CreatedAt: "2020-01-01T00:00:00Z"},
+				Status: StatusStopping.String(), TerminationIntent: string(TerminationIntentUserStop), LastError: lastErr, CreatedAt: "2020-01-01T00:00:00Z"},
 		},
 		Version: 3,
 	}); err != nil {
@@ -443,20 +527,39 @@ func TestStoppingSetStatusGuard(t *testing.T) {
 			t.Errorf("after rejected %s write: version = %d, want unchanged 3", target, st.Version)
 		}
 	}
-	for _, target := range []string{StatusStopped.String(), StatusFailed.String(), StatusExited.String()} {
-		seedStoppingRecord(t, fs, "guard-1", "sentinel-reason")
-		if err := mgr.setStatus("guard-1", target, "terminal reason"); err != nil {
-			t.Fatalf("setStatus(stopping -> %s): %v, want allowed", target, err)
+	// Issue #167: while stopping, terminal writes resolve by persisted
+	// termination_intent (user_stop -> stopped, failure_teardown -> failed).
+	for _, tc := range []struct {
+		id     string
+		intent TerminationIntent
+		want   string
+	}{
+		{"guard-term-user", TerminationIntentUserStop, StatusStopped.String()},
+		{"guard-term-fail", TerminationIntentFailureTeardown, StatusFailed.String()},
+	} {
+		seedStoppingRecord(t, fs, tc.id, "sentinel-reason")
+		// Give the record the specific intent under test.
+		st0, _ := fs.Load()
+		for i := range st0.Instances {
+			if st0.Instances[i].ID == tc.id {
+				st0.Instances[i].TerminationIntent = string(tc.intent)
+			}
 		}
-		got, err := mgr.Get("guard-1")
+		if err := fs.Save(st0); err != nil {
+			t.Fatalf("seed intent: %v", err)
+		}
+		if err := mgr.setStatus(tc.id, StatusExited.String(), "terminal reason"); err != nil {
+			t.Fatalf("setStatus(stopping terminal write, intent %s): %v", tc.intent, err)
+		}
+		got, err := mgr.Get(tc.id)
 		if err != nil {
 			t.Fatalf("Get: %v", err)
 		}
-		if got.Status != target {
-			t.Errorf("terminal write: status = %q, want %s", got.Status, target)
+		if got.Status != tc.want {
+			t.Errorf("terminal write with intent %s: status = %q, want %s", tc.intent, got.Status, tc.want)
 		}
 		if got.StoppedAt == "" {
-			t.Errorf("terminal write to %s left stopped_at empty", target)
+			t.Errorf("terminal write to %s left stopped_at empty", tc.want)
 		}
 	}
 }
@@ -599,8 +702,13 @@ func TestStoppingRestartRejectedWithZeroSpawn(t *testing.T) {
 	done := startBlockingStop(t, mgr, k, inst.ID)
 	waitStoreStatus(t, mgr, inst.ID, StatusStopping.String())
 
-	if _, err := mgr.Restart(inst.ID); err == nil || !strings.Contains(err.Error(), "instance is running") {
-		t.Fatalf("Restart(stopping): err = %v, want \"instance is running\" rejection", err)
+	if _, err := mgr.Restart(inst.ID); err == nil {
+		t.Fatal("Restart(stopping) returned nil, want rejection")
+	} else {
+		var inv *InvalidInstanceStateError
+		if !errors.As(err, &inv) || inv.Status != StatusStopping.String() {
+			t.Fatalf("Restart(stopping): err = %T %v, want InvalidInstanceStateError with status stopping", err, err)
+		}
 	}
 	if n := k.spawnCount.Load(); n != 1 {
 		t.Errorf("Restart spawned: spawnCount = %d, want still 1", n)

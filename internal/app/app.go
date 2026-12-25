@@ -2441,8 +2441,19 @@ func (s *Server) instanceView(it store.ManagedInstance) map[string]any {
 	if it.LastError != "" {
 		m["last_error"] = it.LastError
 	}
-	if it.ExitCode != 0 {
+	// exited always reports exit_code, including 0 (PLAN §3.3); other
+	// statuses keep the omitempty rule.
+	if it.Status == "exited" || it.ExitCode != 0 {
 		m["exit_code"] = it.ExitCode
+	}
+	if it.TerminationIntent != "" {
+		m["termination_intent"] = it.TerminationIntent
+	}
+	if it.StopAttemptFailed {
+		m["stop_attempt_failed"] = true
+	}
+	if it.RecoveryUnconfirmed {
+		m["recovery_unconfirmed"] = true
 	}
 	if it.RestartedFrom != "" {
 		m["restarted_from"] = it.RestartedFrom
@@ -2459,21 +2470,20 @@ func (s *Server) instanceView(it store.ManagedInstance) map[string]any {
 func (s *Server) handleInstances(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		items, err := s.instanceMgr.List()
+		// One Snapshot: instances, replacements and version come from a
+		// single Store.Load (PLAN §3.3). A load error is an error, never
+		// a list with an empty replacements set; replacements is always
+		// present as an object ({} when there are no aliases).
+		snap, err := s.instanceMgr.Snapshot()
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
-		st, err := s.store.Load()
-		version := int64(0)
-		if err == nil {
-			version = st.Version
-		}
-		view := make([]map[string]any, 0, len(items))
-		for _, it := range items {
+		view := make([]map[string]any, 0, len(snap.Instances))
+		for _, it := range snap.Instances {
 			view = append(view, s.instanceView(it))
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"instances": view, "version": version})
+		writeJSON(w, http.StatusOK, map[string]any{"instances": view, "version": snap.Version, "replacements": snap.Replacements})
 	case http.MethodPost:
 		var req struct {
 			WorktreeID string `json:"worktree_id"`
@@ -2486,7 +2496,7 @@ func (s *Server) handleInstances(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
-		item, err := s.instanceMgr.Start(r.Context(), framework.StartParams{
+		item, err := s.instanceMgr.Start(context.Background(), framework.StartParams{
 			WorktreeID: req.WorktreeID,
 			Root: func() string {
 				if req.WorktreeID == framework.MainWorktreeID {
@@ -2533,6 +2543,70 @@ func (s *Server) handleInstances(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// writeReplaced writes the PLAN §3.3 410 body: exactly
+// error/id/new_id, nothing else.
+func writeReplaced(w http.ResponseWriter, err *framework.InstanceReplacedError) {
+	writeJSON(w, http.StatusGone, map[string]any{
+		"error": "instance_replaced", "id": err.OldID, "new_id": err.NewID,
+	})
+}
+
+// writeInvalidInstanceState writes the PLAN §3.3 409 body for a
+// lifecycle operation refused by the current status.
+func writeInvalidInstanceState(w http.ResponseWriter, err *framework.InvalidInstanceStateError) {
+	writeJSON(w, http.StatusConflict, map[string]any{
+		"error": "invalid_instance_state", "id": err.ID, "status": err.Status,
+	})
+}
+
+// writeResolveError maps a Manager.Resolve error onto HTTP: a
+// replacement alias is 410 (never an address, never a success),
+// a truly unknown id is 404, anything else is a server error.
+func writeResolveError(w http.ResponseWriter, err error) {
+	var replaced *framework.InstanceReplacedError
+	if errors.As(err, &replaced) {
+		writeReplaced(w, replaced)
+		return
+	}
+	if errors.Is(err, framework.ErrInstanceNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	writeErr(w, http.StatusInternalServerError, err)
+}
+
+// writeInstanceOpError maps a lifecycle-operation error (Stop,
+// Restart, Delete, and the MCP verbs) onto HTTP: 410 for a replaced
+// alias, 409 for an illegal current state, 404 for a truly unknown
+// id, otherwise the legacy 400. A replaced error therefore never
+// falls through to a scope-drop success path.
+func writeInstanceOpError(w http.ResponseWriter, err error) {
+	var replaced *framework.InstanceReplacedError
+	if errors.As(err, &replaced) {
+		writeReplaced(w, replaced)
+		return
+	}
+	var invalid *framework.InvalidInstanceStateError
+	if errors.As(err, &invalid) {
+		writeInvalidInstanceState(w, invalid)
+		return
+	}
+	if errors.Is(err, framework.ErrInstanceNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	writeErr(w, http.StatusBadRequest, err)
+}
+
+// webNavigable reports whether a status may expose navigable
+// (iframe_src/host/port/proxy_*) fields in Web info (PLAN §3.5):
+// only running and unhealthy. starting/stopping and the terminal
+// states never leak an address, even when the blob still carries
+// one from an earlier generation.
+func webNavigable(status string) bool {
+	return status == "running" || status == "unhealthy"
+}
+
 // handleInstanceOpencodeInfo returns iframe src and metadata for an opencode-web instance.
 func (s *Server) handleInstanceOpencodeInfo(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -2544,13 +2618,9 @@ func (s *Server) handleInstanceOpencodeInfo(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusBadRequest, errors.New("id is required"))
 		return
 	}
-	inst, err := s.instanceMgr.Get(id)
+	inst, err := s.instanceMgr.Resolve(id)
 	if err != nil {
-		if errors.Is(err, framework.ErrInstanceNotFound) {
-			writeErr(w, http.StatusNotFound, err)
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, err)
+		writeResolveError(w, err)
 		return
 	}
 	if inst.Kind != "opencode-web" {
@@ -2594,9 +2664,25 @@ func (s *Server) handleInstanceOpencodeInfo(w http.ResponseWriter, r *http.Reque
 		worktreeAbs = inst.Cwd
 	}
 
+	// Readiness gate (PLAN §3.5): only running/unhealthy expose
+	// navigable fields, and running only when the current
+	// host/port are complete — never fabricate a proxy URL from an
+	// incomplete address. Version/diagnostic metadata is retained
+	// for every status.
+	navigable := webNavigable(inst.Status)
+	if navigable && inst.Status == "running" && (host == "" || port == "") {
+		navigable = false
+	}
+	iframeSrc, apiBase := "", ""
+	if navigable {
+		iframeSrc = "/__opencode/" + id + "/"
+		apiBase = "/__opencode/" + id
+	} else {
+		host, port = "", ""
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"iframe_src":        "/__opencode/" + id + "/",
-		"api_base":          "/__opencode/" + id,
+		"iframe_src":        iframeSrc,
+		"api_base":          apiBase,
 		"worktree_path":     worktreeAbs,
 		"host":              host,
 		"port":              port,
@@ -2619,13 +2705,9 @@ func (s *Server) handleInstanceOpencodeScope(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusBadRequest, errors.New("id is required"))
 		return
 	}
-	inst, err := s.instanceMgr.Get(id)
+	inst, err := s.instanceMgr.Resolve(id)
 	if err != nil {
-		if errors.Is(err, framework.ErrInstanceNotFound) {
-			writeErr(w, http.StatusNotFound, err)
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, err)
+		writeResolveError(w, err)
 		return
 	}
 	if inst.Kind != "opencode-web" {
@@ -2656,13 +2738,9 @@ func (s *Server) handleInstanceDshInfo(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("id is required"))
 		return
 	}
-	inst, err := s.instanceMgr.Get(id)
+	inst, err := s.instanceMgr.Resolve(id)
 	if err != nil {
-		if errors.Is(err, framework.ErrInstanceNotFound) {
-			writeErr(w, http.StatusNotFound, err)
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, err)
+		writeResolveError(w, err)
 		return
 	}
 	if inst.Kind != store.KindDsh {
@@ -2693,6 +2771,24 @@ func (s *Server) handleInstanceDshInfo(w http.ResponseWriter, r *http.Request) {
 		"overlay_verified":   b.OverlayVerified,
 	}
 
+	// Readiness gate (PLAN §3.5): only running/unhealthy expose
+	// navigable fields, and running only when the current proxy
+	// host/port are complete — a stale blob address from an
+	// earlier generation is never served for starting/stopping/
+	// terminal states or an incomplete running address. Version
+	// and diagnostic metadata below are retained for every status.
+	navigable := webNavigable(inst.Status)
+	if navigable && inst.Status == "running" && (b.ProxyHost == "" || b.ProxyPort == "") {
+		navigable = false
+	}
+	if !navigable {
+		resp["iframe_src"] = ""
+		resp["proxy_host"] = ""
+		resp["proxy_port"] = ""
+		resp["host"] = ""
+		resp["port"] = ""
+	}
+
 	// Remote-mode iframe src: the caller-visible host (the listener
 	// binds 0.0.0.0 / the LAN host — never a URL a browser can use
 	// verbatim), scheme mirrors the main listener's TLS. The frontend
@@ -2705,7 +2801,7 @@ func (s *Server) handleInstanceDshInfo(w http.ResponseWriter, r *http.Request) {
 	// embedded in the iframe URL — anything that is not a plain DNS
 	// name or IP (schemes, userinfo, paths, CR/LF) yields no
 	// iframe_src (the frontend stays on the "starting" placeholder).
-	if b.ProxyHost != "" && b.ProxyPort != "" {
+	if navigable && b.ProxyHost != "" && b.ProxyPort != "" {
 		proxyHost := b.ProxyHost
 		if proxyHost == "0.0.0.0" || proxyHost == "::" {
 			// Only trust a host:port split whose port is numeric;
@@ -2813,13 +2909,9 @@ func (s *Server) handleInstanceDshScope(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, errors.New("id is required"))
 		return
 	}
-	inst, err := s.instanceMgr.Get(id)
+	inst, err := s.instanceMgr.Resolve(id)
 	if err != nil {
-		if errors.Is(err, framework.ErrInstanceNotFound) {
-			writeErr(w, http.StatusNotFound, err)
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, err)
+		writeResolveError(w, err)
 		return
 	}
 	if inst.Kind != store.KindDsh {
@@ -2863,7 +2955,7 @@ func (s *Server) handleInstanceDshLaunch(w http.ResponseWriter, r *http.Request)
 	}
 	inst, err := s.requireDshInstance(req.ID)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, err)
+		writeDshRequireError(w, err)
 		return
 	}
 	if s.dshDrv == nil {
@@ -2899,7 +2991,7 @@ func (s *Server) handleInstanceDshInstall(w http.ResponseWriter, r *http.Request
 	}
 	inst, err := s.requireDshInstance(req.ID)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, err)
+		writeDshRequireError(w, err)
 		return
 	}
 	if s.dshDrv == nil {
@@ -2994,18 +3086,40 @@ func (s *Server) dshWriteOriginGuard(w http.ResponseWriter, r *http.Request) boo
 	return true
 }
 
+// writeDshRequireError maps a requireDshInstance error: a
+// replacement alias is 410, a truly unknown id or a kind mismatch
+// is 404 (the legacy classification), anything else is a server
+// error. launch/install therefore never act on a stale alias.
+func writeDshRequireError(w http.ResponseWriter, err error) {
+	var replaced *framework.InstanceReplacedError
+	if errors.As(err, &replaced) {
+		writeReplaced(w, replaced)
+		return
+	}
+	if errors.Is(err, framework.ErrInstanceNotFound) || errors.Is(err, errNotDshInstance) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	writeErr(w, http.StatusInternalServerError, err)
+}
+
+// errNotDshInstance is the app-local kind-mismatch sentinel for
+// requireDshInstance. It stays in the app package: dsh-web kind
+// identity is an app concern, not framework surface.
+var errNotDshInstance = errors.New("not a dsh-web instance")
+
 // requireDshInstance loads an instance and verifies its kind.
 func (s *Server) requireDshInstance(id string) (store.ManagedInstance, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return store.ManagedInstance{}, errors.New("id is required")
 	}
-	inst, err := s.instanceMgr.Get(id)
+	inst, err := s.instanceMgr.Resolve(id)
 	if err != nil {
 		return store.ManagedInstance{}, err
 	}
 	if inst.Kind != store.KindDsh {
-		return store.ManagedInstance{}, errors.New("not a dsh-web instance")
+		return store.ManagedInstance{}, fmt.Errorf("%w: %s", errNotDshInstance, id)
 	}
 	return inst, nil
 }
@@ -3084,12 +3198,77 @@ var scopeDropHook = func(s *Server, id string) { s.dropScopeState(id) }
 
 // managerStop is the framework teardown verb handleInstanceStop drives.
 // Indirected as a seam (the same pattern as monitor's readVirtualMemory) so
-// a test can force its error path: framework.Manager.Stop deliberately
-// swallows a kind's Stop error — it logs it, tears the instance down anyway
-// and returns nil — so without this seam the "a FAILED teardown keeps the
-// scope state" ordering below (F-M5) has no reachable failure to drive, and
-// the wiring's error branch would be untestable rather than proven.
+// a test can force its error path: framework.Manager.Stop propagates a
+// kind's Stop error (leaving the record stopping) and returns
+// ErrStopInProgress when a bounded wait expires, so without this seam the
+// "a FAILED teardown keeps the scope state" ordering below (F-M5) has no
+// reachable failure to drive, and the wiring's error branch would be
+// untestable rather than proven.
 var managerStop = func(m *framework.Manager, id string) error { return m.Stop(id) }
+
+// stopGateRejectsTerminal reports whether the current record for id
+// is in a terminal state (stopped/failed/exited), in which case the
+// HTTP/MCP gate answers 409 without calling Manager.Stop or
+// Kind.Stop and without dropping scope state (R3 gate (a)). The
+// lookup goes through Resolve so an alias stays a 410 (handled by
+// the caller via writeStopError) rather than degrading to unknown.
+// Any other state — starting/running/unhealthy/stopping — and any
+// read error return false and proceed to Manager.Stop, preserving
+// the stopping join/retry and unknown/not-found classification.
+func (s *Server) stopGateRejectsTerminal(w http.ResponseWriter, id string) bool {
+	inst, err := s.instanceMgr.Resolve(id)
+	if err != nil {
+		return false
+	}
+	switch inst.Status {
+	case "stopped", "failed", "exited":
+		s.writeStopError(w, id, &framework.InvalidInstanceStateError{ID: id, Status: inst.Status})
+		return true
+	default:
+		return false
+	}
+}
+
+// writeStopError maps a Manager.Stop error onto the HTTP response:
+// a stop still in progress is a structured 409 (record stays
+// stopping, background owner continues); an invalid lifecycle
+// transition race is also a structured 409 invalid_instance_state
+// (never a bare 400 that would surface as a frontend alert). Other
+// errors (driver Kind.Stop failure, legacy not-found) stay legacy 400.
+func (s *Server) writeStopError(w http.ResponseWriter, id string, err error) {
+	// A replaced alias is 410 before any other classification: the
+	// current instance must never be stopped through the alias, and
+	// the caller must not see a scope-drop success.
+	var replaced *framework.InstanceReplacedError
+	if errors.As(err, &replaced) {
+		writeReplaced(w, replaced)
+		return
+	}
+	var invalid *framework.InvalidInstanceStateError
+	if errors.As(err, &invalid) {
+		writeInvalidInstanceState(w, invalid)
+		return
+	}
+	if errors.Is(err, framework.ErrStopInProgress) {
+		status := ""
+		if inst, gerr := s.instanceMgr.Get(id); gerr == nil {
+			status = inst.Status
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "stop_in_progress", "id": id, "status": status,
+		})
+		return
+	}
+	if errors.Is(err, framework.ErrInvalidLifecycleTransition) {
+		status := ""
+		if inst, gerr := s.instanceMgr.Get(id); gerr == nil {
+			status = inst.Status
+		}
+		writeInvalidInstanceState(w, &framework.InvalidInstanceStateError{ID: id, Status: status})
+		return
+	}
+	writeErr(w, http.StatusBadRequest, err)
+}
 
 func (s *Server) handleInstanceStop(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -3108,8 +3287,11 @@ func (s *Server) handleInstanceStop(w http.ResponseWriter, r *http.Request) {
 	// returning) returns before dropScopeState and the live instance keeps
 	// its warning. Pinned by the Stop-failure subtest inside
 	// TestTeardownRefusalKeepsScopeState.
+	if s.stopGateRejectsTerminal(w, req.ID) {
+		return
+	}
 	if err := managerStop(s.instanceMgr, req.ID); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		s.writeStopError(w, req.ID, err)
 		return
 	}
 	scopeDropHook(s, req.ID)
@@ -3130,7 +3312,17 @@ func (s *Server) handleInstanceRestart(w http.ResponseWriter, r *http.Request) {
 	}
 	item, err := s.instanceMgr.Restart(req.ID)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		// A post-commit Spawn failure still migrated onto a fresh id:
+		// the old session's scope state is orphaned and must be
+		// dropped exactly once (new id untouched). Pre-commit, claim
+		// and unknown-ID failures keep the old scope state (F-M5).
+		var committed *framework.RestartCommittedError
+		if errors.As(err, &committed) {
+			scopeDropHook(s, req.ID)
+		}
+		// Replaced (410) and illegal-state (409) map before the
+		// legacy 400; neither drops scope state (F-M5).
+		writeInstanceOpError(w, err)
 		return
 	}
 	// Old id only: Restart allocated a fresh one (item.ID) and that session
@@ -3152,7 +3344,9 @@ func (s *Server) handleInstanceDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.instanceMgr.Delete(req.ID); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		// Alias (410), illegal state (409) and unknown (404) never
+		// reach the scope drop below.
+		writeInstanceOpError(w, err)
 		return
 	}
 	// Delete is also the backstop for the crash residue named in
@@ -5813,7 +6007,7 @@ func (s *Server) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
-		item, err := s.instanceMgr.Start(r.Context(), framework.StartParams{
+		item, err := s.instanceMgr.Start(context.Background(), framework.StartParams{
 			WorktreeID: args.WorktreeID,
 			TagID:      args.TagID,
 			Name:       args.Name,
@@ -5836,8 +6030,11 @@ func (s *Server) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
+		if s.stopGateRejectsTerminal(w, args.ID) {
+			return
+		}
 		if err := s.instanceMgr.Stop(args.ID); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
+			s.writeStopError(w, args.ID, err)
 			return
 		}
 		// Same teardown as POST /api/instances/stop — the second IN-DAEMON
@@ -5870,7 +6067,9 @@ func (s *Server) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.instanceMgr.Delete(args.ID); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
+			// Same classification as the HTTP door: alias → 410,
+			// unknown → 404, illegal state → 409; no scope drop.
+			writeInstanceOpError(w, err)
 			return
 		}
 		scopeDropHook(s, args.ID) // see instance_stop above

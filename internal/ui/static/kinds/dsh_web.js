@@ -4,9 +4,11 @@
 //
 // Behaviour (mirrors OpencodeWebRenderer):
 //   - activate() shows #dsh-panel and hides the PTY terminal container.
-//   - Polls /api/instances/dsh?id=... every 500ms up to 60s for the
-//     iframe src (the per-instance reverse-proxy origin). While empty,
-//     a "starting…" placeholder covers the panel.
+//   - Polls /api/instances/dsh?id=... every 500ms for the iframe src
+//     (the per-instance reverse-proxy origin) until the backend reports
+//     it ready — the backend ready timeout alone decides startup
+//     failure. While empty, a "starting…" placeholder covers the panel;
+//     once navigated, frame loading tracks the iframe document only.
 //   - Each instance keeps its own iframe (per-instance keep-alive:
 //     switching tabs only hides/shows frames — the loaded page state
 //     survives). Stopped instances release their frame.
@@ -53,6 +55,20 @@
 //     fallback). Locally the iframe is never token-bearing (loopback
 //     clients bypass the gate).
 
+// Unified main-panel ring icon family (2026-12-24 owner revision,
+// docs/plans/fix-issue167/design/status-icon-family.png): every icon uses
+// the same 36px box and 40 viewBox ring (r=16.25, stroke-width 3.6) and
+// currentColor stroke with no background box. Only spinner carries a
+// rotating class (paused under prefers-reduced-motion).
+const DSH_STATUS_ICON_SVG = {
+    spinner: '<svg class="web-ring-spin" viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round"><path d="M20 3.75 A16.25 16.25 0 1 1 3.75 20"/></svg>',
+    stopping: '<svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="20" cy="20" r="16.25"/><rect x="15" y="15" width="10" height="10" rx="1.2" fill="currentColor" stroke="none"/></svg>',
+    stopped: '<svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="20" cy="20" r="16.25"/></svg>',
+    failed: '<svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="20" cy="20" r="16.25"/><path d="M13.5 13.5 L26.5 26.5 M26.5 13.5 L13.5 26.5"/></svg>',
+    exited: '<svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="20" cy="20" r="16.25"/><path d="M12.5 20 H27.5 M22.5 14.5 L28 20 L22.5 25.5"/></svg>',
+    unhealthy: '<svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="20" cy="20" r="16.25"/><path d="M20 11.5 V20.5 M20 24.5 V25.5"/></svg>',
+};
+
 class DshWebRenderer {
     constructor() {
         this._frames = new Map(); // instance id → iframe element
@@ -61,6 +77,273 @@ class DshWebRenderer {
         // poll-driven self-heal (issue #120) tears the panel down only
         // on ENTRY into the terminal bucket — see syncStatus().
         this._syncPrevStatus = new Map();
+        this._missingRecoveryChecked = new Set();
+        // Issue #167 T24: per-instance iframe navigation session.
+        // {id, navigationGeneration, state: idle|loading|ready|error}.
+        // frameState describes only the current iframe document; it is
+        // never a process-health verdict (PLAN §4.3/§4.5).
+        this._navSessions = new Map();
+        // iframe element -> {load, error} handler pair bound to one
+        // navigation generation, so a Reload can retire the old pair.
+        this._frameNavHandlers = new Map();
+        // instance id -> timer id for the long-loading Reload hint.
+        this._frameLoadingTimers = new Map();
+    }
+
+    // Shared seven-state presentation (index.html T21) when present;
+    // null in hosts that load this renderer without the inline script.
+    _presentationFor(inst) {
+        return (typeof window !== 'undefined' && typeof window.lifecyclePresentation === 'function' && inst)
+            ? window.lifecyclePresentation(inst) : null;
+    }
+    _isTerminalStatus(status) {
+        return typeof window.isInstanceTerminalStatus === 'function'
+            ? window.isInstanceTerminalStatus(status)
+            : !(status === 'running' || status === 'unhealthy' || status === 'starting' || status === 'stopping');
+    }
+    _navSessionFor(id) {
+        if (!this._navSessions.has(id)) {
+            this._navSessions.set(id, { id, navigationGeneration: 0, state: 'idle' });
+        }
+        return this._navSessions.get(id);
+    }
+    _navStateFor(id) {
+        const session = this._navSessions.get(id);
+        return session ? session.state : 'idle';
+    }
+    _clearFrameLoadingTimer(id) {
+        const timerID = this._frameLoadingTimers.get(id);
+        if (timerID !== undefined) {
+            clearTimeout(timerID);
+            this._frameLoadingTimers.delete(id);
+        }
+    }
+    _removeFrameNavHandlers(frame) {
+        const handlers = this._frameNavHandlers.get(frame);
+        if (!handlers) return;
+        if (typeof frame.removeEventListener === 'function') {
+            frame.removeEventListener('load', handlers.load);
+            frame.removeEventListener('error', handlers.error);
+        }
+        this._frameNavHandlers.delete(frame);
+    }
+    // Start a new navigation generation for `id`: reset to loading
+    // synchronously BEFORE `navigate` assigns the new src, bind fresh
+    // load/error handlers that only accept this generation for this
+    // exact frame element, and arm the long-loading Reload hint.
+    // ready/error only ever reflect this generation's document.
+    _beginNavigation(id, frame, panel, navigate) {
+        if (!frame) return;
+        const session = this._navSessionFor(id);
+        session.navigationGeneration += 1;
+        session.state = 'loading';
+        session.longLoading = false;
+        const generation = session.navigationGeneration;
+        frame.dataset.frameState = 'loading';
+        this._removeFrameNavHandlers(frame);
+        const onLoad = () => {
+            if (session.navigationGeneration !== generation) return;
+            if (this._navSessions.get(id) !== session) return;
+            if (this._frames.get(id) !== frame || !frame.isConnected) return;
+            session.state = 'ready';
+            session.longLoading = false;
+            frame.dataset.frameState = 'ready';
+            this._clearFrameLoadingTimer(id);
+            // A background instance's load only updates its own nav state:
+            // frame visibility and the shared loading overlay belong to
+            // the currently active instance.
+            if (window.state && window.state.activeInst === id && this._currentFrame === frame) {
+                frame.hidden = false;
+                if (panel) this._hideLoading(panel);
+                if (typeof window.renderInstanceStatusPanel === 'function') window.renderInstanceStatusPanel();
+            }
+        };
+        const onError = () => {
+            if (session.navigationGeneration !== generation) return;
+            if (this._navSessions.get(id) !== session) return;
+            if (this._frames.get(id) !== frame || !frame.isConnected) return;
+            session.state = 'error';
+            session.longLoading = false;
+            frame.dataset.frameState = 'error';
+            this._clearFrameLoadingTimer(id);
+            if (window.state && window.state.activeInst === id && this._currentFrame === frame && panel) {
+                this._showLoading(panel, {
+                    title: 'Interface failed to load',
+                    lines: ['instance:  ' + id, 'The embedded interface reported a load error.'],
+                    showReload: true, reloadId: id, icon: 'none',
+                });
+                const failedLive = (window.state.instances || []).find((entry) => entry && entry.id === id);
+                if (failedLive && this._presentationFor(failedLive)) this._showPresentationLoading(panel, failedLive);
+            }
+        };
+        if (typeof frame.addEventListener === 'function') {
+            frame.addEventListener('load', onLoad);
+            frame.addEventListener('error', onError);
+        }
+        this._frameNavHandlers.set(frame, { load: onLoad, error: onError });
+        if (panel) {
+            this._showLoading(panel, {
+                title: 'Loading interface…',
+                lines: ['instance:  ' + id],
+                showReload: false, reloadId: id, icon: 'spinner',
+            });
+        }
+        this._clearFrameLoadingTimer(id);
+        this._frameLoadingTimers.set(id, setTimeout(() => {
+            this._frameLoadingTimers.delete(id);
+            if (session.state === 'loading' && session.navigationGeneration === generation && this._frames.get(id) === frame && frame.isConnected && panel) {
+                session.longLoading = true;
+                if (typeof window !== 'undefined' && typeof window.renderInstanceStatusPanel === 'function' && window.state && window.state.activeInst === id) {
+                    // Route through shared presentation so subsequent 500ms/2s ticks preserve this exact state.
+                    window.renderInstanceStatusPanel();
+                } else {
+                    this._showLoading(panel, {
+                        title: 'Loading interface…',
+                        lines: ['instance:  ' + id, 'The interface is taking a long time to load.'],
+                        showReload: true, reloadId: id, icon: 'spinner',
+                    });
+                }
+            }
+        }, 5000));
+        if (typeof navigate === 'function') navigate();
+        // Shared single-surface rule: an active navigation that is still loading
+        // shows only the loading card; the iframe document loads hidden until its
+        // own generation's load event readies it (never a 50/50 split).
+        if (window.state && window.state.activeInst === id) {
+            const loadingLive = (window.state.instances || []).find((entry) => entry && entry.id === id);
+            if (loadingLive && this._presentationFor(loadingLive) && this._navStateFor(id) !== 'ready') {
+                frame.hidden = true;
+                const framesHost = panel && panel.querySelector('#dsh-frames');
+                if (framesHost) framesHost.hidden = true;
+                if (panel) {
+                    const sessNow = this._navSessions.get(id);
+                    const isLong = !!(sessNow && sessNow.longLoading);
+                    this._showLoading(panel, {
+                        title: 'Loading interface…',
+                        lines: isLong ? ['instance:  ' + id, 'The interface is taking a long time to load.'] : ['instance:  ' + id, 'The interface is still loading.'],
+                        showReload: isLong, reloadId: id, icon: 'spinner',
+                    });
+                }
+            }
+        }
+    }
+    // Manual Reload / Retry: re-acquire the CURRENT tracked iframe and
+    // start a fresh generation. Never writes backend process state.
+    reloadFrame(id) {
+        const frame = this._frames && this._frames.get(id);
+        if (!frame || !frame.isConnected) return;
+        const panel = document.getElementById('dsh-panel');
+        this._beginNavigation(id, frame, panel, () => {
+            // Issue #167 T26 D-RELOAD finding: remote embeds load from a dedicated
+            // proxy origin (cross-origin to the main page), so touching
+            // contentWindow.location.reload throws SecurityError synchronously.
+            // Prefer location.reload() when same-origin, and fall back to
+            // reassigning the iframe's own src attribute (allowed cross-origin)
+            // when Location access is denied or absent.
+            let didReload = false;
+            try {
+                if (frame.contentWindow && frame.contentWindow.location && typeof frame.contentWindow.location.reload === 'function') {
+                    frame.contentWindow.location.reload();
+                    didReload = true;
+                }
+            } catch (_err) {
+                didReload = false;
+            }
+            if (!didReload) {
+                const target = (frame.dataset && frame.dataset.src) || (frame.getAttribute && frame.getAttribute('src')) || frame.src || '';
+                if (target) frame.src = target;
+            }
+        });
+    }
+    _showPresentationLoading(panel, inst) {
+        const pres = this._presentationFor(inst);
+        if (!pres || !panel) return false;
+        const frame = (this._frames && inst && this._frames.get(inst.id)) || null;
+        const framesHost = panel.querySelector('#dsh-frames');
+        const hasLiveSrc = !!(frame && frame.isConnected && frame.dataset && frame.dataset.src);
+        const detailLines = [pres.description, ...(pres.lines || [])].filter(Boolean);
+        const lastErrorLine = pres.lastError ? 'last_error:  ' + pres.lastError : '';
+        if (frame && frame.style) {
+            if (pres.status !== 'stopping') frame.style.pointerEvents = '';
+            if (pres.status !== 'stopping') frame.style.opacity = '';
+        }
+        if (pres.status === 'running') {
+            if (hasLiveSrc) {
+                const navState = this._navStateFor(inst.id);
+                if (navState === 'ready') {
+                    if (framesHost) framesHost.hidden = false;
+                    frame.hidden = false;
+                    this._hideLoading(panel);
+                    return true;
+                }
+                if (framesHost) framesHost.hidden = true;
+                frame.hidden = true;
+                if (navState === 'error') {
+                    this._showLoading(panel, {
+                        title: 'Interface failed to load',
+                        lines: ['instance:  ' + inst.id, 'The embedded interface reported a load error.'],
+                        showReload: true, reloadId: inst.id, icon: 'none',
+                    });
+                } else {
+                    const sessLoading = this._navSessions.get(inst.id);
+                    const isLong = !!(sessLoading && sessLoading.longLoading);
+                    this._showLoading(panel, {
+                        title: 'Loading interface…',
+                        lines: isLong ? ['instance:  ' + inst.id, 'The interface is taking a long time to load.'] : ['instance:  ' + inst.id, 'The interface is still loading.'],
+                        showReload: isLong, reloadId: inst.id, icon: 'spinner',
+                    });
+                }
+                return true;
+            }
+            // Process running, address not delivered yet: single status card.
+            if (framesHost) framesHost.hidden = true;
+            if (frame) frame.hidden = true;
+            this._showLoading(panel, { title: pres.panelTitle, lines: detailLines, icon: 'spinner' });
+            return true;
+        }
+        if (pres.status === 'unhealthy') {
+            if (hasLiveSrc) {
+                // Owner-approved v3 banner (status-banner-layout.png): left 22px
+                // icon + right left-aligned title/desc and last_error; iframe kept below.
+                if (framesHost) framesHost.hidden = false;
+                frame.hidden = false;
+                this._showLoading(panel, {
+                    title: pres.panelTitle, lines: lastErrorLine ? [lastErrorLine] : [],
+                    compact: true, icon: 'unhealthy', bannerTone: 'unhealthy',
+                    bannerDesc: 'The process is still running and can be stopped.',
+                });
+            } else {
+                if (framesHost) framesHost.hidden = true;
+                this._showLoading(panel, { title: pres.panelTitle, lines: detailLines, icon: 'unhealthy' });
+            }
+            return true;
+        }
+        if (pres.status === 'stopping') {
+            if (hasLiveSrc) {
+                if (framesHost) framesHost.hidden = false;
+                frame.hidden = false;
+                frame.style.pointerEvents = 'none';
+                frame.style.opacity = '0.55';
+                this._showLoading(panel, {
+                    title: pres.panelTitle, lines: lastErrorLine ? [lastErrorLine] : [],
+                    compact: true, icon: 'stopping', bannerTone: 'stopping',
+                    bannerDesc: 'The old interface is visible but not interactive.',
+                });
+            } else {
+                if (framesHost) framesHost.hidden = true;
+                if (frame) frame.hidden = true;
+                this._showLoading(panel, { title: pres.panelTitle, lines: detailLines, icon: 'stopping' });
+            }
+            return true;
+        }
+        // starting / stopped / failed / exited / unknown: single full status card,
+        // no iframe shown, one shared ring-family icon slot. Only starting spins.
+        if (framesHost) framesHost.hidden = true;
+        if (frame) frame.hidden = true;
+        const stateIcon = pres.status === 'starting' ? 'spinner'
+            : ((pres.status === 'stopped' || pres.status === 'failed' || pres.status === 'exited') ? pres.status : 'none');
+        this._showLoading(panel, { title: pres.panelTitle, lines: detailLines, icon: stateIcon });
+        return true;
     }
 
     activate(session, container) {
@@ -80,6 +363,11 @@ class DshWebRenderer {
         // its CURRENT status, so a stale prev from a previous activation can
         // never make the next syncStatus() tick re-fire the teardown.
         this._syncPrevStatus.set(session.id, inst ? inst.status : undefined);
+        if (inst && inst.status !== 'failed' && this._missingRecoveryChecked) this._missingRecoveryChecked.delete(session.id);
+        if (inst && this._isTerminalStatus(inst.status) && this._presentationFor(inst)) {
+            this.teardownStopped(session);
+            return;
+        }
         if (inst && inst.status === 'stopped') {
             this.teardownStopped(session);
             return;
@@ -88,14 +376,23 @@ class DshWebRenderer {
         const frame = this._frameFor(session.id, dshPanel);
         this._showOnly(frame);
 
-        if (frame.dataset.instance === session.id && frame.dataset.src) {
+        if (frame.dataset.instance === session.id && frame.dataset.src && this._navStateFor(session.id) === 'ready') {
             frame.hidden = false;
             this._hideLoading(dshPanel);
+        } else if (frame.dataset.instance === session.id && frame.dataset.src && this._navStateFor(session.id) === 'loading') {
+            frame.hidden = false;
+            this._showLoading(dshPanel, {
+                title: 'Loading interface…',
+                lines: ['instance:  ' + session.id],
+                showReload: false, reloadId: session.id,
+            });
         } else {
             frame.hidden = true;
-            this._showLoading(dshPanel, {
-                lines: ['instance:  ' + session.id],
-            });
+            if (!this._showPresentationLoading(dshPanel, inst)) {
+                this._showLoading(dshPanel, {
+                    lines: ['instance:  ' + session.id],
+                });
+            }
         }
 
         if (dshWarning) {
@@ -107,6 +404,7 @@ class DshWebRenderer {
         this._currentFrame = frame;
         this._startPolling(session, dshPanel, frame);
         this._startScopeMonitoring(session, dshPanel, dshWarning);
+        if (inst && this._presentationFor(inst)) this._showPresentationLoading(dshPanel, inst);
     }
 
     // teardownStopped — the single truth for what "this instance is
@@ -132,8 +430,7 @@ class DshWebRenderer {
             dshWarning.textContent = '';
         }
         // Abort BOTH polling loops: the ready-wait poll (which would
-        // otherwise keep re-navigating a dead backend until its 60s
-        // timeout) and the scope poll (the scope endpoint answers 200
+        // otherwise keep re-navigating a dead backend) and the scope poll (the scope endpoint answers 200
         // forever for a stopped instance, so it never ends on its own).
         if (this._abort) this._abort.aborted = true;
         this._stopMonitoring();
@@ -142,12 +439,18 @@ class DshWebRenderer {
         // terminal bucket — stopped, failed and exited — lands on THIS
         // stopped placeholder, so activate() keeps its exact `'stopped'`
         // match ON PURPOSE: a directly-selected failed instance must keep
-        // the poll-owned missing-dsh dialog / 60s-timeout flow (activate()
+        // the poll-owned missing-dsh dialog flow (activate()
         // re-baselines the sync gate with the current status, so syncStatus
         // never re-fires for it — no flicker). The failed / exited entries
         // that reach here through syncStatus carry their reason instead:
         // ONE extra line in the timeout overlay's format, while a plain
         // `stopped` activation keeps today's exact placeholder.
+        const pres = this._presentationFor(session.instance);
+        if (pres) {
+            this._showPresentationLoading(dshPanel, session.instance);
+            if (pres.status === 'failed') this._checkMissingDsh(session.instance);
+            return;
+        }
         const lines = ['instance:  ' + session.id];
         if (session.instance && session.instance.status && session.instance.status !== 'stopped') {
             lines.push('status:    ' + session.instance.status + (session.instance.last_error ? ' — ' + session.instance.last_error : ''));
@@ -156,6 +459,23 @@ class DshWebRenderer {
             title: 'dsh instance stopped',
             lines: lines,
         });
+    }
+
+    _checkMissingDsh(inst) {
+        if (!inst || !inst.id || !this._missingRecoveryChecked || this._missingRecoveryChecked.has(inst.id)) return;
+        this._missingRecoveryChecked.add(inst.id);
+        fetch('/api/instances/dsh?id=' + encodeURIComponent(inst.id))
+            .then((resp) => (resp.ok ? resp.json() : null))
+            .then((data) => {
+                if (!data || !data.missing_dsh) return;
+                const live = window.state && window.state.instances
+                    ? window.state.instances.find(i => i.id === inst.id)
+                    : null;
+                if (live && live.status === 'failed' && window.state.activeInst === inst.id) {
+                    this._showMissingDialog(inst.id, data.missing_dsh);
+                }
+            })
+            .catch(() => {});
     }
 
     // Poll-driven status self-heal (issue #120). refresh() calls this
@@ -179,10 +499,16 @@ class DshWebRenderer {
         const isTerminal = classifyTerminal(inst.status);
         const prev = this._syncPrevStatus.get(inst.id);
         this._syncPrevStatus.set(inst.id, inst.status);
-        if (!isTerminal) return;
+        if (!isTerminal) {
+            if (this._presentationFor(inst)) this._showPresentationLoading(document.getElementById('dsh-panel'), inst);
+            return;
+        }
         const prevTerminal = classifyTerminal(prev);
         const enteringTerminalBucket = prev === undefined || prev === null || !prevTerminal;
-        if (!enteringTerminalBucket) return;
+        if (!enteringTerminalBucket) {
+            if (this._presentationFor(inst)) this._showPresentationLoading(document.getElementById('dsh-panel'), inst);
+            return;
+        }
         // The instance object travels with the session so teardownStopped can
         // put the failure reason on the placeholder (activate() passes its own
         // session, this path only has the polled instance).
@@ -199,8 +525,9 @@ class DshWebRenderer {
         // restart migrates onto a fresh instance id whose own terminal
         // entry runs this same check. Fire-and-forget (syncStatus must
         // stay synchronous): any fetch/parse error is swallowed — the
-        // stopped placeholder stands on its own.
-        if (inst.status === 'failed') {
+        // stopped placeholder stands on its own. With the shared
+        // presentation, teardownStopped already ran the guarded check.
+        if (inst.status === 'failed' && !this._presentationFor(inst)) {
             fetch('/api/instances/dsh?id=' + encodeURIComponent(inst.id))
                 .then((resp) => (resp.ok ? resp.json() : null))
                 .then((data) => {
@@ -243,10 +570,16 @@ class DshWebRenderer {
         this._stopMonitoring();
         if (this._frames) {
             for (const frame of this._frames.values()) {
+                this._removeFrameNavHandlers(frame);
                 if (frame.isConnected) frame.remove();
             }
             this._frames.clear();
         }
+        if (this._frameLoadingTimers) {
+            for (const timerID of this._frameLoadingTimers.values()) clearTimeout(timerID);
+            this._frameLoadingTimers.clear();
+        }
+        if (this._navSessions) this._navSessions.clear();
         this._currentFrame = null;
     }
 
@@ -254,9 +587,12 @@ class DshWebRenderer {
         if (!this._frames) return;
         const frame = this._frames.get(id);
         if (frame) {
+            this._removeFrameNavHandlers(frame);
             if (frame.isConnected) frame.remove();
             this._frames.delete(id);
         }
+        this._clearFrameLoadingTimer(id);
+        if (this._navSessions) this._navSessions.delete(id);
         if (this._currentFrame === frame) this._currentFrame = null;
     }
 
@@ -269,12 +605,39 @@ class DshWebRenderer {
             el = document.createElement('div');
             el.id = 'dsh-loading';
             el.innerHTML =
-                '<div class="dsh-loading-spinner"></div>' +
-                '<div class="dsh-loading-title">Starting dsh server…</div>' +
+                '<div class="dsh-loading-spinner"></div>\n' +
+                '<div class="dsh-loading-title">Starting dsh server…</div>\n' +
                 '<div class="dsh-loading-info"></div>';
             const frames = dshPanel.querySelector('#dsh-frames');
             if (frames) dshPanel.insertBefore(el, frames);
             else dshPanel.appendChild(el);
+            const reloadBtn = document.createElement('button');
+            reloadBtn.type = 'button';
+            reloadBtn.className = 'web-loading-reload';
+            reloadBtn.textContent = 'Reload';
+            reloadBtn.hidden = true;
+            el.appendChild(reloadBtn);
+        }
+        let iconSlot = el.querySelector('.web-status-icon');
+        if (!iconSlot) {
+            iconSlot = document.createElement('div');
+            iconSlot.className = 'web-status-icon';
+            iconSlot.id = 'dsh-status-icon';
+            iconSlot.setAttribute('aria-hidden', 'true');
+            iconSlot.hidden = true;
+            const titleEl = el.querySelector('.dsh-loading-title');
+            if (titleEl) el.insertBefore(iconSlot, titleEl);
+            else el.appendChild(iconSlot);
+        }
+        let bannerDesc = el.querySelector('.web-banner-desc');
+        if (!bannerDesc) {
+            bannerDesc = document.createElement('div');
+            bannerDesc.className = 'web-banner-desc';
+            bannerDesc.hidden = true;
+            bannerDesc.textContent = '';
+            const infoEl = el.querySelector('.dsh-loading-info');
+            if (infoEl) el.insertBefore(bannerDesc, infoEl);
+            else el.appendChild(bannerDesc);
         }
         return el;
     }
@@ -283,16 +646,63 @@ class DshWebRenderer {
         const el = this._ensureLoading(dshPanel);
         if (!el) return;
         if (info) {
-            if (info.title) el.querySelector('.dsh-loading-title').textContent = info.title;
+            if (typeof info.title === 'string') el.querySelector('.dsh-loading-title').textContent = info.title;
             const infoEl = el.querySelector('.dsh-loading-info');
-            if (infoEl) infoEl.textContent = info.lines ? info.lines.join('\n') : '';
+            if (infoEl && Array.isArray(info.lines)) infoEl.textContent = info.lines.join('\n');
+            const reloadBtn = el.querySelector('.web-loading-reload');
+            if (reloadBtn) {
+                reloadBtn.hidden = !info.showReload;
+                if (info.showReload && info.reloadId) {
+                    const renderer = this;
+                    const panel = dshPanel;
+                    reloadBtn.onclick = () => renderer.reloadFrame(info.reloadId, panel);
+                }
+            }
         }
+        // Shared presentation passes an explicit `icon` key ('spinner' or a static
+        // ring-family key or 'none') and uses ONLY the unified .web-status-icon slot;
+        // legacy hosts without an `icon` key keep their original spinner element.
+        const isSharedIcon = !!(info && Object.prototype.hasOwnProperty.call(info, 'icon'));
+        const iconKey = isSharedIcon && DSH_STATUS_ICON_SVG[info.icon] ? info.icon : '';
+        const iconEl = el.querySelector('.web-status-icon');
+        if (iconEl) {
+            if (iconKey) {
+                iconEl.dataset.icon = iconKey;
+                if (iconEl.dataset.iconKey !== iconKey) {
+                    iconEl.dataset.iconKey = iconKey;
+                    iconEl.innerHTML = DSH_STATUS_ICON_SVG[iconKey];
+                }
+                iconEl.hidden = false;
+            } else if (!iconEl.hidden || iconEl.dataset.icon) {
+                iconEl.hidden = true;
+                delete iconEl.dataset.icon;
+                delete iconEl.dataset.iconKey;
+                iconEl.innerHTML = '';
+            }
+        }
+        el.dataset.compact = (info && info.compact) ? 'true' : 'false';
+        const isCompactShared = !!(info && info.compact === true && isSharedIcon);
+        const bannerDesc = el.querySelector('.web-banner-desc');
+        const infoBlock = el.querySelector('.dsh-loading-info');
+        if (bannerDesc) {
+            const descText = isCompactShared && info && typeof info.bannerDesc === 'string' ? info.bannerDesc : '';
+            bannerDesc.textContent = descText;
+            bannerDesc.hidden = !descText;
+        }
+        if (infoBlock) infoBlock.hidden = isCompactShared ? !String(infoBlock.textContent || '').trim() : false;
+        el.dataset.bannerTone = isCompactShared && info && info.bannerTone ? String(info.bannerTone) : '';
+        const spinnerEl = el.querySelector('.dsh-loading-spinner');
+        if (spinnerEl) spinnerEl.hidden = isSharedIcon ? true : !!(info && info.spinner === false);
         el.hidden = false;
     }
 
     _hideLoading(dshPanel) {
         const el = dshPanel && dshPanel.querySelector('#dsh-loading');
-        if (el) el.hidden = true;
+        if (el) {
+            el.hidden = true;
+            const bd = el.querySelector('.web-banner-desc');
+            if (bd) { bd.textContent = ''; bd.hidden = true; }
+        }
     }
 
     _frameFor(id, dshPanel) {
@@ -331,8 +741,11 @@ class DshWebRenderer {
         for (const [id, frame] of this._frames) {
             const keep = frame.isConnected && (live.has(id) || id === activeId);
             if (!keep) {
+                this._removeFrameNavHandlers(frame);
                 if (frame.isConnected) frame.remove();
                 this._frames.delete(id);
+                this._clearFrameLoadingTimer(id);
+                if (this._navSessions) this._navSessions.delete(id);
                 if (this._currentFrame === frame) this._currentFrame = null;
             }
         }
@@ -346,8 +759,6 @@ class DshWebRenderer {
         this._abort = abort;
 
         const id = session.id;
-        const startedAt = Date.now();
-        const TIMEOUT_MS = 60000;
         const POLL_MS = 500;
 
         const tick = async () => {
@@ -361,18 +772,11 @@ class DshWebRenderer {
             // The only recovery is the full page load after a re-login, whose
             // fresh activate() builds a fresh iframe and a fresh poll.
             if (window.state && window.state.authExpired === true) return;
-            if (Date.now() - startedAt > TIMEOUT_MS) {
-                const inst = window.state && window.state.instances
-                    ? window.state.instances.find(i => i.id === id)
-                    : null;
-                const status = inst ? inst.status : 'unknown';
-                const lastError = inst ? (inst.last_error || '') : '';
-                this._showLoading(dshPanel, {
-                    title: 'Startup timed out (60s)',
-                    lines: ['instance:  ' + id, 'status:    ' + status + (lastError ? ' — ' + lastError : '')],
-                });
-                return;
-            }
+            // Issue #167 T24 (§4.5): the backend ready timeout is the only
+            // startup-failure verdict. While the backend still reports
+            // starting, keep waiting and let the shared presentation
+            // (created_at) render the status lines — never fabricate a
+            // frontend "Startup timed out" failure here.
             try {
                 const resp = await fetch('/api/instances/dsh?id=' + encodeURIComponent(id));
                 if (abort.aborted) return;
@@ -413,13 +817,25 @@ class DshWebRenderer {
                             this._refreshWarning(document.getElementById('dsh-scope-warning'));
                             this._updateRemoteMask(dshPanel);
                             if (frame.dataset.instance !== id || frame.dataset.src !== src) {
-                                frame.dataset.instance = id;
-                                frame.dataset.src = src;
-                                frame.src = src;
+                                // New navigation generation: reset to
+                                // loading before assigning the new src;
+                                // the frame readies only on its load.
+                                this._beginNavigation(id, frame, dshPanel, () => {
+                                    frame.dataset.instance = id;
+                                    frame.dataset.src = src;
+                                    frame.src = src;
+                                    frame.hidden = false;
+                                });
+                            } else {
+                                if (this._navStateFor(id) === 'ready') {
+                                    frame.hidden = false;
+                                    this._hideLoading(dshPanel);
+                                } else if (!this._presentationFor(((window.state && window.state.instances || []).find((entry) => entry && entry.id === id) || null))) {
+                                    frame.hidden = false;
+                                }
                             }
-                            frame.hidden = false;
                         }
-                        this._hideLoading(dshPanel);
+                        if (typeof window.renderInstanceStatusPanel === 'function') window.renderInstanceStatusPanel();
                         return;
                     }
                     // Failed instance with a missing-dsh state → the three-way dialog (npx / install / cancel),
@@ -435,51 +851,28 @@ class DshWebRenderer {
             } catch (e) {
                 // network blip; continue polling
             }
-            const elapsed = Math.floor((Date.now() - startedAt) / 1000);
-            this._showLoading(dshPanel, {
-                lines: ['instance:  ' + id, 'elapsed:   ' + elapsed + 's'],
-            });
+            // Elapsed/status lines come only from the shared presentation
+            // (created_at), never from an activation-local startedAt.
+            if (window.state && window.state.activeInst === id && this._currentFrame === frame) {
+                const live = (window.state.instances || []).find((entry) => entry && entry.id === id);
+                if (live && this._presentationFor(live)) this._showPresentationLoading(dshPanel, live);
+            }
             setTimeout(tick, POLL_MS);
         };
         tick();
     }
 
-    // _tokenizeIframeSrc: iframe URL token handling for remote mode.
-    // The browser session credential is an HttpOnly lease cookie the page
-    // can never read, and login flows carry no ?token= in the address bar
-    // (T25 strips it at load), so the SERVER appends ?token= to iframe_src
-    // itself when the proxy's token gate is on (handleInstanceDshInfo) —
-    // the embed is a dedicated origin and its FIRST navigation must carry
-    // the credential. Here we only:
-    //   - accept a server-tokenized src (no warning, no double-append);
-    //   - warn when a remote page ends up with a token-less src (the
-    //     proxy's mandatory gate will 401 that first navigation).
-    // The address-bar token fallback this function used to carry is GONE
-    // (T24, disposing T25 arbitration F3): after T25 no master token
-    // survives in location.search, so the branch could never fire again,
-    // and leaving it in would mean page JS still hunts a master token in
-    // order to build a credential URL.
-    // Locally the iframe stays token-free (loopback clients bypass the
-    // gate). The proxy validates the first navigation, syncs the HttpOnly
-    // cookie on its own origin, and 302-redirects to a token-free URL, so
-    // the embedded document never KEEPS the credential in its
-    // location.search.
+    // _tokenizeIframeSrc: verify that a remote iframe src carries a server-minted
+    // credential, never minting or editing anything in page JS. Since T45 the
+    // server (handleInstanceDshInfo) appends a one-shot dsh lease parameter
+    // (mw_lease=, authq.LeaseQueryParam) instead of a master credential; the proxy
+    // verifies it on the first navigation, plants its HttpOnly cookie on the embed
+    // origin and redirects to a clean URL. Legacy server-tokenized links with a
+    // token= query parameter are also accepted. Locally no query credential is needed.
     _tokenizeIframeSrc(src) {
-        // Remote detection: window.isRemoteAccess() (framework.js,
-        // single source of truth; loopback IPv4/IPv6 literals included).
         if (window.isRemoteAccess()) {
-            if (src.indexOf('token=') !== -1) {
-                this._remoteAuthMissing = false;
-                return src;
-            }
-            // Remote page with a token-less src: the server issued no
-            // credential for it, so the proxy's mandatory token gate will
-            // 401 the first iframe navigation. Keep the frame hidden behind
-            // the loading placeholder and surface a hint
-            // (REVIEW-2026-08-15.md #13). The only browser-side recovery
-            // is a fresh login and the FULL page reload it performs — that
-            // reload re-runs this poll against a re-issued iframe_src.
-            this._remoteAuthMissing = true;
+            const hasCredential = typeof src === 'string' && /[?&](?:mw_lease|token)=/.test(src);
+            this._remoteAuthMissing = !hasCredential;
             return src;
         }
         this._remoteAuthMissing = false;
@@ -746,14 +1139,23 @@ class DshWebRenderer {
                 this._closeMissingDialog();
                 return;
             }
-            // Restart the failed instance with the new launch mode.
-            await api('/api/instances/restart', {
-                method: 'POST',
-                body: JSON.stringify({ id }),
-            });
-            this._closeMissingDialog();
-            await refresh();
-            selectInstance(id);
+            // Restart the failed instance with the new launch mode through
+            // the unified operation helper (issue #167 T23): it owns the
+            // pending identity, duplicate merging and selection of the
+            // response's new server ID. Never select the old ID here.
+            const result = typeof restartOperation === 'function'
+                ? await restartOperation(id)
+                : { ok: false, error: new Error('restartOperation unavailable') };
+            if (result && result.ok) {
+                this._closeMissingDialog();
+                return;
+            }
+            setBusy(false);
+            if (errorEl) {
+                errorEl.hidden = false;
+                errorEl.textContent = (result && result.error && (result.error.message || result.error)) || 'Operation failed';
+            }
+            return;
         } catch (e) {
             setBusy(false);
             if (errorEl) {

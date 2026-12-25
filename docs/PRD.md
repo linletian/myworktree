@@ -122,6 +122,27 @@
   - **破坏性 schema 变更**：`state.json` 的 `log_path` 字段已移除；旧文件继续可加载（被 JSON 解码静默忽略），外部读取 `state.json` 的工具应去掉对该字段的依赖。
   - 守护进程重启会清空所有 buffer，与既有的 `ReconcileRunningOnStartup` 语义一致（重启后日志原本就不能回放，运行中实例会被标记为 stopped）。
   - 详情见 `docs/ARCHITECTURE.md` §4.1、`docs/API.md` *Start* 端点错误段。
+
+### 7.1 Web instance 生命周期展示与接续（issue #167 Phase C）
+
+`dsh-web` 与 `opencode-web` 共用后端七态事实源和前端展示/操作矩阵。实例 tab 显示经典 8px 状态圆点、kind 徽章与实例名（不附文字状态标签），英文状态文本保留在 `title` 与 `aria-label`；主面板标题明确写出状态文字，主面板状态卡图标统一为同一圆环线条家族（loading 转弧、静态终态图标不转且无背景盒），图标位置相对页面高度锁定在固定网格行轨、不随下方文字行数增减上下跳动，不只靠颜色区分；每次状态重绘完整更新标题、说明、计时和按钮。（2026-12-24 owner 设计修订，见 `docs/plans/fix-issue167/design/status-icon-family.png` 与 PLAN §5.1 修订记录。）
+
+| 后端状态 | 用户可见表现 | 可用操作 |
+|---|---|---|
+| `starting` | tab 蓝色圆点＋实例名；主面板显示 Starting/Restarting、同一圆环旋转弧图标和从 `created_at` 计算的经过时间 | Stop（即取消启动）；禁止 Start/Delete |
+| `running` | tab 绿色圆点＋实例名；iframe 文档就绪后直接显示，文档仍在加载时显示同一圆环弧加载提示 | Stop；禁止 Start/Delete |
+| `unhealthy` | tab 琥珀色圆点＋实例名；保留 iframe，上方为左图标右文字（含 `last_error`）的琥珀警示横幅 | Stop；禁止 Start/Delete |
+| `stopping` | tab 蓝色圆点＋实例名；保留旧页时上方为左图标右文字横幅、下方旧页压暗不可交互（无旧页时居中状态卡），失败时显示 `last_error` | 禁止 Start/Delete；停止尝试失败后可 Retry Stop |
+| `stopped` | tab 灰色圆点＋实例名；已停止面板配静态空心圆环图标（不转圈、无底座） | Start、Delete |
+| `failed` | tab 红色圆点＋实例名；失败面板配静态环＋叉图标与失败原因；保留缺失 dsh 的恢复流程 | Start、Delete |
+| `exited` | tab 深灰圆点＋实例名；退出面板配静态环＋箭头图标，显示自行退出及包括 `0` 在内的退出码 | Start、Delete |
+
+- **启动取消与慢启动**：`starting` 的 Stop 进入有界停止/取消流程，正常同 daemon 路径完成回收后收敛为 `stopped`。第一次 Create/Start/Restart/Stop 点击同步建立浏览器本地 pending 并禁用对应提交入口，同一页面同一操作的重复提交合并；普通新建即使在 dsh 能力检查或响应 deferred 期间也不重复 POST。后端仍为 `starting` 时持续显示启动中和经过时间，不以前端独立计时伪造失败或百分比，也无需第二次点击来让就绪页面出现。Create 网络结果不确定时只做有界刷新确认并显示“结果未确认”，不自动重发 Create。不同浏览器标签页分别点击普通 Create 仍是两个独立创建意图，不跨页面合并。
+- **`running` 不等于 iframe 文档已加载**：进程状态与页面 `loading/ready/error` 相互独立。文档加载较慢只提示加载时间较长并提供 Reload；Reload 使旧导航事件失效，不把实例改为失败。`ready` 仅表示当前导航触发 load，不证明上游应用内部 WebSocket 正常；iframe error 也不被扩展解释为所有 HTTP 失败均可识别。
+- **实例 tab 与跨浏览器标签页接续**：Restart 使用响应中的新 ID；本页或其他浏览器标签页造成替换后，下一次列表快照先把旧 ID 接续到当前 ID，再做普通自动选择，并销毁旧 renderer/frame。目标暂时缺失时保留旧 ID 占位，进行一次自动复核并提供手动 Retry，不跳到无关实例；迟到的替换响应不会把已手动切换的用户强制带回旧实例。
+- **再次 Start 的安全承诺**：仅限同一 daemon 的正常受管路径，请求停止/取消完成回收后进入 `stopped`，可能已有进程的失败完成 teardown 后进入 `failed`，自然退出确认后进入 `exited`；只有这些终态可再次 Start，因此此时不会与该代已回收的旧受管进程并存。该承诺不代表缩短启动耗时，也不延伸到下述 daemon crash 未覆盖窗口。
+- **daemon crash 恢复边界**：daemon 重启会把无法续接的旧 `starting/running/unhealthy/stopping` 记录收敛为带“重启前最终结果未确认”诊断的 `stopped/failed`；`stopping` 按持久化终止意图决定结果。该诊断只说明管理记录已恢复，**不证明 OS 进程已回收**。若 daemon 在 `cmd.Start` 成功后、Manager 注册句柄前崩溃，残留子进程仍是未覆盖风险；之后再次 Start 也不能保证该 crash 窗口没有留下其他存活 OS 进程。
+
 - **规划新增：分支落后检测**：
   - 侧栏每个 worktree 分支名旁显示红色标签（如 `m↑3` / `d↑1`），标识当前分支是否落后于主分支或集成分支 develop。
   - 如果当前 worktree 就是主分支自身，则不显示标记。
@@ -134,6 +155,9 @@
 - 可创建/列出/删除 worktree（dirty 删除被拒绝）。
 - 可启动/列出/停止 instance，且前端关闭后 instance 仍继续运行。
 - UI 重连可看到所有已管理对象，并能回放 instance 近期输出。
+- **Web instance 生命周期（issue #167）**：§7.1 是用户行为合同；真实验收入口为 `docs/plans/fix-issue167/PLAN.md` §8.2 与同目录 `TASK.md` T26–T29 的单浏览器沙盒矩阵。
+  - 必须分别验收约 20 秒慢启动一次点击后自动出现页面、启动各窗口取消、重复操作与连续/多标签 Restart、`running` 与 frame loading、正常停止/失败重试、健康异常、自行退出、daemon 恢复和删除接续，并记录实际状态序列。凡声称“已回收”或“无第二进程”，必须同时记录 old/new PID、端口或进程树证据，不能只根据 UI 推断。
+  - Phase D 已在独立沙盒按 T26–T29 完成上述覆盖项的真实浏览器、实际启动耗时与 OS 进程/PID 证据（命令、序列与截图见 `docs/plans/fix-issue167/VALIDATION.md` 与 `design/validation/README.md`）；Node 源码合同只证明展示、pending、接续、导航代际和清理逻辑，不替代这些真实证据。外部条件不可无侵入注入的 `Not verified` 子项（见 `VALIDATION.md` 与 `TASK.md` 未勾选项）仍不得用承接单测冒充端到端通过，crash-after-`cmd.Start` 句柄注册前残留进程窗口继续保持未覆盖风险、不写成已通过验收；因此也不以局部通过宣称 issue #167 无保留整体验收通过。
 - **Fullscreen TUI 退出洪峰（issue #154 Track A）**：
   - 产品验收要求：fullscreen TUI 退出写回整段历史时，输出内容和顺序保持完整，终端模式、reconnect/cursor 与 scrollback 语义不因合批改变；不得用几十秒的全量串行绘制阻塞 shell 返回，也不得以丢弃历史换取耗时达标。
   - 同一独立沙盒的 24,000 行 fullscreen pi 用例（24 条 bash 各 1000 行）要求 Ctrl+D→外层 shell 标记 **≤3s**、xterm write **≤300 次**、24/24 bash 标记和 shell 标记完整且无 reset。最终 HEAD `3284c02` 带埋点运行的候选实测 **1,775.6ms / 235 writes**，基线为 **26,862.9ms / 3,979 writes**；候选 reset=0、WS=1，24/24 bash 与 shell 标记均到达。

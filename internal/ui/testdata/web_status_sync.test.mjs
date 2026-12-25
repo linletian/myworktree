@@ -88,6 +88,22 @@ function makeEl(tag) {
     textContent: "",
     _classes: new Set(),
     _html: "",
+    _listeners: {},
+    // T24: the renderer's navigation handlers bind via addEventListener;
+    // the stub must expose the same surface so a document load can be
+    // dispatched and readied through the real handler.
+    addEventListener: (type, listener) => { (el._listeners[type] ||= []).push(listener); },
+    removeEventListener: (type, listener) => {
+      const listeners = el._listeners[type] || [];
+      const at = listeners.indexOf(listener);
+      if (at >= 0) listeners.splice(at, 1);
+    },
+    dispatchEvent: (event) => {
+      event.target ||= el;
+      for (const listener of (el._listeners[event.type] || []).slice()) listener.call(el, event);
+      return true;
+    },
+    contentWindow: { location: { reload() {} } },
   };
   el.classList = {
     add: (c) => el._classes.add(c),
@@ -329,6 +345,13 @@ function webHarness(kind) {
     window.state.activeInst = id;
     renderer.activate({ id, instance: existing || window.state.instances[window.state.instances.length - 1] }, null);
     await flush();
+    // T24: a navigation readies only on its document `load`. The info
+    // poll has already navigated by now; dispatch that load through
+    // the real handler so the frame reaches ready like a browser does.
+    const navigated = renderer._frames && renderer._frames.get(id);
+    if (navigated && typeof navigated.dispatchEvent === "function") {
+      navigated.dispatchEvent({ type: "load", preventDefault() {}, stopPropagation() {} });
+    }
   };
 
   // The loading overlay's info block, as the user reads it.

@@ -595,21 +595,45 @@ test("maybeDestroyInactiveStoppedSession keeps a starting instance alive", () =>
 const STOPPED_BANNER = "\r\n\r\n\x1b[41;37m[Process Stopped]\x1b[0m\r\n";
 
 const stopInstanceFactory = new Function("deps", `
-  const { state, terminalSessions, window, api, refresh, alert, renderWorkspace } = deps;
+  const { state, terminalSessions, window, document, api, refresh, alert,
+          renderWorkspace, setTimeout, clearTimeout, selectInstance } = deps;
+  // Merged T23 + issue #176 harness: stopInstance delegates to stopOperation
+  // through instanceActionAllowedForId / instanceActionInFlight wrappers and
+  // the unified pending helper; renderWorkspace is an inert stub here (the
+  // DOM projection itself is covered by instance_actions.test.mjs).
   ${sliceStatement(inlineScript(indexSource), "const WEB_UI_KINDS")}
+  ${sliceStatement(inlineScript(indexSource), "const PENDING_CONFIRM_TIMEOUT_MS")}
   ${sliceStatement(inlineScript(indexSource), "const INSTANCE_LIVE_STATUSES")}
   ${sliceStatement(inlineScript(indexSource), "const INSTANCE_PENDING_STATUSES")}
   ${sliceBlock(inlineScript(indexSource), "function isInstanceLiveStatus")}
   ${sliceBlock(inlineScript(indexSource), "function isInstancePendingStatus")}
   ${sliceBlock(inlineScript(indexSource), "function isInstanceTerminalStatus")}
-  ${sliceBlock(inlineScript(indexSource), "function instanceStatusLabel")}
   ${sliceStatement(inlineScript(indexSource), "const INSTANCE_TERMINAL_ACTION_STATUSES")}
   ${sliceStatement(inlineScript(indexSource), "const instanceActionInFlight")}
   ${sliceBlock(inlineScript(indexSource), "function getInstanceActionModel")}
   ${sliceBlock(inlineScript(indexSource), "function instanceActionAllowedForId")}
-  ${sliceBlock(inlineScript(indexSource), "function getTerminalSession")}
-  ${sliceBlock(inlineScript(indexSource), "function getActiveTerminalSession")}
-  ${sliceBlock(inlineScript(indexSource), "async function stopInstance")}
+  let pendingAction = null;
+  const pendingActionsByKey = new Map();
+  let operationGeneration = 0;
+  let pendingNotice = null;
+  let lastKnownByID = {};
+  ${[
+    "function pendingIdentityMatches",
+    "function pendingByGeneration",
+    "function syncPendingActionMirror",
+    "function findPendingFor",
+    "function acquirePending",
+    "function isCurrentPending",
+    "function releasePending",
+    "function syncPendingButtons",
+    "function pendingReplacementFor",
+    "function teardownReplacedRenderer",
+    "function getTerminalSession",
+    "function getActiveTerminalSession",
+    "async function followReplacedInstance",
+    "async function stopOperation",
+    "async function stopInstance",
+  ].map(h => sliceBlock(inlineScript(indexSource), h)).join("\n\n")}
   return { stopInstance };
 `);
 
@@ -641,11 +665,17 @@ function stopInstanceHarness(kind = "pty") {
     state,
     terminalSessions,
     window,
+    document: { getElementById: () => null },
     api: () => stopResponse,
     refresh: async () => { calls.refreshes++; },
     alert: e => calls.alerts.push(String(e)),
-    // Issue #176: stopInstance re-projects actions around the request; the
-    // projection itself is covered by instance_actions.test.mjs.
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    // Injected only for followReplacedInstance's 410 path, which these
+    // banner cases never take (the stop POST resolves {}); its first
+    // observable effect is re-pointing state.activeInst.
+    selectInstance: (id) => { state.activeInst = id; },
+    // stopInstance wrappers re-project actions via renderWorkspace; inert stub here.
     renderWorkspace: () => {},
   });
   return {

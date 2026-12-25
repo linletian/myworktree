@@ -48,6 +48,8 @@ const (
 	healthTimeout       = 3 * time.Second
 	scanMaxLineBytes    = 1 << 20 // 1 MiB
 	stopGrace           = 5 * time.Second
+	reapBound           = 5 * time.Second // bound on the post-SIGKILL wait
+	preStartTimeout     = 2 * time.Minute
 	readyTimeout        = 60 * time.Second
 )
 
@@ -94,11 +96,9 @@ type Handle struct {
 	cancel context.CancelFunc
 	wg     *sync.WaitGroup
 
-	// exited closes after the serve process has been reaped AND the
-	// kind's final store write (MarkExited) has completed. Stop waits on
-	// it so that when Stop returns, no goroutine can still be persisting
-	// state for this instance (otherwise teardown of the data dir races
-	// with MarkExited's state.json write — observed on macOS CI).
+	// exited closes as soon as the serve process has been reaped
+	// (F02: before any Publisher report). Final persistence is the
+	// framework arbitrator's unique retry owner.
 	exited chan struct{}
 
 	mu         sync.Mutex
@@ -120,6 +120,61 @@ type Handle struct {
 	// (called once after Spawn) and the readers in pumpAndWatch /
 	// healthLoop / wait don't race on the bare field.
 	publisher atomic.Pointer[framework.Publisher]
+	// Cached OS exit fact (F01): wait records it under exitMu before
+	// closing exited; SetPublishers/wait claim exactly one
+	// MarkExited report for it, whenever the publisher binds.
+	exitMu       sync.Mutex
+	exitSet      bool
+	exitCode     int
+	reapErr      error
+	exitReported bool
+}
+
+func (h *Handle) recordExitFact(code int, err error) {
+	h.exitMu.Lock()
+	h.exitSet, h.exitCode, h.reapErr = true, code, err
+	h.exitMu.Unlock()
+}
+
+func (h *Handle) exitFactSnapshot() (int, error, bool) {
+	h.exitMu.Lock()
+	defer h.exitMu.Unlock()
+	return h.exitCode, h.reapErr, h.exitSet
+}
+
+// reportExitIfReady claims and performs the single MarkExited for a
+// cached exit fact once a Publisher is bound.
+func (h *Handle) reportExitIfReady() {
+	h.exitMu.Lock()
+	if !h.exitSet || h.exitReported {
+		h.exitMu.Unlock()
+		return
+	}
+	p := h.loadPublisher()
+	if p == nil {
+		// Publisher not bound yet: leave unreported for
+		// SetPublishers to claim exactly once.
+		h.exitMu.Unlock()
+		return
+	}
+	h.exitReported = true
+	code := h.exitCode
+	h.exitMu.Unlock()
+	_ = p.MarkExited(code)
+}
+
+// unexpectedReapErr reports a cmd.Wait error that is not a normal
+// process exit (*exec.ExitError carries the exit code).
+func (h *Handle) unexpectedReapErr() error {
+	_, err, ok := h.exitFactSnapshot()
+	if !ok || err == nil {
+		return nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return nil
+	}
+	return err
 }
 
 // Spawn launches opencode serve and parses its stdout for the
@@ -130,6 +185,14 @@ type Handle struct {
 func (d Driver) NeedsOutputBuffer() bool { return false }
 
 func (d Driver) Spawn(ctx context.Context, params framework.SpawnParams) (framework.Handle, *framework.ReadySignal, error) {
+	// ctx is the startOperation-owned startup context (PLAN §2.1):
+	// preStart derives from it. The child itself is started with a
+	// plain exec.Command on a separate runCtx so startup cancellation
+	// does not implicitly kill a handed-off process — the framework's
+	// reclaim owner owns late handles.
+	if err := ctx.Err(); err != nil {
+		return framework.Handle{}, nil, err
+	}
 	cmd := exec.Command("opencode", "serve", "--hostname", "127.0.0.1", "--port", "0")
 	cmd.Dir = params.WorktreePath
 	cmd.Env = buildEnv(params.ExtraEnv, params.AuthToken)
@@ -137,10 +200,19 @@ func (d Driver) Spawn(ctx context.Context, params framework.SpawnParams) (framew
 	// Tag preStart runs with the same environment the serve process
 	// will get (buildEnv output incl. the forced auth token).
 	if strings.TrimSpace(params.PreStart) != "" {
-		pre := exec.Command("zsh", "-lc", params.PreStart)
+		preCtx, cancel := context.WithTimeout(ctx, preStartTimeout)
+		pre := exec.CommandContext(preCtx, "zsh", "-lc", params.PreStart)
 		pre.Dir = cmd.Dir
 		pre.Env = cmd.Env
-		if out, err := pre.CombinedOutput(); err != nil {
+		out, err := pre.CombinedOutput()
+		cancel()
+		if ctx.Err() != nil {
+			return framework.Handle{}, nil, ctx.Err()
+		}
+		if preCtx.Err() == context.DeadlineExceeded {
+			return framework.Handle{}, nil, fmt.Errorf("preStart timed out after %s", preStartTimeout)
+		}
+		if err != nil {
 			return framework.Handle{}, nil, fmt.Errorf("preStart failed: %w: %s", err, strings.TrimSpace(string(out)))
 		}
 	}
@@ -214,6 +286,8 @@ func (Driver) SetPublishers(handle framework.Handle, p framework.Publisher) {
 	if h.cmd != nil && h.cmd.Process != nil {
 		_ = p.SetPID(h.cmd.Process.Pid)
 	}
+	// F01: pre-binding exit fact reported exactly once, here.
+	h.reportExitIfReady()
 }
 
 // loadPublisher returns the Publisher (if any) for this handle.
@@ -237,32 +311,66 @@ func (h *Handle) loadPublisher() framework.Publisher {
 // goroutine's state.json write race with whatever tears the instance
 // down next — tests that remove the data dir right after Stop hit
 // "directory not empty" on macOS.
+func (h *Handle) isExited() bool {
+	select {
+	case <-h.exited:
+		return true
+	default:
+		return false
+	}
+}
+
+// Stop terminates the opencode serve process. graceSeconds is the
+// time allowed between SIGTERM and SIGKILL; values <= 0 fall back to
+// the package default (stopGrace). Re-entrant and duplicate-signal
+// safe; signal/reap errors are returned, and the post-SIGKILL wait
+// is bounded by reapBound — SIGKILL alone is not proof of reap.
+func (d Driver) finishStop(h *Handle, errs []error) error {
+	if err := h.unexpectedReapErr(); err != nil {
+		errs = append(errs, fmt.Errorf("opencode: reap: %w", err))
+	}
+	return errors.Join(errs...)
+}
+
 func (d Driver) Stop(handle framework.Handle, graceSeconds int) error {
 	h := mustHandle(handle)
-	if h.cmd == nil || h.cmd.Process == nil {
-		return nil
+	if h.cmd == nil || h.cmd.Process == nil || h.isExited() {
+		return d.finishStop(h, nil)
 	}
 	pid := h.cmd.Process.Pid
 	grace := time.Duration(graceSeconds) * time.Second
 	if grace <= 0 {
 		grace = stopGrace
 	}
-	_ = terminatePID(pid, syscall.SIGTERM)
+	var errs []error
+	if err := terminatePID(pid, syscall.SIGTERM); err != nil {
+		errs = append(errs, fmt.Errorf("opencode: SIGTERM pid %d: %w", pid, err))
+	}
 	select {
 	case <-h.exited:
+		return d.finishStop(h, errs)
 	case <-time.After(grace):
-		_ = terminatePID(pid, syscall.SIGKILL)
-		// The process is SIGKILLed; it cannot outlive this wait, so
-		// blocking here is bounded. ESRCH from either signal just means
-		// the process exited and wait() reaps it, closing h.exited.
-		<-h.exited
 	}
-	return nil
+	if err := terminatePID(pid, syscall.SIGKILL); err != nil {
+		errs = append(errs, fmt.Errorf("opencode: SIGKILL pid %d: %w", pid, err))
+	}
+	select {
+	case <-h.exited:
+		return d.finishStop(h, errs)
+	case <-time.After(reapBound):
+		return d.finishStop(h, append(errs, fmt.Errorf("opencode: process %d still alive after SIGKILL reap bound %s", pid, reapBound)))
+	}
 }
 
 // Status reports the opencode-web instance's current state.
 func (d Driver) Status(handle framework.Handle) (framework.Status, string) {
 	h := mustHandle(handle)
+	// Cached exit fact short-circuit; the exit CODE travels via the
+	// claimed MarkExited report, not via this plain StatusExited.
+	if _, _, ok := h.exitFactSnapshot(); ok {
+		h.reportExitIfReady()
+		return framework.StatusExited, ""
+	}
 	if h.cmd == nil || h.cmd.Process == nil {
 		return framework.StatusExited, ""
 	}
@@ -569,19 +677,17 @@ func (d Driver) healthLoop(ctx context.Context, h *Handle) {
 
 func (d Driver) wait(ctx context.Context, h *Handle) {
 	defer h.wg.Done()
-	_ = h.cmd.Wait()
+	waitErr := h.cmd.Wait()
 	h.cancel()
+	// F02 order: record the OS reap fact, close exited, then report
+	// once through the generation-bound Publisher.
 	exitCode := -1
 	if h.cmd.ProcessState != nil {
 		exitCode = h.cmd.ProcessState.ExitCode()
 	}
-	if p := h.loadPublisher(); p != nil {
-		_ = p.MarkExited(exitCode)
-	}
-	// Close AFTER MarkExited: Stop waits on this channel, so by the time
-	// Stop returns the final store write is done and no further writes
-	// for this instance can happen.
+	h.recordExitFact(exitCode, waitErr)
 	close(h.exited)
+	h.reportExitIfReady()
 }
 
 // Health endpoints (issue #159): v2 answers /api/info with JSON, while its

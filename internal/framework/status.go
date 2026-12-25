@@ -41,15 +41,17 @@ const (
 	// and re-probe; consecutive failures transition to StatusFailed.
 	StatusUnhealthy
 
-	// StatusStopping means Stop was called and the framework is
-	// waiting for the process to exit (within the configured grace
-	// period before SIGKILL).
+	// StatusStopping means a stop/failure-teardown was claimed and
+	// the framework is waiting for the process to exit (within the
+	// configured grace period before SIGKILL). Entry persists a
+	// TerminationIntent (user_stop/start_cancel/failure_teardown)
+	// that decides the final stopped/failed outcome.
 	StatusStopping
 
 	// StatusStopped means Stop succeeded (process exited cleanly
-	// or was killed after the grace period). StatusStopped is the
-	// only state from which Start may be invoked again without
-	// going through Restart.
+	// or was killed after the grace period). The terminal states
+	// stopped, failed and exited are all Start-able (via the Restart
+	// capability); starting/running/unhealthy are not.
 	StatusStopped
 
 	// StatusFailed means the instance could not reach Running

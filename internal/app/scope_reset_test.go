@@ -22,34 +22,40 @@ import (
 // (Stop / Restart / Delete, and the framework bookkeeping behind them)
 // without launching opencode or dsh. The names must match the store records
 // because Manager.Restart resolves the kind from the record it is restarting.
-type scopeStubKind struct{ name string }
+type scopeStubKind struct {
+	name     string
+	spawnErr error
+}
 
-func (k scopeStubKind) Manifest() framework.KindInfo {
+func (k *scopeStubKind) Manifest() framework.KindInfo {
 	return framework.KindInfo{Name: k.name, Label: k.name}
 }
 
-func (k scopeStubKind) Spawn(ctx context.Context, p framework.SpawnParams) (framework.Handle, *framework.ReadySignal, error) {
+func (k *scopeStubKind) Spawn(ctx context.Context, p framework.SpawnParams) (framework.Handle, *framework.ReadySignal, error) {
+	if k.spawnErr != nil {
+		return framework.Handle{}, framework.NewReadySignal(), k.spawnErr
+	}
 	ready := framework.NewReadySignal()
 	ready.Close()
 	return framework.NewHandle(k.name, p.InstanceID), ready, nil
 }
 
-func (k scopeStubKind) Stop(h framework.Handle, graceSeconds int) error { return nil }
+func (k *scopeStubKind) Stop(h framework.Handle, graceSeconds int) error { return nil }
 
-func (k scopeStubKind) Status(h framework.Handle) (framework.Status, string) {
+func (k *scopeStubKind) Status(h framework.Handle) (framework.Status, string) {
 	return framework.StatusRunning, ""
 }
 
-func (k scopeStubKind) ReadLogs(h framework.Handle, since, max int64) (string, int64, error) {
+func (k *scopeStubKind) ReadLogs(h framework.Handle, since, max int64) (string, int64, error) {
 	return "", since, nil
 }
 
-func (k scopeStubKind) HTTPHint(instanceID string) string { return "" }
+func (k *scopeStubKind) HTTPHint(instanceID string) string { return "" }
 
-func (k scopeStubKind) RegisterHTTP(mux *http.ServeMux, instanceID string, h framework.Handle) {
+func (k *scopeStubKind) RegisterHTTP(mux *http.ServeMux, instanceID string, h framework.Handle) {
 }
 
-func (k scopeStubKind) KindBlob(h framework.Handle) (json.RawMessage, error) {
+func (k *scopeStubKind) KindBlob(h framework.Handle) (json.RawMessage, error) {
 	return json.RawMessage(`{}`), nil
 }
 
@@ -64,8 +70,8 @@ func newScopeResetServer(t *testing.T, st store.State) *Server {
 		t.Fatal(err)
 	}
 	reg := framework.NewRegistry()
-	reg.Register(scopeStubKind{name: "opencode-web"})
-	reg.Register(scopeStubKind{name: store.KindDsh})
+	reg.Register(&scopeStubKind{name: "opencode-web"})
+	reg.Register(&scopeStubKind{name: store.KindDsh})
 	m := framework.NewManager(reg, fs, nil)
 	m.DataDir = dataDir
 	m.Root = dataDir
@@ -361,19 +367,21 @@ func TestTeardownRefusalKeepsScopeState(t *testing.T) {
 
 	srv.ocScope.Record(inst.ID, opencode_web.ScopeState{Scope: opencode_web.ScopeOutOfScope, Directory: "/elsewhere"})
 
-	// Delete refuses a running instance.
+	// Delete refuses a running instance — T18 maps the illegal-state
+	// refusal to a structured 409 (invalid_instance_state).
 	w := postInstance(t, srv.handleInstanceDelete, "/api/instances/delete", `{"id":"`+inst.ID+`"}`)
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("delete of a running instance: status %d, want 400 (%s)", w.Code, w.Body.String())
+	if w.Code != http.StatusConflict {
+		t.Fatalf("delete of a running instance: status %d, want 409 (%s)", w.Code, w.Body.String())
 	}
 	if _, ok := srv.ocScope.Get(inst.ID); !ok {
 		t.Error("a refused delete must leave the live instance's warning in place")
 	}
 
-	// Restart refuses it too (running is not a restartable state).
+	// Restart refuses it too (running is not a restartable state) —
+	// also a structured 409 under T18.
 	w = postInstance(t, srv.handleInstanceRestart, "/api/instances/restart", `{"id":"`+inst.ID+`"}`)
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("restart of a running instance: status %d, want 400 (%s)", w.Code, w.Body.String())
+	if w.Code != http.StatusConflict {
+		t.Fatalf("restart of a running instance: status %d, want 409 (%s)", w.Code, w.Body.String())
 	}
 	if _, ok := srv.ocScope.Get(inst.ID); !ok {
 		t.Error("a refused restart must leave the live instance's warning in place")
@@ -467,11 +475,14 @@ func TestMCPCallTeardownClearsScopeTrackers(t *testing.T) {
 		return w
 	}
 
-	if w := call("instance_stop", "oc-mcp"); w.Code != http.StatusOK {
-		t.Fatalf("instance_stop oc-mcp: status %d, want 200 (%s)", w.Code, w.Body.String())
+	// R3: Stop on a terminal (stopped) instance is now a typed 409,
+	// not an idempotent success — and a refused Stop must keep the
+	// scope warning in place.
+	if w := call("instance_stop", "oc-mcp"); w.Code != http.StatusConflict {
+		t.Fatalf("instance_stop oc-mcp: status %d, want 409 (%s)", w.Code, w.Body.String())
 	}
-	if _, ok := srv.ocScope.Get("oc-mcp"); ok {
-		t.Error("opencode tracker still holds oc-mcp after MCP instance_stop")
+	if _, ok := srv.ocScope.Get("oc-mcp"); !ok {
+		t.Error("refused MCP instance_stop on a stopped instance cleared its scope state")
 	}
 
 	if w := call("instance_delete", "dsh-mcp"); w.Code != http.StatusOK {
@@ -479,5 +490,111 @@ func TestMCPCallTeardownClearsScopeTrackers(t *testing.T) {
 	}
 	if _, ok := srv.dshScope.Get("dsh-mcp"); ok {
 		t.Error("dsh tracker still holds dsh-mcp after MCP instance_delete")
+	}
+}
+
+// TestMCPStopRunningClearsScopeTrackers is the R3 positive anchor:
+// a real running instance stopped over MCP returns 200 and clears
+// its scope state (contrast the stopped-instance 409 above).
+func TestMCPStopRunningClearsScopeTrackers(t *testing.T) {
+	srv := newScopeResetServer(t, store.State{
+		Version: 1,
+		Worktrees: []store.ManagedWorktree{
+			{ID: "wt1", Name: "wt1", Path: t.TempDir()},
+		},
+	})
+	inst, err := srv.instanceMgr.Start(context.Background(), framework.StartParams{
+		WorktreeID: "wt1", Kind: "opencode-web", Name: "oc-run-mcp",
+	})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.instanceMgr.Stop(inst.ID) })
+	srv.ocScope.Record(inst.ID, opencode_web.ScopeState{Scope: opencode_web.ScopeOutOfScope, Directory: "/elsewhere"})
+	req := httptest.NewRequest(http.MethodPost, "/api/mcp/call",
+		strings.NewReader(`{"tool":"instance_stop","args":{"id":"`+inst.ID+`"}}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.handleMCPCall(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("instance_stop running: status %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+	if _, ok := srv.ocScope.Get(inst.ID); ok {
+		t.Error("accepted MCP instance_stop must clear the scope state")
+	}
+}
+
+// TestHandleInstanceRestartPostCommitSpawnFailureDropsOldScopeOnly
+// pins R2: when the atomic replacement commit succeeds but Spawn
+// fails, the handler still drops the OLD id's scope exactly once
+// (the old session is orphaned) and never touches the new id.
+// A pre-commit failure (unknown tag, unconfigured Tags) keeps the
+// old scope state.
+func TestHandleInstanceRestartPostCommitSpawnFailureDropsOldScopeOnly(t *testing.T) {
+	srv := newScopeResetServer(t, store.State{
+		Version:   1,
+		Worktrees: []store.ManagedWorktree{{ID: "wt1", Name: "wt1", Path: t.TempDir()}},
+		Instances: []store.ManagedInstance{
+			managedTestInstance("oc-post", "opencode-web", "/wt", "stopped", nil),
+			managedTestInstance("oc-pre", "opencode-web", "/wt", "stopped", nil),
+		},
+	})
+	srv.ocScope.Record("oc-post", opencode_web.ScopeState{Scope: opencode_web.ScopeOutOfScope, Directory: "/elsewhere"})
+	srv.ocScope.Record("oc-pre", opencode_web.ScopeState{Scope: opencode_web.ScopeOutOfScope, Directory: "/elsewhere"})
+
+	var dropped []string
+	oldHook := scopeDropHook
+	t.Cleanup(func() { scopeDropHook = oldHook })
+	scopeDropHook = func(s *Server, id string) {
+		dropped = append(dropped, id)
+		oldHook(s, id)
+	}
+
+	// Post-commit Spawn failure: make the opencode kind fail Spawn.
+	kind, err := srv.instanceMgr.Registry.Get("opencode-web")
+	if err != nil {
+		t.Fatalf("resolve opencode kind: %v", err)
+	}
+	stub, ok := kind.(*scopeStubKind)
+	if !ok {
+		t.Fatalf("opencode kind type %T, want *scopeStubKind", kind)
+	}
+	stub.spawnErr = errors.New("synthetic post-commit spawn failure")
+	w := postInstance(t, srv.handleInstanceRestart, "/api/instances/restart", `{"id":"oc-post"}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("post-commit restart status %d, want 400 (%s)", w.Code, w.Body.String())
+	}
+	if len(dropped) != 1 || dropped[0] != "oc-post" {
+		t.Errorf("post-commit Spawn failure dropped %v, want exactly [oc-post]", dropped)
+	}
+	if _, ok := srv.ocScope.Get("oc-post"); ok {
+		t.Error("opencode tracker still holds oc-post after post-commit Spawn failure")
+	}
+
+	// Pre-commit failure: unknown tag with Tags unconfigured rejects
+	// before any commit, so the old scope state must survive.
+	stub.spawnErr = nil
+	st, err := srv.instanceMgr.Store.Load()
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	for i := range st.Instances {
+		if st.Instances[i].ID == "oc-pre" {
+			st.Instances[i].TagID = "missing-tag"
+		}
+	}
+	if err := srv.instanceMgr.Store.SaveWithVersion(st, st.Version); err != nil {
+		t.Fatalf("seed missing-tag instance: %v", err)
+	}
+	dropped = nil
+	w = postInstance(t, srv.handleInstanceRestart, "/api/instances/restart", `{"id":"oc-pre"}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("pre-commit restart status %d, want 400 (%s)", w.Code, w.Body.String())
+	}
+	if len(dropped) != 0 {
+		t.Errorf("pre-commit failure dropped %v, want none", dropped)
+	}
+	if _, ok := srv.ocScope.Get("oc-pre"); !ok {
+		t.Error("pre-commit failure cleared oc-pre scope state, want retained")
 	}
 }

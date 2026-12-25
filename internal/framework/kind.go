@@ -132,9 +132,10 @@ func (r *ReadySignal) Channel() <-chan struct{} {
 // different instance IDs, and Status / ReadLogs may be called
 // concurrently with a Stop in flight.
 //
-// The framework calls Stop exactly once after a successful Spawn.
-// After Stop returns, the framework will not invoke any further
-// methods on the kind for that handle.
+// The framework calls Stop only after a successful Spawn. Stop is
+// called once per stopAttempt: a successful Stop is never called
+// again, but a returned error allows the framework to retry Stop on
+// the same still-alive handle via the next attempt.
 type Kind interface { // Manifest returns static metadata. Called once at registration
 	// time; the result is cached by the framework.
 	Manifest() KindInfo
@@ -156,10 +157,11 @@ type Kind interface { // Manifest returns static metadata. Called once at regist
 	// forcefully. The kind is responsible for releasing any resources
 	// (PTY file, goroutines, child processes) before returning.
 	//
-	// Stop is best-effort: a returned error is logged but does NOT
-	// prevent the framework from transitioning the instance to
-	// StatusStopped. Callers that need stronger guarantees should
-	// implement escalation in the kind itself.
+	// A returned error keeps the instance in StatusStopping with a
+	// visible last_error; the framework does not transition it to
+	// StatusStopped. Stop must be re-entrant and safe to retry on
+	// the same handle after an error; a successful Stop is not
+	// called again.
 	Stop(handle Handle, graceSeconds int) error
 
 	// Status returns the kind's current view of the instance state.
