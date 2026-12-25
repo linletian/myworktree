@@ -3510,7 +3510,7 @@ contract("contract: concurrent operations on different instances keep independen
       const a = makeInstance("iso-a", "dsh-web", "stopped");
       const b = makeInstance("iso-b", "dsh-web", "running");
       h.setSnapshot([a, b], {}, 1);
-      h.seed([a, b], a.id);
+      h.seed([a, b]);
       await h.select(a.id);
 
       const restartA = h.controller.holdNext("POST", "/api/instances/restart");
@@ -3575,7 +3575,7 @@ contract("contract: concurrent operations on different instances keep independen
       const a = makeInstance("iso2-a", "dsh-web", "stopped");
       const b = makeInstance("iso2-b", "dsh-web", "running");
       h.setSnapshot([a, b], {}, 1);
-      h.seed([a, b], a.id);
+      h.seed([a, b]);
       await h.select(a.id);
 
       const restartA = h.controller.holdNext("POST", "/api/instances/restart");
@@ -3624,7 +3624,7 @@ contract("contract: Restart 400 refreshes and follows replacements to new failed
       const old = makeInstance("r400-old", "dsh-web", "stopped");
       const other = makeInstance("r400-other", "opencode-web", "running");
       h.setSnapshot([old, other], {}, 1);
-      h.seed([old, other], old.id);
+      h.seed([old, other]);
       await h.select(old.id);
       await h.refresh();
 
@@ -3663,7 +3663,7 @@ contract("contract: Restart 400 refreshes and follows replacements to new failed
     try {
       const old = makeInstance("r400-pre-old", "dsh-web", "stopped");
       h.setSnapshot([old], {}, 1);
-      h.seed([old], old.id);
+      h.seed([old]);
       await h.select(old.id);
       await h.refresh();
       const listGetsBefore = countInstanceListGET(h);
@@ -3698,7 +3698,7 @@ contract("contract: Delete operation disables on pending and converges 409/404/4
       const a = makeInstance("del-pend-a", "dsh-web", "stopped");
       const b = makeInstance("del-pend-b", "dsh-web", "running");
       h.setSnapshot([a, b], {}, 1);
-      h.seed([a, b], a.id);
+      h.seed([a, b]);
       await h.select(a.id);
 
       h.setConfirmResult(false);
@@ -3744,7 +3744,7 @@ contract("contract: Delete operation disables on pending and converges 409/404/4
       const a = makeInstance("del-404-a", "dsh-web", "stopped");
       const b = makeInstance("del-404-b", "dsh-web", "stopped");
       h.setSnapshot([a, b], {}, 1);
-      h.seed([a, b], a.id);
+      h.seed([a, b]);
       await h.select(a.id);
       const handle = h.controller.holdNext("POST", "/api/instances/delete");
       const p = h.call("deleteInstance()");
@@ -3771,7 +3771,7 @@ contract("contract: Delete operation disables on pending and converges 409/404/4
     try {
       const a = makeInstance("del-409-a", "dsh-web", "stopped");
       h.setSnapshot([a], {}, 1);
-      h.seed([a], a.id);
+      h.seed([a]);
       await h.select(a.id);
       const handle = h.controller.holdNext("POST", "/api/instances/delete");
       const p = h.call("deleteInstance()");
@@ -3801,7 +3801,7 @@ contract("contract: Delete operation disables on pending and converges 409/404/4
       const other = makeInstance("del-410-other", "dsh-web", "stopped");
       const newRow = makeInstance("del-410-new", "dsh-web", "stopped");
       h.setSnapshot([oldRow, other], {}, 1);
-      h.seed([oldRow, other], oldRow.id);
+      h.seed([oldRow, other]);
       await h.select(oldRow.id);
       const handle = h.controller.holdNext("POST", "/api/instances/delete");
       const p = h.call("deleteInstance()");
