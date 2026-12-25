@@ -3509,6 +3509,7 @@ contract("contract: concurrent operations on different instances keep independen
     try {
       const a = makeInstance("iso-a", "dsh-web", "stopped");
       const b = makeInstance("iso-b", "dsh-web", "running");
+      h.setSnapshot([a, b], {}, 1);
       h.seed([a, b], a.id);
       await h.select(a.id);
 
@@ -3573,6 +3574,7 @@ contract("contract: concurrent operations on different instances keep independen
     try {
       const a = makeInstance("iso2-a", "dsh-web", "stopped");
       const b = makeInstance("iso2-b", "dsh-web", "running");
+      h.setSnapshot([a, b], {}, 1);
       h.seed([a, b], a.id);
       await h.select(a.id);
 
@@ -3605,6 +3607,80 @@ contract("contract: concurrent operations on different instances keep independen
       await settle(10);
       checker.check(() => assert.equal(h.alerts.length, 0, "operation-level promises do not alert by themselves"));
       checker.assertClean("cross-instance independent late failure delivery");
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+});
+// Contract owner: PR review (Restart post-commit Spawn failure HTTP 400, API.md)
+contract("contract: Restart 400 refreshes and follows replacements to new failed card while pre-commit 400 still reports", "T22+T23", async () => {
+  const checker = makeChecker();
+
+  // Post-commit Spawn failure: old ID is now an alias in replacements; new failed row visible.
+  {
+    const h = await createHarness();
+    try {
+      const old = makeInstance("r400-old", "dsh-web", "stopped");
+      const other = makeInstance("r400-other", "opencode-web", "running");
+      h.setSnapshot([old, other], {}, 1);
+      h.seed([old, other], old.id);
+      await h.select(old.id);
+      await h.refresh();
+
+      const restart = h.controller.holdNext("POST", "/api/instances/restart");
+      const promise = h.call("restartInstance()");
+      promise.catch(() => {});
+      await settle(5);
+      checker.check(() => assert.equal(countRequests(h, "POST", "/api/instances/restart"), 1, "restart POST issued"));
+
+      const newFailed = makeInstance("r400-new", "dsh-web", "failed", {
+        restarted_from: old.id,
+        last_error: "spawn failed: synthetic binary error",
+      });
+      h.setSnapshot([newFailed, other], { [old.id]: newFailed.id }, 2);
+      const listGetsBefore = countInstanceListGET(h);
+      restart.resolve({ error: "spawn failed: synthetic binary error" }, 400);
+      await promise;
+      await settle(20);
+
+      checker.check(() => assert.ok(countInstanceListGET(h) > listGetsBefore, "Restart 400 triggers GET /api/instances refresh"));
+      checker.check(() => assert.equal(h.get("state.activeInst"), newFailed.id, "Restart 400 after commit continues selection to new instance ID"));
+      checker.check(() => assert.equal(h.alerts.length, 0, "post-commit Spawn failure converges on new card without generic alert"));
+      const text = mainText(h);
+      checker.check(() => assert.match(text, /Failed/, "new failed card is rendered after continuation"));
+      checker.check(() => assert.ok(text.includes("spawn failed: synthetic binary error"), "new failed card shows the Spawn failure reason (last_error)"));
+      checker.assertClean("Restart post-commit 400 continuation");
+    } finally {
+      h.dispose();
+      await settle(10);
+    }
+  }
+
+  // Pre-commit 400 (no replacement committed): still surfaces error feedback to user and refreshes.
+  {
+    const h = await createHarness();
+    try {
+      const old = makeInstance("r400-pre-old", "dsh-web", "stopped");
+      h.setSnapshot([old], {}, 1);
+      h.seed([old], old.id);
+      await h.select(old.id);
+      await h.refresh();
+      const listGetsBefore = countInstanceListGET(h);
+
+      const restart = h.controller.holdNext("POST", "/api/instances/restart");
+      const promise = h.call("restartInstance()");
+      promise.catch(() => {});
+      await settle(5);
+      h.setSnapshot([old], {}, 3);
+      restart.resolve({ error: "pre-commit write failed" }, 400);
+      await promise;
+      await settle(20);
+
+      checker.check(() => assert.ok(countInstanceListGET(h) > listGetsBefore, "pre-commit Restart 400 also refreshes list"));
+      checker.check(() => assert.equal(h.get("state.activeInst"), old.id, "pre-commit failure keeps old record selected"));
+      checker.check(() => assert.equal(h.alerts.length, 1, "pre-commit 400 without replacement reports error to user"));
+      checker.assertClean("Restart pre-commit 400 feedback");
     } finally {
       h.dispose();
       await settle(10);

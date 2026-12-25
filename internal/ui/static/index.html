@@ -9167,6 +9167,26 @@
                         await followReplacedInstance(requestedID, e.body.new_id);
                         return { ok: true };
                     }
+                    if (e && e.status === 400) {
+                        // Restart commits atomically before Spawn (API.md):
+                        // a post-commit Spawn failure returns legacy HTTP 400
+                        // with requestedID already an alias in replacements.
+                        // Refresh and follow the same-snapshot replacements
+                        // entry to the new failed/stopped card (which renders
+                        // last_error) instead of alerting while leaving the
+                        // stale stopped card on the old ID. A pre-commit 400
+                        // (no replacement entry) still surfaces error feedback.
+                        await refresh();
+                        const targetID = state.replacements && state.replacements[requestedID];
+                        const target = targetID && state.instances.find(i => i.id === targetID);
+                        if (target) {
+                            if (state.activeInst === requestedID || state.activeInst === targetID) {
+                                if (state.activeInst !== targetID) selectInstance(targetID);
+                            }
+                            return { ok: true, newID: targetID, spawnFailed: true };
+                        }
+                        return { ok: false, error: e };
+                    }
                     return { ok: false, error: e };
                 } finally {
                     releasePending(pending.generation);
