@@ -128,11 +128,14 @@ func (m *Manager) stopStartOperation(op *startOperation) error {
 	op.cancelOp()
 	select {
 	case <-op.done:
-		// done only means Start handover ended. Verify a trusted
-		// terminal state; if still stopping with a registered
-		// handle, claim/join its stopOperation instead.
+		// done only means Start handover ended (and the Start owner
+		// already waited on the first reclaim attempt). Report THAT
+		// attempt's outcome — never send retryCh here, which would
+		// turn a first Kind.Stop failure into an unrequested second
+		// signal (PLAN §2.3: only an explicit Stop retry after a
+		// failed attempt starts the next sequence).
 		if sop := m.lookupStop(op.id); sop != nil {
-			return m.joinStopOperationBounded(sop)
+			return m.waitFirstAttemptBounded(sop)
 		}
 		if inst, gerr := m.Get(op.id); gerr == nil {
 			if st, perr := ParseStatus(inst.Status); perr == nil && st == StatusStopping {
