@@ -2146,7 +2146,8 @@ func TestTerminalTouchScrollAnchors(t *testing.T) {
 // gained the bottom offset + pointer-events:none contract with clickable
 // parts re-enabling their own, the panel carries the left-expansion
 // geometry and size discipline, every action binds pointerdown (never
-// click), and the grid uses explicit column tiers (no auto-fit/auto-fill).
+// click), and the grid uses an explicit, unified 3-column layout at every
+// width (no auto-fit/auto-fill).
 func TestQuickKeysAnchors(t *testing.T) {
 	bodyText := fetchIndexHTML(t)
 
@@ -2174,6 +2175,7 @@ func TestQuickKeysAnchors(t *testing.T) {
 		`onpointerdown="toggleQuickKeysPanel(event)"`,
 		`onpointerdown="sendQuickKey('esc', event)"`,
 		`onpointerdown="sendQuickKey('ctrl-c', event)"`,
+		`<button class="quick-key-btn" title="Ctrl+S" onpointerdown="sendQuickKey('ctrl-s', event)">^S</button>`,
 		// Copy/Paste keys (live since PR2; the PR1 disabled-placeholder
 		// state is asserted removed in the PR2 section below).
 		`onpointerdown="quickKeyCopy(event)"`,
@@ -2189,6 +2191,49 @@ func TestQuickKeysAnchors(t *testing.T) {
 	}
 	// R20: pointerdown-only — no click binding anywhere on the panel actions
 	// (§5.3 whole-period gate: the panel never listens to click).
+	// issue #177: full 12-key order and count in the key grid.
+	{
+		gridStart := strings.Index(bodyText, `<div class="quick-keys-grid">`)
+		if gridStart < 0 {
+			t.Fatal("GET / lost the .quick-keys-grid block (issue #177)")
+		}
+		gridEnd := strings.Index(bodyText[gridStart:], "\n                        </div>")
+		if gridEnd < 0 {
+			t.Fatal("GET / .quick-keys-grid block has no closing </div> (issue #177)")
+		}
+		grid := bodyText[gridStart : gridStart+gridEnd]
+		if n := strings.Count(grid, `class="quick-key-btn"`); n != 12 {
+			t.Fatalf("GET / quick-keys grid should have exactly 12 keys, got %d (issue #177)", n)
+		}
+		// Finalized issue #177 layout (2026-12-25): 3 columns × 4 rows,
+		// inverted-T arrow cluster — Esc/Tab/⇧Tab, ^C/^D/^S,
+		// Copy/↑/Paste, ←/↓/→.
+		ordered := []string{
+			`sendQuickKey('esc', event)`,
+			`sendQuickKey('tab', event)`,
+			`sendQuickKey('shift-tab', event)`,
+			`sendQuickKey('ctrl-c', event)`,
+			`sendQuickKey('ctrl-d', event)`,
+			`sendQuickKey('ctrl-s', event)`,
+			`quickKeyCopy(event)`,
+			`sendQuickKey('up', event)`,
+			`quickKeyPaste(event)`,
+			`sendQuickKey('left', event)`,
+			`sendQuickKey('down', event)`,
+			`sendQuickKey('right', event)`,
+		}
+		prev := -1
+		for _, anchor := range ordered {
+			at := strings.Index(grid, anchor)
+			if at < 0 {
+				t.Fatalf("GET / quick-keys grid lost key %q (issue #177)", anchor)
+			}
+			if at <= prev {
+				t.Fatalf("GET / quick-keys grid order broken at %q (issue #177)", anchor)
+			}
+			prev = at
+		}
+	}
 	for _, forbidden := range []string{
 		`onclick="toggleQuickKeysPanel`,
 		`onclick="sendQuickKey`,
@@ -2240,20 +2285,44 @@ func TestQuickKeysAnchors(t *testing.T) {
 	// Visibility derives from the .open class only.
 	assertRuleDecl("#quick-keys-panel.open", "#quick-keys-panel.open {", "display: block;")
 
-	// Grid tiers: explicit 3, narrow 2 — auto-fit/auto-fill forbidden
-	// (§3.1 警戒③).
+	// Grid: unified explicit 3 columns at every width — the finalized
+	// issue #177 layout (2026-12-25) removed the former ≤480px 2-column
+	// override, so the narrow tier inherits the default 3 columns.
+	// auto-fit/auto-fill forbidden (§3.1 警戒③).
 	assertRuleDecl(".quick-keys-grid", "\n            .quick-keys-grid {\n", "grid-template-columns: repeat(3, 1fr);")
-	narrowAt := strings.Index(css, "@media (max-width: 480px) {")
-	if narrowAt < 0 {
-		t.Fatal("GET / lost the narrow-tier quick-keys grid block (quick keys)")
+	for offset := 0; ; {
+		at := strings.Index(css[offset:], "@media (max-width: 480px) {")
+		if at < 0 {
+			break
+		}
+		start := offset + at
+		end := strings.Index(css[start:], "\n            }")
+		if end < 0 {
+			t.Fatalf("GET / narrow-tier block at offset %d has no closing brace (quick keys)", start)
+		}
+		if strings.Contains(css[start:start+end], ".quick-keys-grid") {
+			t.Fatal("GET / narrow tier must not override the quick-keys grid — all tiers inherit 3 columns (quick keys)")
+		}
+		offset = start + end + 1
 	}
-	narrowEnd := strings.Index(css[narrowAt:], "\n            }")
-	if !strings.Contains(css[narrowAt:narrowAt+narrowEnd], "repeat(2, 1fr)") {
-		t.Fatal("GET / narrow tier should drop the quick-keys grid to 2 columns (quick keys)")
+	if n := strings.Count(css, "\n            .quick-keys-grid {\n"); n != 1 {
+		t.Fatalf("GET / quick-keys grid should have exactly one (default 3-column) rule — narrow tier inherits it, got %d (quick keys)", n)
+	}
+	// Format-agnostic guard, scoped to the quick-keys CSS region (the
+	// #quick-keys-panel rule through the end of <style>, where the whole
+	// quick-keys block lives): no 2-column declaration anywhere in it,
+	// even under a non-canonical `@media(max-width:480px)` spelling.
+	// Scoped so an unrelated legitimate repeat(2, 1fr) elsewhere is untouched.
+	qkStart := strings.Index(css, "\n            #quick-keys-panel {\n")
+	if qkStart < 0 {
+		t.Fatal("GET / lost the #quick-keys-panel rule (quick keys)")
+	}
+	if strings.Contains(css[qkStart:], "repeat(2, 1fr)") {
+		t.Fatal("GET / quick-keys CSS must not declare repeat(2, 1fr) — unified 3 columns at every width (quick keys)")
 	}
 	for _, forbidden := range []string{"auto-fit", "auto-fill"} {
 		if strings.Contains(css, forbidden) {
-			t.Fatalf("GET / quick-keys grid must not use %q — column count is tiered by media query (§3.1 警戒③)", forbidden)
+			t.Fatalf("GET / quick-keys grid must not use %q — column count is fixed at 3 (§3.1 警戒③)", forbidden)
 		}
 	}
 	// Coarse pointers get the ≥44px keys (R10 convention). Anchored to the
@@ -2268,6 +2337,7 @@ func TestQuickKeysAnchors(t *testing.T) {
 		"function quickKeyBytes(key, applicationCursorKeysMode)",
 		`case "esc": return "\x1b";`,
 		`case "ctrl-c": return "\x03";`,
+		`case "ctrl-s": return "\x13";`,
 		"function deriveQuickKeysVisibility(session)",
 		"function syncQuickKeysPanel()",
 		"function ensureQuickKeysImeBinding(session)",
@@ -2310,6 +2380,7 @@ func TestQuickKeysAnchors(t *testing.T) {
 	}
 	for _, check := range []string{
 		`onpointerdown="quickKeyCopy(event)"`,
+		`id="status-bar-hint"`,
 		`onpointerdown="quickKeyPaste(event)"`,
 		// Path B wiring on the PR1 shell.
 		`onpaste="quickKeysPasteCaptured(event)"`,
@@ -2331,9 +2402,10 @@ func TestQuickKeysAnchors(t *testing.T) {
 		"function enterQuickKeysPasteFallback(session)",
 		"function quickKeysPasteCaptured(event)",
 		"function cancelQuickKeysPaste(event)",
+		"function showQuickKeysHint(msg)",
 		"function quickKeyCopy(event)",
-		"function writeQuickKeysClipboard(text)",
-		"function fallbackExecCommandCopy(text)",
+		"function writeQuickKeysClipboard(text, successMessage)",
+		"function fallbackExecCommandCopy(text, successMessage)",
 	} {
 		if !strings.Contains(bodyText, check) {
 			t.Fatalf("GET / should include the PR2 clipboard function anchor %q (issue #100 R21/R22)", check)
@@ -2432,13 +2504,42 @@ func TestQuickKeysAnchors(t *testing.T) {
 	if !strings.Contains(copyFn, "term.hasSelection()") || !strings.Contains(copyFn, "extractViewportText(term)") {
 		t.Fatal("GET / quickKeyCopy must prefer a live selection and fall back to the viewport text (issue #100 R22)")
 	}
+	// issue #177: the source is fixed synchronously in quickKeyCopy and
+	// passed as immutable context through both clipboard write paths.
+	if !strings.Contains(copyFn, `"Copied selection"`) || !strings.Contains(copyFn, `"Copied viewport"`) ||
+		!strings.Contains(copyFn, "writeQuickKeysClipboard(text, successMessage)") {
+		t.Fatal("GET / quickKeyCopy must fix Copied selection/viewport synchronously and pass it to writeQuickKeysClipboard (issue #177)")
+	}
 	writeFn := sliceJSFunction(t, bodyText, "writeQuickKeysClipboard")
-	if !strings.Contains(writeFn, "navigator.clipboard.writeText") || !strings.Contains(writeFn, "fallbackExecCommandCopy(text)") {
-		t.Fatal("GET / writeQuickKeysClipboard must write via writeText with the execCommand fallback (issue #100 R22)")
+	if !strings.Contains(writeFn, "navigator.clipboard.writeText") || !strings.Contains(writeFn, "fallbackExecCommandCopy(text, successMessage)") ||
+		!strings.Contains(writeFn, "showQuickKeysHint(successMessage)") {
+		t.Fatal("GET / writeQuickKeysClipboard must write via writeText with the execCommand fallback, keeping the passed successMessage in the Copy hint (issue #100 R22 / issue #177 T7)")
 	}
 	fallbackFn := sliceJSFunction(t, bodyText, "fallbackExecCommandCopy")
 	if !strings.Contains(fallbackFn, `document.execCommand("copy")`) {
 		t.Fatal("GET / fallbackExecCommandCopy must drive execCommand('copy') (issue #100 R22)")
+	}
+	if !strings.Contains(fallbackFn, `showQuickKeysHint(ok ? successMessage : "Copy failed")`) {
+		t.Fatal("GET / fallbackExecCommandCopy must report the passed successMessage on success and keep 'Copy failed' in the Copy hint (issue #177 T7)")
+	}
+	// Issue #177 T7: Copy feedback lives in the independent #status-bar-hint,
+	// never the Transport status — quickKeyCopy's no-terminal / skip paths
+	// and both write paths route through showQuickKeysHint, and none of
+	// them still calls updateStatus.
+	if !strings.Contains(copyFn, `showQuickKeysHint("Copy failed: no active terminal")`) ||
+		!strings.Contains(copyFn, `showQuickKeysHint("Copy skipped: nothing to copy")`) {
+		t.Fatal("GET / quickKeyCopy must report no-active-terminal and skip through showQuickKeysHint (issue #177 T7)")
+	}
+	for _, fn := range []string{copyFn, writeFn, fallbackFn} {
+		if strings.Contains(fn, "updateStatus") {
+			t.Fatal("GET / Copy feedback must not call updateStatus — Transport carries no Copy feedback (issue #177 T7)")
+		}
+	}
+	hintFn := sliceJSFunction(t, bodyText, "showQuickKeysHint")
+	if !strings.Contains(hintFn, `document.getElementById("status-bar-hint")`) ||
+		!strings.Contains(hintFn, "clearTimeout") || !strings.Contains(hintFn, "setTimeout") ||
+		!strings.Contains(hintFn, "2500") {
+		t.Fatal("GET / showQuickKeysHint must paint #status-bar-hint, clear the previous timer and auto-hide after 2500ms (issue #177 T7)")
 	}
 	// The viewport extractor reads buffer.active — the pty/TUI split is
 	// automatic, never special-cased.
