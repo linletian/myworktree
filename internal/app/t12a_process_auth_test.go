@@ -3,11 +3,10 @@ package app
 // t12a_process_auth_test.go — T12a package-wide isolation for the
 // per-process token store (PLAN §7.1 测试纪律, AGENTS.md §8):
 //
-//   - TestMain pins config's process-auth base directory to a throwaway
-//     temp root for the WHOLE package run, so every New() in this package
-//     writes <tmp>/myworktree/auth/<daemonID>.json and the real
-//     ~/.config/myworktree/auth/ is never created, read, chmodded or
-//     removed by any test here — including the hand-built fixtures.
+//   - TestMain pins config's process-auth base directory AND legacy global
+//     auth.json to throwaway paths for the WHOLE package run, so New() never
+//     creates, reads, chmods or removes real user credentials — including the
+//     hand-built fixtures and default global-token initialization.
 //   - A test that must drive a FAILURE of the store itself (unavailable
 //     base dir, read-only root) overrides the seam itself with
 //     config.SetProcessAuthConfigDirForTest and restores it before
@@ -17,6 +16,7 @@ package app
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"myworktree/internal/config"
@@ -27,9 +27,12 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic("t12a test isolation: " + err.Error())
 	}
-	restore := config.SetProcessAuthConfigDirForTest(func() (string, error) { return root, nil })
+	restoreProcess := config.SetProcessAuthConfigDirForTest(func() (string, error) { return root, nil })
+	globalPath := filepath.Join(root, "global", "auth.json")
+	restoreGlobal := config.SetPathForTest(func() (string, error) { return globalPath, nil })
 	code := m.Run()
-	restore()
+	restoreGlobal()
+	restoreProcess()
 	_ = os.RemoveAll(root)
 	os.Exit(code)
 }

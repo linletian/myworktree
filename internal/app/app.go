@@ -725,7 +725,7 @@ func newServerWithMint(cfg Config, logger *log.Logger, mint func() (string, erro
 		WorktreesDir: cfg.WorktreesDir,
 		Store:        st,
 	}
-	globalCfg, globalLoadErr := config.Load()
+	globalCfg, _ := config.Load()
 	isSecure := cfg.TLSCert != "" && cfg.TLSKey != ""
 	// Dedicated kind registry per server: registering into framework.Default
 	// would panic on the second New() in the same process (tests). The kinds
@@ -736,21 +736,21 @@ func newServerWithMint(cfg Config, logger *log.Logger, mint func() (string, erro
 
 	clientToken := cfg.ClientAuthToken
 	if !cfg.ClientAuthTokenSet {
-		if globalLoadErr != nil {
-			return nil, errGlobalAuthInit
-		}
-		clientToken = globalCfg.AuthToken
-		if clientToken == "" {
+		resolvedCfg, token, err := config.ResolveGlobalAuthToken(func() (string, error) {
 			t, err := newProcessAuthToken()
 			if err != nil {
-				return nil, errProcessAuthTokenGenerate
+				return "", errProcessAuthTokenGenerate
 			}
-			clientToken = t
-			globalCfg.AuthToken = t
-			if err := config.Save(globalCfg); err != nil {
-				return nil, errGlobalAuthInit
+			return t, nil
+		})
+		if err != nil {
+			if errors.Is(err, errProcessAuthTokenGenerate) {
+				return nil, err
 			}
+			return nil, errGlobalAuthInit
 		}
+		globalCfg = resolvedCfg
+		clientToken = token
 	}
 	if err := config.SaveProcessAuth(daemonID, clientToken); err != nil {
 		return nil, errProcessAuthInit
