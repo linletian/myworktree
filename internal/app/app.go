@@ -3215,8 +3215,10 @@ func (s *Server) stopGateRejectsTerminal(w http.ResponseWriter, id string) bool 
 
 // writeStopError maps a Manager.Stop error onto the HTTP response:
 // a stop still in progress is a structured 409 (record stays
-// stopping, background owner continues); other errors propagate
-// as 400 as before.
+// stopping, background owner continues); an invalid lifecycle
+// transition race is also a structured 409 invalid_instance_state
+// (never a bare 400 that would surface as a frontend alert). Other
+// errors (driver Kind.Stop failure, legacy not-found) stay legacy 400.
 func (s *Server) writeStopError(w http.ResponseWriter, id string, err error) {
 	// A replaced alias is 410 before any other classification: the
 	// current instance must never be stopped through the alias, and
@@ -3239,6 +3241,14 @@ func (s *Server) writeStopError(w http.ResponseWriter, id string, err error) {
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"error": "stop_in_progress", "id": id, "status": status,
 		})
+		return
+	}
+	if errors.Is(err, framework.ErrInvalidLifecycleTransition) {
+		status := ""
+		if inst, gerr := s.instanceMgr.Get(id); gerr == nil {
+			status = inst.Status
+		}
+		writeInvalidInstanceState(w, &framework.InvalidInstanceStateError{ID: id, Status: status})
 		return
 	}
 	writeErr(w, http.StatusBadRequest, err)

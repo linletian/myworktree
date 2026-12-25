@@ -828,16 +828,33 @@ func (m *Manager) Stop(id string) error {
 			// moved on; the HTTP/MCP gates own the terminal 409.
 			return nil
 		}
-		// A concurrent claimer may have committed stopping (with
-		// our intent) between our Load and Save. Re-entering
-		// stopping with the same intent is idempotent, so proceed
-		// to the shared stopOperation. A genuine initial-persist
-		// failure (record not stopping) is returned as-is: no
+		// A concurrent claimer may have committed stopping between our
+		// Load and Save. Re-entering stopping with the SAME intent is
+		// idempotent and proceeds to the shared stopOperation. A different
+		// valid persisted intent (e.g. failure_teardown racing user_stop)
+		// wins (PLAN §1.1 rule 5) and this Stop converges onto that teardown
+		// instead of failing with ErrInvalidLifecycleTransition. A genuine
+		// initial-persist failure (record not stopping) returns as-is: no
 		// signal, owner released.
 		if cur, gerr := m.Get(id); gerr == nil {
-			if st, perr := ParseStatus(cur.Status); perr == nil && st == StatusStopping &&
-				TerminationIntent(cur.TerminationIntent) == intent {
-				goto claimed
+			if st, perr := ParseStatus(cur.Status); perr == nil && st == StatusStopping {
+				curIntent := TerminationIntent(cur.TerminationIntent)
+				if curIntent == intent {
+					goto claimed
+				}
+				if !curIntent.IsValid() {
+					return m.convergeParkedStoppingExit(id)
+				}
+				// Join the already-claimed first attempt without sending
+				// retryCh; if its owner has not registered the operation
+				// yet, report bounded in-progress (structured 409).
+				if sop := m.lookupStop(id); sop != nil {
+					return m.waitFirstAttemptBounded(sop)
+				}
+				return ErrStopInProgress
+			}
+			if errors.Is(err, ErrInvalidLifecycleTransition) {
+				return &InvalidInstanceStateError{ID: id, Status: cur.Status}
 			}
 		}
 		return err

@@ -130,7 +130,27 @@ func (m *Manager) stopStartOperation(op *startOperation) error {
 		if err := m.enterStoppingOnce(op.id, op.generation, intent, ""); err != nil &&
 			!errors.Is(err, ErrLifecycleAlreadyTerminal) &&
 			!errors.Is(err, ErrStaleLifecycleGeneration) {
-			return err
+			if !errors.Is(err, ErrInvalidLifecycleTransition) {
+				return err
+			}
+			// A concurrent teardown / Stop may have committed stopping
+			// with a different valid intent while this Start cancel was
+			// in flight. Persisted intent wins: fall through to cancel
+			// and bounded-join that teardown below (never retry its
+			// failed attempt from this join). Non-stopping states and
+			// unreadable records surface a structured invalid-state 409
+			// rather than a bare ErrInvalidLifecycleTransition.
+			inst, gerr := m.Get(op.id)
+			if gerr != nil {
+				return err
+			}
+			if st, perr := ParseStatus(inst.Status); perr != nil || st != StatusStopping {
+				return &InvalidInstanceStateError{ID: op.id, Status: inst.Status}
+			}
+			if !TerminationIntent(inst.TerminationIntent).IsValid() {
+				op.cancelOp()
+				return m.convergeParkedStoppingExit(op.id)
+			}
 		}
 	}
 	op.cancelOp()
@@ -607,6 +627,24 @@ func (m *Manager) reclaimLateHandle(inst store.ManagedInstance, op *startOperati
 		if errors.Is(err, ErrLifecycleAlreadyTerminal) || errors.Is(err, ErrStaleLifecycleGeneration) {
 			op.complete(m)
 			return inst, returnErr
+		}
+		// A concurrent teardown committed stopping with a different
+		// valid intent (e.g. failure_teardown vs start_cancel) before
+		// this late handle handed over. The persisted intent wins and
+		// stopping is already durable — adopt that intent with
+		// needsPersist=false instead of spawning a stopOperation that
+		// retries an impossible mismatched-intent persist forever.
+		if errors.Is(err, ErrInvalidLifecycleTransition) {
+			if cur, gerr := m.Get(inst.ID); gerr == nil && cur.Status == StatusStopping.String() {
+				if persisted := TerminationIntent(cur.TerminationIntent); persisted.IsValid() {
+					sop, _, serr := m.ensureStopOperation(inst.ID, op.generation, handle, persisted, reason, nil, false)
+					if serr == nil {
+						_ = m.waitFirstAttempt(sop)
+					}
+					op.complete(m)
+					return inst, returnErr
+				}
+			}
 		}
 		// Persist failed: retain the handle in a stopOperation
 		// that retries the persist before any signal, so a later
