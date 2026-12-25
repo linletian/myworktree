@@ -66,6 +66,7 @@ const factory = new Function("deps", `
   ${sliceStatement(inlineScript(indexSource), "const QUICK_KEYS_PASTE_MAX_CHARS")}
   ${sliceStatement(inlineScript(indexSource), "let quickKeysPasteSession = null;")}
   ${sliceStatement(inlineScript(indexSource), "let quickKeysHintTimer = null;")}
+  ${sliceStatement(inlineScript(indexSource), "let quickKeysCopySeq = 0;")}
   ${[
     // issue #150 T03: sendQuickKeyBytes consults the SHARED availability
     // predicate before the composition queue (PLAN §2.3), so the predicate and
@@ -724,6 +725,89 @@ test("quick keys R22: quickKeyCopy prefers a live selection, falls back to the v
   assert.equal(replaceHarness.hintEl.textContent, "Copied selection", "the newer hint is the visible one");
   assert.equal(replaceHarness.hintEl.hidden, false, "the newer hint is not hidden by the replaced timer");
   assert.deepEqual(replaceHarness.statusCalls, [], "Copy feedback must not reach updateStatus (Transport)");
+
+  // PR #184: a stale async writeText callback must not overwrite a newer
+  // Copy's hint, and a stale rejection must not rescue the clipboard.
+  // writeText is driven by hand-held deferreds so resolution order is
+  // fully controlled; microtasks drain via flushMicrotasks (no timers).
+  const makeDeferred = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+  const deferreds = [];
+  const race = quickKeysHarness({
+    navigatorStub: {
+      clipboard: {
+        writeText: (t) => { race.writeCalls.push(t); const d = makeDeferred(); deferreds.push(d); return d.promise; },
+      },
+    },
+  });
+  race.writeCalls = [];
+  const raceSession = makeSession("race");
+  race.setActive(raceSession);
+  const fakeRace = fakeHintTimers();
+  const viewportBuffer = (line) => ({ active: { viewportY: 0, length: 1, getLine: () => ({ translateToString: () => line }) } });
+
+  // A: late resolve must not overwrite the newer hint.
+  raceSession.term.hasSelection = () => true;
+  raceSession.term.getSelection = () => "first selection";
+  race.api.quickKeyCopy({ preventDefault() {} }); // deferreds[0], pending
+  raceSession.term.hasSelection = () => false;
+  raceSession.term.buffer = viewportBuffer("second viewport");
+  race.api.quickKeyCopy({ preventDefault() {} }); // deferreds[1]
+  deferreds[1].resolve();
+  await flushMicrotasks();
+  assert.deepEqual(race.writeCalls, ["first selection", "second viewport"], "both writes were issued in click order");
+  assert.equal(race.hintEl.textContent, "Copied viewport", "the newer Copy's hint is shown first");
+  deferreds[0].resolve();
+  await flushMicrotasks();
+  assert.equal(race.hintEl.textContent, "Copied viewport", "a late resolve from the superseded Copy does not overwrite the newer hint");
+
+  // B: late reject must not trigger a rescue into the superseded clipboard.
+  raceSession.term.hasSelection = () => true;
+  raceSession.term.getSelection = () => "third selection";
+  race.api.quickKeyCopy({ preventDefault() {} }); // deferreds[2], pending
+  raceSession.term.hasSelection = () => false;
+  raceSession.term.buffer = viewportBuffer("fourth viewport");
+  race.api.quickKeyCopy({ preventDefault() {} }); // deferreds[3]
+  deferreds[3].resolve();
+  await flushMicrotasks();
+  assert.equal(race.hintEl.textContent, "Copied viewport", "the second Copy in scenario B wins the hint");
+  const execBeforeLateReject = race.execCalls.length;
+  const createdBeforeLateReject = race.created.length;
+  deferreds[2].reject(new Error("late denied"));
+  await flushMicrotasks();
+  assert.equal(race.execCalls.length, execBeforeLateReject, "a late rejection performs no execCommand rescue");
+  assert.equal(race.created.length, createdBeforeLateReject, "a late rejection creates no temporary textarea");
+  assert.equal(race.hintEl.textContent, "Copied viewport", "a late rejection does not disturb the newer hint");
+
+  // C1: a subsequent early-return (nothing to copy) invalidates a pending Copy.
+  raceSession.term.hasSelection = () => true;
+  raceSession.term.getSelection = () => "fifth selection";
+  race.api.quickKeyCopy({ preventDefault() {} }); // deferreds[4], pending
+  raceSession.term.hasSelection = () => false;
+  raceSession.term.buffer = viewportBuffer("");
+  race.api.quickKeyCopy({ preventDefault() {} });
+  assert.equal(race.hintEl.textContent, "Copy skipped: nothing to copy", "the empty Copy reports the skip synchronously");
+  deferreds[4].resolve();
+  await flushMicrotasks();
+  assert.equal(race.hintEl.textContent, "Copy skipped: nothing to copy", "a superseded resolve does not overwrite the skip hint");
+  assert.equal(race.execCalls.length, execBeforeLateReject, "the superseded Copy performs no rescue after a skip");
+
+  // C2: a subsequent no-active-terminal Copy invalidates a pending Copy.
+  raceSession.term.hasSelection = () => true;
+  raceSession.term.getSelection = () => "sixth selection";
+  race.api.quickKeyCopy({ preventDefault() {} }); // deferreds[5], pending
+  race.setActive(null);
+  race.api.quickKeyCopy({ preventDefault() {} });
+  assert.equal(race.hintEl.textContent, "Copy failed: no active terminal", "the no-terminal Copy reports failure synchronously");
+  deferreds[5].reject(new Error("late denied"));
+  await flushMicrotasks();
+  assert.equal(race.hintEl.textContent, "Copy failed: no active terminal", "a superseded rejection does not overwrite the failure hint");
+  assert.equal(race.execCalls.length, execBeforeLateReject, "a superseded rejection performs no rescue after a no-terminal Copy");
+  assert.equal(race.created.length, createdBeforeLateReject, "a superseded rejection creates no temporary textarea after a no-terminal Copy");
+  fakeRace.restore();
 });
 
 test("quick keys R21: the readText promise delivers to the session captured at pointerdown — an instance switch inside the window cannot misdeliver", async () => {

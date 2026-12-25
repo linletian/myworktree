@@ -5463,6 +5463,11 @@
         // (issue #177 T7). A new hint clears the previous timer so a stale
         // callback cannot hide a newer hint early.
         let quickKeysHintTimer = null;
+        // Copy generation counter (PR #184): each Copy click / direct
+        // clipboard write bumps it, so a stale async writeText callback
+        // cannot overwrite a newer Copy's hint or rescue a clipboard the
+        // user has since superseded.
+        let quickKeysCopySeq = 0;
 
         // Paste pipeline, stage 1 (§3.4): newline normalization mirroring
         // the vendored xterm's own paste handler — /\r?\n/ -> \r, a LONE
@@ -5715,6 +5720,7 @@
         // copy is not terminal input.
         function quickKeyCopy(event) {
             if (event) event.preventDefault();
+            quickKeysCopySeq++; // invalidate any in-flight async Copy, even on early-return paths below
             const session = getActiveTerminalSession();
             if (!session || !session.term) {
                 showQuickKeysHint("Copy failed: no active terminal");
@@ -5751,6 +5757,7 @@
         // silent either way — the user sees "Copy failed" (retryable);
         // registered as an accepted residual (PRD-CHANGE §7, PR #112 M-1).
         function writeQuickKeysClipboard(text, successMessage) {
+            const seq = ++quickKeysCopySeq;
             if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
                 let result;
                 try {
@@ -5760,9 +5767,9 @@
                     return;
                 }
                 Promise.resolve(result).then(() => {
-                    showQuickKeysHint(successMessage);
+                    if (seq === quickKeysCopySeq) showQuickKeysHint(successMessage);
                 }).catch(() => {
-                    fallbackExecCommandCopy(text, successMessage);
+                    if (seq === quickKeysCopySeq) fallbackExecCommandCopy(text, successMessage);
                 });
                 return;
             }
