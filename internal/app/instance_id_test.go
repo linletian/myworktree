@@ -324,19 +324,29 @@ func TestNewFailsClosedWhenTheMintFails(t *testing.T) {
 
 // TestStartRegistersPortalUnderDaemonAudience (F2) is the REAL chain: a real
 // Server (New) is really started with PortalPort > 0, and the registration file
-// the Portal writes on the registry of the isolated XDG_CONFIG_HOME must carry
-// the daemon's own audience. The negative half stops the same way the plan
+// the Portal writes on the registry under the isolated os.UserConfigDir() must
+// carry the daemon's own audience. The negative half stops the same way the plan
 // requires: with no audience there is no Portal and no registration file, while
 // the main listener is not the thing being refused (§2.5 第 11 条).
 //
-// XDG_CONFIG_HOME is redirected to a temp dir, which isolates BOTH the Portal
-// registry (os.UserConfigDir()/myworktree/portal) and the daemon's project
-// data dir (userProjectDataDir uses the same base), so no real daemon state,
-// registry entry or auth token is read or written (AGENTS.md §8).
+// HOME and XDG_CONFIG_HOME are redirected to temp dirs (HOME is what darwin's
+// os.UserConfigDir reads), which isolates BOTH the Portal registry
+// (os.UserConfigDir()/myworktree/portal) and the daemon's project data dir
+// (userProjectDataDir uses the same base), so no real daemon state, registry
+// entry or auth token is read or written (AGENTS.md §8).
 func TestStartRegistersPortalUnderDaemonAudience(t *testing.T) {
-	configHome := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", configHome)
-	registryDir := filepath.Join(configHome, "myworktree", "portal")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "xdg-data"))
+	base, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatalf("UserConfigDir: %v", err)
+	}
+	registryDir := filepath.Join(base, "myworktree", "portal")
+	if !strings.HasPrefix(registryDir, home+string(os.PathSeparator)) {
+		t.Fatalf("registry dir %q is outside temp HOME %q", registryDir, home)
+	}
 
 	portalPort := freeTCPPortForTest(t)
 	srv, err := New(Config{ListenAddr: "127.0.0.1:0", ClientAuthToken: "test-token", ClientAuthTokenSet: true, PortalPort: portalPort}, log.New(io.Discard, "", 0))

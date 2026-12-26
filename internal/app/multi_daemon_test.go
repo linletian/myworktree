@@ -24,9 +24,10 @@ package app
 // Credentials (T12a): ONE synthetic master token for both daemons, seeded
 // via ClientAuthToken(+Set) so EACH daemon writes it into its OWN
 // per-process token file (TestMain's temp root; AGENTS §8 — the real
-// ~/.config is never read or written; XDG_CONFIG_HOME/XDG_DATA_HOME are
-// redirected to a temp dir, which isolates the daemon data dir AND the Portal
-// registry). OpencodeAuthToken is a DECOY that no client gate reads
+// user config dir is never read or written; HOME and XDG_CONFIG_HOME /
+// XDG_DATA_HOME are redirected to temp dirs, which on both macOS and Linux
+// isolates the daemon data dir AND the Portal registry). OpencodeAuthToken
+// is a DECOY that no client gate reads
 // (§2.3 第 1 条). Neither Config credential nor the legacy global auth.json
 // is a gate source any more.
 // No cookie value, lease value or token ever reaches a failure message: names,
@@ -51,6 +52,8 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -372,11 +375,20 @@ type t52Env struct {
 func t52EnvFor(t *testing.T) *t52Env {
 	t.Helper()
 	ip := t52BindIP(t)
-	// Isolate the daemon data dir AND the Portal registry (AGENTS §8): the
-	// real ~/.config is never touched.
+	// Isolate the daemon data dir AND the Portal registry on macOS
+	// ($HOME/Library/Application Support) and Linux (XDG_CONFIG_HOME) alike
+	// (AGENTS §8): the real user config dir is never touched.
 	home := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", home)
-	t.Setenv("XDG_DATA_HOME", home)
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "xdg-data"))
+	configBase, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatalf("UserConfigDir: %v", err)
+	}
+	if !strings.HasPrefix(configBase, home+string(os.PathSeparator)) {
+		t.Fatalf("user config dir %q is outside temp HOME %q", configBase, home)
+	}
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		t.Fatalf("cookiejar: %v", err)

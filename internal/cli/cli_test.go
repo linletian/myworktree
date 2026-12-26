@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"myworktree/internal/store"
@@ -109,7 +110,7 @@ func captureStdin(t *testing.T, input string) (restore func()) {
 }
 
 // setupWorktreeDeleteCLI builds a real git repo with one registered managed
-// worktree and points the CLI at it (cwd + XDG_CONFIG_HOME), returning the
+// worktree and points the CLI at it (cwd + HOME/XDG_CONFIG_HOME), returning the
 // worktree path. The delete subcommand shells out to git, so only a real
 // repo exercises it honestly.
 func setupWorktreeDeleteCLI(t *testing.T) string {
@@ -117,6 +118,10 @@ func setupWorktreeDeleteCLI(t *testing.T) string {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is required")
 	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "xdg-data"))
 	repo := t.TempDir()
 	// macOS: t.TempDir() lives under /var, a symlink to /private/var, while
 	// the CLI resolves the repo through `git rev-parse --show-toplevel`
@@ -149,10 +154,12 @@ func setupWorktreeDeleteCLI(t *testing.T) string {
 	wtPath := filepath.Join(wtDir, "wt")
 	runGitCLI("worktree", "add", wtPath, "-b", "wt-branch")
 
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	dataDir, err := projectDataDir(repo)
 	if err != nil {
 		t.Fatalf("projectDataDir: %v", err)
+	}
+	if !strings.HasPrefix(dataDir, home+string(os.PathSeparator)) {
+		t.Fatalf("data dir %q is outside temp HOME %q", dataDir, home)
 	}
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		t.Fatalf("mkdir dataDir: %v", err)
