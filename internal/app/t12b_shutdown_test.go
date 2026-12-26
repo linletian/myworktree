@@ -18,9 +18,10 @@ package app
 //   5. A failed Start rolls the poller back and removes this daemon's own file.
 //
 // Fixtures use synthetic tokens and the package-pinned temp process-auth root
-// (TestMain in t12a_process_auth_test.go); the real user config dir is never
-// read or written. Failure reports print lengths/abbreviations, never token
-// values (AGENTS.md §9).
+// (TestMain in t12a_process_auth_test.go); t12bNewServer also redirects
+// HOME/XDG_CONFIG_HOME to a temp dir so os.UserConfigDir()-derived project data
+// dirs stay off the real user config dir. Failure reports print lengths or
+// abbreviations, never token values (AGENTS.md §9).
 //
 // The servers that need a stream to shut down against are assembled the way
 // Start() assembles them — the production mux from registerAPIs, the production
@@ -120,10 +121,32 @@ func t12bAssertSame(t *testing.T, before, after t12bSnap, label string) {
 // t12bNewServer is the production entry point with a recording logger.
 func t12bNewServer(t *testing.T, cfg Config) (*Server, *lockedLogBuffer) {
 	t.Helper()
+	// os.UserConfigDir() reads HOME on darwin (ignoring XDG_CONFIG_HOME), while
+	// TestMain pins only token paths; isolate HOME/XDG_* before New/Start so
+	// dataDir (state.json/server.json) never lands in the real config root.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "xdg-data"))
+	base, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatalf("UserConfigDir: %v", err)
+	}
+	if !strings.HasPrefix(base, home+string(os.PathSeparator)) {
+		t.Fatalf("user config dir %q is outside temp HOME %q", base, home)
+	}
 	out := &lockedLogBuffer{}
 	srv, err := New(cfg, log.New(out, "", 0))
 	if err != nil {
 		t.Fatalf("New(): %v", err)
+	}
+	if !strings.HasPrefix(srv.dataDir, home+string(os.PathSeparator)) {
+		// Reap New()'s only goroutine (dsh session watch) without Shutdown,
+		// which could write state to the unexpected dataDir above.
+		if srv.dshWatch != nil {
+			srv.dshWatch.Stop()
+		}
+		t.Fatalf("server data dir %q is outside temp HOME %q", srv.dataDir, home)
 	}
 	t.Cleanup(srv.Shutdown)
 	return srv, out

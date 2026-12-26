@@ -186,6 +186,12 @@ type Portal struct {
 	// merely unlikely to be observed but structurally invisible, which is what
 	// makes the pre-spawn override a knob instead of a race (issue #131).
 	heartbeatInterval time.Duration
+	// wrapHandler is an optional pre-Start test seam wrapping the portal mux in
+	// newServer (issue #194). Production leaves it nil. It obeys the same
+	// discipline as shutdownTimeout: a test writes it only before Start, and
+	// newServer reads it once on the claimer goroutine spawned by Start (so
+	// Start happens-before the read) before srv.Serve begins.
+	wrapHandler func(http.Handler) http.Handler
 }
 
 type registration struct {
@@ -480,8 +486,12 @@ func (p *Portal) newServer() *http.Server {
 	mux.HandleFunc("/api/portal-status", p.handlePortalStatus)
 	mux.HandleFunc("/api/logout", p.handleLogout)
 
+	var handler http.Handler = mux
+	if p.wrapHandler != nil {
+		handler = p.wrapHandler(handler)
+	}
 	return &http.Server{
-		Handler: mux,
+		Handler: handler,
 	}
 }
 
