@@ -80,21 +80,58 @@ jobs:
       - name: Run tests with race detector (app + ws + dsh_web)
         run: go test -race -count=1 ./internal/app/ ./internal/ws/ ./internal/instance/dsh_web/
 
-      # ttymetrics only affects internal/app. All ttyMetricsBuild-specific
+      # ttymetrics only affects internal/app. Explicit tag-gated behavior
       # tests (file-level //go:build and runtime !ttyMetricsBuild skips) are
-      # named TestTTYMetrics*, and the !ttymetrics tests already ran above.
-      # -run filters execution only, so the whole tagged test binary still
-      # compiles; internal/ws has no ttymetrics files and is not re-run.
+      # named TestTTYMetrics*; untagged tests already ran untagged above and
+      # are intentionally not re-run on the tagged binary here. -run filters
+      # execution only, so the whole tagged test binary still compiles and
+      # internal/ws (no ttymetrics files) is not re-run. `go test -run` exits
+      # 0 on zero matches, so guard non-zero execution with PASS floors.
       - name: Run ttymetrics tag tests (app)
-        run: go test -v -count=1 -tags ttymetrics -run '^TestTTYMetrics' ./internal/app/
+        run: |
+          set -euo pipefail
+          rc=0
+          out="$(go test -v -count=1 -tags ttymetrics -run '^TestTTYMetrics' ./internal/app/ 2>&1)" || rc=$?
+          printf '%s\n' "$out"
+          if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          if grep -q '\[no tests to run\]' <<<"$out"; then
+            echo "ttymetrics tag step matched zero tests"
+            exit 1
+          fi
+          passed="$(grep -c '^--- PASS: ' <<<"$out" || true)"
+          if [ "$passed" -lt 10 ]; then
+            echo "expected at least 10 passing ttymetrics tag tests, got $passed"
+            exit 1
+          fi
 
-      # viewportdebug affects internal/app and internal/ui; both use the
-      # TestViewportDebug* prefix for tag-on tests, while the !viewportdebug
-      # 404 / no-asset tests already ran in `go test ./...` above.
+      # viewportdebug tag-on tests use TestViewportDebug* in app and ui;
+      # !viewportdebug 404 / no-asset tests already ran untagged above and
+      # are not re-run on the tagged binaries here. UI floor is 2 (the two
+      # tag-on tests; the untagged JS wrapper with the same prefix may also run).
       - name: Run viewportdebug tag tests (app + ui)
         run: |
-          go test -v -count=1 -tags viewportdebug -run '^TestViewportDebug' ./internal/app/
-          go test -v -count=1 -tags viewportdebug -run '^TestViewportDebug' ./internal/ui/
+          set -euo pipefail
+          run_tag_tests() {
+            local min_pass="$1" pkg="$2" rc=0 out passed
+            out="$(go test -v -count=1 -tags viewportdebug -run '^TestViewportDebug' "$pkg" 2>&1)" || rc=$?
+            printf '%s\n' "$out"
+            if [ "$rc" -ne 0 ]; then
+              exit "$rc"
+            fi
+            if grep -q '\[no tests to run\]' <<<"$out"; then
+              echo "viewportdebug tag step matched zero tests in $pkg"
+              exit 1
+            fi
+            passed="$(grep -c '^--- PASS: ' <<<"$out" || true)"
+            if [ "$passed" -lt "$min_pass" ]; then
+              echo "expected at least $min_pass passing viewportdebug tag tests in $pkg, got $passed"
+              exit 1
+            fi
+          }
+          run_tag_tests 13 ./internal/app/
+          run_tag_tests 2 ./internal/ui/
 
       - name: Build binaries
         run: |
