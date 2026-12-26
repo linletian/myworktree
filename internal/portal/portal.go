@@ -127,7 +127,11 @@ type Config struct {
 	// audience is fixed by the issuer's Server, never by a registry row, port
 	// or browser input; ordinary portal renewal never calls it. Production
 	// always wires it; nil leaves unwired hand-built fixtures on the portal
-	// lease alone. A false return never blocks the 200 login response.
+	// lease alone. masterToken is the verified raw holder master token: an
+	// implementation must use it only to mint this daemon's main lease and
+	// must never log, persist, echo or otherwise expose it or the minted lease.
+	// A false return never blocks the 200 login response or changes its body;
+	// handleAuth logs one static token-free warning when it sees false.
 	IssueSelfMainLease func(w http.ResponseWriter, r *http.Request, masterToken string) bool
 }
 
@@ -1172,11 +1176,16 @@ func (p *Portal) handleAuth(w http.ResponseWriter, r *http.Request) {
 	// daemon's fixed 24h main lease so self Open needs no second token prompt.
 	// Neither cookie carries the master token, neither issuer runs on failed
 	// logins, and no dsh or external-daemon lease is minted here. The main lease
-	// is fixed at mint and is NOT renewed by refreshAuthCookie below. A mint
-	// failure changes neither the 200 nor the JSON body (never-blocks rule).
+	// is fixed at mint and is NOT renewed by refreshAuthCookie below. Both
+	// issuers receive the SAME verified non-empty master and authn.MaxLeaseTTL,
+	// and portalConfig binds p.instanceID == s.daemonID, so their token and
+	// audience guards pass or fail together in production (never-blocks rule:
+	// a mint failure changes neither the 200 nor the JSON body). On a false
+	// self-main callback return, log one static warning so even a callback
+	// implementation that logs nothing itself cannot fail silently.
 	p.issuePortalLease(w, r, master)
-	if p.cfg.IssueSelfMainLease != nil {
-		p.cfg.IssueSelfMainLease(w, r, master)
+	if p.cfg.IssueSelfMainLease != nil && !p.cfg.IssueSelfMainLease(w, r, master) {
+		log.Printf("[portal] warning: self main lease not issued")
 	}
 
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})

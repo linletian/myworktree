@@ -1760,7 +1760,7 @@ Errors:
 - `429`: Rate limit exceeded
 - `503`: Current auth-token state is unavailable (including a configuration read failure); Portal does not fall back to a startup/last-success token to issue a session.
 
-Failed `/api/auth` responses emit **no `Set-Cookie` headers** (no portal, main or dsh lease). If the self main issuer itself fails to mint on an otherwise successful login, the `200 {"status":"ok"}` response and portal lease are still returned without the new main lease.
+Failed `/api/auth` responses emit **no `Set-Cookie` headers** (no portal, main or dsh lease). If the self main issuer itself fails to mint on an otherwise successful login, the `200 {"status":"ok"}` response and portal lease are still returned without the new main lease. When the callback returns `false` (including an implementation that logs nothing itself), `handleAuth` also emits one static token-free warning (`[portal] warning: self main lease not issued`); callback implementations must never log, persist, echo or otherwise expose `masterToken` or the minted lease.
 
 ### List instances
 `GET /api/list`

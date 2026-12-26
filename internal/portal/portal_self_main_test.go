@@ -1,10 +1,13 @@
 package portal
 
 import (
+	"bytes"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +28,36 @@ func i189CookieByPurpose(t *testing.T, p *Portal, purpose authn.Purpose, rec *ht
 	return nil
 }
 
+type i189LockedLogBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *i189LockedLogBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *i189LockedLogBuf) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
+func (b *i189LockedLogBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// Test double for the injected callback seam ONLY: these portal-package tests
+// use it to assert when/if handleAuth calls the callback, with which master and
+// how often. It restates cookie attributes locally — its attribute assertions
+// do NOT cover production authIssueMainLease cookies, whose names/attributes/
+// expiry are pinned against the real issuer by internal/app tests
+// (TestPortalConfigSelfMainIssuerBindingAndSourcePin and
+// TestPortalSelfMainSingleLoginAndExternalAuth).
 func i189SelfMainIssuer(p *Portal, clock *fakeClock, calls *int, wantMaster string, failMint bool) func(http.ResponseWriter, *http.Request, string) bool {
 	return func(w http.ResponseWriter, r *http.Request, master string) bool {
 		(*calls)++
@@ -245,6 +278,95 @@ func TestPortalSelfMainMintFailureStillReturns200WithPortalLease(t *testing.T) {
 	}
 	if i189CookieByPurpose(t, p, authn.PurposePortal, rec) == nil || i189CookieByPurpose(t, p, authn.PurposeMain, rec) != nil {
 		t.Fatalf("expected portal lease without main lease on main mint failure: %v", cookieDigest(rec))
+	}
+}
+
+func TestPortalSelfMainFalseReturnLogsStaticWarning(t *testing.T) {
+	lb := &i189LockedLogBuf{}
+	origOut := log.Writer()
+	origFlags := log.Flags()
+	t.Cleanup(func() {
+		log.SetOutput(origOut)
+		log.SetFlags(origFlags)
+	})
+	log.SetFlags(0)
+	log.SetOutput(lb)
+
+	const master = "i189-silent-cb-master-0123456789"
+	clock := &fakeClock{now: time.Date(2026, 12, 26, 3, 30, 0, 0, time.UTC)}
+
+	// A pluggable callback that returns false without logging or planting a
+	// cookie: handleAuth itself must emit one static, token-free warning.
+	calls := 0
+	p := newTestPortal(Config{
+		PortalPort:  12455,
+		RegistryDir: t.TempDir(),
+		ClientToken: staticTokenBridge(master),
+		LeaseClock:  clock.source(),
+	})
+	p.cfg.IssueSelfMainLease = func(http.ResponseWriter, *http.Request, string) bool {
+		calls++
+		return false
+	}
+	rec := portalLogin(t, p, master)
+	if rec.Code != http.StatusOK || calls != 1 {
+		t.Fatalf("silent false callback must keep 200 and run once: status=%d calls=%d", rec.Code, calls)
+	}
+	pc := i189CookieByPurpose(t, p, authn.PurposePortal, rec)
+	if pc == nil || i189CookieByPurpose(t, p, authn.PurposeMain, rec) != nil {
+		t.Fatalf("silent false callback cookie shape wrong: %v", cookieDigest(rec))
+	}
+	const warnLine = "[portal] warning: self main lease not issued"
+	logged := lb.String()
+	if strings.Count(logged, warnLine) != 1 {
+		t.Fatalf("expected exactly one self-main warning line, got count=%d", strings.Count(logged, warnLine))
+	}
+	if strings.Contains(logged, master) || strings.Contains(logged, pc.Value) {
+		t.Fatal("warning log leaks master token or portal lease value")
+	}
+
+	// A true callback result must NOT emit the warning.
+	lb.Reset()
+	p2 := newTestPortal(Config{
+		PortalPort:  12456,
+		RegistryDir: t.TempDir(),
+		ClientToken: staticTokenBridge(master),
+		LeaseClock:  clock.source(),
+	})
+	p2.cfg.IssueSelfMainLease = i189SelfMainIssuer(p2, clock, new(int), master, false)
+	recOK := portalLogin(t, p2, master)
+	if recOK.Code != http.StatusOK || i189CookieByPurpose(t, p2, authn.PurposeMain, recOK) == nil {
+		t.Fatalf("control login with succeeding callback failed: status=%d cookies=%v", recOK.Code, cookieDigest(recOK))
+	}
+	if strings.Contains(lb.String(), warnLine) {
+		t.Fatal("successful self-main callback emitted the failure warning")
+	}
+}
+
+func TestPortalSelfMainProductionIssuersShareFailureGuards(t *testing.T) {
+	// Production handleAuth passes the SAME verified non-empty master string
+	// and authn.MaxLeaseTTL to issuePortalLease and s.authIssueMainLease, and
+	// portalConfig binds p.instanceID == s.daemonID (pinned by internal/app's
+	// TestPortalConfigSelfMainIssuerBindingAndSourcePin). Both issuers guard on
+	// IsTokenEmpty, audience validity (CookieName/validateAudience) and the
+	// fixed TTL, so their failure predicates are identical on those inputs.
+	// Pin that these guards never diverge by purpose; deliberately do NOT pin
+	// divergent fake-issuer output ("portal failed yet main cookie planted")
+	// as a desired product state.
+	for _, tok := range []string{"", " ", "\t\n", "valid-master-1", "  padded-token  "} {
+		if authn.IsTokenEmpty(tok) != (strings.TrimSpace(tok) == "") {
+			t.Fatalf("IsTokenEmpty diverges from handleAuth TrimSpace check (token len=%d)", len(tok))
+		}
+	}
+	if !authn.ValidPurpose(authn.PurposePortal) || !authn.ValidPurpose(authn.PurposeMain) {
+		t.Fatal("portal and main must both be ValidPurpose")
+	}
+	for _, aud := range []string{"", "   ", "has space", "bad/aud", "bad\naud", fixturePortalID()} {
+		_, pErr := authn.CookieName(authn.PurposePortal, aud)
+		_, mErr := authn.CookieName(authn.PurposeMain, aud)
+		if (pErr == nil) != (mErr == nil) {
+			t.Fatalf("CookieName audience validity differs by purpose (audience len=%d)", len(aud))
+		}
 	}
 }
 
