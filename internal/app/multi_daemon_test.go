@@ -406,6 +406,11 @@ func t52EnvFor(t *testing.T) *t52Env {
 	}
 	e.a = t52StartDaemon(t, "A", ip)
 	e.b = t52StartDaemon(t, "B", ip)
+	for _, d := range []*t52Daemon{e.a, e.b} {
+		if !strings.HasPrefix(d.srv.dataDir, home+string(os.PathSeparator)) {
+			t.Fatalf("daemon %s data dir %q is outside temp HOME %q", d.name, d.srv.dataDir, home)
+		}
+	}
 	if e.a.id == e.b.id {
 		t.Fatal("two Servers in one process share an audience (T28 baseline broken)")
 	}

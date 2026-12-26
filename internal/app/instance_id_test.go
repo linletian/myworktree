@@ -353,6 +353,9 @@ func TestStartRegistersPortalUnderDaemonAudience(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New(): %v", err)
 	}
+	if !strings.HasPrefix(srv.dataDir, home+string(os.PathSeparator)) {
+		t.Fatalf("server data dir %q is outside temp HOME %q", srv.dataDir, home)
+	}
 	t.Cleanup(srv.Shutdown)
 
 	if _, err := srv.Start(); err != nil {
