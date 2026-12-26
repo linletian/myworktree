@@ -4139,3 +4139,45 @@ func TestHeaderButtonBusyAnchors(t *testing.T) {
 		t.Fatal("restartOperation must call markStartSpawnDone right after the pending-current guard and before await refresh()")
 	}
 }
+
+// TestWorktreeButtonBusyAnchors pins the static PR3 button-busy-ux anchors on
+// the served HTML/JS: explicit submit ids and data-import-key for source-
+// matched busy projection, shared runWithButtonBusy lock helper, L1 dialog
+// close-busy guard and 15s import scan budget. Behavioral assertions live in
+// testdata/button_busy_ux.test.mjs and TestWorktreeDirtyDeleteDialog stays as-is.
+func TestWorktreeButtonBusyAnchors(t *testing.T) {
+	bodyText := fetchIndexHTML(t)
+	for _, anchor := range []string{
+		`id="wt-create-submit" onclick="doCreateWorktree()"`,
+		`id="wt-import-submit" data-import-key="manual" onclick="doImportWorktree()"`,
+		"const buttonBusyRuns = new Map();",
+		"const IMPORT_SCAN_TIMEOUT_MS = 15000;",
+		"function runWithButtonBusy(key, options, task)",
+		"function syncImportButtonsBusy()",
+		"function syncL1DialogCloseBusy(dialogId, busy, isBusyNow)",
+	} {
+		if !strings.Contains(bodyText, anchor) {
+			t.Fatalf("GET / missing PR3 button busy anchor %q", anchor)
+		}
+	}
+	omStart := strings.Index(bodyText, "async function openModal(")
+	omEndRel := strings.Index(bodyText[omStart:], "\n        function closeModal(")
+	if omStart < 0 || omEndRel < 0 {
+		t.Fatal("openModal slice boundaries not found")
+	}
+	om := stripJSComments(bodyText[omStart : omStart+omEndRel])
+	importAt := strings.Index(om, "if (id === 'modal-import-wt')")
+	createAt := strings.Index(om, "if (id === 'modal-create-wt')")
+	if createAt < 0 || importAt < createAt {
+		t.Fatal("modal-create-wt and modal-import-wt branches not found in expected order")
+	}
+	if strings.Contains(om[:importAt], "el.open") {
+		t.Fatal("generic openModal must not apply an el.open early-return outside modal-import-wt")
+	}
+	importBranch := om[importAt:]
+	showAt := strings.Index(importBranch, "el.showModal()")
+	scanAt := strings.Index(importBranch, `await api("/api/worktrees/unmanaged"`)
+	if showAt < 0 || scanAt < 0 || showAt > scanAt {
+		t.Fatal("modal-import-wt must call el.showModal() before awaiting the unmanaged scan")
+	}
+}

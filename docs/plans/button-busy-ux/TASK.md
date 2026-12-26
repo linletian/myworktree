@@ -14,7 +14,7 @@
 | 项 | 当前记录 |
 |---|---|
 | 分支与基线 | `feature/button-busy-ux`，从 `develop` `8ab6755` 切出；切分支前工作树干净 |
-| 当前进展 | 计划/设计提交：初始计划 `c9237d9`、v2 定稿 + T04 正式设计归档纯文档原子提交 `e0c18b7`（25 文件，0 产品代码/测试/主文档改动）。T03 owner APPROVE、T04 正式归档 `ui/button-busy-ux/` 并同步 `ui/sidebar-states.figcraft` 的 `desktop-action-states` 与 `ui/README.md`，Phase 0 已关闭。**T10（PR1 顶栏 v2 纯按钮状态机）已完成实现、测试与主文档 D1（仅 PR1）/D2/D4/D6（§5.9 实例部分）/D7（PR1 条目）并全包测试全绿**，随本次 PR1 原子提交落地；T11（PR2）解锁。所有 push 与建 PR 仍按 owner 指令等全部代码实现 + 独立 sub-agent 评审 APPROVE 后统一执行 |
+| 当前进展 | 计划/设计提交：`c9237d9`（初始计划）、`e0c18b7`（v2 定稿 + T04 `ui/` 正式设计归档，Phase 0 关闭）。产品切片本地原子提交（尚未 push）：PR1 `bdb8917`（顶栏 v2 纯按钮状态机，T10 DONE）、PR2 `b5b226e`（Start modal `aria-busy` 与 DSH missing busy，T11 DONE）。**PR3（T12 Worktree/Import/Delete/Force delete/tags 铅笔 busy/防重/超时对账）已完成实现、测试与主文档 D1/D5/D6/D7 并全包测试全绿**，随本次 PR3 原子提交落地；T13（PR4）解锁。按 owner 指令，代码全部实现后自调 sub-agent 独立评审修订至 APPROVE，再提交推送并创建到 `develop` 的 PR |
 | 本机 FigCraft 状态（已就绪） | owner 确认已安装 App 后定位到内置 CLI：`/Applications/FigCraft.app/Contents/MacOS/figcraft-cli`（不在 `PATH` 中），版本 `figcraft-cli 0.21.0`。本机用户自己的 `FigCraft` GUI 正在运行：所有自动化显式用 `mcp --headless` 或独立 CLI 子命令，不 `--attach`、不干扰该窗口 |
 | 已跑基线验证（起草前评估阶段） | `node --test internal/ui/testdata/instance_actions.test.mjs internal/ui/testdata/web_lifecycle.test.mjs`：64 pass / 0 fail / 0 skip（起草基线 `develop` 上实跑，证明现状测试全绿）。计划文档写完后未重跑代码测试（未改代码） |
 
@@ -45,7 +45,7 @@
 | T04 | 正式设计归档 `ui/`、同步 `sidebar-states.figcraft` 动作页与漂移 PNG、`ui/README.md`、正式路径终验 | Phase 0 | T03 | **DONE**（2026-12-26） |
 | T10 | PR1：顶栏实例按钮单点投影、busy spinner、`starting/stopping` 交接与主文档 | PR1 | T04（已 DONE） | **DONE**（2026-12-26，测试与主文档全绿） |
 | T11 | PR2：Start modal `Start` 与 DSH missing busy 一致化 | PR2 | T10（已 DONE） | **DONE**（2026-12-26，测试与主文档全绿） |
-| T12 | PR3：Worktree 与模板目录按钮 busy/防重/超时对账 | PR3 | T11 | PENDING |
+| T12 | PR3：Worktree 与模板目录按钮 busy/防重/超时对账 | PR3 | T11（已 DONE） | **DONE**（2026-12-26，测试与主文档全绿） |
 | T13 | PR4：LLM、Open Terminal/Finder 补齐与 replacement `Retry` | PR4 | T12 | PENDING |
 | T14 | PR5（条件项）：终端 `Refresh & Scroll to Bottom` busy | 条件 | O4 已确认不纳入 | **EXCLUDED**（owner 2026-12-26 确认） |
 | T20 | 主文档、设计真源/PNG、代码与 CHANGELOG 一致性终核（含 D8 README 核对复核） | 终验 | T10、T11、T12、T13 | PENDING |
@@ -226,7 +226,7 @@
     4. 文档/CHANGELOG 写入前 `go test ./internal/ui -count=1` 全绿（22.154s）；写入后计数守卫/锚点/`TestWebLifecycleHandling` 聚焦复核 `ok`（5.135s），收尾单包 `go test ./internal/ui -count=1` 再次全绿 `ok`（22.529s）。
   - **隐私与提交**：按 §9 对 staged 新增行与 commit message 扫描 0 命中后独立原子提交（本地提交，push/PR 待全部 PR 完成且独立评审 APPROVE 后统一执行）。 — PR3：Worktree 与模板目录按钮 busy
 
-- **状态**：`PENDING`（依赖 T11）
+- **状态**：`DONE`（2026-12-26 实现与验证完成；随 PR3 独立原子提交落地）
 - **允许文件**：
   - `internal/ui/static/index.html`
   - `internal/ui/testdata/button_busy_ux.test.mjs`（追加）
@@ -247,6 +247,16 @@
   2. `go test ./internal/ui -run '^(TestButtonBusyUXHandling|TestWorktreeDirtyDeleteDialog|TestSidebarWTRenameJS|TestIndexHTMLCoversSessionLifecycle|TestUICopyIsEnglishOnly|TestIndexHTMLInlineScriptIsIndented|TestTouchInteractionAnchors)$' -count=1`
   3. 收尾 `go test ./internal/ui -count=1`。
 - **完成判据**：测试全绿；HTML/文档同步 PR3 范围；本卡记录证据；若用户要求提交则独立原子提交 + 隐私扫描。
+
+- **完成记录（2026-12-26，全部实跑）**：
+  - **实现（全部在 `internal/ui/static/index.html`）**：`loadingActions` 旁新增 `buttonBusyRuns = new Map()`、`IMPORT_SCAN_TIMEOUT_MS = 15000` 与单条 `let` 语句声明 `importScanSeq/importScanController/importCloseBound/importBusySource`；新增 `runWithButtonBusy`（同步取锁 + 同步 `notify`、同 key 返回 `existing.promise`、10s/15s/30s `AbortController` 超时、`finally` 校验 `buttonBusyRuns.get(key) === run && run.token === token` 才删锁、分离 `finish.catch` 防未处理拒绝噪声但保留原 promise 结果）、`isButtonBusyTimeoutOrNetwork`、`buttonBusyUncertainMessage`（英文对账提示）、`isL1DialogCloseButton`/`syncL1DialogCloseBusy`（只匹配本弹窗 Cancel 与 `.modal-close-btn`，一次绑定 `_l1BusyCancelBound` `cancel` 监听按 `isBusyNow()` `preventDefault()`；AI Generate/LLM Settings 不在选择内）、`safeRenderSidebarForBusy`（`!state.renamingWT` 守卫）、`syncCreateBusy`/`syncImportButtonsBusy`。`openModal` 仅在 `modal-import-wt` 分支做 `if (el.open) return`，先 `display='block'`+`'Scanning...'`+同步 `el.showModal()` 再 `await api(..., {signal})`，`close` 监听一次绑定递增 seq 并 abort controller，`Error:` 经真实 `escapeHtml` 转义；通用 `openModal` 顶部无 `el.open` 守卫。`doCreateWorktree`/`doImportWorktree`/`deleteWorktree` 非幂等超时/无 `status` 先 `try { await refresh(); } catch (_) {}` 再英文 `alert`，不重发 POST；明确 HTTP 错误与 `worktree_dirty` 原分支保留（锚点 `e.body.error === "worktree_dirty"`、`showWorktreeDirtyDialog(id, e.body)`、`res.ignored_destroyed > 0` 原样）。Dirty `Force delete` 保留所有 `TestWorktreeDirtyDeleteDialog` 子串锚点、busy 保留长文案只加 `aria-busy`/disabled 与 CSS spinner，原 dirty `cancel` 监听加 `if (loadingActions.has("wt-force-delete")) return;` 防 `dirtyDeleteID` 被清（同时保留 `.addEventListener('cancel', () => {` 字面锚点），超时分支写 `errorEl` 英文对账提示并 refresh。`openTagsDir` 改 `tags-open` 锁 + 10s 超时 + `.loading`/`aria-busy`/铅笔 SVG 与 `.spinner` 互换（缓存恢复精确原串），原 `alert("Failed to open tags directory: " + e.message)` 与 `console.error` 保留。`renderSidebar` 行尾 `✕` 在 active 行且锁在飞时换 18×18 盒内 12×12 `.spinner` + `aria-busy="true"`，非 active 行仍无 `✕`，`shortcuts`（Open Terminal/Finder）span 模板未加 `aria-busy`（留 PR4），`openTerminal`/`openFinder` 代码 0 改动。
+  - **守卫兼容发现与处理（未改钉值测试）**：首轮全包 `go test ./internal/ui` 抓到 `TestSidebarWorktreeRenameAnchors` 钉 `index.html` 中字面量 `!== id) return;` 恰好 3 处——我们 `forceDeleteDirtyWorktree` 新写的 `if (dirtyDeleteID !== id) return;` 使计数变 4。按“不改测试守卫迁就代码”原则，将该无关判断改写为语义完全等价的 `if (id !== dirtyDeleteID) return;`，未触碰 `TestSidebarWorktreeRenameAnchors`；随后该守卫与全包均通过。
+  - **允许文件清单核对**：`index.html`、`button_busy_ux.test.mjs`（追加 13 个 `test(`，连同 PR2 的 9 个共 **22 个**）、`ui_test.go`（仅文件末尾新增 `TestWorktreeButtonBusyAnchors` 静态锚点，未改既有测试）、主文档 D1（仅 PR3 子集，更新 PR2 尾注）/D5/D6（§5.9 下新增 Worktree/tags 客户端超时注记，声明浏览器侧 abort 不等于服务端取消、不新增接口/状态码声明、交叉引用 §2 `### Create` 与 `### Import (adopt existing git worktree)`）/D7（Unreleased 新增 PR3 一条，无受管计数短语）与 `TASK.md`。未改后端 Go 产品代码、未改 `web_lifecycle`/`terminal_status`/`monitor_alerts` 等计数钉住文件用例数、未新增 `:hover` 字面量、未动冻结 CSS/DOM/监听器、无新增 CJK 入 `index.html`。
+  - **实际验证结果**（Go 均带隔离 `GOCACHE`/`TMPDIR`）：
+    1. `node --test internal/ui/testdata/button_busy_ux.test.mjs` → **22 tests / 22 pass / 0 fail / 0 skipped**；与 `instance_actions.test.mjs` 合并跑 **54 pass / 0 fail / 0 skipped**（Node 实跑非 skip）。
+    2. T12 聚焦 Go 正则 → **ok `myworktree/internal/ui`**（2.773s）；`TestWorktreeButtonBusyAnchors`/`TestSidebarWorktreeRenameAnchors`/`TestWorktreeDirtyDeleteDialog` 与文档后计数守卫 `TestResponsiveLayerChangelogCounts`/`TestTerminalStatusChangelogCount`/`TestUICopyIsEnglishOnly` 聚焦复核全部通过。
+    3. 收尾单包 `go test ./internal/ui -count=1`：代码阶段修根因后 **ok**（25.975s）；主文档与 CHANGELOG 写入后终跑 **ok `myworktree/internal/ui`**（24.123s）。
+  - **提交与隐私**：PR3 作为独立本地原子提交（实现 + 直接测试 + 主文档/CHANGELOG + 本卡），提交前对 staged 新增行与 commit message 做 §9 隐私扫描；push/PR 留待全部 PR 完成且独立 sub-agent 评审 APPROVE 后执行。
 
 ### T13 — PR4：LLM、Open Terminal/Finder 与 replacement `Retry`
 

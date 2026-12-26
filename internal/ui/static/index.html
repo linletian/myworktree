@@ -3017,7 +3017,7 @@
                 <button type="button" id="btnLLMSettings" onclick="openLLMSettingsDialog()" style="display:none;">LLM Settings</button>
                 <div style="flex:1;"></div>
                 <button onclick="closeModal('modal-create-wt')">Cancel</button>
-                <button class="primary" onclick="doCreateWorktree()">Create</button>
+                <button class="primary" id="wt-create-submit" onclick="doCreateWorktree()">Create</button>
             </div>
         </div>
     </dialog>
@@ -3090,7 +3090,7 @@
             </div>
             <div class="form-actions">
                 <button onclick="closeModal('modal-import-wt')">Cancel</button>
-                <button class="primary" onclick="doImportWorktree()">Import</button>
+                <button class="primary" id="wt-import-submit" data-import-key="manual" onclick="doImportWorktree()">Import</button>
             </div>
         </div>
     </dialog>
@@ -3413,6 +3413,12 @@
         // Global State
 
         let loadingActions = new Set(); // Stores keys like "term:<id>" or "finder:<id>"
+        const buttonBusyRuns = new Map();
+        const IMPORT_SCAN_TIMEOUT_MS = 15000;
+        let importScanSeq = 0,
+            importScanController = null,
+            importCloseBound = false,
+            importBusySource = null;
 
         // Drag and drop state
         let dragState = {
@@ -7939,6 +7945,10 @@
                 const nameCell = state.renamingWT === w.id
                     ? `<input id="wt-rename-input-${wIdEsc}" class="wt-rename-input" value="${escapeHtml(renameValue)}" oninput="state.renamingWTValue = this.value" onkeydown="handleWTRenameKeydown('${wIdEsc}', event)" onblur="commitWTRename('${wIdEsc}', event)">`
                     : escapeHtml(w.name);
+                const isWtDeleting = loadingActions.has("wt-delete:" + w.id);
+                const wtDeleteAction = isWtDeleting
+                    ? `<span style="display:inline-flex;width:18px;height:18px;align-items:center;justify-content:center;cursor:wait;" aria-busy="true"><svg class="spinner" viewBox="0 0 24 24" width="12" height="12" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="2" x2="12" y2="6"></line><line x1="12" y1="18" x2="12" y2="22"></line><line x1="4.93" y1="4.93" x2="7.76" y2="7.76"></line><line x1="16.24" y1="16.24" x2="19.07" y2="19.07"></line><line x1="2" y1="12" x2="6" y2="12"></line><line x1="18" y1="12" x2="22" y2="12"></line><line x1="4.93" y1="19.07" x2="7.76" y2="16.24"></line><line x1="16.24" y1="7.76" x2="19.07" y2="4.93"></line></svg></span>`
+                    : `<span style="font-size:10px;cursor:pointer;padding:2px 4px;" aria-busy="false" onclick="deleteWorktree('${wIdEsc}', event)">✕</span>`;
                 return `
             <li class="wt-item ${isActive ? 'active' : ''}" onclick="selectWorktree('${wIdEsc}')" ondblclick="startWTRename('${wIdEsc}', event)" title="Double-click to rename">
               <div class="wt-name">${nameCell}</div>
@@ -7946,7 +7956,7 @@
                 <span>🌱</span> ${escapeHtml(w.branch)}${divergeBadges(w.id)}
                 <div class="wt-row-actions" style="margin-left: auto; display: flex; gap: 4px; align-items: center;">
                     ${shortcuts(w.id)}
-                    ${isActive ? `<span style="font-size:10px;cursor:pointer;padding:2px 4px;" onclick="deleteWorktree('${wIdEsc}', event)">✕</span>` : ''}
+                    ${isActive ? wtDeleteAction : ''}
                 </div>
               </div>
             </li>
@@ -9083,9 +9093,123 @@
             maybeDestroyInactiveStoppedSession(previousID);
         }
 
+        // Generic non-instance L1 busy helper (button-busy-ux). Shares the
+        // loadingActions Set with term:/finder: without touching their manual
+        // paths; token guard prevents stale finally from deleting a newer lock.
+        function runWithButtonBusy(key, options, task) {
+            const opts = options || {};
+            const existing = buttonBusyRuns.get(key);
+            if (existing) return existing.promise;
+            if (loadingActions.has(key)) return Promise.resolve();
+            const token = {};
+            const controller = typeof AbortController === "function" ? new AbortController() : null;
+            const run = { token, controller, timer: null, promise: null };
+            buttonBusyRuns.set(key, run);
+            loadingActions.add(key);
+            const notify = () => {
+                if (typeof opts.onChange === "function") {
+                    try { opts.onChange(loadingActions.has(key) || buttonBusyRuns.has(key)); } catch (_) {}
+                }
+            };
+            notify();
+            const taskCtx = { signal: controller ? controller.signal : undefined, key, token };
+            let taskPromise;
+            try {
+                taskPromise = Promise.resolve(task(taskCtx));
+            } catch (e) {
+                taskPromise = Promise.reject(e);
+            }
+            const finish = taskPromise.finally(() => {
+                if (run.timer !== null && run.timer !== undefined) clearTimeout(run.timer);
+                run.timer = null;
+                if (buttonBusyRuns.get(key) === run && run.token === token) {
+                    buttonBusyRuns.delete(key);
+                    loadingActions.delete(key);
+                }
+                notify();
+            });
+            run.promise = finish;
+            // Side-branch catch suppresses unhandledrejection noise for
+            // fire-and-forget callers; callers awaiting finish still get outcome.
+            finish.catch(() => {});
+            if (opts.timeoutMs > 0) {
+                run.timer = setTimeout(() => {
+                    if (buttonBusyRuns.get(key) !== run) return;
+                    run.timer = null;
+                    if (controller && typeof controller.abort === "function") controller.abort();
+                }, opts.timeoutMs);
+            }
+            return finish;
+        }
+
+        function isButtonBusyTimeoutOrNetwork(e) {
+            return !e || !e.status || e.name === "AbortError";
+        }
+
+        function buttonBusyUncertainMessage() {
+            return "The request timed out or the network result is unclear. Latest data has been refreshed; please check whether it already took effect before retrying.";
+        }
+
+        function isL1DialogCloseButton(b, dialogId) {
+            if (!b) return false;
+            if (b.classList && typeof b.classList.contains === "function" && b.classList.contains("modal-close-btn")) return true;
+            const onclick = (b.getAttribute && b.getAttribute("onclick")) || "";
+            if (onclick.includes("closeWorktreeDirtyDialog()")) return dialogId === "modal-wt-dirty";
+            return onclick.includes("closeModal('" + dialogId + "')") || onclick.includes('closeModal("' + dialogId + '")');
+        }
+
+        // L1 form write busy locks Cancel and close (X) plus Esc cancel event
+        // (listener bound once per dialog via flag). Read-only scans never call
+        // this with busy=true, so Import scanning stays closable.
+        function syncL1DialogCloseBusy(dialogId, busy, isBusyNow) {
+            const dlg = document.getElementById(dialogId);
+            if (!dlg) return;
+            if (typeof dlg.addEventListener === "function" && !dlg._l1BusyCancelBound) {
+                dlg._l1BusyCancelBound = true;
+                dlg.addEventListener("cancel", (ev) => {
+                    if (typeof isBusyNow === "function" && isBusyNow() && ev && typeof ev.preventDefault === "function") {
+                        ev.preventDefault();
+                    }
+                });
+            }
+            const buttons = typeof dlg.querySelectorAll === "function" ? dlg.querySelectorAll("button") : [];
+            for (const b of buttons) {
+                if (isL1DialogCloseButton(b, dialogId)) b.disabled = !!busy;
+            }
+        }
+
+        function safeRenderSidebarForBusy() {
+            if (!state.renamingWT && typeof renderSidebar === "function") renderSidebar();
+        }
+
+        function syncCreateBusy() {
+            const busy = loadingActions.has("wt-create");
+            const btn = document.getElementById("wt-create-submit");
+            if (btn) {
+                btn.disabled = busy;
+                btn.setAttribute("aria-busy", String(busy));
+            }
+            syncL1DialogCloseBusy("modal-create-wt", busy, () => loadingActions.has("wt-create"));
+        }
+
+        function syncImportButtonsBusy() {
+            const busy = loadingActions.has("wt-import");
+            if (!busy) importBusySource = null;
+            const btns = typeof document.querySelectorAll === "function"
+                ? document.querySelectorAll("#wt-import-submit, #import-candidates .import-row-submit")
+                : [];
+            for (const btn of btns) {
+                btn.disabled = busy;
+                const match = !!(busy && importBusySource !== null && btn.dataset && btn.dataset.importKey === importBusySource);
+                btn.setAttribute("aria-busy", String(match));
+            }
+            syncL1DialogCloseBusy("modal-import-wt", busy, () => loadingActions.has("wt-import"));
+        }
+
         // Actions
         async function openModal(id) {
             const el = document.getElementById(id);
+            if (!el) return;
             if (id === 'modal-create-wt') {
                 document.getElementById("wtTask").value = "";
                 document.getElementById("wtBranchName").value = "";
@@ -9094,13 +9218,37 @@
                 updateAIGenerateButtonState();
             }
             if (id === 'modal-import-wt') {
-                // Pre-load candidates
+                // Already-open guard stays inside this branch only (never on
+                // generic openModal) so promptStartInstance reset flow is safe.
+                if (el.open) return;
                 const list = document.getElementById("import-candidates");
-                list.style.display = 'none';
-                list.innerHTML = '<div style="padding:8px;color:var(--text-secondary)">Scanning...</div>';
+                if (list) {
+                    list.style.display = 'block';
+                    list.innerHTML = '<div style="padding:8px;color:var(--text-secondary)">Scanning...</div>';
+                }
+                if (!importCloseBound && typeof el.addEventListener === "function") {
+                    importCloseBound = true;
+                    el.addEventListener("close", () => {
+                        importScanSeq++;
+                        if (importScanController) {
+                            try { importScanController.abort(); } catch (_) {}
+                            importScanController = null;
+                        }
+                    });
+                }
+                // Show dialog synchronously before starting the async scan.
+                el.showModal();
+                const seq = ++importScanSeq;
+                if (importScanController) {
+                    try { importScanController.abort(); } catch (_) {}
+                }
+                const controller = new AbortController();
+                importScanController = controller;
+                const timeoutId = setTimeout(() => controller.abort(), IMPORT_SCAN_TIMEOUT_MS);
                 try {
-                    const res = await api("/api/worktrees/unmanaged");
-                    const items = res.candidates || [];
+                    const res = await api("/api/worktrees/unmanaged", { signal: controller.signal });
+                    if (seq !== importScanSeq || !el.open) return;
+                    const items = (res && res.candidates) || [];
                     if (items.length === 0) {
                         list.innerHTML = '<div style="padding:8px;color:var(--text-secondary);text-align:center">No unmanaged worktrees found</div>';
                     } else {
@@ -9124,6 +9272,8 @@
                             const btn = document.createElement("button");
                             btn.style.cssText = "padding: 2px 8px; font-size: 11px; white-space: nowrap;";
                             btn.textContent = "Import";
+                            btn.className = "import-row-submit";
+                            btn.dataset.importKey = c.path;
                             btn.addEventListener("click", (evt) => {
                                 evt.stopPropagation();
                                 doImportWorktreePath(c.path);
@@ -9136,10 +9286,17 @@
                         }
                     }
                     list.style.display = 'block';
+                    if (typeof syncImportButtonsBusy === "function") syncImportButtonsBusy();
                 } catch (e) {
-                    list.innerHTML = `<div style="padding:8px;color:var(--danger-text)">Error: ${e.message}</div>`;
+                    if (seq !== importScanSeq || !el.open) return;
+                    const msg = (e && e.message) ? e.message : String(e);
+                    list.innerHTML = '<div style="padding:8px;color:var(--danger-text)">Error: ' + escapeHtml(msg) + '</div>';
                     list.style.display = 'block';
+                } finally {
+                    clearTimeout(timeoutId);
+                    if (importScanController === controller) importScanController = null;
                 }
+                return;
             }
             if (id === 'modal-start-instance' && typeof switchStartInstanceTab === 'function') {
                 switchStartInstanceTab('terminal');
@@ -9282,55 +9439,80 @@
 
         // API Calls
         async function doCreateWorktree() {
+            if (loadingActions.has("wt-create") || buttonBusyRuns.has("wt-create")) return;
+            // Snapshot form values synchronously before taking the lock.
+            const body = {
+                task_description: document.getElementById("wtTask").value,
+                base_ref: document.getElementById("wtBaseSelect").value === "__custom__"
+                    ? document.getElementById("wtBaseCustom").value
+                    : document.getElementById("wtBaseSelect").value,
+                adopt_if_exists: document.getElementById("wtAdopt").checked,
+                branch_name: document.getElementById("wtBranchName").value.trim()
+            };
             try {
-                const body = {
-                    task_description: document.getElementById("wtTask").value,
-                    base_ref: document.getElementById("wtBaseSelect").value === "__custom__"
-                        ? document.getElementById("wtBaseCustom").value
-                        : document.getElementById("wtBaseSelect").value,
-                    adopt_if_exists: document.getElementById("wtAdopt").checked,
-                    branch_name: document.getElementById("wtBranchName").value.trim()
-                };
-                const res = await api("/api/worktrees", { method: "POST", body: JSON.stringify(body) });
-                closeModal("modal-create-wt");
-                await refresh();
-                selectWorktreeByID(res.id);
+                await runWithButtonBusy("wt-create", { timeoutMs: 30000, onChange: syncCreateBusy }, async ({ signal }) => {
+                    const res = await api("/api/worktrees", { method: "POST", body: JSON.stringify(body), signal });
+                    closeModal("modal-create-wt");
+                    await refresh();
+                    selectWorktreeByID(res.id);
+                });
             } catch (e) {
-                alert(e);
+                if (isButtonBusyTimeoutOrNetwork(e)) {
+                    try { await refresh(); } catch (_) {}
+                    alert(buttonBusyUncertainMessage());
+                } else {
+                    alert(e);
+                }
             }
         }
 
         async function doImportWorktreePath(path) {
             document.getElementById("wtImportName").value = path;
-            await doImportWorktree();
+            await doImportWorktree(path);
         }
 
-        async function doImportWorktree() {
+        async function doImportWorktree(sourceKey = "manual") {
+            if (loadingActions.has("wt-import") || buttonBusyRuns.has("wt-import")) return;
+            const input = document.getElementById("wtImportName");
+            const name = input.value;
+            importBusySource = sourceKey || "manual";
             try {
-                const name = document.getElementById("wtImportName").value;
-                const res = await api("/api/worktrees/import", { method: "POST", body: JSON.stringify({ name }) });
-                closeModal("modal-import-wt");
-                document.getElementById("wtImportName").value = "";
-                await refresh();
-                selectWorktreeByID(res.id);
-            } catch (e) { alert(e); }
+                await runWithButtonBusy("wt-import", { timeoutMs: 30000, onChange: syncImportButtonsBusy }, async ({ signal }) => {
+                    const res = await api("/api/worktrees/import", { method: "POST", body: JSON.stringify({ name }), signal });
+                    closeModal("modal-import-wt");
+                    if (input.value === name) input.value = "";
+                    await refresh();
+                    selectWorktreeByID(res.id);
+                });
+            } catch (e) {
+                if (isButtonBusyTimeoutOrNetwork(e)) {
+                    try { await refresh(); } catch (_) {}
+                    alert(buttonBusyUncertainMessage());
+                } else {
+                    alert(e);
+                }
+            }
         }
 
         async function deleteWorktree(id, ev) {
             ev.stopPropagation();
+            const key = "wt-delete:" + id;
+            if (loadingActions.has(key) || buttonBusyRuns.has(key)) return;
             if (!confirm("Delete worktree?")) return;
             try {
-                const res = await api("/api/worktrees/delete", { method: "POST", body: JSON.stringify({ id }) });
-                if (state.activeWT === id) state.activeWT = null;
-                await refresh();
-                // Issue #102 review: a clean-looking delete still destroys
-                // every gitignored file with the directory — surface the
-                // count instead of letting it vanish silently.
-                if (res && res.ignored_destroyed > 0) {
-                    alert("Worktree deleted. Note: " + res.ignored_destroyed + " gitignored " +
-                        (res.ignored_destroyed === 1 ? "entry" : "entries") +
-                        " (build caches, logs, backups that existed only in this worktree) were destroyed with the directory.");
-                }
+                await runWithButtonBusy(key, { timeoutMs: 30000, onChange: safeRenderSidebarForBusy }, async ({ signal }) => {
+                    const res = await api("/api/worktrees/delete", { method: "POST", body: JSON.stringify({ id }), signal });
+                    if (state.activeWT === id) state.activeWT = null;
+                    await refresh();
+                    // Issue #102 review: a clean-looking delete still destroys
+                    // every gitignored file with the directory — surface the
+                    // count instead of letting it vanish silently.
+                    if (res && res.ignored_destroyed > 0) {
+                        alert("Worktree deleted. Note: " + res.ignored_destroyed + " gitignored " +
+                            (res.ignored_destroyed === 1 ? "entry" : "entries") +
+                            " (build caches, logs, backups that existed only in this worktree) were destroyed with the directory.");
+                    }
+                });
             } catch (e) {
                 // Issue #102: a dirty-worktree refusal is structured — open
                 // the details dialog (breakdown, full git status output,
@@ -9339,7 +9521,12 @@
                     showWorktreeDirtyDialog(id, e.body);
                     return;
                 }
-                alert(e);
+                if (isButtonBusyTimeoutOrNetwork(e)) {
+                    try { await refresh(); } catch (_) {}
+                    alert(buttonBusyUncertainMessage());
+                } else {
+                    alert(e);
+                }
             }
         }
 
@@ -9355,6 +9542,7 @@
         // closeWorktreeDirtyDialog — reset the dangling state the same way
         // (issue #102 review).
         document.getElementById('modal-wt-dirty').addEventListener('cancel', () => {
+            if (loadingActions.has("wt-force-delete")) return;
             dirtyDeleteID = null;
         });
 
@@ -9384,6 +9572,10 @@
             const btn = document.getElementById('wt-dirty-force');
             btn.dataset.confirm = "";
             btn.textContent = "Force delete";
+            btn.disabled = false;
+            btn.setAttribute("aria-busy", "false");
+            errorEl.textContent = "";
+            syncL1DialogCloseBusy("modal-wt-dirty", false, () => loadingActions.has("wt-force-delete"));
             document.getElementById('modal-wt-dirty').showModal();
         }
 
@@ -9405,20 +9597,37 @@
                 btn.textContent = "Confirm force delete? All changes and gitignored files are destroyed";
                 return;
             }
+            if (loadingActions.has("wt-force-delete") || buttonBusyRuns.has("wt-force-delete")) return;
             const errorEl = document.getElementById('wt-dirty-error');
+            const syncForceBusy = () => {
+                const busyNow = loadingActions.has("wt-force-delete");
+                btn.disabled = busyNow;
+                btn.setAttribute("aria-busy", String(busyNow));
+                syncL1DialogCloseBusy("modal-wt-dirty", busyNow, () => loadingActions.has("wt-force-delete"));
+            };
             try {
-                await api("/api/worktrees/delete", { method: "POST", body: JSON.stringify({ id, force: true }) });
-                closeWorktreeDirtyDialog();
-                if (state.activeWT === id) state.activeWT = null;
-                await refresh();
+                await runWithButtonBusy("wt-force-delete", { timeoutMs: 30000, onChange: syncForceBusy }, async ({ signal }) => {
+                    await api("/api/worktrees/delete", { method: "POST", body: JSON.stringify({ id, force: true }), signal });
+                    if (dirtyDeleteID === id) closeWorktreeDirtyDialog();
+                    if (state.activeWT === id) state.activeWT = null;
+                    await refresh();
+                });
             } catch (e) {
+                if (id !== dirtyDeleteID) return;
                 btn.dataset.confirm = "";
                 btn.textContent = "Force delete";
+                btn.disabled = false;
+                btn.setAttribute("aria-busy", "false");
                 errorEl.hidden = false;
-                // A structured refusal body carries the human summary in
-                // body.message — e.message alone is the raw error CODE
-                // ("worktree_dirty") for those (issue #102 review).
-                errorEl.textContent = (e && e.body && e.body.message) || (e && e.message) || String(e);
+                if (isButtonBusyTimeoutOrNetwork(e)) {
+                    errorEl.textContent = buttonBusyUncertainMessage();
+                    try { await refresh(); } catch (_) {}
+                } else {
+                    // A structured refusal body carries the human summary in
+                    // body.message — e.message alone is the raw error CODE
+                    // ("worktree_dirty") for those (issue #102 review).
+                    errorEl.textContent = (e && e.body && e.body.message) || (e && e.message) || String(e);
+                }
             }
         }
 
@@ -13112,15 +13321,27 @@
         }
 
         async function openTagsDir(event) {
-            event.stopPropagation();
-            try {
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 10000);
-                try {
-                    await api("/api/tags/open-dir", { method: "POST", signal: controller.signal });
-                } finally {
-                    clearTimeout(timeoutId);
+            if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+            const key = "tags-open";
+            if (loadingActions.has(key) || buttonBusyRuns.has(key)) return;
+            const btn = document.getElementById("template-edit-btn");
+            const spinnerSvg = '<svg class="spinner" viewBox="0 0 24 24" width="12" height="12" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="2" x2="12" y2="6"></line><line x1="12" y1="18" x2="12" y2="22"></line><line x1="4.93" y1="4.93" x2="7.76" y2="7.76"></line><line x1="16.24" y1="16.24" x2="19.07" y2="19.07"></line><line x1="2" y1="12" x2="6" y2="12"></line><line x1="18" y1="12" x2="22" y2="12"></line><line x1="4.93" y1="19.07" x2="7.76" y2="16.24"></line><line x1="16.24" y1="7.76" x2="19.07" y2="4.93"></line></svg>';
+            const onTagsBusyChange = () => {
+                const busyNow = loadingActions.has(key);
+                if (!btn) return;
+                btn.classList.toggle("loading", busyNow);
+                btn.setAttribute("aria-busy", String(busyNow));
+                if (busyNow) {
+                    if (!btn._tagsOriginalHtml) btn._tagsOriginalHtml = btn.innerHTML;
+                    btn.innerHTML = spinnerSvg;
+                } else if (btn._tagsOriginalHtml) {
+                    btn.innerHTML = btn._tagsOriginalHtml;
                 }
+            };
+            try {
+                await runWithButtonBusy(key, { timeoutMs: 10000, onChange: onTagsBusyChange }, async ({ signal }) => {
+                    await api("/api/tags/open-dir", { method: "POST", signal });
+                });
             } catch (e) {
                 console.error("Failed to open tags dir:", e);
                 alert("Failed to open tags directory: " + e.message);
