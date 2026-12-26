@@ -141,6 +141,11 @@ func t12bNewServer(t *testing.T, cfg Config) (*Server, *lockedLogBuffer) {
 		t.Fatalf("New(): %v", err)
 	}
 	if !strings.HasPrefix(srv.dataDir, home+string(os.PathSeparator)) {
+		// Reap New()'s only goroutine (dsh session watch) without Shutdown,
+		// which could write state to the unexpected dataDir above.
+		if srv.dshWatch != nil {
+			srv.dshWatch.Stop()
+		}
 		t.Fatalf("server data dir %q is outside temp HOME %q", srv.dataDir, home)
 	}
 	t.Cleanup(srv.Shutdown)
