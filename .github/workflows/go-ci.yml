@@ -166,7 +166,12 @@ jobs:
       - name: Open, update, or close tracking issue
         run: |
           set -euo pipefail
-          issue_number="$(gh issue list --repo "$GH_REPO" --state open --limit 50 --search "in:title $TRACK_TITLE" --json number,title --jq "[.[] | select(.title == \"$TRACK_TITLE\")][0].number // empty")"
+          # Core REST list is strongly consistent (Search index lag after
+          # create could cause a second tracker even with serialized jobs).
+          # Newest-first page 1 covers any just-created issue; no `head` pipe
+          # so pipefail cannot trip on SIGPIPE; /issues also returns PRs.
+          issue_number="$(gh api "repos/$GH_REPO/issues?state=open&per_page=100&sort=created&direction=desc" \
+            --jq '[.[] | select(.title == env.TRACK_TITLE and (has("pull_request") | not)) | .number][0] // empty')"
           case "$RUN_RESULT" in
             failure)
               body="$(printf 'Go CI failed on a push to `develop`.\n\n- Commit: `%s`\n- Run: %s' "$COMMIT_SHA" "$RUN_URL")"
