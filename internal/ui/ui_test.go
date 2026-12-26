@@ -4226,6 +4226,15 @@ func TestMiscButtonBusyAnchors(t *testing.T) {
 	if !strings.Contains(rmBlock, ".spinner,") {
 		t.Fatal("GET / reduced-motion list must include .spinner")
 	}
+	// Source-order cascade guard (caught by T21 real Chrome check): the
+	// reduced-motion animation:none rule has the same selector specificity
+	// as the base animation:spin rules, so it must sit AFTER them in <style>
+	// to actually win and stop rotation.
+	baseSpinAnimAt := strings.Index(style, "animation: spin 0.8s linear infinite;")
+	lastLegacySpinAt := strings.LastIndex(style, "animation: opencode-loading-spin")
+	if baseSpinAnimAt < 0 || rmAt < baseSpinAnimAt || (lastLegacySpinAt >= 0 && rmAt < lastLegacySpinAt) {
+		t.Fatal("GET / @media (prefers-reduced-motion: reduce) block must come AFTER base button ::before and legacy spinner animation rules in source order")
+	}
 
 	mutedAt := strings.Index(style, "#btnAIGenerate.muted {")
 	busyAiAt := strings.Index(style, `#btnAIGenerate[aria-busy="true"] {`)

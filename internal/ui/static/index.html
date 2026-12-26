@@ -1736,21 +1736,6 @@
             animation: opencode-loading-spin 0.8s linear infinite;
         }
 
-        @media (prefers-reduced-motion: reduce) {
-            .instance-status-spinner,
-            .dsh-loading-spinner,
-            .opencode-loading-spinner,
-            .web-ring-spin,
-            .spinner,
-            #instance-actions button[aria-busy="true"]::before,
-            .form-actions button[aria-busy="true"]::before,
-            #btnAIGenerate[aria-busy="true"]::before,
-            #btnLLMSettings[aria-busy="true"]::before,
-            #instance-status-panel button[aria-busy="true"]::before {
-                animation: none;
-            }
-        }
-
         .new-tab-btn {
             padding: 4px 8px;
             cursor: pointer;
@@ -1808,6 +1793,21 @@
             border-right-color: transparent;
             border-radius: 50%;
             animation: spin 0.8s linear infinite;
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            .instance-status-spinner,
+            .dsh-loading-spinner,
+            .opencode-loading-spinner,
+            .web-ring-spin,
+            .spinner,
+            #instance-actions button[aria-busy="true"]::before,
+            .form-actions button[aria-busy="true"]::before,
+            #btnAIGenerate[aria-busy="true"]::before,
+            #btnLLMSettings[aria-busy="true"]::before,
+            #instance-status-panel button[aria-busy="true"]::before {
+                animation: none;
+            }
         }
 
         #instance-actions #instance-pending-notice {
