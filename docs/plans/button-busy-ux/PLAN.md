@@ -1,10 +1,10 @@
-# 全站按钮异步 Busy UX 统一 — 开发计划（草案 v1.1）
+# 全站按钮异步 Busy UX 统一 — 开发计划（v2 定稿）
 
 > **日期**：2026-12-26
-> **状态**：草案 v1.1（T01 FigCraft 工具预检已通过、O4 终端 Refresh 已确认排除；T02 迭代设计稿在本分支制作后交 owner 评审）。**Phase 0 UI 设计稿门禁（T03/T04）未关闭前，禁止进入任何产品代码实现。**
+> **状态**：v2 定稿，Phase 0 已关闭（T03 owner APPROVE + T04 正式设计归档完成）。owner 于 2026-12-26 批准 v2 方案与默认口径（2s 常量、O2/O3 v2 口径、保留 30s `Result unconfirmed…` notice 等），原话指令“按此方案推进吧，先原子提交。代码实现后你自调 sub-agent 独立评审并修订到 APPROVE 后提交推送并创建 PR 到 develop”。正式设计真源已归档至 `ui/button-busy-ux/` 并同步 `ui/sidebar-states.figcraft` 的 `desktop-action-states` 与 `ui/README.md`（证据见 `design/README.md` §9、`TASK.md` T04）。**T10（PR1）已解锁，后续按 T10→T11→T12→T13 严格串行实施。**
 > **分支**：`feature/button-busy-ux`（独立分支，承接计划、正式设计归档与后续开发）
 > **基线**：`develop` `8ab6755`（起草时工作树干净）
-> **配套契约**：`PRD-CHANGE.md`（基线事实 F1–F23、三档模型、CSS/DOM/锁与超时细节、全量按钮逐面契约、测试断言清单）；`TASK.md`（任务卡、状态、依赖、验证预算与执行登记）。
+> **配套契约**：`PRD-CHANGE.md`（基线事实 F1–F26、三档模型、CSS/DOM/锁与超时细节、全量按钮逐面契约、测试断言清单）；`TASK.md`（任务卡、状态、依赖、验证预算与执行登记）。
 > **来源**：用户指令（2026-12-26）——右上角 Stop/Start/Delete 点击后先给旋转工作状态，把所有相符按钮 UX 一起处理一致；计划包含主文档更新与 UI 设计图更新；最终正式设计稿归档到根目录 `ui/`；在独立分支准备计划和后续开发工作。
 > **当前主机工具事实（已验证）**：本机 macOS 已安装 `/Applications/FigCraft.app`，其内置 CLI 为 `/Applications/FigCraft.app/Contents/MacOS/figcraft-cli`（`figcraft-cli 0.21.0`）。T01 已在 `/tmp` 隔离目录实测 `info --json`（exit 0、`missingFonts=[]`）、`export --format png`（PNG 尺寸正确、重出 sha256 与既有已提交 PNG 字节一致）及 `mcp --headless` stdio 会话（正常握手、27 工具、关闭 stdin 后 exit 0、不连用户 GUI），仓库源文件 sha256 未变且临时目录已清理（见 `TASK.md` T01）。本机 FigCraft GUI 由用户自行打开中：所有自动化一律显式走 `mcp --headless` 或独立 `run`/`info`/`export`/`render` 进程，**不 attach 到用户窗口、不启动额外 GUI**。仍严禁手写 `.figcraft` 容器或用非 FigCraft 绘图冒充导出。
 > **前置约束**：`AGENTS.md`（§1–§9 全部）、`docs/IPADOS-UI-COMPATIBILITY.md`（冻结基线 `5268869`）、`ui/README.md`（设计真源维护纪律）、#167（生命周期/pending/`Retry Stop` 契约）与 #176（状态可见性矩阵/per-id 锁/焦点回落）。
@@ -19,10 +19,10 @@
 
 **验证证据分四层**（不足一层不得冒充上一层通过，沿用 `AGENTS.md` §2/§3）：
 
-1. **源码切片 Node 测试**：从发布的 `index.html` 内联脚本和 `kinds/dsh_web.js` 切片真实函数跑行为断言（防重、首帧 busy 属性、`aria-busy` 与 disabled 分离、409 后 `stateText` 交接、超时不重发先对账、迟到响应守卫、失败文案与按钮复位）。
+1. **源码切片 Node 测试**：从发布的 `index.html` 内联脚本和 `kinds/dsh_web.js` 切片真实函数跑行为断言（顶栏纯按钮模型 `{show,busy}` 优先级表、单 spinner 不变量、Start Stage1/Stage2 在进度信号或 2s 边界的切换、P4 不把 Stop 指向旧 stopped ID、Stop S1 在 1s 409 后不提前解锁与 2s 到点进 S2a、提前失败立即 S2b 出 Retry Stop、S2 重按回 S1 且无并发双 POST/旧 settle 不提前解锁、终态优先不等 timer、焦点回落到活动 tab、无 `instance-state-text` 节点；以及 L1 超时对账不重发、失败复位）。
 2. **Go 锚点与计数守卫测试**：`go test ./internal/ui` 相关测试证明 CSS 选择器、`button:hover:not(:disabled)`（`:hover` 总数仍 26）、英文文案、脚本缩进、既有 HTML/JS 锚点与 `web_lifecycle` 计数钉值未破坏。
 3. **FigCraft 设计证据**：可用 `figcraft-cli` 下 `info` 重开 PASS + 实际 `render`/`export` 出 PNG + 逐张 `ReadMediaFile` 目视核对 + `ui/` 正式源与 PNG 同步（哈希/导出核对）+ owner 批准。
-4. **真实沙盒页面证据**（需要页面/真实接口时）：按 `AGENTS.md` §8 独立沙盒 daemon（并发 1）+ 浏览器并发 1 验证真实点击首帧、慢停止超 1s 走 409 后的 `Stopping…` spinner 接续、Restart replacement 接续、窄屏几何与 reduced-motion。未做的浏览器/真机项明确标 **Not verified**，不写通过。
+4. **真实沙盒页面证据**（需要页面/真实接口时）：按 `AGENTS.md` §8 独立沙盒 daemon（并发 1）+ 浏览器并发 1 验证真实点击首帧、Start 两段按钮序列（无 `Starting…` 文字）、慢停止 S1→S2a 倒计时后再点与 Retry、Restart replacement 接续、窄屏几何与 reduced-motion。未做的浏览器/真机项明确标 **Not verified**，不写通过。
 
 ### 0.2 允许修改的范围（按阶段收窄）
 
@@ -36,9 +36,9 @@
 ### 0.3 非目标与冻结红线
 
 1. **不改后端与接口语义**：不改 `internal/framework`、`internal/store`、`internal/app` 产品代码；不改任何路由、请求/响应 JSON、状态码、`stop_attempt_failed` 语义、七态枚举、termination intent、`stopWaitBound`（1s）、PTY grace/reap、LLM 上游 10s 超时、dsh install/launch 后端逻辑。不新增持久化 `restarting`/`deleting`/`loading` 状态。
-2. **不改可见性矩阵与确认交互**：`status` 仍是顶栏按钮可见性的唯一真源；保留 `Start` 标签（不恢复 `Restart`）、保留 `Retry Stop` 在 `stopping` 显示且 `stop_attempt_failed` 才可用（O1 默认，#167 T02 已接受设计）、保留 `unknown` 无按钮 fail-closed、保留 `Delete` 原生 `confirm`、Worktree `Force delete` 与 dsh `install` 的两步确认文案锚点。不引入 More/menu。
+2. **后端状态/可见能力集与确认交互边界（owner v2 调整范围写清）**：**顶栏前端可见性与入口守卫按 owner v2 纯按钮状态机覆盖 #176/#167 原前端规则**（允许 `starting` 同时显示旋转 disabled `Start` + 可点 `Stop`；`stopping` S1 显示旋转 `Stop`、S2a 在 `stop_attempt_failed=false` 时也允许点击 `Stop`——即 `instanceActionAllowedForId` 与顶栏投影改读统一纯模型，`instanceActionInFlight` 退出顶栏锁职责；`lifecyclePresentation` 仍只服务 Web 面板/tab 原合同）。**不改**后端 `CanStart`/`CanStop`/`Manager` 规则、七态枚举；保留 `Start`/`Stop`/`Retry Stop`/`Delete` 固定标签、保留 `unknown`/无实例 fail-closed 无按钮、保留 `Delete` 原生 `confirm`、Worktree `Force delete` 与 dsh `install` 两步确认锚点；不引入 More/menu。
 3. **不改 `acquirePending` 语义、不把非实例操作塞进去**：30s `PENDING_CONFIRM_TIMEOUT_MS`、promise 合并、generation 校验、ambiguous create 有界确认不自动重发、`pendingNotice` 规则保持不变。一般按钮走 `loadingActions` + 轻量 `runWithButtonBusy`（契约见 `PRD-CHANGE.md` §3.5），避免触发实例面板刷新和实例 header 的 unconfirmed notice。
-4. **不改 Web 状态卡“Only starting spins”**：`instance-lifecycle` / #167 的 36px 圆环家族、`stopping` 静态方环、`unhealthy` 静态图标均不改（Phase 0 设计只画顶栏与按钮 spinner，不重设计 Web 中央卡/横幅图标）。新增旋转只出现在按钮本身和顶栏 `#instance-state-text`。
+4. **不改 Web 状态卡“Only starting spins”与主面板/Transport 文案**：`instance-lifecycle` / #167 的 36px 圆环家族、`stopping` 静态方环、`unhealthy` 静态图标均不改；Web 主面板卡片/横幅文字、底部 Transport（冻结）与 tab `title`/`aria-label` 状态说明均不改。**删除的仅是顶栏按钮旁的 `#instance-state-text`（`Starting…`/`Stopping…`）**；新增旋转只出现在业务按钮本身。
 5. **冻结 iPadOS 机制零触碰**（未获 owner 对特定项明确解冻指令前）：
    - 文档：`docs/IPADOS-UI-COMPATIBILITY.md` 零改动；
    - 视口与外壳：`html/body`、`#app`、`#content-shell`、safe-area 背景/圆角/铺底、`#sidebar::after`、高度契约；
@@ -54,7 +54,7 @@
 
 - **Phase 0 硬门禁**：`ui/` 正式设计源未完成 `info` 重开与实际 `render`/`export`、未逐张目检并经 owner 确认前，不写 PR1–PR5 产品代码或产品行为测试。工具不可用标 **BLOCKED**（解除条件见 §6 O6），严禁手工拼 `.figcraft` ZIP 或第三方画图冒充导出。
 - **守卫/冻结门禁**：若实现触碰冻结红线、R11 `:hover` 26 计数/媒体包裹、44px/几何锚点、`TestUICopyIsEnglishOnly`、`TestIndexHTMLInlineScriptIsIndented` 等失败，停止扩张实现回计划/设计修订；不得修改冻结测试口径放行。
-- **契约越界**：若发现必须改后端超时/状态、可见性矩阵、`Retry Stop` 显隐或 Web `stopping` 图标旋转才能实现，停止该子项回 owner（对应 O1/O4 等），不捆绑夹带。
+- **契约越界**：若发现必须改后端超时/状态/API、放宽后端 `CanStart`/`CanStop` 或改 Web `stopping` 图标旋转才能实现，停止该子项回 owner（顶栏前端纯按钮状态机与 `S2a` 在 `stopping` 再点 Stop 的前端守卫放宽已获 owner v2 明确授权，实现时不以此为由越界改后端）。
 - **资源与完成即停**：同时最多 1 个沙盒 daemon、浏览器并发 1；环境高负载/端口冲突时停止加负载并报告，不起“临时替代”服务绕过。每个 PR 达到其定向验证与文档同步即停手，不顺手优化其他部分。
 
 ---
@@ -67,7 +67,7 @@
 |---|---|---|---|
 | **本次计划准备** | 独立分支 + `PLAN.md` + `PRD-CHANGE.md` + `TASK.md` | 无 | 纯文档，未改产品 |
 | **Phase 0（T01–T04）** | FigCraft 工具预检 → 迭代稿制作与导出 → owner 评审与 O1–O5 裁定 → 正式稿归档 `ui/` 并同步 `ui/README.md` 与顶栏动作页/漂移 PNG | 工具可用（O6 解除阻塞） | 纯设计资产，与代码分离 |
-| **PR1（T10）** | 顶栏 Stop/Start/Delete/Retry Stop 单点投影、busy spinner、`Starting…`/`Stopping…` 状态文本 spinner 交接、禁用/hover/reduced-motion 基线、`pendingNotice` 防挤压 | Phase 0（T04） | 单原子提交可 revert，无协议迁移 |
+| **PR1（T10）** | 顶栏 v2 纯按钮状态机（删 `#instance-state-text` 与 `Starting…`/`Stopping…`；4 固定按钮 `{show,busy}`；Start 两段进度/2s 出 Stop 且续转；Stop S1 2s/S2a 可再点/S2b Retry；Delete 只转自身）+ `aria-busy` spinner、reduced-motion、`pendingNotice` 防挤压 | Phase 0（T04） | 单原子提交可 revert，无协议迁移 |
 | **PR2（T11）** | Start Instance modal `Start` 的 `aria-busy`/spinner 与 createPending 防误解锁；DSH missing `npx`/`install` 的 `setBusy`/进度/idle 文案复位 | T10 | 单原子提交可 revert |
 | **PR3（T12）** | Worktree Create/Import（含 `↓` 立即开弹窗扫描）/行内 Delete/Force delete 与 Edit templates 的 busy、防重、互斥和超时对账 | T11（串行改 `index.html`） | 单原子提交可 revert |
 | **PR4（T13）** | LLM AI Generate（含 config 预检）/Test/Save/Settings 入口 busy 与互斥；Open Terminal/Finder `aria-busy` 与 `.spinner` reduced-motion 补齐；replacement `Retry` busy | T12（串行改 `index.html`） | 单原子提交可 revert |
@@ -78,20 +78,21 @@
 
 ### 1.2 各 PR 精确文件边界与核心改动点
 
-#### PR1 — 顶栏实例操作按钮 busy 与状态交接
+#### PR1 — 顶栏 v2 纯按钮状态机与 busy spinner
 
 - **允许文件**：
-  - `internal/ui/static/index.html`（CSS：`#instance-actions button:disabled` 与 `[aria-busy="true"]` 态、`#instance-state-text[aria-busy="true"]` spinner、对应 `prefers-reduced-motion` 停转、`#instance-pending-notice` 单行省略；`button:hover` → `button:hover:not(:disabled)`；JS：`projectInstanceActions`、`syncPendingButtons` 顶栏段改为调 `renderInstanceActions()`）。
+  - `internal/ui/static/index.html`（HTML 删除 `<span id="instance-state-text">`；CSS 删旧 `#instance-state-text` 规则，加 `#instance-actions button:disabled`/`[aria-busy="true"]::before`/reduced-motion/`#instance-pending-notice` 单行省略与 `button:hover:not(:disabled)`；JS：纯函数 `getInstanceActionModel(inst, ctx)` 返回 `{show,busy}`、包装 `buildInstancePhaseContext`、`reconcileInstanceActionPhases` 一次性 timer 调度、`projectInstanceActions` 单点投影、`syncPendingButtons` 顶栏段委托 `renderInstanceActions()`、`instanceActionAllowedForId` 只读模型、`restartInstance`/`stopInstance`/`deleteInstance` intent 生命周期、`restartOperation` 在 pending 当前检查之后插一行 `markStartSpawnDone(requestedID)`；移除 `instanceActionInFlight` 全部顶栏/timeout 引用）。
   - `internal/ui/testdata/instance_actions.test.mjs`（扩充；`TestInstanceActionStateHandling` wrapper 不钉用例数）。**不改** `web_lifecycle.test.mjs`（38/44 钉值）和 `terminal_status.test.mjs`。
   - `internal/ui/ui_test.go`（仅新增本 PR CSS 锚点断言或按意图最小适配 `button:hover` 相关检查；已 grep 确认无 `button:hover` 精确字符串断言）。
   - 文档：D1（只写 PR1 已落地范围）、D2、D4、D6（§5.9 前端小节）、D7 一条、`TASK.md`。
 - **关键实现纪律**（详见 `PRD-CHANGE.md` §3.3、§4.1）：
-  - 不改按钮 `textContent`（`restartBtn` 仍 `"Start"`，`stateText` 仍精确 `Starting…`/`Stopping…` U+2026），spinner 全部 CSS `::before` 由 `[aria-busy="true"]` 驱动；
-  - `aria-busy` 只给触发按钮与可见 `stateText`；被 `instanceActionInFlight` 连带禁用的兄弟按钮只 `disabled`；
-  - `syncPendingButtons` 先处理 modal Start（保留 PR1 前原行为）再委托 `renderInstanceActions()`，不再用第二套逻辑覆写顶栏 `btn.disabled`；`#122` rename 时该委托只更新固定 header 节点，不碰 sidebar/tab input；
-  - 不在外层入口提前 `acquirePending`（会破坏 `*Operation` 内 `pending.promise` 返回）；保留现有“同任务无 `await`”顺序；
-  - `Retry Stop` 在 `stopping` 的 `hidden`/`disabled` 矩阵一行不改；`#176` `focusedAction.hidden` 焦点回落逐行保留；
-  - 选择器严格限定在 `#instance-actions` / `#instance-state-text`，不写裸全局 `button[aria-busy]` 以免波及冻结按钮。
+  - 四个固定按钮 `textContent` 永不因 busy 改变（`restartBtn` 仍写 `"Start"`），spinner 全部 CSS `::before` 由 `[aria-busy="true"]` 驱动；顶栏无任何 `Starting…`/`Stopping…` 文字；
+  - 顶栏所有可见按钮要么 enabled 可点（`aria-busy=false`）、要么 busy（`disabled=true, aria-busy=true`），且**任意时刻最多一个按钮 `aria-busy=true`**（Start Stage 2 的 `Stop` 可见可点但不转）；不摆一排非 busy 灰按钮；
+  - 纯模型 `getInstanceActionModel(inst, ctx)` 不读 Map/不调 `Date.now()`/不起 timer；`reconcileInstanceActionPhases()` 只在 `refresh()` 快照赋值后 `render()` 前、入口 intent 变更后和 timer 回调里显式调用（`projectInstanceActions` 内不 reconcile）；只用 `setTimeout` 不用 `setInterval`；
+  - 计时边界：Start 出 Stop 进度优先（`pid>0` 或 `localSpawnDone`）+ 2s（`START_STOP_REVEAL_MS`）倒计时兜底，但仅目标 `status==='starting'` 可见时才出 Stop（P4 旧终态卡永不出 Stop 指旧 ID）；`status` 离开 `starting` 立即停 Start。Stop S1 至少到 `STOP_RETRY_UNLOCK_MS`（2s）timer 才转 S2a，1s 409 释放 pending 不解锁；`stop_attempt_failed=true` 立即 P2a 出 `Retry Stop`；终态立即回 P6 不等 timer；所有 timer 回调校验 entry 引用相等；
+  - `syncPendingButtons` 先处理 modal Start（PR1 保持原 modal 行为）再委托 `renderInstanceActions()`，不在缺 `#instance-actions` 时提前 return；顶栏改造不读 `lifecyclePresentation().actions`；`restartOperation` 里 `markStartSpawnDone` 只更新已存在的 `startIntent`（不新建 intent，避免 dsh missing 直接调 restart 时造多余记录）；
+  - 焦点回落只在 `focusedAction.hidden` 变 true 时执行：`.tab.active`（`tabIndex=-1, preventScroll:true`）→ `blur()`，去掉 `stateText` 分支；
+  - 选择器严格白名单（`#instance-actions button` 等 §3.3 列表），不写裸全局 `button[aria-busy]`；实施前 grep `web_lifecycle.test.mjs` 是否切片/断言了 `syncPendingButtons` 或顶栏投影，若 slice 列表引用到需同步装入真实依赖 slice，保持其 `test(`/contract 数量不变（`wantContractRuns=38`/`wantTotal=44` 不变），确被迫变数量则先记录理由并同步 `web_lifecycle_test.go` 两常量。
 - **回滚**：`git revert` 该提交后回到原有纯 `disabled`/`aria-busy` 逻辑锁，防重能力不回退。
 
 #### PR2 — Start modal `Start` 与 DSH missing
@@ -156,7 +157,7 @@
 `sidebar-states.figcraft` 与 `desktop-action-states.png` 的具体处理规则：
 
 1. **已用 `info` 核实的映射（无需再猜测）**：`ui/sidebar-states.figcraft` 只有 1 页（`Page 1`，`id=1`）共 16 个顶层 frame，名字与 `ui/` 根目录 16 张 PNG 文件名**一一对应**；`desktop-action-states` 画板在源内（`id=140`，当前 `1440×980`）。而且实测当前源画板内容本身也是旧的（仍画 `Restart`、`stopping：无动作按钮，只显示 Stopping…`），已提交 `ui/desktop-action-states.png` 为 `2882×1962` 且 sha256 不同于当前源 `--scale 2` 重出的 `2880×1960`——即**源画板过时 + PNG 相对源又滞后一层**。
-2. **T04 精确执行**：只更新 `sidebar-states.figcraft` 的 `desktop-action-states`（`id=140`）这一个画板，把标签同步为 `Start`、补 `Retry Stop`（正常 attempt 中 disabled、`stop_attempt_failed` 时 enabled）与 busy/`Starting…`/`Stopping…` spinner 规格，并加注一行指向 `ui/button-busy-ux/` 作为全站按钮 busy 细节真源（画板高度可按内容调整并记录新尺寸）。**其余 15 个画板一律不改不动**（用解包 `document.json` 比对其余顶层 frame 子树 JSON 逐字节一致来证明未误碰冻结画板）。然后从更新后的 `ui/sidebar-states.figcraft` 用 CLI `export` **只重出 `ui/desktop-action-states.png` 这一张**（默认 `--scale 2`，与既有大图 2x 密度一致；记录新尺寸与 sha256）。其他 15 张 PNG 不重出、`ui/README.md` 中也不伪称已重出。
+2. **T04 精确执行**：只更新 `sidebar-states.figcraft` 的 `desktop-action-states`（`id=140`）这一个画板，把标签同步为 `Start`、并改成 owner v2 顶栏纯按钮状态机规格（无顶栏 `Starting…`/`Stopping…` 文字；Start Stage1 只 Start 转 / Stage2 Start 转+可点 Stop；Stop S1 只 Stop 转 / S2a 可点 Stop / S2b 可点 Retry Stop；稳态与 Delete busy），并加注一行指向 `ui/button-busy-ux/` 作为全站按钮 busy 细节真源（画板高度按内容调整并记录新尺寸）。**其余 15 个画板一律不改不动**（解包 `document.json` 比对其余顶层 frame 子树 JSON 一致来证明未误碰冻结画板）。然后从更新后的 `ui/sidebar-states.figcraft` 用 CLI `export` **只重出 `ui/desktop-action-states.png` 这一张**（默认 `--scale 2`，记录新尺寸与 sha256）。其他 15 张 PNG 不重出、`ui/README.md` 中也不伪称已重出。
 3. **新正式真源与索引分工**：`ui/button-busy-ux/button-busy-ux.figcraft` 承载全站按钮 busy 完整矩阵与交互细节（`ui/button-busy-ux/` 内 PNG 全部由它直接 `export`）；`ui/desktop-action-states.png` 重出后成为 `sidebar-states.figcraft` 顶栏四态/七态动作画板的同步导出，其说明注明 busy 组件参数与全站按钮细则见 `ui/button-busy-ux/`。`ui/README.md` 记录两者分工、实际重出 PNG 的新尺寸与“其余 15 张未重出”的准确状态。
 
 ### 2.3 正式归档验证硬门禁（全部在 `ui/` 正式路径上做）
@@ -174,22 +175,23 @@
 1. **`notes-decisions.png` — 决策与契约总览**
    - L0/L1/L2 三档定义与代表按钮；`visible`/`disabled`/`busy` 三维正交；触发按钮 spinner vs 兄弟按钮仅 disabled 对照；
    - 锁与超时规则摘要（`acquirePending` 实例专用 vs `loadingActions`+`runWithButtonBusy`、超时预算表、非幂等超时不自动重发先 refresh 对账）；
-   - 冻结边界红框说明（Only starting spins 不变、Retry Stop 显隐矩阵不变、`#terminal-controls` 与 `.icon-btn` 44px 几何不动、O4 默认排除终端 Refresh）与 O1–O5 最终裁定。
+   - 冻结边界红框说明（Only starting spins 不变、`#terminal-controls` 与 `.icon-btn` 44px 几何不动、O4 已确认排除终端 Refresh）与 v2 顶栏纯按钮状态机决策摘要（含 O1 被 Stop-C 取代记录）。
 2. **`component-button-states.png` — 通用按钮组件规格**
    - default / `.primary` / `.danger` 三种变体 ×（idle enabled / 兄弟锁 disabled 无 spinner / busy spinner / reduced-motion 静态弧）四态，浅/深两套主题；
    - 参数标注：12×12px `::before`、`2px` `currentColor` 描边缺口弧、`margin-right:6px`、非 busy 无伪元素盒、按钮原 `padding:6px 12px` 不变、busy `opacity:.85`、顶栏非 busy disabled `.6` 与 `.form-actions` `.55`（标清各自作用域）、`button:hover:not(:disabled)`；
    - 展示 `#btnAIGenerate.muted` 与 busy 态优先级覆盖后的正确视觉。
 3. **`header-instance-actions-matrix.png` — 顶栏实例按钮全状态矩阵**
    - 七态 + `unknown` + 无活动实例 + `pendingReplacement` 的 idle 对照；
-   - 关键交互序列逐帧画出：
-     - `running` → 点 `Stop` 首帧（spinner+`Stop` 文字）→ `stopping`（`Stop` 隐藏，`Stopping…`+spinner，`Retry Stop` disabled）→ `stopped`；
-     - `starting`（`Starting…`+spinner + 可用 `Stop`）→ 点 `Stop` 取消（两者短暂并存 busy）→ `stopping`；
-     - `stopping` + `stop_attempt_failed=true`（Retry enabled）→ 点 Retry（Retry spinner + `Stopping…` spinner）→ 失败保持 / 成功；
-     - `stopped` 点 `Start`（`Start` spinner、`Delete` 仅 disabled）→ replacement 轮询切新卡（新 `starting` tab + Web 中央 spinner 或 PTY `Starting…` spinner）；点 `Delete`（confirm 后 `Delete` spinner、`Start` 仅 disabled）→ 切邻项；
-     - 30s `Result unconfirmed…` notice 单行省略 + `title` 全文示意。
-   - 每个关键状态旁附小注或缩略条标明 PTY（无中央卡）与 Web（starting 转、stopping 静态方环不转）的主面板配合，明确顶栏 `Stopping…` spinner 是停止后段持续动效来源。
+   - 关键交互序列逐帧画出（v2，全部无顶栏 `Starting…`/`Stopping…` 文字）：
+     - 稳态对照：终态 `[Start][Delete]`、运行 `[Stop]`；
+     - Start Stage 1（点击即转 + 旧卡未切 + `starting` 进度未到）：仅 `[Start↻ disabled]`（无文字无 Stop）→ Start Stage 2（`pid>0`/`localSpawnDone` 或 2s 兜底，目标 `starting`）：`[Start↻ disabled]` + 可点静止 `[Stop]` → `status=running` 停转只留 `[Stop]`；启动失败/落终态回 `[Start][Delete]`；
+     - Start Stage 2 点 `Stop` 取消 → 立即只转 `Stop`（Start 不双转）→ Stop S1/S2；
+     - Stop S1（点 Stop 后 0–2s，含 1s 409 后仍转）：仅 `[Stop↻ disabled]` → S2a（2s 到未停完）：可点静止 `[Stop]`（再点回 S1）→ 提前失败 S2b：可点静止 `[Retry Stop]`（再点回 S1）；终态优先提前落 `stopped` 立即 `[Start][Delete]` 不等 2s；
+     - `Delete` confirm OK 后只转 `[Delete]`（`Start` 也隐藏）→ 完成后切邻项（邻项 running 显示未受旧锁影响的 `Stop`）或清空无按钮；
+     - 30s `Result unconfirmed…` notice（非进行时文字，保留）单行省略 + `title` 全文示意。
+   - 每个关键状态旁附小注或缩略条标明 Web 主面板（starting 中央旋转弧/失败原因卡、stopping 静态方环）与 PTY（无中央状态面板，主面板只有终端画面）配合：状态解释由既有面板承担，顶栏只承担按钮状态机。
 4. **`header-narrow-coarse.png` — 窄屏与 coarse 几何核对**
-   - 320px、390px（coarse）、820px 三宽度 ×（`starting` 带 spinner、`stopped` 点 Start busy）两态；
+   - 320px、390px（coarse）、820px 三宽度 ×（Start Stage 2 `[Start↻]+[Stop]`、`Stop` S1 或 S2b `Retry Stop`）代表组合；
    - 标注 header 高 40px、`#sidebar-toggle-btn` 44×44 与 `top:3px; z-index:40` 不变、`#instance-actions` gap 不变、最多 1 个按钮 spinner（增量 ≤18px）、`#tabs-container` 横向滚动且 `+` 入口不被遮。
 5. **`modal-start-and-dsh.png` — Start Instance 与 DSH missing 弹窗**
    - Start modal：Terminal 与 DSH-Web tab 的 createPending busy（`Start` spinner + disabled + 统一 opacity，Cancel/✕/tab 可用但切回 dsh tab 不误解锁 Start）；remote `Checking dsh version…` warning 与 busy 互斥叠加；ambiguous create 确认中说明。
@@ -214,7 +216,7 @@
 
 - 迭代稿在 `docs/plans/button-busy-ux/design/` 通过 `info` 与实际导出、主线程逐张目检后交 owner 评审（O5 默认 owner 亲自逐张确认；只有 owner 明确授权才可委托仲裁预审，owner 保留最终接受权）。
 - 评审意见逐条记录到 `docs/plans/button-busy-ux/design/README.md`，先改 `.figcraft` 再重出受影响 PNG，不做后期修图；若涉及契约变更同步更新 `PRD-CHANGE.md`/`PLAN.md` 并注明原因。
-- Phase 0 仅在 §2.3 全部门禁满足、`ui/README.md` 更新且无悬空链接、O1–O5 有 owner 结论、临时 `/tmp` 目录清理完毕后关闭，之后才允许 T10 开工。
+- Phase 0 仅在 §2.3 全部门禁满足、`ui/README.md` 更新且无悬空链接、决策表无未决项（O2/O3/O5 等全部有 owner 结论）、临时 `/tmp` 目录清理完毕后关闭，之后才允许 T10 开工。
 
 ---
 
@@ -224,13 +226,13 @@
 
 | 编号 | 文档与位置 | 更新内容 | 时机 |
 |---|---|---|---|
-| D1 | `docs/PRD.md` §7「当前实现状态」（参照 `:89` #191 条目格式） | 新增统一按钮异步 busy UX 条目（正文中文、UI 文案英文）：三档分类（L0 无 spinner / L1 busy+防重+超时对账 / L2 busy→状态交接）、`disabled` 与 `aria-busy` 正交（兄弟只 disabled）、12px `::before` 驱动不改 `textContent`、reduced-motion 静态弧、英文 UI 文案；列明覆盖按钮与冻结排除项。PR1 建立首条（顶栏与状态文本范围），PR2–PR4 各补充自己已落地的子范围（可独立条目或更新状态列表，最终 T20 核对汇总无重复/矛盾） | PR1–PR4 各随自身代码同步 |
-| D2 | `docs/PRD.md` §7.1 表格 `stopping` 行（`:137`）与启动取消段（`:142`） | `stopping` 行操作列澄清为与代码/#167 T02 一致：“禁止 Start/Delete；`stopping` 期间显示 `Retry Stop`（attempt 进行中 disabled，`stop_attempt_failed=true` 时开放）”；补顶栏 `Starting…`/`Stopping…` 状态文本在对应服务端 pending 状态带旋转指示（Web 主面板 `stopping` 静态方环不变）。属文档向已批准事实对齐，不改行为 | PR1 |
+| D1 | `docs/PRD.md` §7「当前实现状态」（参照 `:89` #191 条目格式） | 新增统一按钮 busy UX 条目（正文中文、UI 文案英文）：三档分类（L0 无 spinner / L1 busy+防重+超时对账 / L2 顶栏纯按钮状态机）、顶栏删除 `Starting…`/`Stopping…` 文字与 `#instance-state-text`（Web 主面板/Transport/tab 标签不变）、Start 两段（进度 `pid>0`/POST 返回优先 + 2s 兜底出可点 Stop 且 Start 续转，ready 离开 `starting` 即停）、Stop 倒计时（2s S1 旋转禁用→S2a 可再点不转、提前失败 S2b 出 `Retry Stop`、终态优先）、4 固定按钮 `disabled`/`aria-busy` 同源于 `busy` 且最多 1 个 busy、`::before` spinner 与 reduced-motion 静态环。PR1 只写顶栏已落地范围，PR2–PR4 各补自身已落地子集，T20 汇总终核 | PR1–PR4 各随自身代码同步 |
+| D2 | `docs/PRD.md` §7.1 表格操作列与启动/停止说明（`:134-145` 区域，先读原文定位） | **按 owner v2 新指令变更顶栏前端动作描述**：说明顶栏按钮组不再显示 `Starting…`/`Stopping…` 状态文字，而由按钮组合表达状态（`starting` 进度前 `[Start↻禁用]`、进度/2s 后 `[Start↻禁用]+[Stop可点]`；`stopping` 前 2s `[Stop↻禁用]`、其后可点 `Stop` 或失败 `Retry Stop`；终态 `[Start][Delete]`；运行 `[Stop]`）。明确底部 Transport 文案、Web 主面板七态状态卡/横幅与 `lifecyclePresentation` 不变；后端 `CanStart`/`CanStop`、1s `stop_in_progress` 与 attempt 语义不变（S2a 前端允许在 `stopping` 再点 Stop 属 owner 对前端入口与 #167 T02 前端禁点规则的明确替代） | PR1 |
 | D3 | `docs/PRD.md` §9.4「前端交互」（`:223-228`） | 在现有 5 条 bullet 上更新 AI Generate（config 可用性预检与生成请求全程持锁 busy、恢复原文案）与 LLM Settings/Test Connection（Test 内部先保存配置再测试，Test 与 Save 共用互斥锁、互禁并标触发方 busy；写 busy 期间禁弹窗关闭出口并拦截 Esc；失败提示原文案与手动编辑 Branch Name 能力不变） | PR4 |
-| D4 | `docs/ARCHITECTURE.md` §4 `lifecyclePresentation()` 与 `Unified pending operations` 段（`:191-193`） | 更新为单点投影事实：`projectInstanceActions()` 统一写顶栏四按钮与 `#instance-state-text` 的 `hidden`/`disabled`/`aria-busy`（与 notice 的显示），`syncPendingButtons()` 顶栏部分委托 `renderInstanceActions()`；`aria-busy` 仅标触发按钮与可见 `stateText`；CSS `::before` 靠 `[aria-busy="true"]` 画 spinner，stable DOM 无 innerHTML 重建、`textContent` 保持、`#176` 焦点回落不变；说明 Stop 1s 409 `stop_in_progress` 释放本地 pending 后由服务端 `stopping` 的 `stateText` spinner 接续、Restart 在 Spawn 前原子提交 `replacements` 使 2s 轮询可先于 POST 切新卡、`starting` 下 `stateText` spinner 与可取消 `Stop` 并存 | PR1 |
+| D4 | `docs/ARCHITECTURE.md` §4 `lifecyclePresentation()` 与 `Unified pending operations` 段（`:191-193`） | 更新为 v2 单点投影与纯状态机事实：顶栏 4 按钮由纯函数 `getInstanceActionModel(inst, ctx)`（返回 `{show,busy}`，无副作用不读 Map 不起 timer）计算，`projectInstanceActions` 单点写 `hidden`/`disabled`/`aria-busy`（`disabled` 与 `aria-busy` 在可见时同源于 `busy`，最多 1 个 busy）；`buildInstancePhaseContext`/`reconcileInstanceActionPhases` 管理一次性 timer 与 `startIntentById`/`stopIntentById`/`deleteBusyIds`（在 `refresh` `render` 前、入口与 timer 回调调用）；`syncPendingButtons` 顶栏段委托 `renderInstanceActions()` 且不再用 `lifecyclePresentation().actions`；`instanceActionAllowedForId` 只读同一模型（不再查 `instanceActionInFlight`，S2a 允许 `stopping` 再点走 `acquirePending` 合并在飞 HTTP 防并发双 POST）；`instanceActionInFlight` 退出顶栏并在 `acquirePending` 超时回调移除残留引用；`restartOperation` 在 pending 当前检查之后 `markStartSpawnDone` 只标已存在 intent；删除 `instance-state-text` DOM/CSS/JS，`#176` 焦点回落改为 `.tab.active`→`blur()`，`#instance-pending-notice` 单行省略保留 | PR1 |
 | D5 | `docs/ARCHITECTURE.md` §3.3 Main workspace (sidebar)（先读 `:67` 起原文选最自然段落或紧邻小节） | 记录非实例异步按钮的客户端 busy 模型：`loadingActions` + `runWithButtonBusy` 令牌表防旧 `finally` 误删新锁；写锁超时预算与 `signal` 透传（`fetchAPI` 透传 `opts.signal`），非幂等写请求超时/网络不明不自动重发、先 `refresh()` 对账；所有 `renderSidebar` 回调遵守 `!state.renamingWT`（#122）；Import `↓` 先 `showModal()` 再异步扫描与关闭 abort/序号防迟到；`updateDshStartAvailability` 不覆盖 `createPendingActive`；DSH `setBusy` 的 `errorEl`/install idle 文案复位；LLM Test/Save 互斥与 L1 表单写 busy 锁关闭出口规则；各 PR 只写自己落地的部分 | PR2–PR4 各自部分同步 |
 | D6 | `docs/API.md` §5.9 `Instance lifecycle (frontend)`（`:1503`）及交叉引用核对 | **已核实** Stop 段（`:560` 起）已完整写明 1s 有界等待、409 `stop_in_progress` JSON 与“poll for final state”语义，无需补写后端规则，也不改任何接口定义。仅在 §5.9 增补前端展示与客户端锁小节：客户端 busy/disabled/`aria-busy` 不等于后端状态；409 `stop_in_progress` 后 UI 靠轮询 `stopping` 显示顶栏 spinner 直至终态（链回 Stop 段）；前端防重仅当前页面同 key；Worktree/LLM 的客户端超时与“不自动重发”是浏览器侧行为，不改变 API 幂等/错误契约（对应 PR3/PR4 部分随 PR 同步） | PR1（实例部分）、PR3/PR4（对应注记） |
-| D7 | `CHANGELOG.md` `## Unreleased` | 按 PR1–PR4 各 prepend 一条英文条目（风格对齐现有条目），写用户可见变化、明确边界（无 HTTP API 变更、七态可见性矩阵与 `Retry Stop` 规则不变、Web `stopping` 图标不转、冻结 iPadOS 与终端控件不变）与真实测试函数/文件。**计数房规**：不写 `Pinned by N ...` 受管短语，也不触发 `TestResponsiveLayerChangelogCounts` 钉住的 8 个短语格式（除非数字严格等于对应文件 `^test(` 全量）；推荐用 `Covered by TestButtonBusyUXHandling` 等测试函数名/文件名而不报数字 | PR1–PR4 各一条 |
+| D7 | `CHANGELOG.md` `## Unreleased` | 按 PR1–PR4 各 prepend 一条英文条目（风格对齐现有条目），写用户可见变化、明确边界（无 HTTP API/后端状态机变更、Web 主面板与 Transport 文案不变、冻结 iPadOS 与终端控件不变；顶栏移除 `Starting…`/`Stopping…` 改纯按钮状态机、Start 两段、Stop 倒计时后可再点属本轮明确 UX 变更）与真实测试函数/文件。**计数房规**：不写 `Pinned by N ...` 受管短语，也不触发 `TestResponsiveLayerChangelogCounts` 钉住的 8 个短语格式；推荐用测试函数名/文件名而不报数字 | PR1–PR4 各一条 |
 | D8 | `README.md` / `README.zh-CN.md` | PR4 前 grep 是否描述 Start/Stop/Delete 反馈或 LLM/Worktree 按钮行为；有相关段落则中英同步各改一句，无则不强行添加，并在 `TASK.md` 记录“已核对无需改动”及 grep 证据 | PR4 |
 | D9 | `ui/README.md` | 按 §2.2–§2.3 登记正式稿与 PNG、更新状态化动作归属与重出状态（先于产品 PR 完成） | Phase 0 归档（T04） |
 | D10 | 本目录 `TASK.md` 与 `design/README.md` | 实时登记任务状态、真实命令与通过/失败数、`info`/导出 hash 与尺寸、`Not verified` 项、沙盒登记与清理、auth 元数据基线核对与隐私扫描结果 | 每个任务执行时 |
@@ -287,13 +289,13 @@ GOCACHE=/tmp/mw-button-busy-go/gocache TMPDIR=/tmp/mw-button-busy-go/tmp go test
 ### 4.4 真实页面验收场景（未做项必须标 Not verified）
 
 1. **首帧 Stop busy 与防重**：deferred/慢响应下点 `Stop` 同一帧出现 spinner，文字仍 `Stop`、按钮 disabled；连续点击只发 1 个 `/api/instances/stop`；旁边的可见禁用按钮（若有）不转圈、无 hover 高亮。
-2. **慢停止 409 不断档（核心场景）**：沙盒内自建忽略 SIGTERM 一段时间的 sleep 脚本（如 trap 后 sleep 3s，总长超 1s 小于 grace 或验证后台继续）→ POST 约 1s 返回 409 `stop_in_progress`、本地 pending 释放后，顶栏进入 `Stopping…` 且 spinner 持续旋转直至真实落 `stopped`，随后 spinner 消失、`Start`/`Delete` 恢复可用。PTY 与 Web kind 各验一次（Web 主面板停止方环保持静止不转）。
-3. **Start 跨 replacement 交接**：带慢 `preStart`（如 `sleep 3`）的停止态实例点 `Start` → 旧卡 `Start` 转圈、`Delete` 仅禁用 → 2s 轮询或 POST refresh 切到新 ID 新 tab（`starting`）：Web 出既有 starting 旋转弧，PTY 顶栏 `Starting…` 带 spinner 且旁边 `Stop` 可用。
+2. **慢停止 Option C 序列（核心场景）**：沙盒内自建缓慢退出脚本（超过 2s 再退出）→ 点 `Stop` 后顶栏只有转圈禁用的 `Stop`（无 `Stopping…` 文字，1s 409 返回后仍保持转圈禁用）；满 2s 未停完变可点不转的 `Stop`（S2a），再点一次回到 S1 旋转且不产生并发双 POST；再触发或等待落 `stopped` 后立即出现可用 `[Start][Delete]`（若构造 attempt 提前失败则提前变 `Retry Stop`）。PTY 与 Web kind 各验一次，全程无顶栏 `Starting…`/`Stopping…` 文字。
+3. **Start 两段与跨 replacement（核心场景）**：带慢 `preStart` 或慢 ready 的实例点顶栏 `Start` → 先只有 `Start` 转圈禁用（即使快照已切到新 `starting` tab 也是只转 Start，无文字无 Stop）→ 进度信号（`pid>0` 或 Start POST 返回且目标 `starting`）或满 2s 兜底后出现可点 `Stop` 且 `Start` 继续转 → 后端 ready `status=running` 后 `Start` 停转消失只留 `Stop`；另验 Stage 2 点 `Stop` 取消立即切为只转 `Stop`、以及启动失败落 `failed` 出 `[Start][Delete]`。
 4. **Delete**：confirm 取消零请求零 busy；confirm 确定后 `Delete` 转圈直至卡片消失并合理改选邻项，其他实例不被锁。
 5. **Modal Start 与 DSH missing**：慢 create POST 期间 Start 有 spinner/`aria-busy` 且切 tab 不误解锁；沙盒 `PATH` 制造无 `dsh`（无侵入、仅沙盒进程环境）打开 missing 弹窗，点 `Launch with npx` 立即全按钮 disabled + npx spinner + progress 文案；npm 外网安装成败不作 UX 门禁（失败也应干净解锁并显示 errorEl）。
 6. **Worktree Import/Create/Delete**：延迟 `/api/worktrees/unmanaged` 时点 `↓` 立即见弹窗与 `Scanning...`；扫描中关闭重开旧响应不覆盖；Create/Import 连点各只发 1 POST；Force delete 第二击后按钮锁定。
 7. **LLM（不调真实付费模型、不用真实 key）**：沙盒里给 LLM 配不可达的本地测试地址或快速失败地址 + 假 key（假 key 只写沙盒临时配置根，不入日志/截图）→ Test 时 Save/关闭禁用且 Test spinner，失败后结果区显示 Failed 并解锁；AI Generate 在慢 config 响应时即 busy。
-8. **几何/主题/无障碍**：320×568、390×844（coarse）、768/769/820/1024/1025px 断点核对 header 高 40px、无文档横向滚动、`#tabs-container` 可滚、`.icon-btn` 44px 与 `top:3px` 不变；浅/深主题与 `prefers-reduced-motion` 核对 spinner 停转但可辨；键盘焦点在按钮因状态隐藏时按 `stateText` → `.tab.active` → `blur` 回落。涉及真机 iPadOS 的观察若未在沙盒真机执行，明确列 **Not verified**。
+8. **几何/主题/无障碍**：320×568、390×844（coarse）、768/769/820/1024/1025px 断点核对 header 高 40px、无文档横向滚动、`#tabs-container` 可滚、`.icon-btn` 44px 与 `top:3px` 不变；浅/深主题与 `prefers-reduced-motion` 核对按钮 spinner 停转为静态环时 S1(disabled) 与 S2a(enabled) 仍可仅凭按钮可点态区分；键盘焦点在按钮因状态隐藏时按 `.tab.active` → `blur` 回落。涉及真机 iPadOS 的观察若未在沙盒真机执行，明确列 **Not verified**。
 
 ---
 
@@ -311,13 +313,16 @@ GOCACHE=/tmp/mw-button-busy-go/gocache TMPDIR=/tmp/mw-button-busy-go/tmp go test
 
 ## 6. 待 owner 确认的决策点（含推荐默认值）
 
-O4 与 O6 已由 owner 在 2026-12-26 明确解决（见表内标注）；O1、O2、O3、O5 仍可直接回复“按默认值”采纳。
+O1–O9 全部已有 owner 结论（2026-12-26）：O4、O6 与 v2 三项新裁定（O7–O9，含 O1 被取代）先由 owner 逐项明确确认；随后 owner 以“按此方案推进吧”批准 v2 整案与剩余默认口径（O2、O3、O5、2s 常量与保留 30s `Result unconfirmed…` notice）。
 
-| 编号 | 决策问题 | 推荐默认值（本计划与契约即按此编写） | 备选代价 / 说明 |
+| 编号 | 决策问题 | owner 最终结论（2026-12-26） | 备选代价 / 说明 |
 |---|---|---|---|
-| O1 | 正常 `stopping` 是否继续显示恒 disabled 的 `Retry Stop`？ | **保留显示**（#167 T02 已接受设计：`stopping` 显示，attempt 进行中 disabled，`stop_attempt_failed=true` 开放）；持续动效由 `Stopping…` spinner 承担，PRD 文字对齐事实 | 若改成仅失败时显示：属可见性矩阵变更，需明确解冻 #167 行为并同步多处 `web_lifecycle`/组件测试，不默认做 |
-| O2 | 连带禁用的兄弟按钮是否也标 `aria-busy`？ | **不标**：`aria-busy="true"` 只给触发按钮（及交接期 `stateText`），兄弟只 `disabled` 不转圈 | 维持全组 `aria-busy` 会让读屏误报且 CSS 属性驱动下多个按钮一起转，不推荐 |
-| O3 | busy 时是否改按钮文字？ | **顶栏与大部分按钮不改 `textContent`**（避免宽度抖动、`textContent` 覆写冲突和 label 匹配破坏）；AI Generate 沿用既有 `"Generating..."`/`"AI Generate"` 切换；进度文字放 `stateText`、dsh progress、`llm-test-result` 等专用宿主 | 全部改文字需重写按钮识别与大量断言且 header 文字宽度跳动，不推荐 |
+| O1（已被 O9 取代） | 原问题：正常 `stopping` 是否恒显示 disabled `Retry Stop`？ | **已作废**：owner 2026-12-26 选择 Stop 方案 C（O9），不再采用 attempt 进行中显示恒 disabled `Retry Stop` | 历史记录保留，不作实现依据 |
+| O2 | v2 顶栏是否还有“非 busy 禁用”按钮 / `aria-busy` 怎么标？ | **已确认 v2 口径**：顶栏可见按钮要么 enabled 可点、要么 busy（`disabled` 与 `aria-busy=true` 同源于 `busy`），任一时刻最多 1 个 `aria-busy=true`；不摆非 busy 的灰按钮（非顶栏的 L1 互斥兄弟仍只 `disabled` 不 `aria-busy`） | 已由 owner “按此方案推进吧”确认 |
+| O3 | busy 时是否改按钮文字？ | **已确认：顶栏四按钮 `textContent` 永不变**（`Start`/`Stop`/`Retry Stop`/`Delete`）；删除 `#instance-state-text`（无顶栏 `Starting…`/`Stopping…`）。AI Generate 沿用 `"Generating..."`/`"AI Generate"`；进度文字只在 dsh progress、`llm-test-result` 等非顶栏专用宿主 | 已由 owner “按此方案推进吧”确认 |
 | O4 | 终端 `Refresh & Scroll to Bottom` 按钮是否纳入？ | **已确认（2026-12-26 owner 选择）**：**不纳入，保持冻结**；T14 保持 `EXCLUDED`，仅在设计稿/文档标排除说明 | 后续若改主意需 owner 新的明确解冻指令 |
-| O5 | Phase 0 设计稿评审方式 | **owner 亲自逐张评审确认**（或明确授权预审但保留 owner 终批）后关闭门禁再开 PR1 | 若希望像 #139 一样授权仲裁代批 T04，请明确写出授权范围 |
+| O5 | Phase 0 设计稿评审方式 | **已确认：owner 亲自评审并终批**（T03 第 1 轮反馈后由 owner 复审 v2 整案批准关闭 Phase 0） | T04 归档已完成 |
 | O6 | 本机 `figcraft-cli` 在哪里（原 BLOCKED）？ | **已解决（2026-12-26）**：owner 说明已安装 App，定位到 `/Applications/FigCraft.app/Contents/MacOS/figcraft-cli`（`0.21.0`）；T01 预检 `info`/`export`/`mcp --headless` 全部通过 | 全程用 `--headless`/独立 CLI 进程，不 attach 用户已打开的 GUI |
+| O7 | Start 后何时显示 `Stop`（且 `Start` 继续转圈禁用）？ | **已确认（2026-12-26 owner 选择）**：进度优先 + 倒计时兜底（N=2s，`START_STOP_REVEAL_MS=2000`）；进度信号 = 目标 `status==='starting'` 且 `pid>0` 或 Start POST 成功返回（`localSpawnDone`）；仅目标 `starting` 在快照可见时才展示 Stop（旧终态卡不倒出无效 Stop） | 顶部常量集中定义，不加设置项 |
+| O8 | Start 旋转何时停并收起 `Start`？ | **已确认（2026-12-26 owner 选择）**：后端 `status` 离开 `starting`（后端 ready）即停并进入稳态；Web 后续 iframe 加载由主面板既有 Loading 接管 | 启动失败/被取消落终态回 `[Start][Delete]` |
+| O9 | Stop 的“同理”方式（取代 O1 / #167 T02 前端禁点） | **已确认（2026-12-26 owner 选方案 C）**：点 `Stop` → S1（`Stop` 转圈禁用，2s 倒计时，1s 409 不提前解锁）→ 满 2s 未停完未失败转 S2a（`Stop` 可点不转，再点回 S1 join/重试）；`stop_attempt_failed=true` 立即转 S2b（`Retry Stop` 可点不转，再点回 S1）；终态优先不等 timer。前端 `instanceActionAllowedForId` 与模型允许 S2a 在 `stopping` 点 `Stop`（后端 `lookupStop` join 活跃 attempt 不重复发信号，`acquirePending` 合并仍在飞 HTTP） | 后端 join/sequenced attempt 安全合同不变；明确替代 #167 T02 前端“attempt 中 Retry 禁用”规则 |

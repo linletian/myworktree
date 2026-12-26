@@ -1,7 +1,7 @@
 # 全站按钮异步 Busy UX 统一 — 任务清单与执行登记（TASK）
 
 > **分支**：`feature/button-busy-ux`（基线 `develop` `8ab6755`）
-> **计划与契约**：`PLAN.md`（阶段、门禁、主文档同步、验证流程）、`PRD-CHANGE.md`（基线事实 F1–F23、交互/视觉/锁契约、测试断言清单）
+> **计划与契约**：`PLAN.md`（阶段、门禁、主文档同步、验证流程）、`PRD-CHANGE.md`（基线事实 F1–F26、交互/视觉/锁契约、测试断言清单）
 > **状态图例**：`DONE`（有完成证据）/ `IN PROGRESS` / `PENDING`（依赖未满足未开工）/ `BLOCKED`（外部条件阻塞，写明原因与解除条件）/ `EXCLUDED`（非目标或条件未触发，不做）/ `NOT VERIFIED`（执行过但证据不足，不冒充 PASS）。
 > **硬规则**：
 > - Phase 0 关闭（T04 `DONE`）前，T10–T14 一律不得开工写产品代码或产品行为测试；工具不可用不手写 `.figcraft` 或用非 FigCraft 画图冒充导出。
@@ -14,7 +14,7 @@
 | 项 | 当前记录 |
 |---|---|
 | 分支与基线 | `feature/button-busy-ux`，从 `develop` `8ab6755` 切出；切分支前工作树干净 |
-| 本次计划准备已完成 | 新增 `docs/plans/button-busy-ux/` 下 `PLAN.md`、`PRD-CHANGE.md`、`TASK.md` 三个纯文档，按 owner 选择作为独立文档原子提交（commit hash 以 `git log` 为准）；另完成 T01 只读工具预检（结果记于本文件，随计划提交）。未改任何产品代码、测试、主文档正文、`ui/` 现有文件 |
+| 当前进展 | 计划三件套初始版已提交（`c9237d9`）。T01–T02 完成；owner T03 第 1 轮反馈后完成 v2 契约与前 4 帧迭代稿重出；owner 于 2026-12-26 以“按此方案推进吧，先原子提交。代码实现后你自调 sub-agent 独立评审并修订到 APPROVE 后提交推送并创建 PR 到 develop”批准 v2 整案与全部默认口径（T03 APPROVE，O1–O9 全部有结论），T04 正式设计归档 `ui/button-busy-ux/`、同步 `ui/sidebar-states.figcraft` 的 `desktop-action-states`（`id=140`）与重出 `ui/desktop-action-states.png`、更新 `ui/README.md` 并全部在 `ui/` 正式路径验证通过（Phase 0 已关闭，T10 解锁）。v2 计划/契约/任务更新 + `design/` 迭代档案 + T04 `ui/` 归档按 owner“先原子提交”合并为一个纯设计/计划原子提交；产品代码、测试、主文档正文尚未改动 |
 | 本机 FigCraft 状态（已就绪） | owner 确认已安装 App 后定位到内置 CLI：`/Applications/FigCraft.app/Contents/MacOS/figcraft-cli`（不在 `PATH` 中），版本 `figcraft-cli 0.21.0`。本机用户自己的 `FigCraft` GUI 正在运行：所有自动化显式用 `mcp --headless` 或独立 CLI 子命令，不 `--attach`、不干扰该窗口 |
 | 已跑基线验证（起草前评估阶段） | `node --test internal/ui/testdata/instance_actions.test.mjs internal/ui/testdata/web_lifecycle.test.mjs`：64 pass / 0 fail / 0 skip（起草基线 `develop` 上实跑，证明现状测试全绿）。计划文档写完后未重跑代码测试（未改代码） |
 
@@ -22,12 +22,15 @@
 
 | 决策 | 默认值（`PLAN.md` §6） | owner 结论 | 日期 / 依据 |
 |---|---|---|---|
-| O1 `stopping` 恒显示 disabled `Retry Stop` | 保留显示，spinner 在 `Stopping…` 上；PRD 文字对齐 | 待 Phase 0 设计评审一并确认（设计稿暂按默认画） | — |
-| O2 兄弟按钮只 `disabled` 不 `aria-busy` | 采纳 | 待 Phase 0 设计评审一并确认（设计稿暂按默认画） | — |
-| O3 顶栏按钮不改 `textContent`，CSS `::before` spinner | 采纳（AI Generate 沿用既有文案切换） | 待 Phase 0 设计评审一并确认（设计稿暂按默认画） | — |
+| O1 原“`stopping` 恒显示 disabled `Retry Stop`” | 已被 O9 取代 | **已作废**（owner 选 Stop 方案 C） | 2026-12-26 owner 第 1 轮评审 |
+| O2 v2 顶栏按钮状态口径 | 顶栏可见即 enabled 可点或 busy 旋转（`disabled`/`aria-busy` 同源于 `busy`），无非 busy 灰按钮，最多 1 个 busy | **已确认**（v2 口径通过） | 2026-12-26 owner“按此方案推进吧” |
+| O3 按钮 `textContent` 是否改变 | 顶栏 4 按钮 `textContent` 永不变（用 `stop-btn` 与 `retry-stop-btn` 两个 id 切换区分 `Stop`/`Retry Stop`）；删 `#instance-state-text` | **已确认**（v2 口径通过） | 2026-12-26 owner“按此方案推进吧” |
 | O4 终端 `Refresh & Scroll to Bottom` 是否解冻纳入 | 默认不纳入，T14 `EXCLUDED` | **已确认：不纳入，保持冻结** | 2026-12-26 owner 明确选择“不纳入，保持冻结” |
-| O5 Phase 0 评审方式 | owner 亲自逐张评审确认 | 待确认（默认 owner 亲自审；O1–O3 随评审定稿） | — |
-| O6 `figcraft-cli` 获取方式 | (a) 给路径 / (b) 授权安装 / (c) 指定 Linux Flatpak 环境 | **已解决**：使用已安装 App 的内置 CLI `/Applications/FigCraft.app/Contents/MacOS/figcraft-cli`（0.21.0） | 2026-12-26 owner 提示“已安装 app”，主线程定位并实测通过 |
+| O5 Phase 0 评审方式 | owner 亲自逐张评审确认 | **已确认**：owner 亲自审 v2 并终批 APPROVE | 2026-12-26 owner 复审通过并指令推进 |
+| O6 `figcraft-cli` 获取方式 | 使用 App 内置 CLI | **已解决**：`/Applications/FigCraft.app/Contents/MacOS/figcraft-cli`（0.21.0） | 2026-12-26 实测通过 |
+| O7 Start 何时出 `Stop`（Start 续转禁用） | 进度优先 + 2s 倒计时兜底 | **已确认**：进度信号（目标 `status==='starting'` 且 `pid>0`，或 Start POST 成功返回）先到先出；2s（`START_STOP_REVEAL_MS=2000`）到且目标 `starting` 可见也出；旧终态卡（P4）到点也不出 Stop | 2026-12-26 AskUserQuestion 选“进度优先 + 倒计时兜底（推荐）” |
+| O8 Start 旋转终点 | 后端 `status` 离开 `starting`（ready）即停 | **已确认**：到 `running`/`unhealthy` 或终态即停并切稳态，Web 后续 iframe 加载交给主面板既有 Loading | 2026-12-26 AskUserQuestion 选“后端 ready（status 离开 starting）即停（推荐）” |
+| O9 Stop 去掉文字后的状态机方式 | 倒计时后可再点（方案 C） | **已确认（选 C）**：S1 `Stop` 转圈禁用 2s（1s 409 不提前解锁）→ 未停完未失败转 S2a `Stop` 可点不转（再点回 S1，后端 join + acquirePending 合并，旧 settle 不提前解锁）；`stop_attempt_failed=true` 立即 S2b 出可点 `Retry Stop`；终态优先不等 timer；前端守卫 `instanceActionAllowedForId` 相应允许 S2a 在 `stopping` 点 Stop（取代 O1/#167 T02 前端禁点） | 2026-12-26 AskUserQuestion 选“C：倒计时后 Stop 允许再点” |
 
 ---
 
@@ -37,10 +40,10 @@
 |---|---|---|---|---|
 | T00 | 切独立分支、编写计划三件套 | 计划 | 无 | **DONE** |
 | T01 | `figcraft-cli` 路径解析与运行预检 | Phase 0 | 无（App 内置 CLI 已找到） | **DONE** |
-| T02 | 制作迭代 `.figcraft` 设计稿与首轮导出验证 | Phase 0 | T01（已 DONE） | PENDING（可开工） |
-| T03 | owner 逐张评审、修订与 O1–O5 最终裁定 | Phase 0 | T02 | PENDING |
-| T04 | 正式设计归档 `ui/`、同步 `sidebar-states.figcraft` 动作页与漂移 PNG、`ui/README.md`、正式路径终验 | Phase 0 | T03 | PENDING |
-| T10 | PR1：顶栏实例按钮单点投影、busy spinner、`starting/stopping` 交接与主文档 | PR1 | T04 | PENDING |
+| T02 | 制作迭代 `.figcraft` 设计稿与首轮导出验证 | Phase 0 | T01（已 DONE） | **DONE** |
+| T03 | owner 逐张评审、修订与最终裁定 | Phase 0 | T02（已 DONE） | **DONE**（v2 APPROVE，2026-12-26） |
+| T04 | 正式设计归档 `ui/`、同步 `sidebar-states.figcraft` 动作页与漂移 PNG、`ui/README.md`、正式路径终验 | Phase 0 | T03 | **DONE**（2026-12-26） |
+| T10 | PR1：顶栏实例按钮单点投影、busy spinner、`starting/stopping` 交接与主文档 | PR1 | T04 | PENDING（已解锁） |
 | T11 | PR2：Start modal `Start` 与 DSH missing busy 一致化 | PR2 | T10 | PENDING |
 | T12 | PR3：Worktree 与模板目录按钮 busy/防重/超时对账 | PR3 | T11 | PENDING |
 | T13 | PR4：LLM、Open Terminal/Finder 补齐与 replacement `Retry` | PR4 | T12 | PENDING |
@@ -77,7 +80,7 @@
 
 ### T02 — 迭代设计稿制作与首轮导出验证
 
-- **状态**：`PENDING`（T01 已 `DONE`，本提交后即可开工）
+- **状态**：`DONE`（迭代稿已制作并通过重开/实际导出/数值审计/逐张目视自检；**不代表 T03 已批准，不进入产品实现**）
 - **允许修改**：新建/更新 `docs/plans/button-busy-ux/design/` 内的迭代 `.figcraft`、导出的 PNG、`design/README.md`；为对齐契约可回改 `PLAN.md`/`PRD-CHANGE.md`/`TASK.md`（须记录原因）。**不改 `ui/` 现有文件，不改产品代码/主文档。**
 - **必须制作的 8 组画板**：按 `PLAN.md` §2.4 清单逐张制作（`notes-decisions`、`component-button-states`、`header-instance-actions-matrix`、`header-narrow-coarse`、`modal-start-and-dsh`、`worktree-actions-busy`、`llm-and-misc-buttons`、`local-instant-and-excluded`）。
 - **设计与隐私要求**：
@@ -91,10 +94,18 @@
   - 主线程用 `ReadMediaFile` **逐张目视检查**并在 `design/README.md` 逐张登记：构图/对齐/无溢出/浅深对比/窄屏不重叠/英文模拟文案/隐私无敏感项。发现问题改源重导，同一轮导出失败先查原因不无脑重跑。
   - 预算：一轮完整制作 + 必要的 1–2 轮自校修订，不无限打磨；完成后交 T03。
 - **完成判据**：8 组迭代画板与对应 PNG 全部存在且经 `info`+实际导出+逐张目视检查通过，`design/README.md` 记录 sha256/尺寸/`info` 摘要与 `sidebar-states` 探查结论；临时 `/tmp` 输出目录已清。
+- **完成记录（2026-12-26）**：
+  - 产物：`docs/plans/button-busy-ux/design/button-busy-ux.figcraft`（`186,554` B，sha256 `c28180e39bbd75de8473ef7120ff216b1cca091f5eda67d282f8e5e6a3ff8f11`）+ 8 张按 frame 名命名的 PNG（`1600×1135` 至 `1600×1849`，逐张尺寸/字节/完整 sha256 见 `design/README.md` §3）+ `design/README.md`（含 `sidebar-states` 探查结论与 O1–O5 评审清单）。
+  - 生成：`figcraft-cli mcp --headless`（`0.21.0`，read/write roots 均限定 `design/` 目录），2,093 次 MCP 工具调用，`save_file` 保存后 MCP 子进程 exit=0；全程未 attach、未触碰用户打开的 FigCraft GUI。
+  - 重开与导出：独立 CLI `info --json` exit=0（1 页 `Button busy UX`、8 个顶层 frame、`nodes=1436`、`missingFonts=[]`）；独立 CLI `export --format png --scale 1` 从源实际导出 8 张 PNG，导出前后源 sha256 不变；另向临时目录第二次重导出，**8/8 PNG 两次导出 sha256 逐字节一致**。
+  - 数值审计（解包 `document.json`）：8 个画板页面位置两两重叠面积为 0；各画板可见子节点 `max(y+height)` 均 ≤ 画板高（无裁切）；左右边距均为 44px；39 处 spinner 与相邻文字间距全部精确为 `6.0px`。
+  - 逐张 `ReadMediaFile` 目视 8/8 通过；首轮发现并已回源修复的问题（背景盖住按钮 z 序、`b1/b3/b4/b5` 局部变量覆盖画板 id、vector path 原点偏移致间距小、若干注释重叠与铅笔图标形近 checkbox、L0 示例与余量文案一致性）已如实记录在 `design/README.md` §4。
+  - 隐私：`document.json` 全文与所有 `text` 字符扫描本机账户名、含用户名路径、token/key、Bearer、私网 IP 均 0 命中；唯一 IP 为 mock 占位 `127.0.0.1`（不可达测试端口 9）；PNG 目视无敏感信息。
+  - 清理：`/tmp/mw-button-busy-t02`（含生成脚本与二次导出比对目录）已 `rm -rf`，确认 `/tmp` 无本任务 `mw-*` 目录、`ps` 无残留 `figcraft-cli`/`mcp` 进程。`ui/` 现有文件与主文档零改动。
 
 ### T03 — owner 评审、修订与 O1–O5 裁定
 
-- **状态**：`PENDING`（依赖 T02）
+- **状态**：`DONE`（owner 于 2026-12-26 批准 v2 整案与默认口径，APPROVE；O1–O9 全部登记完毕）
 - **允许修改**：按评审意见改 `docs/plans/button-busy-ux/design/` 内迭代源并重出 PNG、`design/README.md`；同步更新 `PLAN.md`/`PRD-CHANGE.md` 定稿口径与本文件 O1–O5 登记。
 - **流程**：
   1. 按 O5 约定方式提交 owner 逐张评审（默认 owner 亲自审；若 owner 明确授权仲裁预审，记录授权原文摘要，owner 保留最终接受权）。
@@ -102,9 +113,18 @@
   3. 收齐 O1–O5 明确结论（owner 回“按默认”即全取默认值并如实记录原话摘要）。
 - **完成判据**：owner 对最终 8 组画板给出明确通过（APPROVE）；O1–O5 已填表；迭代源最终 `info` 与 PNG 为评审通过后版本。未通过前保持 `IN PROGRESS` 或退回 T02，T04 与产品实现均不开工。
 
+- **第 1 轮评审修订记录（2026-12-26，v2 已出待复审，尚未 APPROVE）**：
+  - owner 反馈与裁定：点击 Start 不要直接跳 Stop+Starting 文字；要先 Start 转圈不可点无文字，到进度或倒计时再显示 Stop 且 Start 仍转不可点；顶栏所有进行时状态文字去掉，只用按钮切换覆盖全部状态机，Stop 同理。三项选择：O7 进度优先 + 2s 倒计时兜底；O8 后端 `status` 离开 `starting` 即停；O9 选 C（倒计时后 Stop 允许再点，明确取代 O1 与 #167 T02 前端禁点规则）。同时核对后端事实：`instanceView` 已含 `pid`；驱动 `SetPublishers` 在 `Spawn` 后写 `SetPID`（不改 status，`ready` 信号才写 `running`）；`spawnCommitted` 在句柄注册/`SetPublishers` 后返回（POST 成功返回即进程拉起里程碑，但响应内局部 `inst` 的 `pid` 可能未回填，故用 `localSpawnDone` 事件标记而非 `res.pid`）；`CanStop` 含 `starting`、`CanStart` 不含 `stopping`；`Manager.Stop` 对 `stopping` 先 `lookupStop` join 活跃 attempt。
+  - 已更新文档：`PRD-CHANGE.md` 升级为 **v2**（§3.4 完整 P0–P6 优先级表、`{show,busy}` 唯一返回结构、纯模型与 `reconcileInstanceActionPhases` 分工、`instanceActionInFlight` 退出顶栏、`S2a` 重按合并不双 POST 且旧 settle 不提前解锁、删除 `stateText` 与焦点回落改为 `.tab.active`→`blur()`、测试断言清单 v2）；`PLAN.md` 同步 v2（范围/红线/PR1 切片/D1/D2/D4/D7 主文档口径/设计帧清单/沙盒场景/决策表 O1 作废与 O7–O9）。
+  - 已原地修订迭代设计源：`design/button-busy-ux.figcraft` 用 `mcp --headless` 仅清空重画前 4 帧（id `2,138,336,601`），第 5–8 帧节点未动。当前源 `193,251` B，sha256 `8a1f4f7df708e0a7b8c757f74cbf2397f1bf483aa3b3512c2df795ff917474fe`；8 张 PNG 的完整尺寸/字节/sha256 清单见 `design/README.md` §4。
+  - 验证证据：独立 CLI `info --json` exit=0（1 页 `Button busy UX`、8 顶层 frame、`nodes=1530`、`missingFonts=[]`）；独立 CLI `export` 实际导出 8 张 PNG，导出前后源 sha256 不变，第二次导出到临时目录 **8/8 PNG sha256 逐字节一致**；第 5–8 帧非元数据子树 JSON 与 v1 完全一致且 4 张 PNG sha256 与 v1 逐字节相同。自动审计：0 处同级文本/按钮重叠（首轮抓到 S4 绿框 6px 重叠已回源修复）、0 处文字越出所属底色框（首轮 S9 略越界已修复）、8 画板页面互不重叠且子节点不越界、51/51 spinner 间距精确 6.0px、全稿 0 条带省略号的 `Starting…`/`Stopping…` 文本、0 个 `stateText` 命名节点。`ReadMediaFile` 逐张目检：8 张最终版均核对通过（第 1、2、4 帧哈希与已目检版一致、第 5–8 帧与 v1 相同、第 3 帧修复后重新整图目检通过）。
+  - 清理与隐私：MCP exit=0，`/tmp/mw-button-busy-t03` 等全部临时目录与脚本已删除，无残留 `figcraft-cli`/`mcp` 进程，用户 GUI 未受影响；设计文本与 Markdown 隐私扫描 0 命中（唯一 IP 为 loopback 假占位 `127.0.0.1:9`）。T04 与产品实现仍锁定未开。
+
+- **第 2 轮复审（最终裁定，2026-12-26）**：owner 审阅 v2 方案与 4 项待确认清单后回复原话：“按此方案推进吧，先原子提交。代码实现后你自调 sub-agent 独立评审并修订到 APPROVE 后提交推送并创建 PR 到 develop”。逐项裁定：① v2 8 帧与纯按钮状态机 **APPROVE**；② 两个常量取默认 2s（`START_STOP_REVEAL_MS=2000`、`STOP_RETRY_UNLOCK_MS=2000`）；③ O2/O3 v2 口径确认；④ 保留 30s `Result unconfirmed…` notice（单行省略 + `title`）；⑤ PR2–PR4 非顶栏默认口径全部采纳；⑥ 授权先做纯计划/设计原子提交，代码实现后自调 sub-agent 独立评审修订至 APPROVE，再提交推送并建 PR 到 `develop`（提交安排：设计/计划独立原子提交；PR1–PR4 各本地原子提交；评审修订另作原子提交；全部 push 与建 PR 均在独立评审 APPROVE 之后执行）。
+
 ### T04 — 正式设计归档 `ui/`、`ui/README.md` 与正式源终验
 
-- **状态**：`PENDING`（依赖 T03）
+- **状态**：`DONE`（2026-12-26 完成，Phase 0 正式关闭）
 - **允许修改（仅限）**：
   - 新建 `ui/button-busy-ux/button-busy-ux.figcraft` 与其中正式导出的 PNG；
   - 更新 `ui/sidebar-states.figcraft`（**仅**顶栏状态化动作画板）及从它重出的受影响 `ui/*.png`（含按 `PLAN.md` §2.2 处理 `ui/desktop-action-states.png`）；
@@ -118,6 +138,15 @@
   5. 更新 `ui/README.md`：新增 `button-busy-ux` 行、更新 Issue #116/#100 行状态化动作映射与 PNG 重出说明（无悬空链接，列出的文件逐一核对存在）；按 `PLAN.md` §2.2 已核实方案（`desktop-action-states` 在源内 `id=140`）写明重出后的尺寸/哈希与两个真源的分工。
   6. 清理 `/tmp/mw-button-busy-ux-design/`；确认无残留 FigCraft 进程；`git status --short` 检查改动仅限允许清单。
 - **完成判据**：上述 1–6 全部有命令与检查结果记录；`ui/README.md` 链接 0 悬空；Phase 0 正式关闭。本任务 `DONE` 后 T10 才解锁。
+- **完成记录（2026-12-26，全部实跑）**：
+  1. **正式新源复制与一致性**：`ui/button-busy-ux/button-busy-ux.figcraft` 与批准迭代副本逐字节一致（`193,251` B，sha256 均为 `8a1f4f7df708e0a7b8c757f74cbf2397f1bf483aa3b3512c2df795ff917474fe`）。
+  2. **`sidebar-states` 仅改 `id=140`**：在 `/tmp/mw-button-busy-t04` 内用 `figcraft-cli mcp --headless`（read/write root 均限该 `/tmp` 目录）`open_file` → 仅对 frame `140` 的 54 个旧直接子节点 `edit.delete` → 重画 13 行 v2 顶栏对照（392 次工具调用，`fontWeight` 用数值）→ `save_file`（MCP exit=0）→ 校验通过后 `cp` 到 `ui/sidebar-states.figcraft`（`149,355` B，sha256 `74792bc0e82632ebf88a108c9631975a222ff52596adde46a413bc3f9e89701d`）。frame `140` 保持 `x=1240,y=2000,w=1440` 与外框样式/`plugin_data` 不变，仅 `height` 调为 `1353`。
+  3. **其余 15 帧与 15 张既有 PNG 零改动证明**：改前/改后源各做 `--scale 2` 全量导出到 `/tmp` 比对，**15 张非目标 PNG 逐字节一致**，仅 `desktop-action-states.png` 变化；正式 `ui/` 下 `git diff --name-only -- ui/*.png` 仅输出 `ui/desktop-action-states.png`；结构 diff 仅 `vectorRef`/`network` 索引重映射；全页 16 画板包围盒两两重叠 **0**。
+  4. **正式路径 `info`**：两个正式源均 exit=0 且 `missingFonts=[]`：`ui/button-busy-ux` 为 1 页 `Button busy UX` / 8 画板 / `nodes=1530`；`ui/sidebar-states` 为 1 页 `Page 1` / 16 画板 / `nodes=1510`，frame `140` 为 `1440×1353`。
+  5. **正式源直接导出 PNG**：`ui/button-busy-ux/*.png` 8 张由正式源 `--scale 1` 直接 `export`，尺寸与 sha256 与 `design/README.md` §4 表逐一相同（字节一致）；`ui/desktop-action-states.png` 由正式 `ui/sidebar-states.figcraft` `--scale 2 --node desktop-action-states -o ui/desktop-action-states.png` 直接导出，`2880×2706`、`626,777` B、sha256 `9c2eee30db415b35ddadf8c116db6b1d99f2f391edca77e3044bbcc9e882594f`，与 `/tmp` 全量导出同帧逐字节一致。两个源在 `info`/`export` 前后 sha256 均不变。
+  6. **目视与几何审计**：8 张 `ui/button-busy-ux/*.png` 与 `ui/desktop-action-states.png`（经字节相同导出件核对）全部 `ReadMediaFile` 逐张目视通过。帧 140 解包审计：0 越界、0 文本互叠、0 按钮互叠、0 非按钮文本压按钮、15 个按钮文本全在背景框内、spinner 位置全部精确 `(12,9)` 且与文字间距全部精确 `6.0px`、每行 busy 按钮数最大 `1`、0 折行溢出标签、0 处 `Starting…`/`Stopping…` 文本、0 个 `instance-state-text` 节点。
+  7. **`ui/README.md`**：新增 `button-busy-ux` 行，更新 Issue #116/#100 行（写明只重出 `desktop-action-states.png` 为 `2880×2706`、其余 15 张未重出）与两源分工、`restart-btn` 不加 `.primary` 说明；所有相对链接逐一核对磁盘存在，0 悬空。
+  8. **清理与隐私**：`/tmp/mw-button-busy-t04` 已整目录删除，`/tmp` 无 `mw-*` 残留；`ps` 无残留 `figcraft-cli`/`mcp` 进程，用户 GUI（pid `74236`）未受影响；文本与 `document.json` 敏感串扫描 0 命中（仅假占位 `127.0.0.1:9` 与 `/repos/demo/...`）；产品代码、测试代码、主文档正文 0 改动。
 
 ---
 
@@ -126,25 +155,32 @@
 > 通用测试环境：`GOCACHE`/`TMPDIR` 统一用任务自有 `/tmp/mw-button-busy-go/{gocache,tmp}`，跑完各卡后保留到 T22 最终全包门禁结束再统一删除（期间失败重跑不重复造缓存）。所有 Go 命令前加 `GOCACHE=/tmp/mw-button-busy-go/gocache TMPDIR=/tmp/mw-button-busy-go/tmp`。若需新建该目录先 `mkdir -p`。
 > 通用禁止：不改后端 Go 产品代码；不改 `web_lifecycle.test.mjs`/`terminal_status.test.mjs`/`monitor_alerts.test.mjs` 用例数；不新增 `:hover` 或改变 26 计数；不动冻结 CSS/DOM/监听器；不新增 CJK UI 文案；不启动浏览器/daemon（真实浏览器/daemon 沙盒验收统一在 T21 按 `PLAN.md` §4.3 登记执行）。
 
-### T10 — PR1：顶栏实例按钮 busy 与状态交接
+### T10 — PR1：顶栏 v2 纯按钮状态机与 busy spinner
 
-- **状态**：`PENDING`（依赖 T04）
-- **目标**：右上角 Stop/Start/Delete/Retry Stop 首帧显示 spinner；`disabled` 与 `aria-busy` 正交；`syncPendingButtons` 不再双写顶栏；`Starting…`/`Stopping…` 状态文本持续旋转；`pendingNotice` 防挤压；同步主文档。
+- **状态**：`PENDING`（已解锁：T03 owner APPROVE、T04 正式归档 DONE）
+- **目标**：删除顶栏 `#instance-state-text` 与全部 `Starting…`/`Stopping…` 顶栏文字；4 个固定按钮按 `PRD-CHANGE.md` v2 §3.4 纯按钮状态机投影（Start P4/P3 Stage 1 只转 Start → Stage 2 Start 续转+Stop 可点 → ready 切稳态；Stop S1 2s/S2a 可再点/S2b Retry Stop；Delete 只转自身；单 spinner、可见即 enabled 或 busy、无灰占位按钮）；同步顶栏相关主文档与测试。
 - **允许文件**（严格仅这些）：
   - `internal/ui/static/index.html`
   - `internal/ui/testdata/instance_actions.test.mjs`
-  - `internal/ui/ui_test.go`（仅新增 CSS 锚点或按原意图最小适配 `button:hover` 检查）
-  - `docs/PRD.md`（D1 仅 PR1 范围、D2）、`docs/ARCHITECTURE.md`（D4）、`docs/API.md`（D6 仅实例前端部分）、`CHANGELOG.md`（D7 仅 PR1 一条）
+  - `internal/ui/ui_test.go`（仅新增 v2 锚点断言（如不含 `id="instance-state-text"`、`button:hover:not(:disabled)`、白名单 `::before`、reduced-motion）或按原意图最小适配；已核实 `ui_test.go` 原本无 `instance-state-text` 断言）
+  - `docs/PRD.md`（D1 仅 PR1 范围、D2 v2 顶栏说明）、`docs/ARCHITECTURE.md`（D4）、`docs/API.md`（D6 仅实例前端小节与既有 1s/409 交叉引用）、`CHANGELOG.md`（D7 仅 PR1 一条，避开计数短语）
   - `docs/plans/button-busy-ux/TASK.md`（本卡记录）
-- **非目标**：不改 modal 按钮（`.form-actions` spinner CSS 本 PR 不加）、不改 `dsh_web.js`、不改 `#start-instance-btn`/`updateDshStartAvailability`（PR2）、不改按钮 `textContent`、不改 `Retry Stop` hidden/disabled 规则、不改 `acquirePending` 超时/pendingNotice 文本语义、不改 `*Operation` 函数签名与 `acquirePending` 位置。
-- **实现要点**：严格按 `PRD-CHANGE.md` §3.3.A/B/C/D、§4.1 执行；`syncPendingButtons` 先处理 modal 再 `if (typeof renderInstanceActions === "function") renderInstanceActions();`（或等价直接调用，保证无 `#instance-actions` 时不 return 掉 modal）；`projectInstanceActions` 为顶栏唯一写 `disabled`/`aria-busy` 处，`aria-busy` 由对应 `visible && pending` 决定、`stateText` 可见时 `aria-busy="true"`；保留 `#176` 焦点回落原代码。
-- **测试要点**：`instance_actions.test.mjs` 的 harness 装入**真实** `renderInstanceActions`/`projectInstanceActions` 等 slice（不得 stub 成空函数）；覆盖 `PRD-CHANGE.md` §6 第 1–3 条全部断言；若 harness 需 `document.querySelectorAll`/`getElementById` 补充固定节点 stub，补齐 stub 而非改产品代码绕过。
-- **最小验证与预算**（失败先单跑失败名定位，不盲目循环重跑）：
+  - **若且仅若**实施前 grep `internal/ui/testdata/web_lifecycle.test.mjs` 发现它 slice/断言了被改动的 `syncPendingButtons`/顶栏函数导致必须调整加载 slice 列表：允许最小调整该文件 slice 列表装入真实依赖，保持 `test(`/contract 用例数与执行标记数不变（使 `web_lifecycle_test.go` 的 `wantContractRuns=38`/`wantTotal=44` 无需改；若确实非改用例/合同数不可，停下回计划评审并说明原因）。不改 `web_lifecycle_test.go` 钉值本身，不改 `terminal_status.test.mjs`。
+- **非目标**：不改后端 Go 产品代码/API/`Manager`/`CanStart`/`CanStop`；不改 `lifecyclePresentation()` 给 Web 面板/tab/横幅用的映射与文案（顶栏不再消费它的 `actions`）；不改底部 Transport 文案；不改 `*Operation` 返回结构与 `acquirePending` 的 30s/合并/generation 合同（`restartOperation` 只允许在 pending 当前检查之后插一行 `markStartSpawnDone(requestedID)` 调用）；不在 `projectInstanceActions` 内调用 `reconcile` 或改 Map；不改 modal/DSH/Worktree/LLM 逻辑（属 PR2–PR4，PR1 也不加 `.form-actions` spinner CSS）；不动冻结 CSS/DOM/监听器与终端 Refresh。
+- **实现要点**：严格按 `PRD-CHANGE.md` v2 §3.2–§3.4 执行。关键核对清单：
+  - 常量 `START_STOP_REVEAL_MS=2000`、`STOP_RETRY_UNLOCK_MS=2000`；`getInstanceActionModel(inst, ctx)` 为纯函数返回 `{show:{restart,stop,retry,delete}, busy:{...}}`，满足 `busy[k] ⇒ show[k]`、`busy.retry===false`、全局最多 1 个 `busy=true`；按 P0→P1→P2a(S2b 失败优先)→P2b(S2a)→P2c(S1)→P3(starting Stage1/2)→P4(旧终态 startIntent 只转 Start 不出 Stop)→P5(running)→P6(终态) 顺序判定；
+  - `projectInstanceActions` 写 `hidden`、`disabled = !!(show && busy)`、`aria-busy = String(!!(show && busy))`；`restartBtn.textContent` 保持 `"Start"`，其余三个按钮 `textContent` 不覆写；`pendingReplacement` 在模型前显式全 hidden；`noticeEl` 单行省略与 `title` 同步；
+  - `buildInstancePhaseContext` / `reconcileInstanceActionPhases` 只在 `refresh()` 快照赋值后 `render()` 前、入口 intent 变更和一次性 timer 回调调用（全用 `setTimeout` 无 `setInterval`，回调校验 entry 引用相等与状态）；`observedStartingSince`/`observedStoppingSince` 与对应一次性 timer 在离开状态时清理；
+  - `instanceActionInFlight` 退出顶栏：删除其声明、入口 add/delete 和 `acquirePending` 30s timeout 回调里的 `instanceActionInFlight.delete` 残留引用（先 grep 全部引用一次清干净）；`instanceActionAllowedForId` 只读 `getInstanceActionModel`（含 `pendingReplacementFor` 拦截）；S2a 点击 `stopInstance` 即使旧 HTTP 未回也走 `acquirePending` 合并 promise，外层 `finally` 只 reconcile+重绘不改 `entry.phase`；
+  - 焦点回落只在 `focusedAction.hidden` 变 true 时执行：`.tab.active`（`tabIndex=-1, preventScroll:true`）→ `blur()`；DOM/CSS/JS 清除 `#instance-state-text` 全部痕迹（grep 验证）。
+- **测试要点**：按 `PRD-CHANGE.md` v2 §6 第 1–6 条全部实现。测试 harness 装入**真实** `getInstanceActionModel`/`projectInstanceActions`/`renderInstanceActions`/`buildInstancePhaseContext` slice（禁止把核心模型 stub 成固定值）；纯模型用注入 `ctx.now` 测 1,999/2,000ms 边界零 sleep；timer 行为用捕获 `setTimeout` 回调手动触发验证 phase 迁移、旧 timer 引用失效与终态清理；harness 移除 `instance-state-text` stub 并断言 HTML 无该 id。
+- **最小验证与预算**（隔离 `GOCACHE=/tmp/mw-button-busy-go/gocache TMPDIR=/tmp/mw-button-busy-go/tmp`；失败先单跑失败名定位不无脑重跑）：
   1. `node --test internal/ui/testdata/instance_actions.test.mjs`
-  2. `go test ./internal/ui -run '^(TestInstanceActionStateHandling|TestWebLifecycleHandling|TestWebStatusSyncHandling|TestWebDeleteAutoSelectHandling|TestWebGhostSelectHandling|TestTerminalStatusHandling|TestTouchInteractionAnchors|TestTouchInteractionHandling|TestUICopyIsEnglishOnly|TestIndexHTMLInlineScriptIsIndented|TestViewportAndHeightAnchors|TestSidebarCollapseAnchors|TestQuickKeysAnchors|TestQuickKeysHandling)$' -count=1`
-  3. 本 PR 收尾单包：`go test ./internal/ui -count=1`
-  4. 若 Node 缺失导致 skip，必须显式记录 Node 测试是否真实执行；预算每个命令失败定位后最多针对性复跑 2 轮，仍红则停下报告根因。
-- **完成判据**：上述测试全绿（真实跑过）；diff 文件严格在允许清单；D1/D2/D4/D6/D7 已同步且只描述 PR1 已落地事实；本卡记录实际测试结果与文件改动摘要；若用户要求提交，作为一个原子提交提交并通过隐私扫描。
+  2. 预检 `grep -n "syncPendingButtons\|getInstanceActionModel\|projectInstanceActions\|instance-state-text" internal/ui/testdata/web_lifecycle.test.mjs` 并处理 slice 引用后运行：
+     `go test ./internal/ui -run '^(TestInstanceActionStateHandling|TestWebLifecycleHandling|TestWebStatusSyncHandling|TestWebDeleteAutoSelectHandling|TestWebGhostSelectHandling|TestTerminalStatusHandling|TestTouchInteractionAnchors|TestTouchInteractionHandling|TestUICopyIsEnglishOnly|TestIndexHTMLInlineScriptIsIndented|TestViewportAndHeightAnchors|TestSidebarCollapseAnchors|TestQuickKeysAnchors|TestQuickKeysHandling)$' -count=1`
+  3. 本 PR 收尾单包：`go test ./internal/ui -count=1`（确认计数守卫与 38/44 钉值未破坏）。
+  4. 预算每个命令失败定位后最多针对性复跑 2 轮，仍红则停下报告根因；Node skip 不得写成 Node 行为通过。
+- **完成判据**：上述测试真实全绿；diff 文件严格在允许清单；D1（仅 PR1 范围）/D2/D4/D6/D7 已同步且只描述 PR1 已落地事实；本卡记录实际命令结果、是否有 slice 列表调整及结果；只有用户明确要求提交时才作为一个原子提交提交并通过 `TASK.md` §5 隐私检查。
 
 ### T11 — PR2：Start modal `Start` 与 DSH missing busy
 

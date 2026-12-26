@@ -1,106 +1,115 @@
-# 全站按钮异步 Busy UX 统一 — 产品与交互契约（PRD-CHANGE 草案 v1.1）
+# 全站按钮异步 Busy UX 统一 — 产品与交互契约（PRD-CHANGE v2 · 纯按钮状态机修订）
 
 > **日期**：2026-12-26
-> **状态**：草案 v1.1，随 `PLAN.md` 提交评审；Phase 0 UI 设计稿与 owner 确认未通过前，本文不代表已实施行为。
+> **状态**：v2 已定稿并经 owner 批准（2026-12-26 T03 APPROVE；T04 正式设计已归档至 `ui/button-busy-ux/` 并同步 `ui/sidebar-states.figcraft` 的 `desktop-action-states`）。PR1–PR4 实施前本文仍为计划契约，落地状态以各 PR 代码与主文档为准。
 > **分支 / 基线**：`feature/button-busy-ux` / `develop` `8ab6755`
 > **依据**：`PLAN.md`（阶段、门禁、主文档同步、验证与隐私流程以 `PLAN.md` 为准；主文档落地同步清单统一维护在 `PLAN.md` §3，本文不重复维护第二份）。
-> **主文档边界**：本阶段**不改** `docs/PRD.md`、`docs/API.md`、`docs/ARCHITECTURE.md`、`CHANGELOG.md`；落地时由各实施 PR 按 `PLAN.md` §3 同步。
-> **措辞约定**：行号为基线 `8ab6755` 参考值，实施一律以符号锚点定位；未改产品代码前，文中“将/统一后”均为计划口径。
+> **主文档边界**：本阶段**不改** `docs/PRD.md`、`docs/API.md`、`docs/ARCHITECTURE.md`、`CHANGELOG.md`；落地时由 PR1–PR4 按 `PLAN.md` §3 同步。
+> **措辞约定**：行号为基线 `8ab6755` 参考值，实施按符号锚点定位；未改产品代码前，文中均为计划口径。
+
+## 修订记录
+
+- **v1.1（计划基线，`c9237d9`）**：顶栏按钮 busy spinner + 保留 `#instance-state-text`（`Starting…`/`Stopping…`）做状态交接，沿用 #176 纯 `status` 可见性矩阵与 O1“`stopping` 显示 disabled `Retry Stop`”。
+- **v2（2026-12-26，owner T03 评审指令与三项裁定）**：
+  1. **去掉顶栏全部进行时状态文字**：删除 `#instance-state-text` DOM 节点与 `Starting…`/`Stopping…` 顶栏文本，**只通过按钮的显隐、`disabled`、旋转（`aria-busy`）覆盖状态机**。范围仅指顶栏按钮区：不动底部 Transport 文案（冻结）、Web 主面板状态卡/横幅文案与 tab 的 `title`/`aria-label` 状态说明。
+  2. **Start 两段式**：点击后先只有 `Start` 转圈且不可再点（无文字、无 `Stop`）；到进度信号或倒计时兜底时显示可点的 `Stop`，同时 `Start` 继续转圈不可点；`status` 离开 `starting`（后端 ready）时 `Start` 停转并进入稳态。
+  3. **Stop 同理（owner 选择方案 C：倒计时后允许再次点击）**：点击后先只有 `Stop` 转圈禁用（无 `Stopping…` 文字）；倒计时 `N` 秒到仍未停完则允许再次点击（不转圈等待点击，再点又转）；**本条明确取代 v1 的 O1 与 #167 T02“attempt 进行中 Retry 禁用”的前端入口规则**（后端 join/sequenced attempt 安全机制不变）。
+  4. 三项裁定记录：① Start 出 Stop 时机 = **进度优先 + 倒计时兜底（N=2s）**；② Start 旋转终点 = **后端 `status` 离开 `starting` 即停**（Web 后续 iframe 加载由主面板既有 Loading 接管）；③ Stop 第二阶段 = **倒计时后 `Stop` 允许再点，attempt 失败时显示可点的 `Retry Stop`**。
 
 ---
 
-## 1. 已核对的现状事实（基线证据）
+## 1. 已核对的现状事实（基线证据 + 本次新核后端事实）
 
-除特别注明路径外，以下行号均在 `internal/ui/static/index.html`。
+除特别注明路径外，行号均在 `internal/ui/static/index.html`（基线 `8ab6755`）。
 
 | # | 事实 | 位置 / 证据 |
 |---|---|---|
-| F1 | 顶栏动作容器内是 4 个稳定 `<button>`（`restart-btn` 类 `instance-action-start` 但无对应 CSS 规则、`stop-btn`、`retry-stop-btn`、`delete-btn`）和 2 个文本宿主（`#instance-state-text`、`<div id="instance-pending-notice">`）。`projectInstanceActions` 每轮覆写 `restartBtn.textContent = "Start"`；`stateText.textContent` 也每轮覆写 | `:2854-2861`、`:8323-8391`（`8350`） |
-| F2 | 全局 `button` 规则声明 `cursor:pointer`、`background:var(--button-bg)`、`color:var(--text-primary)`，`button:hover` 在 `@media (hover:hover)` 内且未排除 `:disabled`。作者样式优先于 UA 禁用样式，因此顶栏按钮 `disabled` 后颜色/底色/光标基本不变。文件内 `:disabled` 规则只有 `.form-actions button:disabled`（`opacity:.55; cursor:not-allowed`）和预留的 `.quick-key-btn:disabled`（`2735` 注释说明留给未来） | `:2280-2283`、`:2484-2529`、`:2735-2742` |
-| F3 | 顶栏按钮 `disabled` 有两个写入者：`projectInstanceActions` 用 `model.disabled`（`instanceActionInFlight.has(inst.id)`）与 `findPendingFor`，并把**所有可见但被锁的按钮**都写成 `aria-busy="true"`；`syncPendingButtons` 用 `btn.textContent` 正则和 `onclick` 认按钮、只查 `findPendingFor` 与 `lifecyclePresentation().actions`、**不查 `instanceActionInFlight`**、不写 `aria-busy`，直接覆写 `btn.disabled` | `:4582-4619`、`:8350-8371` |
-| F4 | `getInstanceActionModel`：`running/unhealthy` → `Stop`；`starting` → `Stop` + `stateText="Starting…"`；`stopping` → 无 `Stop`、仅 `stateText="Stopping…"`；显式 `stopped/failed/exited` → `Restart`（UI 标签 `Start`）+ `Delete`；其余/unknown/null 全隐藏。`projectInstanceActions` 另设 `retryVisible = status==="stopping"`，`retryCapable = stop_attempt_failed===true`，所以正常 `stopping` 显示恒 disabled 的 `Retry Stop` | `:3989-4015`、`:8365-8373` |
-| F5 | “`Retry Stop` 在 attempt 进行中 disabled、`stop_attempt_failed` 时才开放”是 **#167 T02 已接受并验收的设计**，不是偶然 bug；但 `docs/PRD.md:137` 只写“停止尝试失败后可 Retry Stop”，字面易被理解为 `stopping` 时不显示该按钮。设计资产双层漂移已实测：`ui/sidebar-states.figcraft`（1 页 `Page 1` 共 16 帧，帧名与 `ui/` 16 张 PNG 同名）内 `desktop-action-states`（`id=140`）**源画板本身**仍画 `Restart` 和 `stopping` 无 `Retry Stop` 的旧布局；已提交 `ui/desktop-action-states.png`（`2882×1962`）与当前源 `--scale 2` 重出（`2880×1960`）尺寸和 sha256 也不同（源改过、PNG 未重出，`ui/README.md` 已注明未随迁移重出） | `docs/plans/fix-issue167/VALIDATION.md`（T28/状态矩阵核对行与 `10-stopping-attempt1-light.png` 说明）；`ui/README.md:9,16`；本次 `figcraft-cli info` 与临时副本 `export` 实测 |
-| F6 | `acquirePending` 是实例生命周期/新建专用：key 为 `inst:<id>:<action>` 或 `create:<worktreeID>`，同 key 合入同一 promise；每个 entry 有 30s（`PENDING_CONFIRM_TIMEOUT_MS`）计时器，超时删 entry、删对应 `instanceActionInFlight`、写全局 `pendingNotice`（`Result unconfirmed: …`）并调 `renderInstanceStatusPanel`/`renderInstanceActions`。`projectInstanceActions` 只在 `inst`（活动实例）非空时显示 `pendingNotice`，容器是顶栏 flex 行内的一个 `<div>`（无单行省略约束） | `:3422`、`:4525-4560`、`:8374-8377` |
-| F7 | `checkPendingConfirmed` 在轮询快照满足时提前释放 pending：`stop` 看 `inst.status==="stopped"`；`restart/start` 看 `replacements[id]` 目标在快照或存在 `restarted_from` successor；**没有 `delete` 分支**（delete pending 靠 POST 流程 `finally` 或 30s 超时释放） | `:4621-4640` |
-| F8 | Stop 服务端与 HTTP：`Manager.Stop` 先持久化 `stopping + termination_intent` 再信号，同步有界等待默认 **1s**（`stopWaitBound`）；超时返回 `ErrStopInProgress` → HTTP **409 `stop_in_progress`**，记录保持 `stopping`、后台唯一 owner 继续。前端 `stopOperation` 把**所有 409** 都当并发收敛：`await refresh()` 后返回 `{ok:false, conflict:true}`，`finally` 释放 pending，外层 `stopInstance` `finally` 释放 `instanceActionInFlight`。PTY 驱动默认 `grace` 5s（SIGKILL 后回收上限 2s），因此正常 PTY 停止耗时超过 1s 而返回 409 是常见情况 | `internal/framework/manager.go:242,762-881`；`internal/app/app.go:3208-3269`；`internal/ui/static/index.html:9320-9384`；`docs/API.md` Stop 段（已完整记录 1s/409/grace/reap 契约，并写明 409 “neither asserts failure nor grants completion. Poll the instance for the final state.”） |
-| F9 | Restart（顶栏 `Start`）服务端在 Spawn **之前**原子提交“删旧 ID + 增新 `starting` ID + 写 `replacements[old]=new`”并释放 per-ID 锁，再跑 `spawnCommitted`（含 preStart，可能数秒）。2s 轮询（`pollTimer=2000ms`）可能先于 POST 响应看到新快照：`handleReplacementContinuation` 自动 `selectInstance(targetID)`，`checkPendingConfirmed` 释放 restart pending。`restartInstance` 外层 `instanceActionInFlight` 要到 POST + `refresh()` 全完才删，但此时 active 已是新 ID，不锁新 ID 按钮 | `internal/framework/methods.go:255-324`；`index.html:4413-4429,4633-4638,7206,9464-9477` |
-| F10 | Delete 服务端先在 store 移除记录并保存，再做提交后清理并返回 200；前端 POST 成功后清 web frame、再 `await refresh()` 才在 `finally` 释放 pending。若清理慢，2s 轮询可先看到实例消失并由 `renderTabs` 改选邻项或清空选择 | `internal/framework/methods.go:43-112`；`index.html:8052-8071,9482-9536` |
-| F11 | Web 主面板共享统一圆环图标族（36px 槽、`viewBox 40`），**只有 `starting` 与加载 `loading` 用旋转弧**；`stopping` 用静态圆环＋方块（2026-12-24 owner 设计修订，注释明确“Only starting spins”）。PTY 不显示 `#instance-status-panel`（`renderInstanceStatusPanel` 对非 Web kind 隐藏 panel 后直接 return）。`stopping` 保留旧 iframe 时是 compact 横幅（22px 静态图标），无 iframe 时是全屏卡（`icon` 映射对 `stopping` 走 `none`/共享槽位，同样不旋转） | `internal/ui/static/kinds/opencode_web.js:46-58,323-339,650-667`（`dsh_web.js` 同构）；`index.html:8016-8030` |
-| F12 | 侧栏 Open Terminal / Open Finder 已有 L1 busy 雏形：`loadingActions` Set（`term:<id>`/`finder:<id>`）同步加锁 → `renderSidebar()` → 12×12 `.spinner` SVG 替换原图标 → `.wt-action-btn.loading`（`pointer-events:none; cursor:wait`）→ 10s `AbortController` → `finally` 释放锁并在 `!state.renamingWT` 守卫下重绘。它们用 `<span class="wt-action-btn">` 而非 `<button>`（无键盘 Tab/`disabled` IDL），无 `aria-busy`；`@media (hover:none)` 下 `.wt-actions { pointer-events:none }`（触屏不可达为既有接受决策）；`.spinner` 用 `@keyframes spin`（1s），不在现有 `prefers-reduced-motion` 停转名单内 | `:1200-1258`、`:1739-1746`、`:3383`、`:7568-7592`、`:12756-12842` |
-| F13 | `Edit templates` 铅笔（`<span id="template-edit-btn" class="wt-action-btn" ...>`）调 `openTagsDir`：有 10s `AbortController` 和 `console.error`+`alert`，但**没有** `loadingActions`/`.loading`/spinner，可连点并发请求 | `:3089`、`:12795-12809` |
-| F14 | 侧栏 Import Worktree `↓` 调 `openModal('modal-import-wt')`：先把 `#import-candidates` 写成 `Scanning...`（此时 `display:none`），随后 `await api("/api/worktrees/unmanaged")` 填候选，最后才 `el.showModal()`。扫描期间屏幕上弹窗未开、按钮无 busy，用户看不到 `Scanning...` 且可连点导致并发扫描与重复 `showModal` | `:3041-3064`、`:8823-8884` |
-| F15 | Import 弹窗内两种按钮——底部 `Import`（`doImportWorktree`）和候选每行 `Import`（行点击填输入框，行内 `btn` 点击 `stopPropagation` 后调 `doImportWorktreePath(c.path)` 写入输入框再调 `doImportWorktree`）——都没有 `disabled`/busy/锁。`doImportWorktree` 成功后清空输入框并关弹窗 | `:3059-3062`、`:8844-8872`、`:9039-9053` |
-| F16 | Create Worktree `Create`（`doCreateWorktree`）无 `disabled`/busy/锁，直接 POST → 关弹窗 → `refresh` → `selectWorktreeByID`，错误 `alert(e)`。Worktree 行尾 `✕` 是 `<span>`（仅 `isActive` 时输出）调 `deleteWorktree`：`confirm("Delete worktree?")` 后 POST `/api/worktrees/delete`，无 busy/锁，成功后 `state.activeWT===id` 清 active、`refresh`、有 `ignored_destroyed>0` 时 alert 提示；遇 `worktree_dirty` 结构化拒绝调 `showWorktreeDirtyDialog` | `:2987-2988`、`:7662-7666`、`:9020-9080` |
-| F17 | Dirty `Force delete`（`forceDeleteDirtyWorktree`）是两步确认：首击只设 `btn.dataset.confirm="1"` 与长确认文案并 return；第二击 POST `{id, force:true}` 期间**不 `disabled`、不改 busy**，在飞时再点会发第二个 force delete；失败时重置 `dataset.confirm`、恢复 `"Force delete"`、显示 `errorEl`。`TestWorktreeDirtyDeleteDialog` 钉有 `Confirm force delete?`、`btn.dataset.confirm = ""` 等锚点字符串 | `:9117-9159`；`internal/ui/ui_test.go:795-815` |
-| F18 | `generateBranchName`：先查 task 空（alert 并 return），随后 `await api("/api/llm/config")` **完成后**才 `btn.disabled=true; btn.textContent="Generating..."`；前置 config 请求期无锁可连点。`#btnAIGenerate` 在 `.form-group` 内而非 `.form-actions`，不受 `.form-actions button:disabled` 约束；`#btnAIGenerate.muted`（`opacity:.5; cursor:pointer`）特异性为 **(1,1,0)**，高于普通属性选择器。`updateAIGenerateButtonVisual` 只切 `.muted` 和 `title`（不动 `disabled`）；`updateAIGenerateButtonState` 会额外发一次 `/api/llm/config` | `:2523-2529`、`:2964-2969`、`:13401-13429`、`:13540-13560` |
-| F19 | `testLLMConnection` 先把表单 PATCH 保存到 `/api/llm/config`，再 POST `/api/llm/test`；全程只更新 `#llm-test-result`（`Testing...` / `OK! Generated: …` / `Failed: …`），**Test、Save、Cancel 按钮都不禁用**。`saveLLMSettings` 也无 disabled/busy（PATCH 后 `loadLLMSettingsVisibility` 再关弹窗，失败写 `#llm-settings-error`）。Test 与 Save 并发会互相覆盖刚保存的配置和结果。`openLLMSettingsDialog` 先 `await api("/api/llm/config")` 填表，最后 `dialog.showModal()`，前置等待期无反馈；失败也写 errorDiv 后照常 `showModal()` | `:3028-3036`、`:13432-13518` |
-| F20 | DSH missing 对话框 `_chooseMissingAction` 内定义 `setBusy(busy, text)`：遍历 `dlg.querySelectorAll('button')` 全部置 `b.disabled = busy`（含 Close/Cancel），切换 `#dsh-missing-progress` 显示并写英文文案，隐藏 `errorEl`。`install` 分支二次确认通过后调用 `setBusy`；但 **`npx` 分支不调用 `setBusy`**，直接从 launch POST 走到 `restartOperation(id)` 都无 busy/锁。install 失败后 `_installConfirmFor` 已清 null，但按钮文字若未被后续逻辑重置会停留在确认长句（现有 `setBusy(false)` 不恢复 install 按钮 idle 文案，只有下次 `_showMissingDialog` 才重置） | `internal/ui/static/kinds/dsh_web.js:1068-1085,1094-1166` |
-| F21 | `api()` → `fetchAPI(path, opts)` 把 `...opts` 展开传给 `fetch`，因此传 `signal` 有效；但两者本身**不加超时**。`internal/llm` 上游请求超时为常量 `timeout = 10s`（`context.WithTimeout`） | `:3472-3490`；`internal/llm/client.go:18,143` |
-| F22 | 已合规或基本合规、不需重做的反馈：Web 面板 `Reload`（`reloadFrame` → `_beginNavigation` 立即显示 spinner 卡）；DSH `install` 的 `setBusy` 进度文字；daemon `/login` 与 Portal 登录按钮（`disabled` + `Signing in…` + `button:disabled{opacity:.7}`，登录失败 shake/文案有专门一致性测试）；Preview 页 tab（内容区立即 `Loading diff...`/`Loading content...` + `activeLoadSeq` + AbortController）、Preview 渲染中 `Stop`（同步 cancel worker 并立即改 label 为 stopped 文案）、Preview `Show safe excerpt`（进入渲染先 yield 一帧让 `Preparing preview…` 绘制再同步高亮）；`Retry` replacement 占位卡（目前只调 `refresh()`，无 busy） | `opencode_web.js:178-183,225-250`；`internal/app/app.go:1578-1590,1633-1654`；`internal/portal/dashboard.html:303,690-742`；`preview.html:857-906,1039-1063,1183-1224,1315-1330,1436-1457`；`index.html:7998-8002,4404-4408` |
-| F23 | 样式与测试守卫：
-- `TestTouchInteractionAnchors`：每个 `:hover` 必须在 `@media (hover: hover)` 内，且样式表内 `:hover` 子串总数为 **26**（错误信息明确“added or removed hover rule must update this test”）；注释里的 `:hover` 字样也会干扰扫描，不新增；
-- `TestUICopyIsEnglishOnly`：`/`、`dsh_web.js`、`opencode_web.js`、`framework.js` 禁 CJK，并正向钉若干英文关键串；
-- `TestIndexHTMLInlineScriptIsIndented`：内联脚本声明行不得列 0 等缩进约束；
-- `web_lifecycle.test.mjs` 被 `web_lifecycle_test.go` 钉 `wantContractRuns=38`、`wantTotal=44`；
-- `terminal_status.test.mjs` 被 `TestTerminalStatusChangelogCount` 钉 `CHANGELOG.md` 中 ``Pinned by N `node --test` cases`` 的每处 `N` 等于该文件 `^test(` 总数；
-- `TestResponsiveLayerChangelogCounts` 钉 8 个测试文件在 `CHANGELOG.md` 特定短语前的数字词/数字等于其 `^test(` 数（含 `monitor_alerts.test.mjs`、`quick_keys.test.mjs` 等）；
-- `instance_actions.test.mjs` 的 wrapper `TestInstanceActionStateHandling` **不钉用例总数**；`template_buttons.test.mjs` 的 wrapper `TestTemplateButtonsSelection` 也是不钉数的独立模式范本。`ui_test.go` 无 `button:hover` 精确字符串匹配（已 grep） | `internal/ui/ui_test.go:795-815,1788,1993-2049,2723-2802`；`internal/ui/terminal_status_test.go:446-575,1048-1058`；`internal/ui/web_lifecycle_test.go:42-56`；`internal/ui/template_buttons_test.go` |
+| F1 | 顶栏动作容器现有 4 个稳定 `<button>`：`restart-btn`（无对应 CSS 规则的类 `instance-action-start`，JS 每轮写 `textContent = "Start"`）、`stop-btn`（`Stop`）、`retry-stop-btn`（`Retry Stop`）、`delete-btn`（`Delete`），以及 `#instance-state-text` 与 `<div id="instance-pending-notice">`。`projectInstanceActions` 每轮覆写 `stateText.textContent` | `:2854-2861`、`:8323-8391` |
+| F2 | 全局 `button` 设 `cursor:pointer`、`background:var(--button-bg)`、`color:var(--text-primary)`，`button:hover` 在 `@media (hover:hover)` 内且未排除 `:disabled`；作者样式覆盖 UA 禁用外观，顶栏按钮 `disabled` 后视觉上几乎无变化。文件内现有 `:disabled` 规则只有 `.form-actions button:disabled`（`.55`）与预留 `.quick-key-btn:disabled` | `:2280-2283`、`:2484-2529`、`:2735-2742` |
+| F3 | 顶栏 `disabled` 当前有两个写入者：`projectInstanceActions`（看 `model.disabled` 与 `findPendingFor`，并给所有可见锁定按钮都写 `aria-busy="true"`）与 `syncPendingButtons`（按 `textContent`/`onclick` 认按钮，不查 `instanceActionInFlight`，不写 `aria-busy`） | `:4582-4619`、`:8350-8371` |
+| F4 | 当前 `getInstanceActionModel` 可见性纯按 `inst.status`：`running/unhealthy` → `Stop`；`starting` → `Stop`；`stopping` → `model.Stop=false` 仅给 `stateText="Stopping…"`（另有 `projectInstanceActions` 的 `retryVisible` 令 `stopping` 恒显示 `Retry Stop`，未失败时 disabled）；终态三态 → `Restart`（显示 `Start`）+ `Delete`。这就是 v2 要替换的顶栏可见性矩阵 | `:3989-4015`、`:8365-8373` |
+| F5 | `instance-state-text` 引用面很小：全仓 grep 在 `internal/ui/` 内只出现在 `index.html` 与 `testdata/instance_actions.test.mjs`（`ui_test.go` 无该 id 断言）。`instance_actions.test.mjs` 的 wrapper `TestInstanceActionStateHandling` 不钉用例数 | `grep internal/ui`；`internal/ui/terminal_status_test.go:1048-1058` |
+| F6 | `acquirePending` 为实例生命周期专用：key `inst:<id>:<action>` / `create:<worktreeID>`，同 key 合并 promise；30s `PENDING_CONFIRM_TIMEOUT_MS` 超时删 entry、删 `instanceActionInFlight`、写 `pendingNotice`（`Result unconfirmed…`）并刷新面板。`projectInstanceActions` 只在有激活 `inst` 时显示 notice，它是顶栏 flex 行内无单行省略的 `<div>` | `:3422`、`:4525-4560`、`:8374-8377` |
+| F7 | `checkPendingConfirmed` 提前释放规则：`stop` 在快照为 `stopped` 时释放；`restart/start` 在 `replacements[id]` 目标存在或 successor 存在时释放（**早于 Spawn 完成**）；无 `delete` 分支 | `:4621-4640` |
+| F8 | Stop 后端：`Manager.Stop` 先持久化 `stopping + termination_intent` 再信号，HTTP 同步有界等待默认 **1s**（`stopWaitBound`），超时返回 **409 `stop_in_progress`** 而记录保持 `stopping`、后台 owner 继续。前端 `stopOperation` 把所有 409 都 `refresh()` 后返回 `{ok:false, conflict:true}` 并在 `finally` 释放 pending，外层 `stopInstance` `finally` 删 `instanceActionInFlight` 并 `renderWorkspace()`。PTY 默认 grace 5s（KILL 后回收上限 2s），慢停止超过 1s 返回 409 很常见 | `internal/framework/manager.go:242`；`internal/app/app.go:3208-3269`；`index.html:9320-9384`；`docs/API.md` Stop 段 |
+| F9 | Restart 后端在 Spawn **之前**原子提交“删旧 ID + 增新 `starting` ID + `replacements[old]=new`”（`created_at` 取新提交时刻）并释放 per-ID 锁，随后 `spawnCommitted`（含 preStart/Spawn）在 Spawn 完成后才返回 HTTP 201。2s 轮询可能先于 POST 响应看到新记录并 `handleReplacementContinuation` 切到新 ID | `internal/framework/methods.go:253-324`；`index.html:4413-4429,4633-4638,7206` |
+| F10 | Delete 后端先在 store 提交移除记录再做提交后清理返回 200；前端 POST 后 `await refresh()` 才在 `finally` 释放 pending；慢清理时 2s 轮询可先看到实例消失并改选邻项 | `internal/framework/methods.go:43-112`；`index.html:8052-8071,9482-9536` |
+| F11 | Web 主面板圆环图标家族只有 `starting` 与 iframe 加载中旋转；`stopping` 用静态“圆环＋方块”（2026-12-24 owner 修订“Only starting spins”）。PTY 无中央状态面板。v2 **不改**这些主面板与横幅展示 | `internal/ui/static/kinds/opencode_web.js:46-58,323-339`；`index.html:7975-8031` |
+| F12 | 侧栏 Open Terminal / Open Finder 已有 L1 busy：`<span class="wt-action-btn">` + `loadingActions` Set（`term:`/`finder:`）+ `.spinner` SVG + `.loading`（`pointer-events:none; cursor:wait`）+ 10s `AbortController` + `!state.renamingWT` finally 守卫；无 `aria-busy`，`.spinner` 不在 `prefers-reduced-motion` 停转名单内 | `:1200-1258,1739-1746,7568-7592,12756-12842` |
+| F13–F21 | 非实例按钮缺口基线（与 v1 一致，不在本次顶栏 v2 修订中变化）：`Edit templates` 铅笔（`openTagsDir`）无锁；Import `↓` 在 `showModal()` 前先 `await` `/api/worktrees/unmanaged` 扫描；Import 底部/行内按钮、Create `Create`、行尾 `✕`（`deleteWorktree`）、Dirty `Force delete` 二击请求期均无 busy/锁；`generateBranchName` 在 `await config` 后才置 disabled 且 `#btnAIGenerate.muted` 特异性 `(1,1,0)` 压普通选择器；`testLLMConnection` 先 PATCH 保存再 POST 测试且 Test/Save 均不禁用；DSH missing `setBusy` 只被 `install` 调、`npx` 漏调且 `setBusy(false)` 不恢复 install idle 文案、无条件隐藏 `errorEl`；`api()`/`fetchAPI` 透传 `opts.signal` 但无内置超时；`internal/llm` 上游超时 `10s` | `PRD-CHANGE` v1 F13–F21 对应源码位置（`index.html:3089,7664,8823-8884,9020-9159,12795-12809,13401-13518,3472-3490`；`dsh_web.js:1094-1166`；`internal/llm/client.go:18,143`） |
+| F22 | 已合规不改参考：Web `Reload`（`_beginNavigation` 立即 spinner）、dsh `install` progress 文字、两登录页 `Signing in…` + disabled opacity .7、Preview tab/Stop/excerpt、L0 本地按钮清单（见 §4.5） | 对应源码与 `preview.html`（同 v1 F22） |
+| F23 | 测试与样式守卫：R11 `TestTouchInteractionAnchors` 钉 `:hover` 在 `@media (hover:hover)` 内且字面总数 **26**（注释不新增该字面量）；`TestUICopyIsEnglishOnly` 禁 CJK；`TestIndexHTMLInlineScriptIsIndented` 管脚本缩进；`web_lifecycle.test.mjs` 被 `web_lifecycle_test.go` 钉 `wantContractRuns=38`、`wantTotal=44`；`TestTerminalStatusChangelogCount` 与 `TestResponsiveLayerChangelogCounts` 钉 CHANGELOG 受管短语数字；`TestWorktreeDirtyDeleteDialog` 钉 Dirty 两步确认锚点。`ui_test.go` 无 `button:hover` 精确字符串匹配 | `ui_test.go` / `terminal_status_test.go` / `web_lifecycle_test.go` 对应行 |
+| F24 | **后端进程/ready 里程碑无需改协议即可区分**：`instanceView` 已返回 `"pid": it.PID`、`status`、`created_at`、`restarted_from`、`stop_attempt_failed` 等。三种驱动都在 `SetPublishers`（`k.Spawn` 返回句柄之后、preStart 已过）里调 `p.SetPID(h.cmd.Process.Pid)`；`SetPID` 只经 `arbitrateAux` 写 `inst.PID = pid` **不改 status**。`runLifecycle` 等到 `ri.ready.Channel()` 才 `setStatusGen(..., StatusRunning)`（Web 服务 ready；PTY 对应其 ready 信号） | `internal/app/app.go:2401-2446`；`internal/framework/manager.go:1187-1200,613-640`；`pty/driver.go:169-175,193-205`；`opencode_web/driver.go:283-289`；`dsh_web/driver.go:595-605` |
+| F25 | **POST 返回点本身就是“进程句柄已注册”里程碑**：`spawnCommitted` 在 `k.Spawn` 返回句柄、注册 `m.running`、执行 `SetPublishers`（含 `SetPID`）、启动 `go m.runLifecycle(...)` 后立即 `op.complete(m); return inst, nil`（`manager.go:429-475,510-513`）。因此 `/api/instances`（POST create）与 `/api/instances/restart` 的 POST 成功返回都发生在**进程已拉起之后、不必等 HTTP ready `running` 之前**。注意 `spawnCommitted` 返回的 `inst` 局部结构体可能尚未回填最新 `PID` 字段，所以不要用 `res.pid` 判断，用 **POST 成功返回这一事件本身（`localSpawnDone`）** 或后续快照 `inst.pid > 0` | `internal/framework/manager.go:412-513`；`internal/framework/methods.go:302-323` |
+| F26 | **后端对 `starting` 允许取消 Stop、对 `stopping` 允许 join/重试，但禁止 Start/Delete**：`CanStart` 仅 `stopped/failed/exited`；`CanStop` 为 `starting/running/unhealthy`；`Manager.Delete` 要求终态。HTTP 终态 gate 只拒绝 `stopped/failed/exited` 的 Stop。`Manager.Stop` 在 `stopping` 时先 `lookupStop(id)`：有活跃 stopOperation 则 `joinStopOperation`（**join 现有 attempt，不重复发信号**，1s 有界等不到返回 `ErrStopInProgress`→409）；无活跃 attempt 时才走新的 sequenced attempt（`starting` 走 `stopStartOperation` 取消/加入启动）。另外 `instanceActionAllowedForId` 当前对 `stopping` 只在 `stop_attempt_failed===true` 放行 Stop——v2 要按新 S2 模型更新这条前端守卫 | `internal/framework/lifecycle.go:54-65`；`methods.go:97-104,205-212`；`manager.go:770-781`；`app.go:3188-3200`；`index.html:4021-4030` |
 
 ---
 
-## 2. 目标与非目标（产品视角）
+## 2. 目标与非目标（v2）
 
 ### 2.1 用户可感知结果
 
-1. 点击任何需要等待后端的操作按钮后，**不用等接口返回或下一次轮询**，下一帧就能看到按钮上出现旋转弧且按钮不可再点；不再出现“点了像没点”或“以为卡死又点一次”。
-2. 同一时间只有真正在处理的那个按钮转圈；因并发锁暂时不能点的相邻按钮只是变淡/禁用，不跟着转圈误导。
-3. 顶栏停止/启动的状态交接自然：停止超过后端 1s HTTP 等待返回 409 `stop_in_progress` 后，进程仍在停止时右上角 `Stopping…` 一直带着旋转指示，直到真正进入终态；终端（无中央状态卡）和 Web 实例在启动/停止中顶栏都有明确的活动提示。
-4. 破坏性/写操作不会悄悄重复提交：Create/Import/Delete/Force delete/LLM 保存与测试在请求在途时锁定互斥入口；客户端超时或断网结果不明时不自动重发，而是先刷新状态再提示用户核对。
-5. 纯本地开关、选中、折叠类按钮保持干脆即时，不被强加转圈或人为延迟；减少动态效果系统偏好下不转圈但仍可辨认处理中状态。
+1. **点击顶栏 `Start` 的确定节奏**：
+   - 第一帧只有 `[Start 转圈且不可点]`（没有 `Stop`、没有 `Delete`、没有 `Starting…` 文字）；即使后端 `Restart` 换 ID 或轮询切到了 `starting` 新卡，仍是 `Start` 转圈（不会瞬间变成孤零零的 Stop 或蹦出 `Starting…` 文字）。
+   - 检测到进程已拉起的进度信号，或 2s 倒计时兜底到且目标 `starting` 已可停时，出现**可点的 `Stop`**，同时 **`Start` 仍转圈且不可点**。
+   - 后端 `status` 离开 `starting`（到 `running`/`unhealthy` 或终态）时，`Start` 立即停止旋转并按稳态显示（`running`/`unhealthy` 只留 `Stop`；终态给 `Start`+`Delete`）。Web 前端 iframe 后续加载由主面板既有 Loading spinner 呈现，不靠顶栏文字。
+2. **点击 `Stop` 的确定节奏（纯按钮、无 `Stopping…` 文字）**：
+   - 点击后只显示 `Stop` 转圈且不可再点（S1，默认 2s 窗口）。即使后端 1s 就返回 409 `stop_in_progress` 释放了 HTTP pending，按钮也不会提前解锁乱闪。
+   - 满 2s 仍未停完且未失败：进入 **S2a**——`Stop` 按钮**恢复可点、不转圈**（标签仍为 `Stop`）；用户再点一次就回到 S1 再转一轮（后端 join 当前 attempt，或在无活跃 attempt 时发起下一次 sequenced attempt）。
+   - 若停止 attempt **提前失败**（`stop_attempt_failed === true`）：**不用等满 2s**，立即进入 **S2b**——显示可点的 `Retry Stop`（不转圈），点击后发新 attempt 并回到 S1。
+   - 若停止在 2s 内完成（到 `stopped`/`failed`/`exited`）：**终态优先于倒计时**，立即停转并显示稳态 `[Start][Delete]`，不人为多转满 2s。
+3. **纯按钮状态机自洽**：任一时刻顶栏只呈现能代表当前阶段的按钮组合；不会同时出现两个不同动作一起旋转让人分不清在启动还是停止（Start 阶段点了 Stop 取消 → 立即只让 Stop 转）。
+4. **跨页面/非本页触发也一致**：本标签页没点过、由另一个标签页或自动恢复进入 `starting`/`stopping` 的实例，也按同一套纯按钮状态机显示，而不是两套不同表现。
+5. L1 一般异步按钮（Worktree/LLM/DSH missing/tags 等）继续统一 busy spinner + 防重锁 + 超时不重发先对账；L0 本地按钮不加 spinner。
 
-### 2.2 非目标
+### 2.2 非目标与边界（v2 明确更新）
 
-- 不缩短或改变后端启动、停止、删除、git worktree、npm 安装、LLM 调用的耗时和超时；不伪造进度百分比、剩余时间或 `Attempt N` 计数。
-- 不改实例按钮可见性矩阵、按钮文字（`Start` 不改成 `Restart`，也不把顶栏按钮文字改成 `Stopping…`）、`Delete` 原生 confirm、Worktree 删除两步确认、409/404/410 现有收敛与 alert 边界（`PRD-CHANGE` 未明确点名的保持原样）。
-- 不改 Web 主面板圆环图标家族与“Only starting spins”契约（`stopping` 静态方环不变）；不新增第二套实例状态机或修改 `acquirePending` 的 30s 语义。
-- 不处理跨标签页/跨浏览器操作去重；不把客户端 busy 等同于 OS 进程已回收或操作已在服务端完成。
-- 不动冻结 iPadOS 兼容机制及其控件（具体清单见本文 §5 与 `PLAN.md` §0.3）。
+- **不改后端与 HTTP API**：不改后端七态、`CanStart`/`CanStop` 后端函数、`Manager.Stop` 的 join/attempt 仲裁、`stopWaitBound`（1s）、grace、路由/payload/状态码、`stop_attempt_failed` 语义。`instanceActionAllowedForId` 的修改纯属前端入口复核，不放宽任何后端校验。
+- **顶栏前端可见性/入口合同按 owner v2 明确调整**（覆盖 #176/#167 原前端规则中冲突的部分）：
+  - 可见性不再单独由 `inst.status` 决定，而由 **`status` + 前端 intent 阶段 + 进度/时间信号**共同决定（因此 `starting` 下可以同时显示转圈禁用的 `Start`；`stopping` 下 S1 显示旋转的 `Stop` 而不是 disabled 的 `Retry Stop`，S2a 允许 `stop_attempt_failed=false` 时点击 `Stop`）。
+  - `instanceActionInFlight`（#176 的 per-id Set）**不再参与按钮 `disabled` 计算**，避免旧挂起请求的 `finally` 提前删掉新锁或挡住 S2 合法再点；同实例互斥与防重由阶段 intent 模型 + `acquirePending` 的 promise 合并共同保证。
+  - 保留：`Start` 标签（不改成 `Restart`）、`Stop`/`Retry Stop`/`Delete` 固定标签、`unknown` fail-closed 无按钮、`Delete` 原生 `confirm`、409/404/410 收敛与错误 alert 边界（用户手动在 S2 再点 Stop 属明确新意图，按新模型处理）、Web 主面板“Only starting spins”和卡片/横幅文案。
+- **删除范围精确**：只删除顶栏 `#instance-state-text` 元素、相关 CSS 与 JS 写入、`Starting…`/`Stopping…` 顶栏文本；**不动** `#instance-pending-notice`（30s 结果未确认提示，非进行时状态文字，保留原显示条件 + 单行省略 CSS）、底部 Transport、Web 主面板标题/说明。
+- L1/L0/冻结资产非目标同 v1（不改 `acquirePending` 的 30s 语义与 ambiguous create 合同，不把非实例按钮塞进 `acquirePending`；不改历史 plans、`ui/archived`、`preview-safe-area.html`；不改冻结 iPadOS 机制、`.icon-btn` 44px 几何、`#terminal-controls` 与 12 个快捷按钮；终端 Refresh 按 O4 排除；`:hover` 总数保持 26；不引新依赖）。
 
 ---
 
-## 3. 统一交互模型
+## 3. 统一交互模型（v2）
 
 ### 3.1 三档按钮分类
 
-| 档位 | 进入条件 | 反馈 | 不加什么 |
-|---|---|---|---|
-| **L0 本地即时** | 同步改本地状态、无网络等待；或同步取消本地任务并立即改文案 | 既有 `active`/`open`/`aria-pressed`/文本切换 | 不加 spinner、不加最小展示延迟、不置 `aria-busy` |
-| **L1 一般异步操作** | 点击触发一次或一组串行 HTTP/扫描请求，非七态生命周期 | 同步取锁 → 原生 button `disabled` + `aria-busy="true"` + 12px spinner（或既有弹窗 `setBusy` 进度条文案 + 触发按钮 spinner）；同互斥组其他按钮只 `disabled`；有界超时（例外见 §3.5）；`finally` 释放并局部重绘 | 不用 `acquirePending`（不触发 #167 `pendingNotice`/实例面板刷新），不弹“防重”alert |
-| **L2 实例生命周期** | 走 #167 `acquirePending` 与 #176 per-id 锁的实例 Start/Stop/Retry Stop/Delete/Create Start | 本地在飞时触发按钮 spinner；随后交接给服务端状态驱动的顶栏 `Starting…`/`Stopping…` spinner 与既有 Web 主面板/tab 状态展示 | 不改 `visible` 来源，不给非触发兄弟按钮 spinner |
+- **L0 本地即时**：同步本地切换，无 spinner、无 `aria-busy`（清单见 §4.5）。
+- **L1 一般异步操作**：`loadingActions` + `runWithButtonBusy` 同步取锁，触发按钮 `disabled` + `aria-busy="true"` + 12px spinner；互斥兄弟按钮只 `disabled` 不转；有界超时（写 30s / 扫描 15s / config 15s，dsh npm install 例外不提前 abort）；非幂等超时不自动重发先 `refresh()` 对账；L1 表单写 busy 锁弹窗 Cancel/✕/Esc（只读扫描不锁）。
+- **L2 实例顶栏与生命周期相关入口**：
+  - **顶栏 4 个固定按钮**：按 §3.4 纯按钮状态机（含 L2 的两段/倒计时语义）显示与旋转，**无任何顶栏进行时文字**。
+  - **Start 弹窗 `Start`（modal `#start-instance-btn`）与 DSH missing**：仍属弹窗内操作按钮（PR2），`Start` modal 用 `createPending` 驱动 `disabled` + `aria-busy` + spinner（按钮文字保持 `Start`），DSH missing 用弹窗 `setBusy` + progress 文案。它们不涉及顶栏 `stateText`（已删除），规则不变。
 
-### 3.2 `visible` / `disabled` / `busy` 三维正交
+### 3.2 顶栏四个固定按钮与属性不变量
 
-- `visible`：只由所在表面（七态矩阵、`pendingReplacement`、弹窗是否存在、行是否 active 等既有规则）决定。busy 期间按钮保持挂载与占位，不通过 `hidden` 切换制造跳动（L2 因服务端状态改变导致的隐藏除外，如 `running→stopping` 后 `Stop` 按矩阵隐藏）。
-- `disabled`：原生 `<button>` 写 `.disabled` 属性。锁定期内拦截鼠标、触摸与键盘激活。非 `<button>` 的 `.wt-action-btn` 维持既有 `pointer-events`/`loadingActions` 入口守卫方式。
-- `busy`：统一用 **`aria-busy`** 表达并作为 CSS spinner 的唯一开关：
-  - 触发按钮：`aria-busy="true"`；
-  - 仅被连带禁用的兄弟按钮：`aria-busy="false"`（显式写 `"false"` 而非移除属性，保持 DOM 属性可预测，CSS 只匹配 `[aria-busy="true"]`）；
-  - 空闲按钮：`aria-busy="false"`；
-  - 交接状态宿主 `#instance-state-text`：仅当可见且对应服务端 `starting`/`stopping` 时为 `"true"`，其余为 `"false"`。
+顶栏 DOM 只保留原有 4 个 `<button>`（删除 `<span id="instance-state-text"></span>`）：
 
-### 3.3 原生 `<button>` 的 CSS 视觉规范
+| DOM id | 固定 `textContent` / `title` | 角色 |
+|---|---|---|
+| `restart-btn` | `Start`（`projectInstanceActions` 原有覆写 `"Start"` 保留） | 稳态启动入口；`starting` Stage 1/Stage 2 与点击后 pre-commit 窗口的旋转启动指示（disabled） |
+| `stop-btn` | `Stop` | 稳态运行停止入口；Start Stage 2 的可点取消 `Stop`；Stop S1 旋转禁用的 `Stop`；Stop S2a 倒计时后可再点的 `Stop` |
+| `retry-stop-btn` | `Retry Stop` | **只在 S2b（`status==="stopping"` 且 `stop_attempt_failed===true`）可见**的可点重试入口（不转圈） |
+| `delete-btn` | `Delete` | 终态删除入口；Delete 在飞时唯一旋转的按钮 |
 
-#### A. Spinner 用 `::before`，JS 只写 `aria-busy` 不改 HTML/文字
+不变量：
+1. `projectInstanceActions(inst)` 是这 4 个按钮 `hidden`/`disabled`/`aria-busy` 与 `#instance-pending-notice`（`hidden`/`textContent`/`title`）的**唯一写入者**；`syncPendingButtons` 顶栏段只调用 `renderInstanceActions()`，不直接写顶栏 `btn.disabled`。
+2. `aria-busy` 字符串：`visible && busy` 时为 `"true"`，其余一律 `"false"`（`hidden` 按钮也写 `"false"` 与 `disabled=false` 或统一安全默认）。**任何时刻最多只有一个按钮 `aria-busy="true"`**（不存在 Start 和 Stop 同时旋转的合法状态！）。被连带隐藏的按钮直接 `hidden=true`，不摆一排灰按钮。
+3. 四个按钮的 `textContent` **从不因 busy 改变**（`projectInstanceActions` 继续把 `restartBtn.textContent` 写为 `"Start"`，其余三个保持 HTML 静态文本不被覆写）；因此 CSS `::before` spinner 不会被 `textContent` 抹掉，宽度稳定。
+4. `title` 保持与固定标签一致（`Start`/`Stop`/`Retry Stop`/`Delete`），不拼接动态状态句（状态说明仍由 tab 的 `title`/`aria-label` 与 Web 主面板提供）。
+5. `#instance-pending-notice` 保留原 `pendingNotice` 显示条件（仅在有激活 `inst` 且无 `pendingReplacement` 时显示），补 `max-width:min(360px,26vw); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;`，写 `textContent` 时同步 `noticeEl.title = showNotice ? pendingNotice.text : ""`。
+6. **按钮 class 与配色 token 不变**：`restart-btn` 保留 `class="instance-action-start"`（产品里无绿色 `.primary` 规则，默认浅底深字，busy spinner 为其 `currentColor` 深色弧），`delete-btn` 保留 `class="danger"`（红字浅底，busy spinner 红弧），`stop-btn`/`retry-stop-btn` 保持默认无额外 class。组件稿与部分矩阵示意图中 `Start` 的绿底仅作 `.primary` 变体/强调示意，实施时**不得**给 `restart-btn` 加 `.primary` 或新增配色 CSS（`ui/desktop-action-states.png` 已按产品真实默认浅底 `Start` 绘制）。
 
-理由：F1 的 `textContent` 每轮覆写会清掉子元素；`syncPendingButtons` 还按 `textContent` 识别按钮（PR1 虽把顶栏识别收口，但保留 `textContent` 不变可同时避免宽度抖动与既有测试破坏）。
+### 3.3 视觉与 CSS 规范（v2 更新选择器，不再含 stateText）
 
-正式 CSS 规则按阶段分域加入（不污染冻结按钮）：
+#### A. `::before` spinner（由 `aria-busy="true"` 唯一驱动）
 
 ```css
-/* PR1 加前两行；PR2 加 form-actions / btnAIGenerate 行；PR4 加 btnLLMSettings 与 status-panel 行。
-   代码里始终合并维护为同一个逗号选择器规则块，声明只写一份。 */
+/* 全项目合并维护为同一个逗号选择器规则块；PR1 加前 1 行，PR2 加第 2 行，PR4 加后 3 行 */
 #instance-actions button[aria-busy="true"]::before,
-#instance-state-text[aria-busy="true"]::before,
 .form-actions button[aria-busy="true"]::before,
 #btnAIGenerate[aria-busy="true"]::before,
 #btnLLMSettings[aria-busy="true"]::before,
@@ -119,291 +128,263 @@
 }
 ```
 
-`#instance-status-panel` 内唯一按钮就是 replacement 占位卡的 `Retry`（该面板其余内容均为状态文案节点，`renderInstanceStatusPanel` 每次 innerHTML 重建它），因此按容器内 `button[aria-busy="true"]` 选择即可，无需额外类名。选择器不含 `.term-ctrl-btn`、`.icon-btn`、`.modal-close-btn` 或任何冻结控件。
+- 非 busy 时伪元素不生成盒（默认无 `content`，不另写 `content:""`）；不改全局 `button` 的 `display`（保持 `inline-block`），不改按钮 `padding:6px 12px`；12px 高不撑大按钮行高（按钮高约 30px，header 40px 不变）。
+- `border` 用 `currentColor`（产品 `.primary` 绿底白字 → 白弧；`.danger` 红字浅底 → 红弧；默认按钮深色文字 → 深色弧），零新颜色 token。
+- 选择器严格白名单，**不含** `#instance-state-text`（节点已删）、`.modal-close-btn`、`.icon-btn`、`.term-ctrl-btn`。
 
-- **非 busy 不写 `content:""`**：不显式给 `:not([aria-busy="true"])` 设 `content`（`::before` 默认不生成盒），从而 idle 按钮 DOM 布局与今天完全一致，不需要改按钮 `display`（保持 UA `inline-block`）。
-- **尺寸不撑高**：12×12px + `border:2px`（`box-sizing:border-box`）小于按钮文字行高，顶栏按钮保持原 `padding:6px 12px`（`index.html` 全局 `button` 规则）与高度，40px header 不变。
-- **配色**：`currentColor` 自动跟随普通按钮文字色、`.primary` 白字、`.danger` 危险红字以及浅/深主题，无需新颜色 token；`border-right-color: transparent` 形成 3/4 弧（Phase 0 可在透明 1/4 与半透明其余边之间选定一种，定稿后全站统一一种画法）。
-- **span 容器 `#instance-state-text`**：沿用 inline `::before`（`vertical-align:-1.5px` 对齐基线），不改它的 `font-size:12px` 和 `white-space:nowrap`，`tabIndex=-1` 焦点回落逻辑不动。
+#### B. `disabled` 与 hover 基线
 
-#### B. `disabled` 与 `hover` 视觉基线
-
-- `button:hover`（在 `@media (hover: hover)` 内的那一条全局规则）原位改为 `button:hover:not(:disabled)`：
-  - `:hover` 子串数仍为 **1**，文件总数仍为 **26**，仍位于 `@media (hover: hover)` 内；
-  - CSS/JS 注释中都不新增 `:hover` 字面量。
-- `#instance-actions` 顶栏（作用域限定，不动 `.icon-btn` 和 `.term-ctrl-btn`）：
+- 全局 `button:hover`（在 `@media (hover: hover)` 内）原位改为 `button:hover:not(:disabled)`；`:hover` 字面总数仍 **26**，注释不新增 `:hover` 字面量。
+- 顶栏作用域：
   ```css
-  #instance-actions button:disabled {
-      opacity: 0.6;
-      cursor: not-allowed;
-  }
-  #instance-actions button:disabled[aria-busy="true"] {
-      opacity: 0.85;
-      cursor: progress;
-  }
+  #instance-actions button:disabled { opacity: 0.6; cursor: not-allowed; }
+  #instance-actions button:disabled[aria-busy="true"] { opacity: 0.85; cursor: progress; }
   ```
-- modal 与 `btn-busy-host`（PR2/PR4 加入）：
-  - 保留 `.form-actions button:disabled { opacity: 0.55; cursor: not-allowed; }` 作为非 busy 通用值，或按 Phase 0 定稿统一为 `.6`（默认**不改既有 `.55`**，避免无关弹窗视觉漂移；busy 覆盖为 `.85`）。统一原则为“busy 比 disabled 略亮、弧清晰”：
-  - `.form-actions button:disabled[aria-busy="true"] { opacity: 0.85; cursor: progress; }`
-  - `#btnAIGenerate` 特异性处理：现有 `#btnAIGenerate.muted` 为 `(1,1,0)` 且写 `opacity:.5; cursor:pointer`。新增规则必须用 `#btnAIGenerate:disabled`（`(1,1,1)`）与 `#btnAIGenerate[aria-busy="true"]`（`(1,1,1)` 且后置）写 `opacity` 与 `cursor`，保证 `muted` 按钮 busy 时不被 `.muted` 的 `opacity:.5; cursor:pointer` 盖掉。
-  - `#btnLLMSettings` 若在 `.form-actions` 内（实际位于 Create modal 的 `.form-actions`，见 `:2984-2989`）自动命中 `.form-actions` 规则；加 `btn-busy-host` 仅为语义标记或不需要可省，实施以选择器实际覆盖为准并在测试断言。
+  （v2 里顶栏过渡态禁用按钮本身就是 busy 按钮，稳定落到 `.85` 清晰可辨；`Start` 在 Stage 1/2 的 spinner 是 `currentColor` 深色弧。）
+- PR2 加 `.form-actions button:disabled[aria-busy="true"] { opacity: 0.85; cursor: progress; }`（非 busy 保留原 `.55`）；`#btnAIGenerate` 用 `#btnAIGenerate:disabled` / `#btnAIGenerate[aria-busy="true"]`（`(1,1,1)`）压过 `#btnAIGenerate.muted`（`(1,1,0)` 的 `opacity:.5; cursor:pointer`）。
 
 #### C. `prefers-reduced-motion: reduce`
 
-在现有 `@media (prefers-reduced-motion: reduce)`（`:1739-1746`）选择器组中追加：
-- `#instance-actions button[aria-busy="true"]::before`、`#instance-state-text[aria-busy="true"]::before`、`.form-actions button[aria-busy="true"]::before`、`#btnAIGenerate[aria-busy="true"]::before`、`#btnLLMSettings[aria-busy="true"]::before`、`#instance-status-panel button[aria-busy="true"]::before`（实际代码中与 spinner 基础规则共用同一组选择器，只把 `animation` 关掉）；
-- 既有 `.spinner`（侧栏 Open Terminal/Finder 与行内 `✕` busy spinner 一并受益）。
+在现有 `@media (prefers-reduced-motion: reduce)` 名单追加：所有上述按钮 `::before` 伪元素选择器（与 spinner 基础规则同一组选择器）和既有 `.spinner`，统一 `animation: none;`。
+- 顶栏 Stop S1 在 reduced-motion 下同样显示静态环 + `disabled`（opacity .85），表示 S1 观察窗内不可点；S2a 到点后 `disabled=false`（静态环随 `aria-busy=false` 消失），仍然形成“不可点 → 可点”的明确视觉状态切换，不依赖旋转动画本身才能读懂状态（这是 v2 状态机在减弱动效下依然可辨识的关键：`disabled` 有无和按钮组合始终随 S1/S2 翻转）。
 
-这些选择器设 `animation: none;`。注意伪元素选择器与原有类选择器混写时保持同媒体块内合法逗号列表即可；静态态保留 `currentColor` 圆环（非 busy 时伪元素本就不存在，reduced-motion 下留下的静态环 + 兄弟禁用/状态文本仍清楚表达处理中）。
+#### D. 非 `<button>` 行内动作（`.wt-action-btn` / `✕`）
 
-#### D. `#instance-pending-notice` 防挤压
+与 v1 一致：保留 `<span>` 标签；Open Terminal / Open Finder 保留 `.spinner` SVG + `.loading` 并在 `<span>` 模板加 `aria-busy="true"/"false"`；worktree 行尾 `✕` 删除在飞时换同款 12×12 `.spinner` SVG + 固定 18px 占位盒 + `aria-busy="true"`（行高不变），`deleteWorktree` 保留 `ev.stopPropagation()`；重命名时遵守 `!state.renamingWT`。
 
-- 仅补 CSS（不改文案、不改显示条件逻辑）：`max-width: min(360px, 26vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;`（窄屏媒体查询如需要可再收紧 `max-width`，由 Phase 0 320 帧定）。
-- 若 PR1 在 `projectInstanceActions` 设置 `noticeEl.textContent` 时同步 `noticeEl.title = showNotice ? pendingNotice.text : ""`，悬停可看全文；同步检查 `instance_actions.test.mjs` stub 支持 `title` 普通属性（普通对象属性天然支持）。
+### 3.4 L2 顶栏纯按钮状态机（核心契约）
 
-### 3.4 非 `<button>` 行内动作规范
+#### A. 时间常量（顶部常量集中定义，不加设置 UI）
 
-1. **Open Terminal / Open Finder**（`renderSidebar` 的 `shortcuts`）：
-   - 保留 `<span class="wt-action-btn ...">`、`.spinner` SVG 字符串、`.loading` class 和 `loadingActions` key 不变；
-   - 在 `<span>` 模板属性中加 `aria-busy="${isTermLoading ? 'true' : 'false'}"`（finder 同理）；
-   - 保持行内 `onclick` 传 `event` 与 `event.stopPropagation()`；`@media (hover:none)` 与 hover 媒体块一律不动。
-2. **Worktree 行尾删除 `✕`**（`renderSidebar` 第 `7664` 行）：
-   - 删除在途 key `wt-delete:<id>` 在 `loadingActions` 时，把 `✕` 文本替换为与 `termIcon` 完全相同的 `.spinner` SVG 字符串（直接复用 `shortcuts` 内已有的 spinner SVG 模板抽成一个常量 `spinnerSvg`，避免复制粘贴两份 12 根 `<line>`），外层 span 加 `aria-busy="true"` 与固定 `display:inline-flex; align-items:center; justify-content:center;`（不 busy 时也保持同盒子尺寸 `width/height` 或等效 padding，避免 `✕` 与 spinner 切换时行右缘抖动）；
-   - 外层 `<li>` 的行点击选中不受影响（`deleteWorktree` 首行 `ev.stopPropagation()` 保留）；
-   - 把 `✕` 抽成带类名（如 `.wt-delete-btn`）的类选择器样式替代部分内联样式是可以的，但**不改变**它默认字号/颜色/可见条件（仅 active 行显示）——若改内联样式，`ui_test.go` 未钉该行字符串（已 grep `deleteWorktree` 仅 `ui_test.go:800` 的逻辑锚点），仍需保持模板可读且不含 CJK。
+- `START_STOP_REVEAL_MS = 2000`：Start 进入 Stage 2（显示可点 `Stop`）的倒计时兜底阈值。
+- `STOP_RETRY_UNLOCK_MS = 2000`：Stop 从 S1（转圈禁用）进入 S2a（可点不转）的倒计时阈值。
+- `START_INTENT_MAX_MS = PENDING_CONFIRM_TIMEOUT_MS`（30000）：本地 `startIntent` 在旧卡无响应窗口的最大保留时长（与现有 30s 有界确认对齐，防异常永久盖住终态按钮）。复用既有常量引用，不新增重复字面量。
 
-### 3.5 锁与超时实现规范（非实例 L1）
+#### B. 前端阶段记录（仅内存，页面刷新即由快照重建）
 
-#### A. 复用 `loadingActions` Set + 执行令牌表，不接 `acquirePending`
+1. `startIntentById = new Map()`：key 为发起点击时的 `originID`，value `{ originID, startedAt, localSpawnDone, pendingRequest, timerID }`。
+   - 点击顶栏 `Start` 时同步创建（`startedAt = Date.now()`，`localSpawnDone=false`），再调 `renderWorkspace()`；**首个 `await` 前已就位**。
+   - `restartOperation` 的 `POST /api/instances/restart` 成功 resolve 时（在 `await refresh()` 之前或之后均可，投影在 refresh 后会重算），把当前仍存活的对应 `startIntent.localSpawnDone = true` 并触发一次顶栏投影（若页面仍在相关实例上）。语义：`spawnCommitted` 返回即进程句柄已注册（F25）。
+   - 清理：`reconcileInstanceActionPhases()` 在每次 `refresh()` 快照应用后、入口 `finally` 和 timer 回调里执行：
+     - 若快照出现本次 restart 的目标实例（`targetID = state.replacements[originID]` 且存在于 `state.instances`，或存在 `restarted_from === originID` 的实例）：把 intent 关联到 `targetID`；一旦目标 `status !== "starting"`（已 ready 或落终态）就删除该 `startIntent` 并清 timer（后续完全由 P3/P5/P6 状态接管，旋转自然结束）。
+     - 若 `restartOperation` 明确失败返回且快照 `inst.status` 仍停留在原终态（如 pre-commit 400、`{ok:false, error}`、用户选择未变且未生成 replacement），立即删除 `startIntent` 并清 timer → 旧卡恢复 `[Start][Delete]` + 原有错误提示。
+     - 若满 `START_INTENT_MAX_MS` 仍未离开旧终态：删除 `startIntent` 并清 timer，并触发一次 `refresh()` 对账（`pendingNotice` 沿用 `acquirePending` 既有 unconfirmed 规则，不重复造 notice）。
+   - `startIntent` 的 `timerID` 只有一个用途：在 `startedAt + START_STOP_REVEAL_MS` 时刻触发一次 `reconcileInstanceActionPhases()` + `renderInstanceActions()`（让 Stage 1 到点自动切 Stage 2，而不用等下一次 2s 轮询恰好同刻）。**不用 `setInterval`**。
+2. `stopIntentById = new Map()`：key 为当前实例 ID（普通实例即 `inst.id`；若在 `starting` 上点了 Stop 取消，key 就是该 `starting` 实例的 `id`），value `{ id, phase: "active" | "ready", startedAt, timerID }`。
+   - 点击允许触发的 `Stop` / `Retry Stop` 时同步设置 `phase = "active"`、`startedAt = Date.now()`，并配 `setTimeout(STOP_RETRY_UNLOCK_MS)` 到点（仅当 map 中同一 entry 未替换且实例仍处于 `starting`/`stopping`）把 `phase` 置为 `"ready"`、清 `timerID` 并调 `renderInstanceActions()`。
+   - **提前解锁 / 提前结束规则**（由 `reconcileInstanceActionPhases()` 在每次快照更新、POST settle、`renderWorkspace` 前幂等执行）：
+     - 若实例不存在或 `inst.status` **不在** `{"starting", "stopping"}`（已到 `running`/`unhealthy` 或三终态）：立即删除 `stopIntent` 并 `clearTimeout(timerID)` → 立即回稳态按钮（**不等满 2s**）。
+     - 若 `inst.status === "stopping"` 且 `inst.stop_attempt_failed === true`：立即清 timer 并置 `phase = "ready"`（模型走 S2b 显示 `Retry Stop`；**提前失败不等满 2s**）。
+     - `inst.status === "starting"` 且 `!stop_attempt_failed`：保持 `phase`（timer 到点变 `"ready"` 时若仍在 `starting`，S2a 也允许显示可点的 `Stop`——因为后端 `CanStop("starting")` 仍合法）。
+   - **外部/跨标签页 `stopping`（本页未点 Stop、`stopIntentById` 无记录）**：模型在无 `stopIntent` 时按 `ctx.observedStoppingSince` 计算已观察时长——首次在快照观察到该实例 `stopping` 且 `!stop_attempt_failed` 时由 `reconcile` 记录 `observedStoppingSince[id] = now` 并起一个一次性到点 timer 重投影；已观察 `< STOP_RETRY_UNLOCK_MS` 按 S1 显示（只转圈禁用），到点未停完按 S2a 显示（可点 `Stop` 不转）。若观察到 `stop_attempt_failed === true` 立即按 S2b。实例离开 `stopping` 时清理对应 `observedStoppingSince` 与 timer。这样跨标签页点击的停止在本页也是同一套纯按钮状态机。
+   - 同理，外部 `starting`（本页无 `startIntent`）的倒计时起点取 `Date.parse(inst.created_at)`（有效数字则 `now - createdAtMs`，并 reconcile 一个到 `createdAtMs + START_STOP_REVEAL_MS` 的一次性 timer；缺失/无效则用本地首次观察时间 `observedStartingSince[id]` 起算，保证 N 秒有界）。
 
-- `loadingActions`（Set）继续作为“哪些 key 在忙”的查询源（`renderSidebar` 等已直接读它）。
-- 新增模块内私有 `Map`（如 `buttonBusyRuns`）存 `key → { token, controller, timer, promise }`，解决单纯 Set 的两个缺陷：旧任务晚到的 `finally` 误删新锁、重复点击无法合并到同一 promise。
-- 统一助手 `runWithButtonBusy(key, options, task)` 契约（符号名可在实施时定稿并写入 ARCH，但行为必须如下）：
-  1. **同步重入检查**：若 `buttonBusyRuns` 中已有 `key` 且未完成，直接返回既有 `promise`（合入，不执行 `task`，不弹 alert）。
-  2. **同步建立**：生成唯一 `token`（自增整数即可），创建 `AbortController`（若 `options.timeoutMs > 0`）与计时器，先把 `{token, controller, timer}` 写入 `buttonBusyRuns` 并 `loadingActions.add(key)`，再同步调用 `options.onChange()` 做局部 DOM busy 投影——**以上全部发生在第一个 `await` 之前**。
-  3. **执行与信号**：`task(signal)` 被调用，内部把 `signal` 传给 `api(path, { ..., signal })` 或 `fetch`；超时时 `controller.abort()`。
-  4. **收尾仅一次**：`finally` 中 `clearTimeout`，且仅当 `buttonBusyRuns.get(key)` 的 `token` 仍等于本次 token 时才删除 map 项与 `loadingActions.delete(key)`；随后调 `options.onChange()` 重算按钮状态（若操作已导航/关弹窗，局部 DOM 更新对隐藏节点也安全；涉及 `renderSidebar()` 时必须包 `if (!state.renamingWT)`）。
-  5. `onChange` 投影函数必须是**幂等重算**（按当前 `loadingActions`/map 与其他业务禁用条件重算 `disabled` 与 `aria-busy`），而不是粗暴 `btn.disabled = false` 覆盖其他仍在飞的锁。对于固定两按钮互斥的 LLM 面板，`refreshLlmBusyButtons()` 统一根据 `llm-config` 在飞状态与 `llmBusySource` 计算 Test/Save 的 `disabled` 与 `aria-busy`。
+#### C. 纯投影函数签名与完整优先级表（无副作用、不碰 Map、不起 timer）
 
-#### B. 超时预算与信号传递规则
+- **唯一规范签名**：`getInstanceActionModel(inst, ctx)`（纯函数，不读写任何模块级 Map、不调 `Date.now()`、不调 `setTimeout`；所有时间与 intent 输入由 `ctx` 显式传入）：
+  - `ctx` 字段：`{ now, startIntent, stopIntent, localSpawnDone, deleteBusy, observedStartElapsedMs, observedStoppingElapsedMs }`。
+    - `startIntent` / `stopIntent` 为当前 `inst` 关联到的 intent 记录对象引用（无则 `null`），模型只读其 `startedAt` / `phase` 字段；
+    - `localSpawnDone`：关联的 `startIntent.localSpawnDone`（无则 `false`）；
+    - `deleteBusy`：本实例 Delete busy 是否在飞（布尔）；
+    - `observedStartElapsedMs` / `observedStoppingElapsedMs`：无本地对应 intent 时由包装器算好的已观察/已存在毫秒数（无则 `0`）。
+  - **唯一规范返回结构**：
+    ```text
+    {
+      show: { restart: bool, stop: bool, retry: bool, delete: bool },
+      busy: { restart: bool, stop: bool, retry: bool, delete: bool }
+    }
+    ```
+  - 模型不变量（测试逐条断言）：
+    1. `busy[k] === true` ⇒ `show[k] === true`（不可见按钮 `busy` 必为 `false`）；
+    2. `busy.retry === false` 恒成立（`Retry Stop` 出现时无 attempt 在跑，不旋转）；
+    3. **全表任意输出中 `busy` 为 `true` 的按钮数 ≤ 1**（严格单 spinner，不会 Start 与 Stop 同时转）。
 
-| 操作 | `timeoutMs` / Abort 策略 | 依据 |
-|---|---|---|
-| Worktree Create / Import / Delete / Force delete | 30000ms `AbortController` | git 写操作通常 < 数秒；30s 已足够宽松又避免无限挂锁 |
-| Import 候选扫描 `/api/worktrees/unmanaged` | 15000ms `AbortController` | 只读扫描；另由弹窗关闭/重开触发主动 abort |
-| `openTagsDir` | **保持既有 10000ms** 不动 | 已有实现与测试预期 |
-| LLM `generateBranchName`（config GET + generate POST 串行总预算） | 30000ms `AbortController`（整段共享一个 signal 或分别 20s/20s？**共享一个总预算计时器 + 一个 `AbortController`** 最简单，传给两次 `api` 的 `signal`） | 后端单次上游 LLM 上限 10s，浏览器总预算 30s 大于后端，不会抢先误杀正常请求 |
-| LLM `testLLMConnection`（PATCH + test POST）与 `saveLLMSettings`（PATCH） | 共享 `llm-config` 锁，各自一次 `runWithButtonBusy` 持有 30000ms 总预算 | PATCH 本地快、test 上游 10s；30s 充足 |
-| `openLLMSettingsDialog` 读取 config | 15000ms `AbortController` | 本地 config 读取；15s 防无限等 |
-| Open Terminal / Open Finder | 保持既有 10000ms 不动 | 不改既有行为 |
-| DSH missing `npx` launch / `install` / 后续 `restartOperation` | **不新增客户端 `AbortController`**，busy 保持到请求 promise settle（install 的 `npm install -g` 与 npx 首次拉包可能远超 30s；`restartOperation` 自身已有 #167 30s pending 超时管理） | 防止浏览器侧提前 abort 造成“UI 说失败但后台 npm 还在装/已装一半”的新歧义 |
-| replacement `Retry`（底层 `refresh()`） | 不新加 abort（不改 `refresh` 签名），锁随 `refresh()` 返回的同一个 promise settle 释放 | `refresh` 自带 single-flight 复用 `refreshInFlight` |
+- **DOM 投影规则（`projectInstanceActions(inst)` 只读上面模型写 DOM，不写模型、不改 Map、不动 intent timer）**：
+  - 先按既有规则处理 `pendingReplacementFor`：若 `inst` 非空但 `pendingReplacementFor(inst.id)` 命中，直接把四个按钮全部 `hidden=true, disabled=false, aria-busy="false"` 并隐藏 `noticeEl` 后返回（与模型 P0 一致，避免把 replacement 信息丢失）。
+  - 否则取 `m = getInstanceActionModel(inst, buildInstancePhaseContext(inst))`（`buildInstancePhaseContext` 是唯一读 Map/`Date.now()` 并负责 `reconcile` 后组装 `ctx` 的包装器；也可由测试直接注入固定 `ctx` 测 `projectInstanceActions`——为便于切片测试，`projectInstanceActions` 接受可选第二参数 `presetModel`：测试传 `presetModel` 时直接投影不碰 Map，生产调用不传时内部调用 `getInstanceActionModel(inst, buildInstancePhaseContext(inst))`。`instanceActionAllowedForId` 与入口 handler 共用同一 `buildInstancePhaseContext`）。
+  - 对四个固定按钮逐个写三属性（并仅在 `restartBtn` 保持原 `restartBtn.textContent = "Start"`，其余三个按钮**永不写 `textContent`**）：
+    - `restartBtn` ↔ `m.show.restart / m.busy.restart`；`stopBtn` ↔ `m.show.stop / m.busy.stop`；`retryBtn` ↔ `m.show.retry / m.busy.retry`；`deleteBtn` ↔ `m.show.delete / m.busy.delete`。
+    - `btn.hidden = !show`；`btn.disabled = !!(show && busy)`（v2 顶栏不存在“可见但非 busy 禁用”的按钮——`disabled` 与 `busy` 在可见时恒等价）；`btn.setAttribute("aria-busy", String(!!(show && busy)))`。
+  - `#instance-pending-notice` 按 §3.2 第 5 条与单行省略/`title` 规则处理。
+  - 焦点回落按 §3.4.F 执行。
+  - 调用方负责在状态/时间变化点调用 `reconcileInstanceActionPhases()`（在 `refresh()` 快照赋值完成且 `render()` 之前、各入口 handler 创建/clear intent 后、intent 的一次性 timer 回调里调用；**不在 `projectInstanceActions` 或 `getInstanceActionModel` 内调用 `reconcile`**，保证投影本身纯净无副作用，timer 对齐只发生一次）。
 
-#### C. 超时/网络歧义与错误分类处理
+- **完整优先级表**（`getInstanceActionModel` 自上而下先命中先生效；表内每项给出 `show` 与 `busy`，未列出的键均为 `false`）：
 
-- `fetch` 因 `AbortController.abort()` 拒绝时抛 `DOMException`（`name === "AbortError"`）；断网/连接中断通常是 `TypeError` 且无 `err.status`（`newAPIError` 仅在拿到非 ok HTTP 响应时构造并带 `status`）。
-- 因此 catch 内先区分：
-  1. **有 `e.status` 的明确 HTTP 回答**（4xx/5xx）：服务端给了确定拒绝或错误，按各函数原有逻辑处理（实例 #167 的 409/404/410 不 alert 收敛不变；Worktree dirty 开 Dirty 弹窗；其余按原 `alert` 或弹窗内错误区展示），不当作“可能已落库的不明写入”。
-  2. **超时 `AbortError` 或无 `status` 的网络错误**：对**非幂等写操作**（Create/Import/Delete/Force delete）**绝不自动重发**。先 `try { await refresh(); } catch (_) {}` 做一次快照对账（不抛出新异常覆盖原提示），再给出英文提示，明确“请求超时或连接中断，已刷新列表，请先确认是否已生效再重试”。提示方式默认沿用各函数现有 `alert(...)` 渠道（不新增 modal 内 DOM 容器，减少 HTML 锚点面），文案统一一条英文常量（如 `Request timed out or the connection was lost. The list has been refreshed; check whether it already completed before retrying.`），`TestUICopyIsEnglishOnly` 无 CJK 风险。
-  3. **只读请求**（Import 扫描、LLM config 预检、Open Terminal/Finder/Tags 打开本机应用）：失败直接释放 busy 并沿用原错误展示（扫描写列表区错误文本；tags 用原 alert 文案），用户在锁释放后可手动再点即重试。
+| 优先级 | 命中条件 | 输出 `show` / `busy` | 说明 |
+|---|---|---|---|
+| **P0** fail-closed | `!inst`；或 `inst.status` 不在七态集合 `{starting,running,unhealthy,stopping,stopped,failed,exited}`（`pendingReplacement` 由 `projectInstanceActions` 与 `instanceActionAllowedForId` 在调用模型前显式拦截，见对应规则） | `show` 全 false；`busy` 全 false | `unknown`/null/无记录/无活动实例/pendingReplacement 均无按钮 |
+| **P1** Delete 在飞 | `ctx.deleteBusy === true` 且 `inst.status` ∈ `{stopped,failed,exited}` | `show:{delete:true}`，`busy:{delete:true}` | 只显示旋转 `Delete`；与 P2 条件（要求 `starting`/`stopping`）天然互斥。成功删完实例消失回 P0，失败释放 busy 回 P6 |
+| **P2a** Stop S2b（失败可重试） | `inst.status === "stopping"` 且 `inst.stop_attempt_failed === true`（**优先级高于本地 `phase==="active"`**） | `show:{retry:true}`，`busy` 全 false | **提前失败不等满 2s** 立即出 `Retry Stop`（enabled、不转）；`stop` 隐藏（不摆灰 `Stop`） |
+| **P2b** Stop S2a（倒计时后可再点） | `inst.status` ∈ `{starting,stopping}` 且 `!inst.stop_attempt_failed`，且满足 `(ctx.stopIntent && ctx.stopIntent.phase === "ready")` 或 `(!ctx.stopIntent && inst.status === "stopping" && ctx.observedStoppingElapsedMs >= STOP_RETRY_UNLOCK_MS)` | `show:{stop:true}`，`busy` 全 false | 只显示 enabled 的 `Stop`（`stop-btn`，文字 `Stop`、不转）；再点调 `stopInstance()` 回 P2c |
+| **P2c** Stop S1（活动旋转窗） | `inst.status` ∈ `{starting,stopping}` 且 `!inst.stop_attempt_failed`，且满足 `(ctx.stopIntent && ctx.stopIntent.phase === "active")` 或 `(!ctx.stopIntent && inst.status === "stopping" && ctx.observedStoppingElapsedMs < STOP_RETRY_UNLOCK_MS)` | `show:{stop:true}`，`busy:{stop:true}` | 只显示转圈 disabled 的 `Stop`；即使 1s POST 已 409 释放 HTTP pending，只要本地 `stopIntent.phase==="active"` 就保持到 2s timer；无本地 `stopIntent` 的外部 `stopping` 在观察满 N 秒后转 P2b |
+| **P3** 服务端 `starting`（未被 P2 命中） | `inst.status === "starting"` | `show:{restart:true}` 且 `busy:{restart:true}`（`Start` 恒转圈 disabled）；另外当 `stage2 === true` 时加 `show:{stop:true}`（`busy.stop` 仍 false） | `stage2` 判定：`!!inst.pid && inst.pid > 0` **或** `ctx.localSpawnDone === true` **或**（`ctx.startIntent` 存在且 `ctx.now - ctx.startIntent.startedAt >= START_STOP_REVEAL_MS`）**或**（`!ctx.startIntent` 且 `ctx.observedStartElapsedMs >= START_STOP_REVEAL_MS`）。Stage 2 下 `Start` 转 + `Stop` 可点静止，全表仍只有 1 个 busy |
+| **P4** 本地 `startIntent` 在旧终态卡窗口 | `ctx.startIntent` 存在（且未超 `START_INTENT_MAX_MS`，由 reconcile 保证超时已清除）且 `inst.status` ∈ `{stopped,failed,exited}` | `show:{restart:true}`，`busy:{restart:true}` | 快照还没切到新 `starting` 目标时只转 `Start`（`Stop`/`Delete` 全 hidden）；即使 2s 倒计时已过也**不出 Stop 指向旧 stopped ID**；一旦快照目标 `starting` 出现即按 P3 判定（若已过 2s 或已有进度立即 Stage 2） |
+| **P5** 运行稳态 | `inst.status` ∈ `{running,unhealthy}` | `show:{stop:true}`，`busy` 全 false | 后端 ready 后只留可点 `Stop` |
+| **P6** 终态稳态 | `inst.status` ∈ `{stopped,failed,exited}`（未被 P1/P4 命中） | `show:{restart:true, delete:true}`，`busy` 全 false | 标准 `[Start][Delete]` |
 
-#### D. `openModal` 重入保护范围（避免误伤 Start/Create）
+补充：
+- P2 内部 P2a → P2b → P2c 顺序不可交换：保证 `stop_attempt_failed=true` 永远优先于本地仍 active 的 timer 窗口（一旦后端标了 attempt 失败就立即给可点 `Retry Stop`，而不是再空转剩余时间）。
+- P3 与 P4 互斥（P3 要求 `status==="starting"`，P4 要求终态）；P5/P6 只在前述本地 intent/忙碌未命中时显示稳态。
 
-- **只在 `modal-import-wt` 分支内部**做“已打开/扫描代际”保护：若 `el.open` 已为 true，不重复调 `el.showModal()`（重复对 open modal 调 `showModal()` 在现代规范下是 no-op，但仍显式守卫清晰）；重开扫描时用递增 `importScanSeq` 记录本次扫描序号，迟到响应只在 `seq === importScanSeq` 且弹窗仍 open 时写列表。
-- 弹窗关闭监听：给 `#modal-import-wt` 绑定一次 `close` 事件（初始化脚本中绑一次，或复用现有 dialog 关闭监听注册处）或在 `closeModal('modal-import-wt')` 路径使 `importScanSeq++` 并 abort 当前扫描 controller——**推荐在 `openModal` 首次为该弹窗建立闭包/模块级 controller 时绑定一次性 `close` 监听**（放模块级 `let importScanController = null; let importScanSeq = 0;` 加模块初始化绑定一次 `close`，避免每次 `openModal` 重复 `addEventListener` 泄漏监听器），关闭弹窗即 `importScanSeq++` 并 `abort()`。
-- **不要**在通用 `openModal` 顶部加全局 `if (el.open) return;`：`promptStartInstance` 会先同步清空 `cmd`/`instName*` 再调 `openModal('modal-start-instance')`，若 modal 已 open 被顶部 return 拦截，`switchStartInstanceTab` 重置也不会执行，导致表单值与 tab 状态不一致。Create/Start modal 保持现有打开语义，Import 分支单独保护即可。
+#### D. `buildInstancePhaseContext(inst)` 与 `reconcileInstanceActionPhases()` 职责
+
+- `buildInstancePhaseContext(inst)`（每个入口/投影处生成 `ctx`）：
+  - `now = Date.now()`；
+  - `startIntent` 关联规则：先查 `startIntentById.get(inst.id)`；找不到时遍历 `startIntentById` 找 `originID` 满足 `state.replacements[originID] === inst.id`（或 `inst.restarted_from === originID`）的条目；关联到当前 `inst` 但保留原 entry 引用与 timer key（timer 回调按引用相等性校验，不按猜测 id 删错对象）。
+  - `stopIntent` 取 `stopIntentById.get(inst.id) || null`（Stop 不换实例 ID；若用户在 Start 的 `starting` 目标上点 Stop，`inst.id` 就是当前 `starting` 目标 ID）。
+  - `localSpawnDone = !!(startIntent && startIntent.localSpawnDone)`；
+  - `deleteBusy = deleteBusyIds.has(inst.id)`；
+  - `observedStartElapsedMs`：仅当 `!startIntent && inst.status === "starting"` 时有意义——若 `Date.parse(inst.created_at)` 为有限数取 `Math.max(0, now - createdMs)`；否则取 `now - (observedStartingSince.get(inst.id) ?? now)`（首次未记录为 0）。
+  - `observedStoppingElapsedMs`：仅当 `!stopIntent && inst.status === "stopping"` 时取 `Math.max(0, now - (observedStoppingSince.get(inst.id) ?? now))`。
+- `reconcileInstanceActionPhases()`（幂等对齐副作用与一次性 timer；只使用 `setTimeout`，**禁止 `setInterval`**；所有 timer 回调先检查 Map 中仍是同一 entry 引用再执行）：
+  1. **`startIntent` 清理与关联**：
+     - 对每个 `startIntent`（key `originID`）：若超 `START_INTENT_MAX_MS`（自 `startedAt`）→ 删 entry、清 timer、触发一次 `refresh()` 对账（沿用既有 `acquirePending` 30s `pendingNotice` 规则，不新造提示文案）。
+     - 若 `state.replacements[originID]` 指向快照中存在的目标，或快照中存在 `i.restarted_from === originID`：解析目标 `target`；一旦 `target` 的 `status !== "starting"`（已 ready 或已落终态）→ 删除该 `startIntent` 并 `clearTimeout`（此后由 P5/P6 接管，Start 自然停转）。目标仍 `starting` 时保留 intent 至 ready（模型 P3 已由 `status==="starting"` 驱动 Start busy；intent 保留主要为提供 `startedAt` 起点与 `localSpawnDone`；即便 `checkPendingConfirmed` 早释了 `startPending` 也不影响 Start 旋转）。
+     - 若该 `originID` 实例仍在快照中且状态仍为原终态、且已知该次 restart 已**明确失败**（入口 `restartOperation` 返回 `{ok:false, error}` 或 pre-commit 失败返回时由入口直接 `clearStartIntent(originID)`，不依赖 reconcile 猜错误）：入口负责立即清。reconcile 另在“`originID` 与目标均不在 `starting` 且无 `restart` pending 且非在飞请求窗口”时不乱删仍合法的短窗口（以入口显式清理 + 30s 上限双保险，避免误删正常在途 intent）。
+     - timer 对齐：若 `startIntent` 仍存在且 `inst` 侧尚未进入 `status==="starting"` 的明确 Stage 2（简化：只要 `startIntent` 存活且尚未触发过 stage 阈值 timer），确保有一个在 `max(0, startedAt + START_STOP_REVEAL_MS - now)` 后触发的一次性 timer；到点若 entry 仍存活则只调 `renderInstanceActions()`（投影重算后自然进 Stage 2 或继续 P4 等目标），timer 句柄字段清 `null` 不重复起同刻 timer。若进度信号（`pid>0` 或 `localSpawnDone`）已使目标处于 Stage 2，timer 到点也只是幂等重绘一次并结束，无危害；也可在进度满足时提前 `clearTimeout`（可选项，清理更干净）。
+  2. **`stopIntent` 与观察计时**：
+     - 对 `stopIntentById` 每个 entry（key `id`）：在 `state.instances` 找 `inst`；若找不到或 `inst.status` 不在 `{starting,stopping}` → 删 entry、`clearTimeout(timerID)`。若 `inst.status==="stopping"` 且 `inst.stop_attempt_failed === true` → 清 timer 并置 `entry.phase = "ready"`（timerID=null，后续 P2a 优先级也保证）。若 `entry.phase === "active"` 且 `entry.timerID === null`（如重入需要补 timer 的情况）→ 补一次性 timer 在 `startedAt + STOP_RETRY_UNLOCK_MS` 到点（剩余毫秒 `max(0, ...)`），回调内确认 `stopIntentById.get(id) === entry` 后把 `phase` 置 `"ready"`、`timerID=null` 并 `renderInstanceActions()`。
+     - 外部 `stopping`（`!stopIntentById.has(inst.id)` 且 `inst.status==="stopping"` 且 `!inst.stop_attempt_failed`）：若 `observedStoppingSince` 无该 id 则记 `now` 并起一次性 timer 在 `STOP_RETRY_UNLOCK_MS` 后触发 `renderInstanceActions()`（并清理自身 timer 记录）；当实例不再是 `stopping` 或转为 `stop_attempt_failed=true` 或用户在本页点击建立 `stopIntent` 时，清理对应 `observedStoppingSince` 和观察 timer。
+     - 外部 `starting`（`!startIntentById.has(...)` 关联不到且 `inst.status==="starting"` 且 `!inst.pid`）：`observedStartElapsedMs` 若用 `created_at` 计算且距阈值还剩 `rem > 0` ms，则确保有一个到点 `renderInstanceActions()` 的一次性 timer（以 `obsStartTimerFor[id]` 记录，离开 `starting` 即清除，不重复建）；`created_at` 无效时 `observedStartingSince` 用首次观察时刻并同样起到点 timer。
+
+#### E. 入口守卫 `instanceActionAllowedForId` 与三个入口函数
+
+- **单一模型真源**：`instanceActionAllowedForId(action, id)` 不再用 `instanceActionInFlight.has(id)` 一票否决，也不再调用 `lifecyclePresentation(inst).actions` 或 `getInstanceActionModel` 旧矩阵：
+  1. `if (!id) return false;` 取 `inst = state.instances.find(i => i.id === id)`（找不到 `return false`）；
+  2. `const m = getInstanceActionModel(inst, buildInstancePhaseContext(inst));`（`pendingReplacementFor(inst.id)` 命中时直接 `return false`）；
+  3. 判定：
+     - `action === "Restart"` ⇔ `m.show.restart && !m.busy.restart`；
+     - `action === "Delete"` ⇔ `m.show.delete && !m.busy.delete`；
+     - `action === "Stop"` ⇔ `(m.show.stop && !m.busy.stop) || (m.show.retry && !m.busy.retry)`；
+     - 其他 `action` 一律 `false`。
+  - 这样 `Start`/`Delete` 在飞或处于 P1–P4 时模型不给可点，`Stop` 在 S2a/S2b/Stage 2 允许点击（包括 S2a 时 `instanceActionInFlight` 可能仍残留旧挂起 HTTP 标记的情况）；S1（P2c）模型 busy 为 true → 直接拒绝点击零请求。
+- **`instanceActionInFlight` 处理**：顶栏模型与入口守卫不再读它。清理入口里对它的 `add/delete`（或保留 Set 变量但不再写——**契约选择直接删除 `instanceActionInFlight` 的所有引用与该变量声明**，并在 `acquirePending` 的 30s timeout 回调里删除 `instanceActionInFlight.delete(pending.id)` 那两行残留引用；先 grep `instanceActionInFlight` 确认全部出现位置一并清理，`instance_actions.test.mjs` harness 同步移除）。HTTP 并发防重完全交给各操作函数内的 `acquirePending`（`stop`/`restart`/`delete` key 相同则合并 promise）+ 模型 S1 busy disabled 拦截。
+  - 关于 S2a 在旧 HTTP 仍挂起未回时点 `Stop`：`stopInstance` 进入 `stopOperation` → `acquirePending` 对同 key `stop` 返回 `isNew:false` 合入原 promise（**不会发第二个并发 HTTP POST**），本地按钮按用户点击反馈重新进入 S1 转；当原 promise settle 后外层 `finally` 只调 `reconcile` + `renderInstanceActions()`，模型仍按当前 `stopIntent.phase` 与 `inst.status` 决定 S1 还是 S2a（旧 HTTP settle 不会直接改 `stopIntent.phase` 提前解锁，只有 2s timer 或失败/状态迁移能改 `phase`）。这从结构上保证“重按 UI 有反馈、网络无并发重复 POST、旧 settle 不提前解锁”。在契约与测试中明确钉住这一条！
+  - 若用户希望 S2a 在 2s 后重按时**一定新发一次 HTTP join 请求**（而不是合并到仍未结束的旧 HTTP）：由于常见路径下 HTTP 在 1s 已以 409 `stop_in_progress` 返回并 `releasePending`，2s 时旧 pending 早已释放，`acquirePending` 会正常发新 POST join；只有 HTTP 异常挂起 >2s 时才合入仍在飞的同一请求，等待它（合理且安全）。计划采用此默认并在 ARCH/PRD 写清。
+- **`restartInstance()`**：
+  1. `const id = state.activeInst; if (!instanceActionAllowedForId("Restart", id)) return;`
+  2. 同步 `startIntentById.set(id, { originID: id, startedAt: Date.now(), localSpawnDone: false, timerID: null })`；`reconcileInstanceActionPhases()`（配好阈值 timer）；`renderWorkspace()`（P4 立即只转 `Start`）。
+  3. `try { const result = await restartOperation(id); if (result && result.error) alert(result.error); } catch (e) { alert(e); } finally { clearStartIntentIfSettled(id); reconcileInstanceActionPhases(); renderWorkspace(); }`
+     - `clearStartIntentIfSettled(id)`：检查关联的 `startIntent`——若快照中该实例及任何 replacement/successor 目标都**不在** `starting` 状态（如 pre-commit 失败回 `stopped`、409 冲突未变），删除 `startIntent` 并清 timer；若目标已在 `starting`，保留到目标离开 `starting` 由 reconcile 清理（或即使提前清掉 intent 也**不影响** P3：P3 下 `Start` 的 busy 由 `status==="starting"` 决定，`pid>0`/`elapsed` 也能独立推导 Stage 2——**注意这一点**：目标已进入 `starting` 后即便 `startIntent` 被清，Stage 2 判定的 `elapsed` 会退回到 `created_at` 差值；因为 `created_at` 在 Restart 原子提交时就是当前时间，与 `startedAt` 几乎相同，`pid>0` 或 `localSpawnDone` 又常常已满足，偏差极小。为完全无偏差，目标仍在 `starting` 时保留 `startIntent` 至离开 `starting`，最简单准确）。
+- **`restartOperation` 内的唯一增量标记**：在 `const res = await api("/api/instances/restart", ...)` 成功 resolve 的下一行插入：
+  `markStartSpawnDone(requestedID);`（小 helper：找到 `requestedID` 或其 `state.replacements` 关联的现有 `startIntent` entry，若存在且未超时则置 `entry.localSpawnDone = true` 并调 `renderInstanceActions()`；找不到 entry 时**什么都不创建**直接 return——因此 dsh missing 直接调 `restartOperation` 的路径不会造出多余 `startIntent`，`getInstanceActionModel` 在目标 `starting` 期间仍按 P3 纯状态显示）。其余 `restartOperation` 代码逐行不动（含 `isCurrentPending`/`timedOut` 早退判断位置：标记放在 `if (!isCurrentPending...)` 早退**之后**还是**之前**？放在 `api` resolve 后、原 `if (!isCurrentPending(pending.generation) || pending.timedOut) return ...` **之前**——即使本地 pending 超时被释，POST 成功返回本身已证明进程句柄注册里程碑；但若已超时实例可能已终态，置字段只更新还活着的 intent 字段、随后 refresh/模型按真实 `status` 接管，安全无副作用）。为最小审查面，放在该早退检查**之后**更保守（pending 仍当前才记进度）：放在 `if (!isCurrentPending(pending.generation) || pending.timedOut) return { ok: false };` **之后**一行，正常路径 100% 覆盖。写进契约固定此位置。
+- **`stopInstance()`**：
+  1. `const id = state.activeInst; if (!instanceActionAllowedForId("Stop", id)) return;`（P6 稳态 Stop、P3 Stage 2 Stop、P2b S2a Stop、P2a S2b Retry Stop 均通过；P2c S1 busy 拒绝）。
+  2. 同步建 `entry = { id, phase: "active", startedAt: Date.now(), timerID: null }`，先 `clearTimeout` 该 id 旧 entry 的 timer，再 `stopIntentById.set(id, entry)`；`reconcileInstanceActionPhases()`（配 timer 并清外部观察计时）；`renderWorkspace()`（P2c S1 立即只转 `Stop`）。
+  3. `try { const result = await stopOperation(id); if (result && result.error) alert(result.error); } catch (e) { alert(e); } finally { reconcileInstanceActionPhases(); renderWorkspace(); }`（不在 `finally` 里把 `entry.phase` 改回 `"ready"`——只有 timer 到点、提前失败、状态离开三途能改变它）。`stopOperation` 内部代码与 `acquirePending` 使用**完全不改**。
+- **`deleteInstance()`**：
+  1. `const id = state.activeInst; if (!instanceActionAllowedForId("Delete", id)) return;`（P6）→ `if (!confirm("Delete instance?")) return;`（取消零锁零请求，保留 #176 原语义）。
+  2. 同步 `deleteBusyIds.add(id)` → `renderWorkspace()`（P1 只转 `Delete`）→ `try { const r = await deleteOperation(id); if (r && r.error) alert(r.error); } catch (e) { alert(e); } finally { deleteBusyIds.delete(id); reconcileInstanceActionPhases(); renderWorkspace(); }`。`deleteOperation` 内部不改（其 `acquirePending` `"delete"` 同 key 合并仍兜底）。
+
+#### F. 焦点回落（删除 `stateText` 后的 #176 调整）
+
+- 保留“投影前记录 `focusedAction`（4 个按钮中 `document.activeElement === b` 的那个），**仅当投影后 `focusedAction.hidden === true`** 才回落”的规则；普通 `disabled` 变化、按钮仍 visible 但变 busy/disabled、2s 轮询重绘均不移动焦点（`disabled` 后浏览器自身焦点行为保持现状，不加额外抢焦点逻辑）。
+- 回落目标两级：
+  1. `const tab = document.querySelector ? document.getElementById("tabs-container").querySelector(".tab.active") : null`（或经 `tabsContainer.querySelector` 现有写法，保持与原 `tabsContainer && typeof tabsContainer.querySelector === "function"` 守卫风格一致）；存在则 `tab.tabIndex = -1; tab.focus({ preventScroll: true })`；
+  2. 否则 `if (typeof focusedAction.blur === "function") focusedAction.blur()`。
+- 删除 `model.stateText` 判断分支；`projectInstanceActions` 顶部 DOM 获取与空守卫列表移除 `stateText`（改为检查 `restartBtn/stopBtn/deleteBtn` 与可选 `retryBtn`，原有 4 个按钮存在性守卫按实际代码保留）。`#instance-state-text` 不再出现在 JS 任何位置。
+
+### 3.5 L1 非实例按钮锁、超时与错误收敛（与 v1 一致，供 PR2–PR4 执行）
+
+- 非实例 L1 用 `loadingActions` Set + 模块内 `buttonBusyRuns`（`key → {token, controller, timer, promise}`）实现 `runWithButtonBusy(key, { timeoutMs, onChange }, task)`：
+  - 同 key 在飞时重入直接返回原 promise（不执行 task、不 alert）；同步写 map 与 Set 后同步调 `onChange(true)` 投影（首个 `await` 前完成）。
+  - `timeoutMs > 0` 时用 `AbortController` + `setTimeout` abort（`api`/`fetchAPI` 透传 `opts.signal`）；`finally` 清 timer，仅当 map 中 token 仍是本次 token 才删 map 项与 `loadingActions.delete(key)`，再 `onChange(false)` 幂等重算 `disabled`/`aria-busy`（不得粗暴 `disabled=false` 盖掉其他仍持有的锁）。
+- 超时预算与收敛（不变）：
+  - Worktree Create/Import/Delete/Force delete：30s；Import 候选扫描：15s；`openTagsDir`：保持既有 10s；LLM `generateBranchName`（config + generate 串行总预算）：30s 单 `AbortController`；LLM Test/Save（`llm-config` 互斥锁）：30s；`openLLMSettingsDialog` 读 config：15s；Open Terminal/Finder：保持既有 10s；replacement `Retry`：不新加 abort（不改 `refresh` 签名），锁随同一个 `refresh()` promise settle 释放。
+  - DSH `npx`/`install` 及其后续 `restartOperation`：不新增客户端 abort，busy 至请求 settle（防 npm 后台仍在装而 UI 误报失败）。
+  - 错误分类：有 `e.status` 的明确 HTTP 回答走各函数原有错误/收敛分支（实例 #167 的 409/404/410 不 alert 收敛不变；Dirty `worktree_dirty` 开原弹窗；其余原 `alert(e)` 或现有 `errorEl`/`errorDiv`）。超时 `AbortError` 或无 `status` 网络错误：非幂等写请求**绝不自动重发**，先 `try { await refresh(); } catch (_) {}` 对账，再给统一英文提示（默认沿用原 `alert` 渠道；Dirty Force delete 用已有 `errorEl`）：提示已刷新列表、请先确认是否已生效再重试。只读请求失败直接释放锁并沿用原错误展示（用户可手动再点重试）。
+  - 关闭出口：L1 表单写 busy 禁本弹窗 Cancel/✕ 并一次性 `cancel` 监听 `event.preventDefault()` 拦 Esc（只读 Import 扫描不锁关闭，关闭即 abort 扫描）；L2 Start modal createPending 保留 #167 允许关窗合同；L2 顶栏按钮不在 `<dialog>` 内，无此规则。
+  - `runWithButtonBusy` 用于 replacement `Retry`（key `"replacement-retry"`）时，`renderInstanceStatusPanel` 在 `pendingReplacementFor` 分支生成的 `<button>` 加 `id="replacement-retry-btn"` 并按锁输出 `disabled`/`aria-busy`（CSS `#instance-status-panel button[aria-busy="true"]::before` 自动出 spinner）。
 
 ---
 
-## 4. 全量按钮逐面契约
+## 4. 各表面逐面契约与文件边界
 
-### 4.1 L2：顶栏 `#instance-actions` 与状态文本（PR1）
+### 4.1 顶栏实例操作（PR1）
 
-#### A. 投影函数收口
+按 §3.2–§3.4 全部条款执行。补充 DOM/CSS 删除与清理清单：
+- HTML 删除 `<span id="instance-state-text" hidden></span>`（`:2859` 那一行）。
+- CSS 删除或不再保留 `#instance-state-text` 规则（`:1779-1783` 旧规则一并删除，避免死 CSS）；新增 §3.3 顶栏 `:disabled` / busy `::before` / reduced-motion 规则与 `#instance-pending-notice` 省略规则。
+- JS 删除 `getInstanceActionModel` 内的 `stateText` 赋值与 `projectInstanceActions` 里所有 `stateText` 读取/覆写/焦点引用、`syncPendingButtons` 里对顶栏按钮的循环覆写（改为委托 `renderInstanceActions()`，保持先处理 modal Start 或按函数内顺序先 modal 后顶栏且不提前 return）。
+- `lifecyclePresentation()` **保留不动其主面板/tab 用途**（Web 状态卡、横幅、`tabTitle`/`ariaLabel` 以及 `actions` 对 renderer 的参考继续用）；但顶栏 `projectInstanceActions` 与 `instanceActionAllowedForId` **改为只消费新的 `getInstanceActionModel(inst, ctx)`**，不再用 `lifecyclePresentation(inst).actions` 或 `pres.actions.stop` 写顶栏按钮（消除双矩阵冲突！`syncPendingButtons` 委托后自然也不再用它写顶栏）。若 `lifecyclePresentation.actions` 没有其他顶栏调用方，保留给 Web renderer/现有契约测试使用（先 grep 确认 `pres.actions` / `lifecyclePresentation` 调用点，Web 面板测试 `web_lifecycle.test.mjs` 的 38/44 计数与断言因此不受影响——**实施前先跑 `TestWebLifecycleHandling` 确认顶栏改造不影响 Web 面板 lifecyclePresentation 合同；若 `web_lifecycle.test.mjs` 本身有断言顶栏旧矩阵的用例，停下来只最小更新受影响断言并同步 `web_lifecycle_test.go` 的两个计数常量（若增删用例数才变，改断言文字不改数量则 38/44 不变）并记录证据**）。这是重要的实施预检项，写进 T10 任务卡。
 
-- `projectInstanceActions(inst)` 是 `restartBtn`、`stopBtn`、`retryBtn`、`deleteBtn` 的 `hidden`、`disabled`、`aria-busy` 以及 `stateText` 的 `hidden`、`textContent`、`aria-busy`（和 `noticeEl` 的 `hidden`/`textContent`/`title`）的**唯一写入者**。
-- `syncPendingButtons()` 中 `const actionButtons = document.getElementById("instance-actions")` 之后的整段按钮循环**删除**，改为 `if (typeof renderInstanceActions === "function") renderInstanceActions();`（注意：现有 `syncPendingButtons` 末尾 `if (!actionButtons) return;` 改为直接调 `renderInstanceActions`，或保留 `renderInstanceActions` 自身对 DOM 缺失的安全返回——`projectInstanceActions` 已有 `if (!restartBtn || ...) return;` 保护）。modal Start 的部分保留在 `syncPendingButtons`（PR2 再统一其 `aria-busy`），且放在顶栏委托调用**之前**，避免无 `instance-actions` 时提前 return 漏掉 modal 更新——**调整顺序**：先处理 modal Start，再调 `renderInstanceActions()`。这是 `syncPendingButtons` 内部顺序调整，需在测试里钉住“无顶栏 DOM 时 modal 仍更新、modal 与顶栏互不遗漏”。
-- 纯计算建议拆一个无副作用辅助函数 `getInstanceActionBusy(inst, flight, pendingsLookup)` 或直接内联在 `projectInstanceActions`（为让 `instance_actions.test.mjs` 无需新增 slice 也能跑，**默认直接内联在 `projectInstanceActions` 内，不新增它引用的外部函数**，除非把新纯函数加进测试 `sliceBlockQuoted` 列表——实施者二选一并在测试 harness 同步）。为减少切片脆弱性，**默认内联**：
+### 4.2 L2 扩展：Start 弹窗 `Start` 与 DSH missing（PR2，不受顶栏 v2 文字删除影响）
 
-| 元素 | `visible`（即 `!hidden`） | `disabled`（仅 `visible` 时有意义；代码统一写 `visible && busyLock`） | `aria-busy`（写字符串 `"true"`/`"false"`，基于 `visible`） |
-|---|---|---|---|
-| `restartBtn` | `pendingReplacement` 时 false；否则 `model.Restart` | `visible && (model.disabled \|\| startPending)`，其中 `startPending = findPendingFor(inst.id, ["restart","start"])` | `String(visible && startPending)`（注意：若只有 `instanceActionInFlight` 无 `startPending` 的窗口不存在，因为无 await 间隔；为稳妥可 OR 上 `(model.disabled && <本次触发是 restart>)`——无独立字段时不加，纯用 `startPending`） |
-| `stopBtn` | `pendingReplacement` 时 false；否则 `model.Stop` | `visible && (model.disabled \|\| stopPending)`，`stopPending = findPendingFor(inst.id, ["stop"])` | `String(visible && stopPending)` |
-| `retryBtn` | `pendingReplacement` 时 false；否则 `inst.status === "stopping"`（保持现行 `retryVisible`） | 保持现行逻辑：`!(retryCapable && !stopPending && !model.disabled)`（其中 `retryCapable = visible && inst.stop_attempt_failed === true`，`model.disabled` 已含 `instanceActionInFlight`） | `String(visible && stopPending)`（正常 `stopping` 下 `stopPending` false 时 Retry 只 disabled 不 busy；点 Retry 后 `stopPending` true 时 Retry busy） |
-| `deleteBtn` | `pendingReplacement` 时 false；否则 `model.Delete` | `visible && (model.disabled \|\| deletePending)`，`deletePending = findPendingFor(inst.id, ["delete"])` | `String(visible && deletePending)` |
-| `stateText` | `pendingReplacement` 时 false；否则 `!!model.stateText`（即服务端 `starting`/`stopping`） | 不设 `.disabled`（span 无此 IDL） | `String(visible)`（可见即服务端 starting/stopping，正在推进） |
-| `noticeEl` | 现行 `pendingNotice` 条件（在 `pendingReplacement` 分支保持隐藏并清 `title`） | — | — |
+- Start modal `#start-instance-btn`：`doStartInstance` 首行同步 `acquirePending({createPending:true,...})` 不变；抽 `isCreatePendingActive()`（遍历 `pendingActionsByKey` 不展开数组）供 `syncPendingButtons` 与 `updateDshStartAvailability` 共用；`syncPendingButtons` 对 modal Start 写 `disabled` 与 `aria-busy`；`updateDshStartAvailability` 所有 `btn.disabled` 出口改为 `isCreatePendingActive() || capabilityBlocked`（探测通过分支和非 remote 分支用 `isCreatePendingActive()`，探测失败/不支持分支仍 true）。modal `Start` 标签保持 `Start`，busy 时加 spinner（`.form-actions button[aria-busy="true"]::before`）。Start modal 的 Cancel/✕/tabs 保持可用（L2 关窗合同）。
+- DSH missing `_chooseMissingAction` / `setBusy`（`kinds/dsh_web.js`）：
+  - `setBusy(busy, text, busyButtonId)`：遍历弹窗全部按钮写 `b.disabled = busy`；给 `busyButtonId` 对应按钮 `aria-busy = String(busy)`、其余按钮 `aria-busy = "false"`（`setBusy(false)` 全部 `"false"`）；只在 `busy === true` 时隐藏 `errorEl`；`setBusy(false)` 隐藏 `progress`、恢复 `#dsh-missing-install` 的 `textContent = "Install now (npm install -g)"`。
+  - 实例字段 `_missingActionInFlight`（构造函数或 `_showMissingDialog` 初始化为 `false`；在 `setBusy` 内同步 `this._missingActionInFlight = busy`）：`_chooseMissingAction` 入口首行检查 `if (this._missingActionInFlight) return;`（在任何 `await` 与 install 二次确认分支之前）。
+  - `npx` 分支：清 `_installConfirmFor = null`（或保留原 dismiss 字段逻辑：原代码 `this._dismissedMissingFor = null` 保留），第一行执行 `setBusy(true, 'Launching with npx…', 'dsh-missing-npx')` → `await api('/api/instances/dsh/launch', ...)` → 成功后 `setBusy(true, 'Restarting the instance…', 'dsh-missing-npx')` → 进入共享 `restartOperation(id)`。
+  - `install` 分支：二次确认文案判断在前（首击只改文案 return 不进 busy）；二击后 `_installConfirmFor = null`、`setBusy(true, 'Running npm install -g @deepseek-ai/dsh …', 'dsh-missing-install')`、POST install；`res.resolved_bin` 有值时直接更新 `progress.textContent` 为原 `'Installed: … — restarting the instance…'`（或再调 `setBusy(true, ...)` 不重复改文案）→ 进入共享 `restartOperation(id)`。
+  - `finally` 统一收尾：若弹窗仍 open 且最终是失败（`catch` 或 `!result.ok`），先保证 `setBusy(false)` 已执行再写 `errorEl.hidden=false` 和 `errorEl.textContent`（与 `setBusy(false)` 不隐藏 errorEl 配合双保险）；成功已关弹窗的分支也在 `finally` 中确保内部 busy 字段/按钮 `aria-busy` 不残留脏状态（`if (!dlg || !dlg.open)` 时调用一次仅复位内部字段和按钮属性的清理函数，不触碰新打开的其他状态——用捕获的操作 token `this._missingOpToken` 防止旧操作 `finally` 清掉新操作的 busy）。所有 UI 文案英文（`TestUICopyIsEnglishOnly`），不改 `restartOperation` 返回语义。
 
-- 顶栏四个 `<button>` 在 HTML 静态标签上保持原样（`restart-btn` 初始文本 `"Start"`、`title="Start"` 等不动，PR1 只改 CSS 和 JS 投影；`ui_test.go` 若扫 HTML 片段零风险）。
-- `projectInstanceActions` 原有焦点回落代码（`focusedAction.hidden` 时按 `stateText` → `.tab.active` → `blur()`）逐行保留不动；普通 disabled 变化不抢焦点。
-- `hidden` 按钮的 `disabled` 现行写法是 `btn.disabled = !!(visible && busy)`（隐藏时写回 `false`）；`retryBtn` 隐藏时写 `disabled = true`（初值）还是 `false` 不影响像素，保持现行表达式最小改动，测试只断言可见按钮与必要的不变量。
+### 4.3 L1：Worktree、扫描、tags 与 replacement `Retry`（PR3 / PR4）
 
-#### B. 交接时序对照（对应后端真实语义）
+按 §3.5 锁模型，逐按钮契约与 v1 一致（此处完整保留要点，实施按此核对）：
 
-1. **运行中点 Stop，进程 0.3s 内停完**：
-   - 入口同步段顺序为：`instanceActionInFlight.add(id)` → `renderWorkspace()`（此时 `model.disabled=true`，按钮已 `disabled`，但 `findPendingFor` 尚未建立）→ `stopOperation` 内同步 `acquirePending` → `syncPendingButtons` → 委托 `renderInstanceActions()`（此时 `stopPending=true`，补齐 `aria-busy="true"`）。
-   - 两段之间没有任何 `await`，浏览器在同一 JS 任务结束后的 rendering steps 才 paint，因此**用户看到的第一帧**已经是 `aria-busy="true"` + spinner + `disabled` 的最终 DOM；测试应断言入口调用后（首个 `await` 未兑现前）的 DOM 状态，而非中间一次 `renderWorkspace` 调用的瞬时值。
-   - **禁止的改法**：不得在外层 `stopInstance`/`restartInstance`/`deleteInstance` 里提前调用 `acquirePending` 再调 `*Operation`——`*Operation` 内部会再次 `acquirePending`，第二次拿到 `isNew=false` 时直接返回 `acquired.pending.promise`，而此刻 `pending.promise` 尚未赋值（`undefined`），会导致外层提前 `return` 一个 `undefined` 而丢失真正的请求 Promise。必须保持“入口加 flight 锁 → `*Operation` 内部首次 acquire”的现有封装。
-2. **运行中点 Stop，超过 1s 未停完（常见：PTY grace 5s）**：
-   - 后台已 `enterStoppingOnce` 持久化 `stopping`。若 2s 轮询先看到 `stopping`：立即切到 `stopping` 布局（`Stop` 隐藏、`Stopping…` spinner、Retry disabled/可用按 flag），此时本地 `stopPending` 可能还在（Retry disabled）或按钮已隐藏。
-   - 若 1s HTTP 先返回 409 `stop_in_progress`：前端 `stopOperation` `refresh()`（拿到 `stopping`）→ `releasePending`（`syncPendingButtons` 调统一投影）→ 外层 `instanceActionInFlight.delete` + `renderWorkspace()`。结果：本地 `stop` pending 与 flight 均释放，但 `inst.status === "stopping"` → `stateText` 显示 `Stopping…` 且 `aria-busy="true"`（spinner 继续转），`Retry Stop` 按 `stop_attempt_failed` 决定 disabled/enabled，**不再出现裸按钮无反馈真空期**。若此刻 `stop_attempt_failed=false` 且后台仍在跑，Retry 保持 disabled 直到停止完成或失败。
-3. **stopped 点 Start（`restartInstance`）**：
-   - POST `/restart` 发出前已 `instanceActionInFlight.add(oldId)`；`restartOperation` 同步建 `restart` pending。旧卡上 `Start` busy spinner、`Delete` 只 disabled。
-   - 服务端原子 commit 后（Spawn 仍在跑），2s 轮询拉到新快照：`handleReplacementContinuation` 自动选中新 ID（新 tab 出现，旧 tab 已被替换），新实例 `status="starting"`：Web kind 出中央 starting 旋转卡，PTY 顶栏显示 `Starting…` + spinner 与可用 `Stop`。
-   - 若 POST 比轮询先返回（快启动/快 preStart）：`restartOperation` 内 `await refresh()` 后 `selectInstance(res.id)` 同样切到新实例。两条路径交接目标一致。
-4. **stopped 点 Delete**：
-   - `confirm` 取消：不取任何锁，按钮原样。
-   - `confirm` 确定：同任务内取 flight 锁与 `delete` pending → `Delete` spinner（`Start` 只 disabled）→ POST + `refresh`（或轮询先看到实例消失切邻项）→ 释放锁。`checkPendingConfirmed` 不加 `delete` 分支（避免实例还没从快照消失就误释放按钮锁；Delete 生命周期本来就由 POST+refresh/finally 收尾，最长 30s 有界超时兜底）。
-
-### 4.2 L2 扩展：Start Instance modal `Start` 与 DSH missing（PR2）
-
-1. **Modal `Start`（`#start-instance-btn`）**：
-   - `doStartInstance` 保持第一行同步 `acquirePending({ createPending: true, worktreeID: state.activeWT, action: "create" })`，不改。
-   - 抽一个小函数 `isCreatePendingActive()` 返回 `[...pendingActionsByKey.values()].some(p => p.createPending && !p.timedOut)`（或直接遍历 `pendingActionsByKey` 不用展开数组，零分配：`for (const p of pendingActionsByKey.values()) if (p.createPending && !p.timedOut) return true; return false;`）。`syncPendingButtons` 与 `updateDshStartAvailability` 共用。
-   - `syncPendingButtons` 对 modal Start 按钮同时写 `btn.disabled = createPendingActive` 与 `btn.setAttribute("aria-busy", String(createPendingActive))`（modal Start 只有 `#start-instance-btn` 一个提交入口，`modalButtons` 过滤条件保持现状即可）。在 `syncPendingButtons` 因 timeout/release 恢复按钮时 `aria-busy` 同步归 `"false"`。
-   - `updateDshStartAvailability` 中所有给 `btn.disabled` 赋值的分支统一改为：
-     - 非 remote dsh 分支：`btn.disabled = isCreatePendingActive()`；
-     - 探测失败 / missing / 版本不够 / 其他远端不可用的 return 分支：`btn.disabled = true`（createPending 期间本来就该 true）；
-     - 远端探测通过分支（`9015` 附近）：`btn.disabled = isCreatePendingActive()`（不能无条件写 false）；
-     - 另注意探测 await 完成后（`8989` 后）若 `createPendingActive` 已在飞，同样受上面统一表达式保护。
-     - 若用户在 createPending 在飞期间把 active tab 切离 `dsh-web` 再切回，`updateDshStartAvailability` 也不会把 Start 误解锁；Start 文案保持 `"Start"`，busy spinner 由 `.form-actions button[aria-busy="true"]` 自动画出。
-   - `#modal-start-instance` 的 `Cancel` 与 `✕`：createPending 期间保持可点（与现行一致，允许用户关闭弹窗；#167 的 post-refresh 选择保护已处理用户切走选择的情况），不加 disabled。
-2. **DSH missing `_chooseMissingAction`**：
-   - `setBusy` 保持“禁用弹窗全部按钮 + 切 progress + 清 error 显示”，并补充 `aria-busy`：给当前触发按钮设 `aria-busy="true"`，其余按钮设 `aria-busy="false"`。为避免改 `setBusy` 调用签名太多，把签名定为 `setBusy(busy, text, busyButtonId)`（第三参数可选；`setBusy(false)` 时忽略第三参数，遍历所有按钮写 `b.disabled = false`、`b.setAttribute("aria-busy", "false")`，并把 `dsh-missing-install` 的 `textContent` 恢复为 `"Install now (npm install -g)"`；`setBusy(true, text, id)` 时按 `b.id === id` 决定 `aria-busy`）。同时注意现有 `setBusy(true, ...)` 每次调用都执行 `if (errorEl) errorEl.hidden = true`——第二阶段从 launch 切到 restarting 更新 progress 文案时再次调 `setBusy(true, ...)` 会隐藏 errorEl（此时还没新错误，合理）并保持按钮全 disabled。
-   - `npx` 分支（action === `'npx'`）：
-     1. 函数入口第一行加整体防重守卫：若 `dlg` 当前处于 busy（例如用一个实例字段 `this._missingBusy` 布尔值或检查 `btnInstall.disabled` 不可靠因 install 可能本就 display:none——**用显式实例字段 `this._missingActionInFlight`** 最稳，初始 `false`，`setBusy` 里同步维护 `this._missingActionInFlight = busy`），`if (this._missingActionInFlight) return;`。这一步必须放在任何 `await` 与二次确认分支**之前**，同时保护 `npx` 和 `install`（`install` 第一次点击不取 busy，`_installConfirmFor` 两步状态照常；只有真正执行时才 `setBusy(true,...)` 置 `_missingActionInFlight=true`）。
-     2. `npx`：`this._installConfirmFor = null;`（避免与 install 确认态串扰），`setBusy(true, 'Launching with npx…', 'dsh-missing-npx')` → `await api('/api/instances/dsh/launch', ...)` → 成功后 `setBusy(true, 'Restarting the instance…', 'dsh-missing-npx')`（progress 文案更新，按钮保持全 disabled，npx 保持 `aria-busy=true`）→ 进入共享 `restartOperation(id)` 段。
-     3. `install`：二次确认检查保持在前（未确认时只改按钮文案并 return，**不**调 `setBusy`、不置 `_missingActionInFlight`）；确认通过后 `_installConfirmFor = null`、`setBusy(true, 'Running npm install -g @deepseek-ai/dsh …', 'dsh-missing-install')`、POST install；若 `res.resolved_bin` 有值按原逻辑更新 progress 文案（调用 `setBusy(true, 'Installed: ... — restarting the instance…', 'dsh-missing-install')` 或直接改 progress textContent 并保持 busy，推荐直接更新 progress textContent 以免重复循环遍历，效果相同）。
-     4. 共享尾部 `restartOperation`：`result.ok` → 关弹窗（**关弹窗成功后也要在 `finally` 或关窗前清 busy 状态/复位内部 `_missingActionInFlight`**，否则下次同实例再弹出 missing 对话框时残留 busy！最稳妥：`try/catch` 内不手动散落 `setBusy(false)`，改在 `finally` 里**若弹窗仍 open 则 `setBusy(false)`，若弹窗已关闭则仅复位内部字段与按钮 `aria-busy`/disabled**——统一封装 `resetMissingBusy()` 在 `finally` 调用，保证无论成功关窗还是失败留窗，内部锁一定释放、下次打开按钮可用且文案 idle）。错误展示：失败留在弹窗时在 `setBusy(false)` 之后写 `errorEl.hidden=false; errorEl.textContent=...`（注意顺序：`setBusy(false)` 若做 `errorEl` 处理——现有 `setBusy` 只在函数体里每次执行 `if (errorEl) errorEl.hidden = true`，包括 `setBusy(false)`！看 `:1105`：`if (errorEl) errorEl.hidden = true;` **无条件执行**，所以现有代码 `setBusy(false)` 后紧跟 `errorEl.hidden=false` 才能显示错误，顺序必须保持“先 `setBusy(false)` 后写 errorEl”——在 `catch` 与 `!result.ok` 分支保持这个顺序，`finally` 若再调一次 `setBusy(false)` 会把刚写的 errorEl 又隐藏掉！**坑！** 正确设计：`setBusy(busy, text, busyButtonId)` 只在 `busy === true` 时隐藏 `errorEl`，`busy === false` 时不动 `errorEl`（交给错误分支自己写/显示，打开新对话框 `_showMissingDialog` 本来就显式 `errorEl.hidden = true`）；然后 `finally` 统一调 `setBusy(false)` 也不会吞错误。这一点写进测试断言！）
-   - 总结 DSH `setBusy` 修订要点（防自相矛盾）：`setBusy` 只在 `busy=true` 时隐藏 errorEl；`setBusy(false)` 恢复按钮可用、清全部 `aria-busy`、恢复 install idle 文案、隐藏 progress；`try/catch` 的错误分支在 settle 时写 errorEl（或 `finally` 在成功后不碰 errorEl），测试钉住“失败时 errorEl 最终可见且 progress 隐藏、按钮全部恢复可用”。
-
-### 4.3 L1：Worktree、扫描、tags 与 replacement Retry（PR3 / PR4 部分）
-
-按 §3.5 的 `runWithButtonBusy` 规则，各按钮具体行为：
-
-1. **Import `↓` 与候选扫描**（PR3）：
-   - `openModal('modal-import-wt')`：
-     - 若 `el.open` 已为 true：不重复 `showModal()`；若当前有扫描在飞，直接返回（不重启扫描）；若无扫描在飞（例如上次失败或已完成，用户主动再点 `↓`），可以触发一次重新扫描或保持现状——默认：**已打开时直接 return，不重新扫描**，避免用户正在看列表/输入时列表被刷新打断。
-     - 未打开时：先把 `wtImportName` 旧值不动（保持现状不清输入）或按现状处理（原代码不清 `wtImportName`），`list.style.display = 'block'`（原代码扫描前 `display:'none'`，`Scanning...` 不可见——现在弹窗立即打开，必须把 `list.style.display = 'block'` 在扫描前设好，否则 `Scanning...` 区域还是 `display:none` 看不见！核对 `:8835` 原代码确实先 `list.style.display = 'none'`，成功后才 `block`，catch 也设 `block`。改为扫描前就 `list.style.display = 'block'` 显示 `Scanning...`），写 `list.innerHTML = '<div style="padding:8px;color:var(--text-secondary)">Scanning...</div>'`（复用原英文字符串零新文案），调 `el.showModal()`，**然后**才开始 `await api(...)`。
-     - 扫描请求带 15s `AbortController` signal；用 `importScanSeq` 与 `importScanController` 管理；弹窗 `close` 事件递增 seq 并 abort；响应/错误落笔前检查 `seq === importScanSeq && el.open`；成功后 `list.style.display = 'block'` 写候选或 `No unmanaged worktrees found`；失败写现有风格 `<div style="padding:8px;color:var(--danger-text)">Error: ${escapeHtml(e.message)}</div>`（**顺手修 XSS/注入**：原代码 `:8876` 直接 `Error: ${e.message}` 拼 innerHTML 未转义，`e.message` 来自服务端错误文本——既然本次要改这一行渲染，用 `escapeHtml(e.message)` 或 `textContent` 构建节点，是同一行代码的安全最小写法，不扩大范围）。注意 `escapeHtml` 函数在 `index.html` 中定义名就是 `escapeHtml`（`renderSidebar` 用过），确认可用。
-     - 候选行内 `Import` 按钮 DOM 不变（仍是 `document.createElement("button")`），但其 click handler 调 `doImportWorktreePath(c.path, btn)` 或把触发按钮传给统一函数（给 `doImportWorktreePath`/`doImportWorktree` 加可选第二参数 `sourceBtn`；底部 HTML `onclick="doImportWorktree()"` 不传则默认取底部 `#import-wt-submit`——给底部 Import 加一个 id 如 `id="wt-import-submit"` 方便投影，新增 id 不破坏任何既有锚点）。投影函数 `syncImportButtonsBusy()` 遍历 `#modal-import-wt` 内所有文本为 `Import` 或直接收集的按钮列表（直接给候选按钮加统一 class 如 `className = "import-row-submit"` + 底部 `id="wt-import-submit"`，选择器 `'#wt-import-submit, #import-candidates .import-row-submit'`，不依赖 `textContent` 匹配，避免以后改文案失效）：
-       - 当 `"wt-import"` 锁在飞：全部匹配按钮 `disabled=true`、`aria-busy` 默认 `"false"`，仅当前触发按钮 `aria-busy="true"`（由 `importBusySource` 存按钮引用或候选 path 判断——存按钮引用最直接，但若列表重绘节点替换则引用失效；import 在飞时不会重绘候选列表，存引用安全；为稳妥存 `sourceKey`：底部用 `"manual"`，行内用 `c.path`，按钮上写 `btn.dataset.importKey` 比对）。
-       - 锁释放后：所有按钮 `disabled=false, aria-busy="false"`。
-2. **Create `Create`**（PR3）：
-   - 给 Create 按钮加 `id="wt-create-submit"`（保留 `class="primary"` 与原 `onclick="doCreateWorktree()"`）。
-   - `doCreateWorktree` 用 `runWithButtonBusy("wt-create", { timeoutMs: 30000, onChange: syncCreateWorktreeBusy }, async (signal) => { ... })`：
-     - `syncCreateWorktreeBusy` 按 `loadingActions.has("wt-create")` 写该按钮 `disabled` 与 `aria-busy`（用 `setAttribute`/`aria-busy` 字符串属性，不写全局样式 hack）；
-     - body 在函数开头同步从 DOM 读取构造（与现状一致，锁建立后读取或读取后同任务建立锁均可，读取不 await）；
-     - 成功路径 `closeModal("modal-create-wt"); await refresh(); selectWorktreeByID(res.id);` 放在 task 内原顺序执行，`finally` 释放锁（弹窗已关，`onChange` 对隐藏按钮恢复 enabled 无害，下次打开弹窗按钮是可用态）；
-     - 错误按 §3.5.C：有 `e.status` → `alert(e)`（与原 `catch (e) { alert(e); }` 一致，注意原代码 `alert(e)` 对 Error 对象会显示 `"Error: ..."` 字符串化，保持 `alert(e)` 不改用户已见格式）；超时/网络不明 → refresh 对账后 `alert` 英文对账提示。
-3. **Import 提交**（PR3）：
-   - `doImportWorktreePath(path)` 设置 `wtImportName.value = path` 后 `await doImportWorktree(path)`（把 `sourceKey` 传进去，如 `doImportWorktree(sourceKey = "manual")`，HTML `onclick` 不传即 `"manual"`，`doImportWorktreePath` 传 `c.path` 或按钮元素 data key——统一传字符串 `sourceKey` 最简单，行内按钮 `btn.dataset.importKey = c.path` 并在 click 里调 `doImportWorktreePath(c.path)` 内部用 `c.path` 作 sourceKey）。
-   - 锁 key 固定 `"wt-import"`，用 `importBusyKey`（模块级变量或复用 `buttonBusyRuns` entry 上存 `sourceKey`）记录触发来源；`onChange` 调 `syncImportButtonsBusy()` 遍历 `#wt-import-submit` 与 `.import-row-submit`：全部 `disabled = importBusy`；`aria-busy` 仅 `importBusy && btn.dataset.importKey === importBusySource`（底部按钮静态 `data-import-key="manual"`）为 `"true"`。
-   - 成功：POST 用 `{ name }`（入口捕获的 name 快照），成功后若 `document.getElementById("wtImportName").value === name` 则清空；`closeModal` → `refresh` → `selectWorktreeByID`。失败：按 §3.5 的 C 小节（原行为是 `catch (e) { alert(e); }`，明确 HTTP 错误保持 `alert(e)`）。
-4. **Worktree 行内 `✕` 删除**（PR3）：
-   - `deleteWorktree(id, ev)`：`ev.stopPropagation()` → 若 `loadingActions.has("wt-delete:" + id)` 直接 return → `confirm("Delete worktree?")` 取消则 return → 通过 `runWithButtonBusy("wt-delete:" + id, { timeoutMs: 30000, onChange: safeRenderSidebar }, task)` 包裹请求与收尾（`safeRenderSidebar` 内部 `if (!state.renamingWT) renderSidebar();`）。
-   - `renderSidebar` 中行尾 `✕` 根据 `loadingActions.has("wt-delete:" + w.id)` 渲染 spinner SVG 或 `✕`（见 §3.4 第 2 项）。
-   - `worktree_dirty` 分支 `showWorktreeDirtyDialog(id, e.body); return;` 会走 task 返回 → `finally` 释放 `wt-delete:<id>` 锁并安全重绘 sidebar（此时 Dirty 弹窗已 showModal 打开，底层 sidebar 重建在 modal 下不可见且保留重命名守卫，安全）。`state.activeWT === id` 清 null、`refresh()`、`ignored_destroyed` alert 均在 task 内保持原顺序；超时/网络不明分支先 `refresh()` 再 alert 对账提示。
-5. **Dirty `Force delete`**（PR3）：
-   - `forceDeleteDirtyWorktree()` 保持：
-     - `const id = dirtyDeleteID; if (!id) return; const btn = ...;`
-     - 若 `loadingActions.has("wt-force-delete")` 直接 return（防第二击连点再发请求）；
-     - `if (btn.dataset.confirm !== "1") { ...原两步文案...; return; }`（锚点 `Confirm force delete?` 与 `btn.dataset.confirm = ""` 保留）。
-   - 真正请求段用 `runWithButtonBusy("wt-force-delete", { timeoutMs: 30000, onChange: syncForceDeleteBusy }, ...)`：`syncForceDeleteBusy` 设置 `btn.disabled = busy`、`btn.setAttribute("aria-busy", String(busy))`（busy 时 `.form-actions button[aria-busy="true"]::before` 自动加 spinner，**不改按钮长确认文案**以保留锚点与清晰警示，按钮宽度在 dialog 内 wrap 正常；若设计稿认为长文案加 spinner 太宽，busy 时文案改 `"Force deleting…"` 英文——**为保锚点与最小风险默认不改文案**，Phase 0 若改文案需同步 `ui_test.go` 锚点断言但保留 `"Confirm force delete?"` 首击字符串不动，因为首击文案不被改！长确认文案只在首击和 idle 显示，busy 时改成短文案不影响 `Confirm force delete?` 与 `btn.dataset.confirm` 断言——默认仍保持原长文案只加 spinner，除非 owner 在设计稿选短文案）。
-   - 成功：`closeWorktreeDirtyDialog()`（清 `dirtyDeleteID`）→ `if (state.activeWT === id) state.activeWT = null; await refresh();`；失败：有 `e.status` 走原 `errorEl` 逻辑（`btn.dataset.confirm = ""; btn.textContent = "Force delete"; errorEl.hidden = false; errorEl.textContent = ...`），超时/网络不明先 `refresh()` 对账、`btn.dataset.confirm = ""`、显示对账英文提示到 `errorEl`（**force delete 失败提示区已有 `errorEl` 在弹窗内，优先写弹窗内 `errorEl` 而非 alert**，体验更好且复用现有 DOM）；`finally` 释放锁时 `syncForceDeleteBusy` 只在弹窗仍 open 且 `dirtyDeleteID === id` 时恢复 `btn.disabled=false`（避免把下一次刚重置的按钮状态覆盖——token 机制已防旧 run 释放新锁，加上 `dirtyDeleteID === id` 双保险）。注意 `showWorktreeDirtyDialog` 每次打开已重置 `btn.dataset.confirm = ""` 和 `btn.textContent = "Force delete"`，也要确保打开时 `btn.disabled = false`、`btn.setAttribute("aria-busy", "false")`（`runWithButtonBusy` 释放时已恢复，再加一行在 `showWorktreeDirtyDialog` 重置段兜底幂等无害）。
-6. **`openTagsDir`（Edit templates 铅笔）**（PR3）：
-   - 用 `loadingActions` key `"tags-open"`（可以直接用 `runWithButtonBusy("tags-open", { timeoutMs: 10000, onChange: syncTagsDirBusy }, ...)` 替代手写的 10s controller 代码——保持 10s 与相同 catch 文案 `alert("Failed to open tags directory: " + e.message)`；注意 `api("/api/tags/open-dir", { method: "POST", signal })` 把 `signal` 传进 `opts` 原有结构）。
-   - `syncTagsDirBusy` 操作 `#template-edit-btn`：`el.classList.toggle("loading", busy)`、`el.setAttribute("aria-busy", String(busy))`，busy 时 `el.innerHTML = spinnerSvg`（12×12 `.spinner`），非 busy 时恢复铅笔 SVG 字符串（把现有 HTML 里的铅笔 SVG 原样抽成常量 `templateEditIconSvg` 或在 JS 里常量字符串，保证像素路径一致；首次页面加载 HTML 已有铅笔 SVG，`syncTagsDirBusy` 只在点击/结束时运行，结束时恢复同路径 SVG）。`.wt-action-btn.loading` 已有 `pointer-events:none; cursor:wait` 生效。
-7. **replacement 占位卡 `Retry`**（PR4）：
-   - `renderInstanceStatusPanel` 的 `pendingReplacementFor` 分支生成按钮 HTML 时读取 `loadingActions.has("replacement-retry")`：若 busy 输出 `<button class="btn-busy-host" disabled aria-busy="true" onclick="retryReplacementContinuation()" title="Retry">Retry</button>`，否则 `<button class="btn-busy-host" aria-busy="false" onclick="retryReplacementContinuation()" title="Retry">Retry</button>`（或在不忙时省略 `disabled` 属性，忙时带 `disabled`）。
-   - `retryReplacementContinuation` 改为：若 `loadingActions.has("replacement-retry")` 直接 return 既有 promise（或 return）；用 `runWithButtonBusy("replacement-retry", { timeoutMs: 0, onChange: syncReplacementRetryBusy }, () => refresh())`（`timeoutMs: 0` 表示不额外设 timer，复用 `refresh` 自身 promise）；`onChange` 局部更新当前 DOM 里的该按钮（通过 `#instance-status-panel button[onclick*="retryReplacementContinuation"]` 或直接给按钮一个 id `id="replacement-retry-btn"` 更干净——`renderInstanceStatusPanel` 生成的 HTML 加 `id="replacement-retry-btn"`，`syncReplacementRetryBusy` 按 id 取元素设置 `disabled`/`aria-busy`，若元素已因面板重绘替换则按新元素重设，幂等）。
-   - 注意 `projectInstanceActions` 对 `pendingReplacement` 分支隐藏所有顶栏按钮并 return（不涉及这个 Retry），不受影响。
+1. **Import `↓` 扫描（PR3）**：`openModal` 只在 `modal-import-wt` 分支加守卫（**不改通用 `openModal` 顶部为 `if (el.open) return`**，避免 `promptStartInstance` 先清空字段后被拦截造成不一致）。弹窗未 open 时：先设 `list.style.display = 'block'` 和原串 `Scanning...`（HTML `innerHTML`），同步 `el.showModal()`，**然后**发起 `/api/worktrees/unmanaged`（15s `AbortController`）；弹窗已 open 时直接 return（不重复 `showModal`、不打断在途扫描/输入）。`importScanSeq` + 一次性 `close` 监听（递增 seq、abort 当前 controller）；响应/错误落笔前检查 `seq === importScanSeq && el.open`；成功写候选或原 `No unmanaged worktrees found`；失败写 `Error: …`（用 `escapeHtml(e.message)` 或 `textContent` 防未转义 HTML）。扫描阶段不锁关闭出口。
+2. **Create `Create`（PR3）**：加 `id="wt-create-submit"`（保留 `class="primary"` 与 `onclick="doCreateWorktree()"`）；`doCreateWorktree` 入口 body 同步快照，经 `runWithButtonBusy("wt-create", {timeoutMs:30000, onChange:syncCreateBusy})` 执行：只锁 `Create` 提交按钮与弹窗 Cancel/✕/Esc 关闭出口；`AI Generate` 与 `LLM Settings` 保持各自独立锁不被误伤（提交 body 已快照）。成功路径 `closeModal` → `refresh` → `selectWorktreeByID` 原顺序；明确 HTTP 错误 `alert(e)`；超时/网络不明先 `refresh()` 对账再英文提示。
+3. **Import 提交（PR3）**：底部按钮加 `id="wt-import-submit"`、`data-import-key="manual"`；候选按钮 `className = "import-row-submit"` 并写 `btn.dataset.importKey = c.path`。共用 `"wt-import"` 锁与 `importBusySource`（字符串 key），`syncImportButtonsBusy()` 遍历 `#wt-import-submit, #import-candidates .import-row-submit` 写 `disabled = busy`、仅匹配 `data-import-key === importBusySource` 的按钮 `aria-busy="true"`（不重建列表、不靠 `textContent` 匹配按钮）。`doImportWorktreePath(path)` 写输入框后调 `doImportWorktree(c.path)`，`doImportWorktree(sourceKey = "manual")` 供底部 HTML `onclick` 无参调用。成功后仅当 `wtImportName.value === name` 才清空再关弹窗、`refresh`、`selectWorktreeByID`；busy 期间锁本弹窗 Cancel/✕/Esc；错误按 §3.5。
+4. **Worktree 行尾 `✕`（PR3）**：`deleteWorktree` 保留 `ev.stopPropagation()`，查 `wt-delete:<id>` 锁与 `confirm("Delete worktree?")`（取消不加锁）后用 `runWithButtonBusy("wt-delete:"+id, {timeoutMs:30000, onChange:safeRenderSidebar}, ...)`（`safeRenderSidebar` 内 `if (!state.renamingWT) renderSidebar()`）。`renderSidebar` 依锁把 `✕` 渲染为复用的 `spinnerSvg` 常量 + 固定占位 + `aria-busy`（§3.3 视觉不变）。保留 `worktree_dirty` 路由 Dirty 弹窗、`state.activeWT` 清理、`ignored_destroyed > 0` 提示原文案；超时/网络不明先 refresh 对账再提示。
+5. **Dirty `Force delete`（PR3）**：保留 `TestWorktreeDirtyDeleteDialog` 全部源码子串锚点（`Confirm force delete?`、`btn.dataset.confirm = ""`、`{ id, force: true }` 等）与两步确认流程；首击只改确认态 return；第二击检查 `wt-force-delete` 锁后发请求前 `runWithButtonBusy` 同步置 `btn.disabled` 与 `aria-busy="true"`（spinner 由 `.form-actions` 规则出）；busy 时默认保留原确认长文案只加 spinner（不改锚点、宽度由 dialog wrap 承载），并锁本弹窗 Cancel/✕/Esc。失败重置 `dataset.confirm=""`、恢复 `"Force delete"`、解除 `disabled`/`aria-busy` 后写 `errorEl`（源码继续包含原表达式 `(e && e.body && e.body.message) || (e && e.message)` 分支用于明确 HTTP 错误；超时分支写英文对账提示到 `errorEl`）；成功 `closeWorktreeDirtyDialog()` → 清 `activeWT`（若匹配）→ `refresh`；`showWorktreeDirtyDialog` 打开重置段确保 `btn.disabled=false`、`btn.setAttribute("aria-busy","false")`；所有收尾检查当前 `dirtyDeleteID === id`。
+6. **`openTagsDir`（PR3）**：改用 `"tags-open"` 锁 + 既有 10s 预算，保留原 catch `alert("Failed to open tags directory: " + e.message)`；`onChange` 切换 `#template-edit-btn` 的 `.loading`、`aria-busy` 与内部铅笔 SVG ↔ 12×12 `.spinner` SVG（原铅笔 SVG path 抽常量原样恢复，不重排 DOM 其他部分）。
+7. **replacement `Retry`（PR4）**：`renderInstanceStatusPanel` 在 replacement 分支生成 `<button id="replacement-retry-btn" ...>` 并按 `loadingActions.has("replacement-retry")` 输出 `disabled`/`aria-busy`；`retryReplacementContinuation` 在锁在飞时直接 return，否则用 `runWithButtonBusy("replacement-retry", {timeoutMs: 0, onChange}, () => refresh())` 包住同一个 `refresh()` promise，不额外 abort、不改 `refresh` 签名。
 
 ### 4.4 L1：LLM 按钮（PR4）
 
-1. **共用互斥模型**：
-   - `llm-generate`：独立 key，锁 `AI Generate` 自身。
-   - `llm-config`：Test 与 Save **共用同一把互斥锁**（因为 `testLLMConnection` 第一步会 PATCH 写配置）；模块变量 `llmConfigBusyAction = null`（`"test"`、`"save"` 或 `null`），由 `onChange`/`refreshLlmConfigButtons()` 统一投影：
-     - `busy = loadingActions.has("llm-config")`；
-     - Test 按钮（给它加 `id="llm-test-btn"`，保留 `type="button"` 和 `onclick="testLLMConnection()"`）：`btn.disabled = busy`，`aria-busy = String(busy && llmConfigBusyAction === "test")`；
-     - Save 按钮（给它加 `id="llm-save-btn"`，保留 `class="primary"` 与 `onclick="saveLLMSettings()"`）：`btn.disabled = busy`，`aria-busy = String(busy && llmConfigBusyAction === "save")`；
-     - `runWithButtonBusy` 的 `onChange` 在加锁后同步执行（此时 `llmConfigBusyAction` 须已先赋值为 `"test"`/`"save"`）与释放后执行（释放前先确认 token 匹配，释放后把 `llmConfigBusyAction` 置 `null` 再 `onChange`——简单做法：不用 `runWithButtonBusy` 泛化 `llm-config`，直接由 `testLLMConnection`/`saveLLMSettings` 共用一个小包装 `runLlmConfigBusy(source, task)` 内部设置 `llmConfigBusyAction`，`finally` 仅当本次仍持锁时清空并释放 `loadingActions`，顺序明确不出错）。
-   - `Cancel`（关闭 LLM Settings）与 `✕` 在 Test/Save busy 时：保持可点（关闭 `<dialog>` 不会取消请求，请求 settle 后写隐藏 dialog 内的 `#llm-test-result`/`#llm-settings-error` 或关已关的 dialog——**注意坑**：若 `saveLLMSettings` 在飞时用户手动 Cancel 关了 dialog，随后 Save 成功，`closeLLMSettingsDialog()` 对**已经关闭**的 `<dialog>` 调 `.close()` 按 HTML 规范是 no-op 不抛错（`close()` 只在非 open 时不做事），安全；但若用户关闭后又立刻点入口重新打开 LLM Settings，旧 Save 完成时把**新打开的**弹窗关掉了！同理 `testLLMConnection` 迟到结果会写进新会话表单的结果区）。
-   - **处理“在飞期间关弹窗又重开”竞态（通用最小规则）**：对上述写 LLM 操作，busy 期间是否直接禁用弹窗的 Cancel/✕ 更干净？dsh missing 的 `setBusy` 就是 busy 期间禁用全部按钮（含 Cancel/Close），防止写配置在飞时关窗状态混乱。对 LLM Settings 弹窗采用同样清晰的契约：
-     - Test 或 Save busy 时：**同时禁用 `Cancel` 和 `✕`**（给 LLM Settings 的 Cancel 加 `id="llm-cancel-btn"`，✕ 是 `.modal-close-btn` 且 `onclick="closeLLMSettingsDialog()"` 可用选择器 `#dialog-llm-settings .modal-close-btn` 选中，不改其外观只 `disabled=true`——`.modal-close-btn` 被 disabled 时无全局 disabled 样式但鼠标点不动；Esc 键关闭 `<dialog>` 原生 `cancel` 事件绕过按钮 disabled！还需在 dialog `cancel` 事件上 `if (llmConfigBusy) event.preventDefault();` 阻止 busy 期间 Esc 关闭）。
-     - 评估成本：加 `cancel` 事件守卫约 4 行 JS + 禁 2 个关闭按钮，彻底消除“关窗重开被旧响应关掉/写入”的竞态，值得做。测试钉住“busy 时 cancel 事件 preventDefault、close 按钮 disabled，settle 后恢复”。Create/Import modal 同理：Create/Import 写请求 busy 期间若允许关弹窗，`closeModal` 后迟到的成功分支会再次 `closeModal`（no-op）并 `selectWorktreeByID(res.id)` 改变用户选择——但 #167/doCreateWorktree 原本就允许选择变化？Create worktree 原本成功后总是 `selectWorktreeByID(res.id)`；若用户 busy 期间关弹窗去干别的，成功后又跳选新 worktree 会打断用户。为避免扩大交互变更，**Worktree Create/Import 采用与 LLM 一致的“busy 期间禁用本弹窗 Cancel/✕ + 阻止 Esc cancel”规则**（统一原则：非实例表单写请求 busy 期间，提交按钮与关闭出口都锁定，和 dsh `setBusy` 一致；实例 Start 弹窗 createPending 保留 #167 既有的“允许关窗/切选择”合同不改！）。把这条作为统一 L1 表单弹窗规则写清楚：
-       - **L2 Start Instance modal**：保留 #167 合同，createPending 只禁 `Start` 提交入口，Cancel/✕/tab 可动（由 generation/selection 守卫兜底）。
-       - **L1 表单提交弹窗（Create worktree、Import worktree、LLM Settings、Dirty worktree、DSH missing）**：写操作 busy 期间禁用该弹窗的提交按钮、互斥按钮与 Cancel/✕ 关闭按钮，并 `cancel` 事件 `preventDefault()` 阻止 Esc 关闭；只读扫描（Import `Scanning…` 阶段）**不锁关闭**（关闭即 abort 扫描，完全无副作用，随时可关）。Dirty worktree 只有 Force delete 真正发请求阶段才锁，首击二次确认阶段不锁。这样规则既统一又诚实：写请求一旦发出就不假装“取消窗口=取消服务端操作”，并防迟到响应干扰新会话。
-     - 上述 modal 的 `cancel` 事件监听各绑定一次（模块初始化或紧挨现有 `modal-wt-dirty` cancel 监听附近注册，复用同一个守卫函数 `guardBusyDialogCancel(event)` 检查该 dialog 是否有写 busy key），避免每次 open 重复绑定。
+- `AI Generate`（`generateBranchName`）：空 `task` 的 `alert` 在锁前；入口立即同步取 `llm-generate` 锁（30s 单 `AbortController` 覆盖 config GET + generate POST 串行），同步设 `btn.disabled=true; btn.textContent="Generating..."; btn.setAttribute("aria-busy","true")`；`try` 内 `await api("/api/llm/config", {signal})` → 若 `!cfg.available` 调 `openLLMSettingsDialog()` 后 return → 否则 `await api("/api/llm/generate", {method:"POST", body:..., signal})` 并填原两个字段；`catch` 保持原 `alert("AI generation failed: " + e.message)`；`finally` 恢复 `btn.disabled=false; btn.setAttribute("aria-busy","false"); btn.textContent="AI Generate"` 并释放锁/timer——**不调用 `updateAIGenerateButtonState()`**（不多发 config GET），不改 `.muted` class。CSS 用 `#btnAIGenerate[aria-busy="true"]` 特异性压过 `.muted`。
+- LLM Settings `Test`/`Save`：HTML 给 Test 加 `id="llm-test-btn"`、Save 加 `id="llm-save-btn"`、Cancel 加 `id="llm-cancel-btn"`（✕ 用 `#dialog-llm-settings .modal-close-btn` 选中，不动其结构与类）。共用 `"llm-config"` 锁与 `llmConfigBusyAction`（`"test"`/`"save"`/null），由一个 `refreshLlmConfigButtons()` 统一投影：busy 时 Test/Save/Cancel/✕ 全部 `disabled=true`，仅 `llmConfigBusyAction` 对应按钮 `aria-busy="true"`（显示 spinner），其余按钮 `aria-busy="false"`；`#llm-test-result` 文案原样更新（`Testing...` / `OK! Generated: ...` / `Failed: ...`），Save 失败写 `#llm-settings-error` 原 `"Save failed: ..."`。`runLlmConfigBusy(source, task)` 同步设 `llmConfigBusyAction` 与锁，`finally` 仅当本次仍持锁时清 `llmConfigBusyAction=null`、释放锁并 `refreshLlmConfigButtons()`（恢复所有按钮 `disabled=false`）。请求体与 `saveLLMSettings` 成功路径（`await loadLLMSettingsVisibility(); closeLLMSettingsDialog();` 在 task 内执行，`finally` 随后恢复隐藏弹窗里的按钮供下次打开）保持不变。busy 期间 LLM dialog 的 `cancel` 事件 `preventDefault()`。
+- `openLLMSettingsDialog`：dialog 已 `open` 时入口直接 return；用 `"llm-open-settings"` 锁 + 15s `AbortController`，`#btnLLMSettings` 位于 `.form-actions` 内自动获得 spinner CSS，`onChange` 写其 `disabled`/`aria-busy`；保留原填表、`onLLMProtocolChange()`、catch 写 errorDiv 后 `dialog.showModal()` 的完整行为；`finally` 释放锁恢复入口。
 
-2. **各函数精确步骤**：
-   - `generateBranchName`：
-     1. 读 `task`，空则 `alert("Please enter a task description first.")` return（同步校验在锁前）。
-     2. 若 `loadingActions.has("llm-generate")` 直接 return（合入或忽略均可，按钮已 disabled）。
-     3. 取锁（30s 总预算 controller），同步 `btn.disabled = true; btn.textContent = "Generating..."; btn.setAttribute("aria-busy", "true");`（从取锁到改 DOM 同步完成，覆盖后续 config fetch 全程）。
-     4. `try` 内：`await api("/api/llm/config", { signal })`（注意 `api` 的 `opts` 合并：传 `{ signal }` 即可，`fetchAPI` 默认 GET）→ 若 `!cfg.available`：`openLLMSettingsDialog()` 后 `return`（在 `finally` 释放 `llm-generate` 锁）→ 否则 `await api("/api/llm/generate", { method: "POST", body: JSON.stringify({ task_description: task }), signal })` → 写 `wtBranchName` 与 preview（原代码行不变）。
-     5. `catch (e)`：保持原 `alert("AI generation failed: " + (e && e.message ? e.message : e))`（原代码 `alert("AI generation failed: " + e.message)` 直接保留或安全取 message 均可，默认保留原表达式不动文案格式）。
-     6. `finally`：`btn.disabled = false; btn.setAttribute("aria-busy", "false"); btn.textContent = "AI Generate";` 释放 `llm-generate` 锁和计时器。**不调用 `updateAIGenerateButtonState()`**（它会多发一次 `/api/llm/config` GET），`.muted` class 保持原状（按钮原本是否 muted 不因一次生成成功/失败改变配置状态；若生成期间配置在别处被改，下一次打开弹窗或 `loadLLMSettingsVisibility` 会刷新，不在本任务扩张）。
-   - `openLLMSettingsDialog`：
-     - 用 `runWithButtonBusy("llm-open-settings", { timeoutMs: 15000, onChange: syncLlmSettingsEntryBusy }, ...)`，`syncLlmSettingsEntryBusy` 按锁写 `#btnLLMSettings` 的 `disabled` 与 `aria-busy`（该按钮在 `.form-actions` 内自动有 spinner 样式）。若 dialog 已 `open`（`document.getElementById("dialog-llm-settings").open`），入口直接 return 不重复加载/弹窗（用户正常点不到背景里的入口按钮，只防程序重入）。
-     - `task(signal)` 内：`api("/api/llm/config", { signal })` 填字段与 `onLLMProtocolChange()` 原逻辑不动；catch 写 `errorDiv` 原逻辑不动；最后 `dialog.showModal()`（若未 open）原逻辑不动；`finally` 释放锁恢复入口按钮。
-   - `saveLLMSettings` / `testLLMConnection`：
-     - 入口检查 `loadingActions.has("llm-config")` 直接 return；
-     - 用 `runLlmConfigBusy("save" | "test", task)` 同步设锁与 `llmConfigBusyAction`，`onChange` 一次更新 Test、Save、LLM Cancel、LLM ✕ 四个按钮的 `disabled` 与触发按钮 `aria-busy`；`dialog` 的 `cancel` 事件在锁期间 `preventDefault()`；
-     - `task(signal)` 内 API 调用补 `signal`（PATCH body 与原字段完全一致），成功/失败写结果区/错误区逻辑与文案（`Testing...`、`OK! Generated: ...`、`Failed: ...`、`Save failed: ...`）全部原样保留；
-     - `saveLLMSettings` 成功 `await loadLLMSettingsVisibility(); closeLLMSettingsDialog();` 保持在 task 内（在 `finally` 释放锁前关窗，所以关窗时按钮还 disabled，释放后弹窗已隐藏，下次打开时按钮已恢复 enabled——`finally` 的 `onChange` 在关窗后执行把按钮 `disabled=false` 恢复，正好保证下次打开是干净状态）；
-     - `finally` 释放锁、`llmConfigBusyAction = null`、调 `onChange` 恢复所有按钮 enabled/`aria-busy="false"`（以及取消 `cancel` 拦截条件）。
+### 4.5 既有小补齐与 L0 排除清单（不变）
 
-### 4.5 既有 L1 小补齐与 L0 清单
-
-- **Open Terminal / Open Finder**（PR4）：`shortcuts` 模板里两个 `<span class="wt-action-btn ...">` 加 `aria-busy`（`"true"`/`"false"`），`.spinner` 加入 reduced-motion 停转名单；不改键名、不改 10s、不改标签类型与几何。
-- **DSH `install`**：按 §4.2 第 2 项与 `npx` 共用正确的 `setBusy`/`finally` 状态收敛；不新增客户端 abort。
-
-#### L0 明确不加 spinner 的完整清单（实现红线）
-
-| 区域 | 元素 / 选择器或函数 | 不加理由 |
-|---|---|---|
-| 外壳/侧栏 | `#sidebar-toggle-btn`、`#sidebar-mask`、`openModal('modal-create-wt')` 的 `+` 按钮 | 本地 class 翻转或同步开弹窗；前两者在冻结范围，后者 `modal-create-wt` 分支无 `await` |
-| 模板选择 | `.template-btn`（`onTemplateButtonClick`） | 纯本地选中/取消并填表单，已有 `aria-pressed` 与 `:focus-visible` |
-| Modal 页签 | `.modal-tab`（`switchStartInstanceTab`） | 纯 DOM 切换；remote DSH 探测已有 warning 文案与 Start 禁用（PR2 只修 `updateDshStartAvailability` 的 disabled 计算，不给 tab 加 spinner） |
-| Git / Monitor 折叠 | `.git-section-header`（`toggleGitSection`）、`#monitor-licenses-toggle`、`subtree-toggle`（`toggleMonitorTree`） | 本地展开收起已存在的数据/DOM，不发请求 |
-| 终端控制列（全冻结） | `#quick-keys-toggle`、12 个 `.quick-key-btn`（Esc/Tab/⇧Tab/^C/^D/^S/Copy/↑/Paste/←/↓/→）、`#quick-keys-paste-cancel` | 冻结 iPadOS 快捷控件；pointerdown 保焦点/IME 直发字节；既有视觉与传输反馈不在本次范围 |
-| 终端右下/右上滚动与刷新（冻结默认排除） | `scrollCurrentInstanceToBottom` 按钮（纯滚动 L0）、`refreshCurrentInstance` 按钮（**O4 默认排除**，冻结快捷控件；需 owner 明确解冻才单开 PR5） | 前者纯本地；后者虽异步但冻结默认不动 |
-| Preview 页 | `#tab-diff`、`#tab-formatted`、渲染状态 `Stop`（`cancelActiveFormattedRender`）、`Show safe excerpt` | 内容区已有 Loading/渲染态与序号/取消管理；Stop 同步取消并立即改 label |
-| Web 面板 | `.web-loading-reload`（opencode/dsh `Reload`） | 点击即进 `_beginNavigation` spinner，反馈完整 |
-| 登录页 | daemon `/login` submit、Portal `#login-btn` | 已有 `disabled` + `Signing in…` + opacity .7，文案/失败 shake 受专门测试约束 |
-| 链接与诊断 | Portal `Open` `<a>`、GitHub `<a class="wt-github-link">`、`viewport_debug.js` 按钮 | `<a>` 非按钮且有专门契约；viewport_debug 属诊断/冻结资产 |
+- Open Terminal / Open Finder（PR4）：`shortcuts` 的 `<span class="wt-action-btn ...">` 加 `aria-busy`（`isTermLoading`/`isFinderLoading` 转字符串），`.spinner` 加入 `prefers-reduced-motion` 停转名单；其余全不动。
+- L0 明确不加 spinner / 排除（完整保留）：
+  - 侧栏 `+` New Worktree（同步 `showModal`）、`↓` 按钮本身不加 spinner（其扫描 busy 在弹窗内 `Scanning...`）；`#sidebar-toggle-btn`、`#sidebar-mask`（冻结/本地）。
+  - `.template-btn` 模板按钮（本地选中、`aria-pressed`）、`.modal-tab` 类型页签（本地切面板；remote DSH 探测提示在 warning 区不在 tab 转）。
+  - `.git-section-header`、`#monitor-licenses-toggle`、`.subtree-toggle`（本地展开已有数据）。
+  - `#terminal-controls` 内全部控件（冻结）：`#quick-keys-toggle`、**12 个** `.quick-key-btn`（Esc/Tab/⇧Tab/^C/^D/^S/Copy/↑/Paste/←/↓/→）、`#quick-keys-paste-cancel`、`Refresh & Scroll to Bottom`（O4 已确认排除）、`Scroll to Bottom`。
+  - Preview 页全部按钮（`#tab-diff`、`#tab-formatted`、渲染中 `Stop`、`Show safe excerpt`）、Web 面板 `.web-loading-reload`、daemon 与 Portal 登录按钮（已有 `Signing in…`）、Portal/GitHub `<a>` 链接、`viewport_debug.js` 诊断按钮、`ui/archived/` 与历史 plans。
 
 ---
 
-## 5. 向后兼容、冻结边界与回滚
+## 5. 向后兼容、冻结边界、测试接线与回滚
 
-1. **DOM 兼容性**：顶栏按钮、`#instance-state-text`、modal 主按钮均保持原标签类型、原 `id`（新增的少数 `id`/`data-*` 仅为定位辅助）、原内联 `onclick`/`onpointerdown` 入口函数名与参数。不新增 DOM 子节点包裹文字，不改 DOM 顺序。
-2. **测试切片兼容**：不改被切函数的名字与整体闭合结构；新增纯助手函数若被被切函数调用，在对应测试 harness 的 slice 列表里同步加入（`instance_actions.test.mjs` 的 `syncPendingButtons` slice 若改为调用 `renderInstanceActions`，harness 必须同时 slice `renderInstanceActions`/`projectInstanceActions`/`lifecyclePresentation` 等依赖——实施时先跑该文件看 ReferenceError 并补 slice，不要把 `renderInstanceActions` 在测试里 stub 成空函数导致假通过）。这条非常关键：`syncPendingButtons` 改调 `renderInstanceActions()` 后，`instance_actions.test.mjs` 若原先把 `renderInstanceActions` stub 掉，`syncPendingButtons` 的单测就会失去断言意义——harness 必须装入**真实** `renderInstanceActions` + `projectInstanceActions` 切片。写进测试验收红线！
-3. **冻结清单不动项**：`docs/IPADOS-UI-COMPATIBILITY.md` 零改动；`#app` 高度/定位、safe-area 变量与背景、`#status-bar`、`#terminal-controls` 及其内部全部按钮与监听器、`#sidebar-toggle-btn` 与 `#header .icon-btn` coarse 规则、`.icon-btn:hover`、窄屏 drawer/mask/z-index/scroll-snap、touch/IME 处理零改动；`TestTouchInteractionAnchors`、`TestViewportAndHeightAnchors`、`TestTouchInteractionHandling`、`TestQuickKeysAnchors`、`TestQuickKeysHandling` 等必须原样通过（不为过测试改冻结断言）。
-4. **回滚**：PR1–PR4 每个原子提交可单独 `git revert`；只改前端静态资源与文档/测试，无数据库 schema、store state、token、alias 或后端协议迁移。回滚 PR1 后顶栏回到原有“仅 disabled 无 spinner”的行为（功能锁仍在，不会引入重复请求回归）；回滚 PR3/PR4 后对应非实例按钮回到原请求逻辑，无残留定时器/监听跨版本问题（页面刷新即重载脚本）。
+1. **DOM / 函数锚点**：
+   - 删除 `#instance-state-text` 后，保留 `restart-btn`、`stop-btn`、`retry-stop-btn`、`delete-btn`、`instance-pending-notice` 的 id、内联 `onclick`（`restartInstance()`/`stopInstance()`/`deleteInstance()`）与标签文字；`restartInstance`/`stopInstance`/`deleteInstance`/`projectInstanceActions`/`renderInstanceActions`/`syncPendingButtons`/`getInstanceActionModel`/`instanceActionAllowedForId` 函数名保留（切片测试可寻址）。新增模块级常量与 intent Map/辅助函数用顶层 8 空格缩进（守 `TestIndexHTMLInlineScriptIsIndented`）。
+2. **测试 slice 接线（防假通过）**：
+   - `instance_actions.test.mjs`：从 stub `els` 列表与断言中移除 `instance-state-text`，改为断言 DOM 中不存在该 id（可用静态 HTML 断言 `!indexSource.includes('id="instance-state-text"')`）；更新 `getInstanceActionModel` slice 调用为 `(inst, ctx)` 新签名（harness 提供可控 `ctx`），`projectInstanceActions` slice 若引用新增的纯辅助函数需一并 slice 装入或保持 `projectInstanceActions` 只内联消费模型字段（**推荐 `projectInstanceActions` 只调用 `getInstanceActionModel` 而不引用其他外部 helper**，`instanceActionAllowedForId` 也调用 `getInstanceActionModel` + 纯 `buildInstancePhaseContext`——测试 harness 对 handler 测试装入真实 `buildInstancePhaseContext` 及依赖 Map，**禁止**把 `getInstanceActionModel` 或 `renderInstanceActions` stub 成固定返回值来测投影/handler，那会变成测 stub 不测产品代码）。
+   - `syncPendingButtons` 委托 `renderInstanceActions()` 后，harness 必须装入真实 `renderInstanceActions` + `projectInstanceActions` + 真实 `getInstanceActionModel`（不是空函数 stub）。
+   - 计时器测试用**注入 `ctx.now`** 直接驱动纯模型覆盖 1,999/2,000ms 边界（零 sleep），另用极少量 stub `setTimeout`（捕获回调手动触发）测试 intent 清理与 timer 回调触发 `renderInstanceActions` 的行为，绝不让测试真睡 2s/30s。
+   - 顶栏纯按钮模型改动后：`instance_actions.test.mjs` 中所有基于旧矩阵（`starting` 只有 `Stop` 无 `Start`、`stopping` 显示恒 disabled `Retry Stop`、`stateText` 文案与焦点回落到 `stateText`）的断言**按 owner v2 新契约重写**，不是删测试降低覆盖——用例数只增不减地覆盖新状态表与旧安全不变量（fail-closed、stale click、防重复请求、焦点不抢输入）。
+   - `web_lifecycle.test.mjs` / `web_lifecycle_test.go`：实施前先 grep `web_lifecycle.test.mjs` 是否断言了顶栏按钮/`getInstanceActionModel`/`instance-state-text`（`syncPendingButtons` slice 在部分测试加载列表里见过）。若仅 slice `syncPendingButtons` 为其他 pending 测试提供函数体，更新该测试文件的 slice 加载列表使其包含新的真实依赖（**只要不增删 `test(`/`contract(` 用例数与合同运行标记数，`wantContractRuns=38`/`wantTotal=44` 就不用变**——先跑 `node --test` 与 `TestWebLifecycleHandling` 验证实际计数，只有真实用例/contract 执行数变了才同步常量并在 `TASK.md` 登记新旧值）。`web_lifecycle` 的 `lifecyclePresentation`/主面板合同保持不动（我们改了顶栏投影函数，不改 `lifecyclePresentation` 本身和 renderer `_presentationFor`）。
+3. **冻结与样式守卫**：`docs/IPADOS-UI-COMPATIBILITY.md`、冻结几何/监听/控件、`TestTouchInteractionAnchors`（`:hover` 26 与媒体块）、`TestViewportAndHeightAnchors`、`TestUICopyIsEnglishOnly`、`TestIndexHTMLInlineScriptIsIndented`、`TestQuickKeysAnchors` 等全部原样通过；不改测试守卫去迁就代码。
+4. **回滚**：PR1–PR4 各为单原子提交可独立 `git revert`；纯前端静态资源与文档/测试，无后端/存储/alias/token 迁移。回滚 PR1 会连同 `#instance-state-text` 删除一起恢复到 v1 之前的原状态，干净一致。
 
 ---
 
-## 6. 行为测试断言清单（落地时逐条对应到真实 slice 测试）
+## 6. 行为测试断言清单（v2 必测项）
 
-除 `PLAN.md` §4 的测试策略外，以下具体断言必须在对应 Node 测试文件中实现（全部跑真实源码切片，禁止把被测函数 stub 成空壳）：
+以下全部跑真实源码切片（不得 stub 被测核心模型）：
 
-1. **顶栏模型与投影**：覆盖 §4.1.A 表格每行在 idle / 本操作 pending / 兄弟操作 pending / `instanceActionInFlight` 单独存在 / `pendingReplacement` 下的输出；验证 `syncPendingButtons` 调用后顶栏 `disabled` 与 `projectInstanceActions` 一致（harness 装入真实 `renderInstanceActions`/`projectInstanceActions`/`getInstanceActionModel`/`lifecyclePresentation` slice）；验证 `restartBtn.textContent` 始终为 `"Start"`、`stopBtn.textContent` 不被覆写、`stateText.textContent` 精确为 `"Starting…"`/`"Stopping…"`（U+2026）；验证 `retryBtn` 在 `stopPending=true` 且 `visible` 时 `aria-busy="true"`，非 pending 的普通 stopping 下 `disabled=true, aria-busy="false"`。
-2. **Stop 409 交接**：模拟 `stopOperation` 的 `api` reject `{status:409}`，`refresh` mock 写入 `inst.status="stopping"` 后触发 `checkPendingConfirmed`/`render` 或直接走 `refresh` slice——断言完成后 `stopPending` 已释放，但 `stateText` 仍 `hidden=false, textContent="Stopping…", aria-busy="true"`，`stopBtn.hidden=true`。另测服务端直接变 `stopped` 时 `stateText` 隐藏且 `aria-busy="false"`。
-3. **Stop 入口同一任务无 `await` 间隔**：通过 deferred `api` 捕获第一次 POST 的 Promise，在 `stopInstance()` 调用后**不 await 它完成**，同步推进到微任务检查点（或检查未 resolve 前的 DOM）断言 `stop-btn.disabled===true`、`aria-busy==="true"`，连续调两次 `stopInstance()` 只产生 **1** 次 `stop` POST。`restartInstance`、`deleteInstance`（confirm stub true / false 两路）同理各验一次；confirm false 断言 0 POST、0 pending、0 flight 锁。
-4. **Modal Start**：`updateDshStartAvailability` 的 deferred capability fetch 在 createPending 置位前后 resolve 两种顺序下，`#start-instance-btn.disabled` 在 createPending 未释放时始终 true 且 `aria-busy="true"`；release 后按 capability 结果恢复。`syncPendingButtons` 在无 `#instance-actions` 容器 stub 下仍正确更新 modal Start。
-5. **DSH missing**：`dsh_web.js` slice/类加载（参考 `web_lifecycle.test.mjs` 现有加载 dsh renderer 的方式，不执行 `window.registerRenderer` 报错——提供 window stub）驱动 `_chooseMissingAction`：
-   - 连续两次调用 `'npx'`（第二次在 launch deferred 未 resolve 时）：launch POST 计数 = 1，所有弹窗按钮 `disabled=true`，npx `aria-busy="true"`，install 按钮 `aria-busy="false"`，progress 可见且文本为 `'Launching with npx…'`；
-   - launch resolve 后 restart deferred 期间：progress 变为 restarting 文案、仍全 disabled；
-   - launch 或 restart 失败：弹窗仍 open 时所有按钮 `disabled=false`、`aria-busy="false"`、install `textContent === "Install now (npm install -g)"`、progress 隐藏、`errorEl.hidden === false` 且文本非空；
-   - `install` 首击不调 api、`textContent` 以 `'Confirm install?'` 开头、`_missingActionInFlight` 仍 false；第二击才 busy；install 失败后 install 文案也恢复 idle 且 errorEl 可见。
-6. **Worktree 系列**（按 §4.3 各条与 `PLAN.md` §4 场景矩阵逐条落 `test(...)`）：特别断言 Import 在 deferred 扫描期间 `dialog.open === true` 且列表文本为 `Scanning...`（不是 `display:none`），`showModal` 调用发生在 `api("/api/worktrees/unmanaged")` 调用**之前**（用调用顺序数组断言）；`Force delete` 保留 `TestWorktreeDirtyDeleteDialog` 要求的源码子串。
-7. **LLM 系列**：`generateBranchName` 在 config deferred 未 resolve 时 `btn.disabled===true`、`aria-busy==="true"`、`textContent==="Generating..."`，连点两次后 config GET 仍只 1 次；恢复后 `textContent==="AI Generate"`、不额外发 config GET（统计 config 请求次数精确等于预期）；`testLLMConnection` 在 PATCH deferred 期间 Save disabled、`aria-busy=false`，Save 重入零额外 PATCH；busy 期间 LLM dialog 的 `cancel` 事件被 `preventDefault()`、关闭按钮 disabled，释放后恢复；`openLLMSettingsDialog` config 慢时入口 busy、失败仍调用 `showModal` 并显示错误文本。
-8. **静态 CSS / Go 锚点**：
-   - `:hover` 字面总数仍 26 且都在 `@media (hover: hover)`（跑既有 `TestTouchInteractionAnchors`）；
-   - 存在 `button:hover:not(:disabled)`；
-   - `[aria-busy="true"]::before` 规则不作用于 `.term-ctrl-btn` 或 `.icon-btn`；
-   - 新增 spinner 选择器均出现在 `prefers-reduced-motion` 停转规则中（含 `.spinner`）；
-   - `TestWorktreeDirtyDeleteDialog` 全部锚点原样通过；`TestUICopyIsEnglishOnly`、`TestIndexHTMLInlineScriptIsIndented` 原样通过；
-   - 若未改 `web_lifecycle.test.mjs`，`TestWebLifecycleHandling` 的 38/44 计数原样通过（若确需改该文件用例数，必须同步 `web_lifecycle_test.go` 两常量并在 `TASK.md` 写明新值与原因）。
+1. **DOM 与静态守卫**：served HTML 不含 `id="instance-state-text"`；`projectInstanceActions` 源码不含 `instance-state-text` 与 `"Starting…"`/`"Stopping…"` 顶栏赋值；`button:hover:not(:disabled)` 存在、`:hover` 总数 26；spinner `::before` 选择器列表不含 `stateText`、`.icon-btn`、`.term-ctrl-btn`、`.modal-close-btn`；reduced-motion 名单覆盖全部新 spinner 选择器与 `.spinner`；`#instance-pending-notice` 有单行省略样式。
+2. **纯模型优先级表逐行**（`instance_actions.test.mjs`）：构造已知七态 + `unknown`/null/无记录/`pendingReplacement` × 各种 `ctx`（`startIntent`/`stopIntent` 的 `phase`、`localSpawnDone`、`now - startedAt` 在 `0`、`1999`、`2000`、`2001`ms，`observedStoppingElapsedMs` 在 `1999`/`2000`ms，`pid` 为 `0`/`>0`，`stop_attempt_failed` true/false，`deleteBusy` true/false）输入真实 `getInstanceActionModel`：
+   - 严格断言输出 `show`/`busy` 符合 §3.4.C 表每一行优先级（尤其 P1 Delete busy > P2 Stop？——**优先级顺序复核**：P1 放在 P2 前时，若 Delete 在飞且状态意外变 `stopping` 会走 P1 只转 Delete；实际 Delete 只允许终态发起，后端 Delete 一旦提交就移除实例或失败回终态，正常不会进 `stopping`；而 P1 条件已限定 `inst.status` 属三终态，所以与 P2（要求 `starting`/`stopping`）**条件天然互斥**，顺序不影响正确性，测试两个方向都构造不到交叉属正常，写明条件互斥）。
+   - 每条断言 `busy` 为 true 的按钮数 **≤ 1**，且 `show=false` 时对应 `busy=false`；`Retry` 的 `busy` 恒 false。
+3. **Start 序列关键用例**：
+   - 终态点 Start（同步部分）：`startIntent` 写入后立即投影只有 `Start` busy disabled（`Stop`/`Delete` hidden，无文字）；同 tick 调两次 `restartInstance` 只发 **1** 次 restart POST。
+   - `status` 变 `starting` 但 `pid=0`、无 `localSpawnDone`、elapsed `1999ms` → Stage 1（只有 `Start` 转）；`now` 推到 `2000ms` → Stage 2（`Start` 仍 busy disabled + `Stop` visible enabled 不 busy）；`pid>0` 在 elapsed `500ms` 时也立即 Stage 2；`localSpawnDone=true` 在 elapsed `300ms` 时也立即 Stage 2（前提 P3 目标已 `starting`）。
+   - P4 旧卡仍 `stopped` 且 `startIntent` 在飞：即使 `elapsed=3000ms` 或 `localSpawnDone=true` 也只显示 `Start` 转（不出 Stop）；一旦 `inst.status` 变 `starting` 立即进 Stage 2（`elapsed>2000` 或 `localSpawnDone`）。
+   - `status` 变 `running`（elapsed 仅 500ms）→ 立即只剩 enabled `Stop`（Start 停转隐藏，不等 timer）；变 `stopped`/`failed`/`exited` → 立即 `[Start][Delete]` enabled。
+   - `restartOperation` POST 明确失败（pre-commit 400）且快照仍 `stopped` → `startIntent` 清除，恢复 `[Start][Delete]` 并有原错误提示；409 冲突按原 refresh 收敛。
+4. **Stop 序列关键用例（Option C）**：
+   - `running` 点 `Stop`（不 await POST）：同步立即只有 `Stop` visible disabled + busy（`Start`/`Delete` hidden）；连点两次只发 **1** 次 stop POST。
+   - `stop` POST 在 `1000ms` 以 `{status:409, body:{error:"stop_in_progress"}}` reject 且 `stopOperation` 完成 `releasePending`：若 `stopIntent.phase` 仍 `"active"`（2s timer 未触发），模型仍是 `S1`（`Stop` disabled+busy）；模拟 timer 到点把 `phase` 置 `"ready"`（`now=2000ms`）且实例 `status="stopping"`、`stop_attempt_failed=false` → `S2a`（`stop-btn` visible enabled not busy，`retry` hidden）。
+   - `S2a` 再点 `Stop`：即使模拟旧 `instanceActionInFlight` 仍含该 id（构造挂起 HTTP 未返回场景），`instanceActionAllowedForId("Stop", id)` 仍为 **true**；点击后 `stopIntent.phase` 重置 `"active"` 并回 S1（最多 1 个新 HTTP stop 尝试或合入 `acquirePending` 同 key promise——测试钉住**不产生并发双 POST**，且旧请求晚到的 `finally` 不会把新 S1 的按钮提前解锁）。停止在 `startedAt` 重计后 2s 再次到点 → 再次回 `S2a`。
+   - 提前失败：S1 未满 2s（如 `500ms`）时快照 `status="stopping"` 且 `stop_attempt_failed=true` → 立即 `S2b`（`retry-stop-btn` visible enabled、`stop-btn` hidden、无任何 busy）；点 `Retry Stop`（其内联也调 `stopInstance`）→ 回到 `S1`（`stop-btn` busy disabled，`retry` hidden）并发新 stop 尝试（前一次 HTTP 已结束时后端新 sequenced attempt）。
+   - 终态优先：S1 `300ms` 时 `status` 变 `stopped` → 立即 `[Start][Delete]` enabled（不等满 2s）；旧 timer 在 `2000ms` 后触发回调也不得把已变 `stopped` 的按钮改成 busy 或复活 `stopIntent`（timer 回调做身份/状态检查）。
+   - Stop intent 落在 `starting` 上：Start Stage 2 点 `Stop` → 即使快照下一瞬仍 `starting`，因有 `stopIntent(phase=active)` 优先命中 P2 → 只有 `Stop` 转（`Start` hidden 不转）；若随后状态离开 `starting`/`stopping` 回 `running`（取消未成功）→ 清 `stopIntent` 回 P5 `Stop` enabled idle。
+5. **外部/跨标签页一致性**：无本地 `startIntent` 但快照出现 `status="starting"` 且 `pid>0`（或 `created_at` 距今 ≥2s）→ 直接 Stage 2；`created_at` 距现在 1s → Stage 1。无本地 `stopIntent` 但观察到 `stopping` 且 `!stop_attempt_failed`：观察时长 `<2000ms` → S1（`Stop` 转禁用），`>=2000ms` → S2a；`stop_attempt_failed=true` → 立即 S2b。无激活实例/`unknown` 全 hidden。
+6. **焦点与 notice**：`focusedAction` 由 `hidden=false` 变 `hidden=true`（如 `starting` 点取消后 `Start` hidden，或 `running`→`stopped` `Stop` hidden）→ 焦点回落到 `.tab.active`（`tabIndex=-1`、`preventScroll:true`），无 tab 时 `blur`；仅 `disabled` 变化或按钮仍 visible 时不抢焦点；`pendingNotice` 显示/清空与 `title` 同步正确，`pendingReplacement` 时 notice 强制隐藏。
+7. **Modal / DSH / Worktree / LLM / Open Terminal 行为**：保持 v1 `PRD-CHANGE` 与 `TASK.md` T11–T13 卡中的全部用例断言（`button_busy_ux.test.mjs` 在 PR2 建立，覆盖 `isCreatePendingActive` 不被 `updateDshStartAvailability` 覆盖、`dsh` `npx`/`install` `setBusy`/`errorEl`/idle 文案/防重、Import 先 `showModal` 后 `await` 的顺序数组断言与 seq 守卫、各非幂等操作超时 refresh 对账不重发、Worktree `Force delete` 锚点、LLM 互斥与关闭守卫、replacement `Retry` 锁合入）。测试真定时器一律用短 `timeoutMs` 参数注入或捕获回调手动触发，不做秒级 sleep。
