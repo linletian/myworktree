@@ -328,8 +328,9 @@ go build -o mw ./cmd/mw
 GitHub Actions (`.github/workflows/go-ci.yml`) runs on:
 - pushes to `develop` and `main`
 - pull requests targeting `develop` and `main` (`opened`, `synchronize`, `reopened`, `ready_for_review`)
+- manual runs (`workflow_dispatch`, e.g. `gh workflow run go-ci.yml --ref <branch>`); dispatch requires `workflow_dispatch` to exist on the default branch (`main`) version of the workflow
 
-The workflow verifies `gofmt`, runs `go test ./...`, and builds both binaries on Ubuntu and macOS.
+On both Ubuntu and macOS the workflow verifies `gofmt`, runs `go test ./...`, browser-layer Node tests, and scoped `-race` tests, runs tag-focused `ttymetrics` / `viewportdebug` tests, and builds both binaries plus tagged variants. A new run for a PR cancels its superseded in-progress `go-ci` runs; push and manual runs are never cancelled. A failing `go-ci` push on `develop` opens or updates one tracking issue (`develop go-ci CI failure tracking`), and the next passing `develop` push closes it.
 
 Tagged releases (`v*`) run `.github/workflows/release.yml`, which produces darwin `amd64` / `arm64` archives plus SHA256 checksums.
 

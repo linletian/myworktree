@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -275,6 +276,9 @@ func (k *parkOSKind) stopCount() int {
 }
 
 func parkOSProcAlive(pid int) bool {
+	if runtime.GOOS == "darwin" {
+		return syscall.Kill(pid, 0) == nil
+	}
 	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
 	if err != nil {
 		return false

@@ -22,7 +22,8 @@ func TestWebLifecycleHandling(t *testing.T) {
 	if err != nil {
 		t.Skip("node not on PATH; skipping web lifecycle JS tests")
 	}
-	cmd := exec.Command(node, "--test", "testdata/web_lifecycle.test.mjs")
+	// Node 22 defaults to TAP when non-TTY; pin spec for the exact markers below.
+	cmd := exec.Command(node, "--test", "--test-reporter=spec", "testdata/web_lifecycle.test.mjs")
 	env := make([]string, 0, len(os.Environ()))
 	for _, entry := range os.Environ() {
 		if strings.HasPrefix(entry, "ISSUE167_LIFECYCLE_SELF_CHECK=") {
@@ -33,7 +34,7 @@ func TestWebLifecycleHandling(t *testing.T) {
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("node --test testdata/web_lifecycle.test.mjs: %v\n%s", err, out)
+		t.Fatalf("node --test --test-reporter=spec testdata/web_lifecycle.test.mjs: %v\n%s", err, out)
 	}
 	// Exact pins, not lower bounds: a self-check-only run (6 tests,
 	// no contracts) or a silently dropped contract must not pass.

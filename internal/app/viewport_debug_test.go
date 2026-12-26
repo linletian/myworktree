@@ -10,13 +10,9 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-
-	"myworktree/internal/config"
 )
 
 func validViewportDebugReport(seq int) viewportDebugReport {
@@ -427,21 +423,13 @@ func TestViewportDebugSessionTTLCapacityAndEventCap(t *testing.T) {
 }
 
 func TestViewportDebugEndpointUsesExistingAuth(t *testing.T) {
-	tmpDir := t.TempDir()
-	testConfigPath := filepath.Join(tmpDir, "myworktree", "auth.json")
-	reset := config.SetPathForTest(func() (string, error) { return testConfigPath, nil })
-	defer reset()
-	if err := os.MkdirAll(filepath.Dir(testConfigPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(testConfigPath, []byte(`{"auth_token":"test-token"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// T12a: the gate reads only through authLoader (no global auth.json fallback).
 	srv := &Server{
-		cfg:       Config{OpencodeAuthToken: "test-token"},
-		logger:    log.New(io.Discard, "", 0),
-		mux:       http.NewServeMux(),
-		authFails: map[string]authFail{},
+		cfg:        Config{OpencodeAuthToken: "test-token"},
+		logger:     log.New(io.Discard, "", 0),
+		mux:        http.NewServeMux(),
+		authFails:  map[string]authFail{},
+		authLoader: func() (string, error) { return "test-token", nil },
 	}
 	srv.registerAPIs(srv.mux)
 	handler := srv.withAuth(srv.mux)

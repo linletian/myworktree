@@ -1623,10 +1623,22 @@ test("issue #154 A0 probe: real DS 50 isolated frames each flush at their OWN ex
   const enc = new TextEncoder();
   const texts = Array.from({ length: 50 }, (_, i) => "iso-frame-" + i);
   const { frames, inflated } = await makeServerFrames(texts.map((t) => enc.encode(t)));
+  const waitFor = async (cond, label) => {
+    const deadline = Date.now() + 3000;
+    while (!cond() && Date.now() < deadline) await settle(1);
+    assert.ok(cond(), label);
+  };
   for (let i = 0; i < 50; i++) {
+    const priorTimerIds = new Set(h.timers.map((t) => t.id));
     ws.onmessage({ data: frames[i].buffer });
-    await settle(3);
-    await advanceQuiet(h, 1, 2);
+    // realDS crosses real async zlib boundaries; 3 fixed real ticks can elapse
+    // before the quiet timer is even armed under parallel CI CPU load. Wait for
+    // this frame's timer, fire it exactly once, then wait for drain.
+    await waitFor(() => h.timers.some((t) => t.ms === 0 && !priorTimerIds.has(t.id)),
+      "real DS frame " + i + " armed quiet timer");
+    h.fireTimers(0);
+    await waitFor(() => h.writes.length === i + 1 && h.session.ttyBacklogBytes === 0,
+      "real DS frame " + i + " flushed and drained");
     assert.equal(h.writes.length, i + 1, "real DS isolated frame " + i + " painted at its own quiet checkpoint");
     assert.equal(h.session.ttyBacklogBytes, 0, "backlog 0 at checkpoint " + i);
   }

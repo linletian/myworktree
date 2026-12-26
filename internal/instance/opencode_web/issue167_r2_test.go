@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,11 +18,61 @@ import (
 )
 
 // descendants167 enumerates the process tree below pid from
-// /proc/<pid>/task/*/children (recursively). Enumeration errors
-// are returned, never silently treated as an empty tree.
+// /proc/<pid>/task/*/children on Linux or ps on macOS (recursively).
+// Enumeration errors are returned, never silently treated as an empty tree.
 func descendants167(pid int) ([]int, error) {
 	if pid <= 0 {
 		return nil, fmt.Errorf("descendants167: invalid pid %d", pid)
+	}
+	if runtime.GOOS == "darwin" {
+		out, err := exec.Command("ps", "-axo", "pid=,ppid=").CombinedOutput()
+		if err != nil {
+			return nil, fmt.Errorf("descendants167: ps: %w (%s)", err, out)
+		}
+		children := map[int][]int{}
+		foundRoot := false
+		for _, line := range strings.Split(string(out), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
+				continue
+			}
+			if len(fields) != 2 {
+				return nil, fmt.Errorf("descendants167: unexpected ps line %q", line)
+			}
+			p, err := strconv.Atoi(fields[0])
+			if err != nil {
+				return nil, fmt.Errorf("descendants167: parse ps pid %q: %w", fields[0], err)
+			}
+			ppid, err := strconv.Atoi(fields[1])
+			if err != nil {
+				return nil, fmt.Errorf("descendants167: parse ps ppid %q: %w", fields[1], err)
+			}
+			if p == pid {
+				foundRoot = true
+			}
+			children[ppid] = append(children[ppid], p)
+		}
+		if !foundRoot {
+			return nil, fmt.Errorf("descendants167: pid %d not found in ps output", pid)
+		}
+		seen := map[int]bool{pid: true}
+		var walk func(int)
+		walk = func(p int) {
+			for _, c := range children[p] {
+				if !seen[c] {
+					seen[c] = true
+					walk(c)
+				}
+			}
+		}
+		walk(pid)
+		result := make([]int, 0, len(seen)-1)
+		for p := range seen {
+			if p != pid {
+				result = append(result, p)
+			}
+		}
+		return result, nil
 	}
 	if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); err != nil {
 		return nil, fmt.Errorf("descendants167: stat /proc/%d: %w", pid, err)
