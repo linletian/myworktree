@@ -191,7 +191,6 @@ function harness() {
     // the action buttons are absent from this harness, so the projection
     // early-returns and the panel contract below is unaffected.
     ${sliceStatement(indexSource, "const INSTANCE_TERMINAL_ACTION_STATUSES")}
-    ${sliceStatement(indexSource, "const instanceActionInFlight")}
     ${sliceBlock(indexSource, "function getInstanceActionModel")}
     ${sliceBlock(indexSource, "function projectInstanceActions")}
     ${sliceBlock(indexSource, "function hideWebPanels")}

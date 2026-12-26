@@ -3988,3 +3988,129 @@ func TestPreviewUsesMarkdownWorkerAndLazyHighlight(t *testing.T) {
 		}
 	}
 }
+
+// TestHeaderButtonBusyAnchors pins the v2 button-busy-ux PR1 header contract:
+// the top bar drops #instance-state-text and all Starting/Stopping status
+// labels, projects four fixed buttons from the pure getInstanceActionModel
+// with a single CSS ::before spinner driven by aria-busy="true", disables
+// global button hover on :disabled inside the hover-capability media block
+// (without changing the 26 :hover count), and gives the retained 30s
+// Result unconfirmed notice single-line ellipsis.
+func TestHeaderButtonBusyAnchors(t *testing.T) {
+	bodyText := fetchIndexHTML(t)
+
+	for _, forbidden := range []string{"instance-state-text", "instanceActionInFlight", "stateText"} {
+		if strings.Contains(bodyText, forbidden) {
+			t.Fatalf("GET / header busy UX must not contain %q (v2 removed stateText and per-id Set from header)", forbidden)
+		}
+	}
+	if !strings.Contains(bodyText, "button:hover:not(:disabled)") {
+		t.Fatal("GET / global button hover rule should be button:hover:not(:disabled)")
+	}
+
+	styleStart := strings.Index(bodyText, "<style>")
+	styleEnd := strings.Index(bodyText, "</style>")
+	if styleStart < 0 || styleEnd < styleStart {
+		t.Fatal("GET / missing <style> block")
+	}
+	style := bodyText[styleStart:styleEnd]
+
+	spinSel := `#instance-actions button[aria-busy="true"]::before`
+	disabledBusyAt := strings.Index(style, `#instance-actions button:disabled[aria-busy="true"] {`)
+	spinAt := strings.Index(style[disabledBusyAt:], spinSel+" {")
+	if disabledBusyAt < 0 || spinAt < 0 {
+		t.Fatal("GET / missing #instance-actions disabled[aria-busy] and whitelisted ::before spinner rules")
+	}
+	spinStartAbs := disabledBusyAt + spinAt
+	spinEndRel := strings.Index(style[spinStartAbs:], "}")
+	spinRule := style[spinStartAbs : spinStartAbs+spinEndRel+1]
+	for _, decl := range []string{
+		`content: "";`,
+		"width: 12px;",
+		"height: 12px;",
+		"margin-right: 6px;",
+		"border: 2px solid currentColor;",
+		"border-right-color: transparent;",
+		"animation: spin 0.8s linear infinite;",
+	} {
+		if !strings.Contains(spinRule, decl) {
+			t.Fatalf("GET / header spinner rule missing %q", decl)
+		}
+	}
+
+	for _, line := range strings.Split(style, "\n") {
+		if strings.Contains(line, `button[aria-busy="true"]::before`) && !strings.HasPrefix(strings.TrimSpace(line), "#instance-actions button[aria-busy=") {
+			t.Fatalf("GET / unwhitelisted aria-busy ::before selector in PR1 stylesheet: %q", strings.TrimSpace(line))
+		}
+	}
+
+	busyDisabledRuleAt := strings.Index(style, `#instance-actions button:disabled[aria-busy="true"] {`)
+	busyDisabledRule := style[busyDisabledRuleAt : busyDisabledRuleAt+strings.Index(style[busyDisabledRuleAt:], "}")+1]
+	for _, decl := range []string{"opacity: 0.85;", "cursor: progress;"} {
+		if !strings.Contains(busyDisabledRule, decl) {
+			t.Fatalf("GET / header busy disabled rule missing %q", decl)
+		}
+	}
+
+	rmAt := strings.Index(style, "@media (prefers-reduced-motion: reduce)")
+	if rmAt < 0 {
+		t.Fatal("GET / missing prefers-reduced-motion block")
+	}
+	rmEnd := strings.Index(style[rmAt:], "animation: none;")
+	if rmEnd < 0 {
+		t.Fatal("GET / reduced-motion block has no animation: none declaration")
+	}
+	rmBlock := style[rmAt : rmAt+rmEnd+len("animation: none;")]
+	if !strings.Contains(rmBlock, spinSel) {
+		t.Fatal("GET / reduced-motion block must include header busy ::before selector")
+	}
+
+	noticeAt := strings.Index(style, "#instance-actions #instance-pending-notice {")
+	if noticeAt < 0 {
+		t.Fatal("GET / missing scoped #instance-pending-notice ellipsis rule")
+	}
+	noticeRule := style[noticeAt : noticeAt+strings.Index(style[noticeAt:], "}")+1]
+	for _, decl := range []string{"max-width: min(360px, 26vw);", "overflow: hidden;", "text-overflow: ellipsis;", "white-space: nowrap;"} {
+		if !strings.Contains(noticeRule, decl) {
+			t.Fatalf("GET / notice ellipsis rule missing %q", decl)
+		}
+	}
+
+	clean := stripJSComments(bodyText)
+	proj := sliceJSFunction(t, clean, "projectInstanceActions")
+	for _, banned := range []string{"lifecyclePresentation", "stateText", "innerHTML"} {
+		if strings.Contains(proj, banned) {
+			t.Fatalf("projectInstanceActions must not reference %q", banned)
+		}
+	}
+	for _, want := range []string{`restartBtn.textContent = "Start"`, `btn.disabled = isBusy`, `setAttribute("aria-busy"`, `pendingReplacementFor`} {
+		if !strings.Contains(proj, want) {
+			t.Fatalf("projectInstanceActions missing anchor %q", want)
+		}
+	}
+
+	model := sliceJSFunction(t, clean, "getInstanceActionModel")
+	for _, banned := range []string{"Date.now(", "setTimeout", "setInterval", "startIntentById", "stopIntentById"} {
+		if strings.Contains(model, banned) {
+			t.Fatalf("pure getInstanceActionModel must not reference %q", banned)
+		}
+	}
+	recon := sliceJSFunction(t, clean, "reconcileInstanceActionPhases")
+	if strings.Contains(recon, "setInterval") || !strings.Contains(recon, "setTimeout") {
+		t.Fatal("reconcileInstanceActionPhases must use setTimeout only, never setInterval")
+	}
+
+	roStart := strings.Index(clean, "async function restartOperation(")
+	roEndRel := strings.Index(clean[roStart:], "\n        async function restartInstance(")
+	if roStart < 0 || roEndRel < 0 {
+		t.Fatal("restartOperation slice boundaries not found")
+	}
+	ro := clean[roStart : roStart+roEndRel]
+	apiAt := strings.Index(ro, `const res = await api("/api/instances/restart"`)
+	checkAt := strings.Index(ro, "if (!isCurrentPending(pending.generation) || pending.timedOut) return { ok: false };")
+	markAt := strings.Index(ro, "markStartSpawnDone(requestedID);")
+	refreshAt := strings.Index(ro, "await refresh();")
+	if !(apiAt >= 0 && apiAt < checkAt && checkAt < markAt && markAt < refreshAt) {
+		t.Fatal("restartOperation must call markStartSpawnDone right after the pending-current guard and before await refresh()")
+	}
+}

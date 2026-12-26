@@ -16,6 +16,13 @@
   3. **Stop 同理（owner 选择方案 C：倒计时后允许再次点击）**：点击后先只有 `Stop` 转圈禁用（无 `Stopping…` 文字）；倒计时 `N` 秒到仍未停完则允许再次点击（不转圈等待点击，再点又转）；**本条明确取代 v1 的 O1 与 #167 T02“attempt 进行中 Retry 禁用”的前端入口规则**（后端 join/sequenced attempt 安全机制不变）。
   4. 三项裁定记录：① Start 出 Stop 时机 = **进度优先 + 倒计时兜底（N=2s）**；② Start 旋转终点 = **后端 `status` 离开 `starting` 即停**（Web 后续 iframe 加载由主面板既有 Loading 接管）；③ Stop 第二阶段 = **倒计时后 `Stop` 允许再点，attempt 失败时显示可点的 `Retry Stop`**。
 
+- **PR1 实施校准记录（2026-12-26，实现过程中由真实生命周期/既有测试约束校正的细则，代码与主文档以此为准）**：
+  1. `ctx` 增补 `stopPending`、`startPending`（由 `buildInstancePhaseContext` 用 `findPendingFor` 计算，纯模型只读 `ctx`）：P2c 增加 `!stopIntent && stopPending` 在 `running`/`unhealthy` 命中 S1（直接调 `stopOperation` 或 HTTP 仍在飞且快照未切 `stopping` 时也转 `Stop`），P4 条件改为 `(ctx.startIntent || ctx.startPending === true)` 在终态命中（dsh missing 直接调 `restartOperation` 时旧终态卡 `Start` 同样旋转禁用，满足 `web_lifecycle` 既有 npx restart leg 断言且不依赖 PR2 modal `setBusy`）。
+  2. `stopIntent` entry 增补 `pendingHttp` 与 `priorFailureCleared`：reconcile 对 `running`/`unhealthy` 的 entry 仅在 `pendingHttp===true`（点击后 HTTP 仍在飞、快照尚未切 `stopping` 的 pre-transition 窗口）保留 S1，`pendingHttp` 在 `stopInstance` `finally` 仅对当前 Map 中同一 entry 引用置 `false`，随后若仍是 `running`/`unhealthy` 即删 `stopIntent` 回 P5——同时满足“`running` 点 Stop 同步 S1”与“回 `running` 清 `stopIntent`”。纯模型 P2c 的 `si.phase==='active'` 分支相应允许 `running`/`unhealthy`（entry 存在即由 reconcile 保证仍处于该窗口）。
+  3. 有效失败标记 `stopFailed`：`stopInstance` 在点击时若快照已带 `stop_attempt_failed===true` 则置 `priorFailureCleared=false`，reconcile 在快照 `stop_attempt_failed` 为假时置回 `true`；纯模型计算 `stopFailed = inst.stop_attempt_failed && !(si.phase==='active' && si.priorFailureCleared===false)`，P2a 用 `stopFailed`、P2b/P2c 用 `!stopFailed`。这样 `Retry Stop` 点击后首帧立即从 S2b 切 S1 旋转（不被残留旧失败标记留在 S2b 灰可点），而后端一旦清过标记再发生新失败仍立即进 S2b（同时满足 owner “点击后先旋转不可点” 与 `web_lifecycle` C3 契约）。
+  4. `startIntent` 30s（`START_INTENT_MAX_MS`）到期在 reconcile 中删除 entry、清 timer 并重投影顶栏（timer 回调调 `renderInstanceActions()`），**不额外发 `refresh()`**：30s `pendingNotice` 与 HTTP pending 释放本由 `acquirePending` 自身 30s timer 负责，额外 `refresh()` 会与其竞争并覆盖本地未刷新的快照（实测会干扰既有同 ID generation 30s 后再重试合同）。
+  5. `projectInstanceActions(inst, presetModel)` 对 `pendingRepl` 用全 false 模型分支与统一循环投影（`noticeEl` 同步 `hidden/textContent/title`），焦点回落统一放在末尾执行。
+
 ---
 
 ## 1. 已核对的现状事实（基线证据 + 本次新核后端事实）

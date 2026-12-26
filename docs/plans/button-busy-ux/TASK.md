@@ -14,7 +14,7 @@
 | 项 | 当前记录 |
 |---|---|
 | 分支与基线 | `feature/button-busy-ux`，从 `develop` `8ab6755` 切出；切分支前工作树干净 |
-| 当前进展 | 计划三件套初始版已提交（`c9237d9`）。T01–T02 完成；owner T03 第 1 轮反馈后完成 v2 契约与前 4 帧迭代稿重出；owner 于 2026-12-26 以“按此方案推进吧，先原子提交。代码实现后你自调 sub-agent 独立评审并修订到 APPROVE 后提交推送并创建 PR 到 develop”批准 v2 整案与全部默认口径（T03 APPROVE，O1–O9 全部有结论），T04 正式设计归档 `ui/button-busy-ux/`、同步 `ui/sidebar-states.figcraft` 的 `desktop-action-states`（`id=140`）与重出 `ui/desktop-action-states.png`、更新 `ui/README.md` 并全部在 `ui/` 正式路径验证通过（Phase 0 已关闭，T10 解锁）。v2 计划/契约/任务更新 + `design/` 迭代档案 + T04 `ui/` 归档按 owner“先原子提交”合并为一个纯设计/计划原子提交；产品代码、测试、主文档正文尚未改动 |
+| 当前进展 | 计划/设计提交：初始计划 `c9237d9`、v2 定稿 + T04 正式设计归档纯文档原子提交 `e0c18b7`（25 文件，0 产品代码/测试/主文档改动）。T03 owner APPROVE、T04 正式归档 `ui/button-busy-ux/` 并同步 `ui/sidebar-states.figcraft` 的 `desktop-action-states` 与 `ui/README.md`，Phase 0 已关闭。**T10（PR1 顶栏 v2 纯按钮状态机）已完成实现、测试与主文档 D1（仅 PR1）/D2/D4/D6（§5.9 实例部分）/D7（PR1 条目）并全包测试全绿**，随本次 PR1 原子提交落地；T11（PR2）解锁。所有 push 与建 PR 仍按 owner 指令等全部代码实现 + 独立 sub-agent 评审 APPROVE 后统一执行 |
 | 本机 FigCraft 状态（已就绪） | owner 确认已安装 App 后定位到内置 CLI：`/Applications/FigCraft.app/Contents/MacOS/figcraft-cli`（不在 `PATH` 中），版本 `figcraft-cli 0.21.0`。本机用户自己的 `FigCraft` GUI 正在运行：所有自动化显式用 `mcp --headless` 或独立 CLI 子命令，不 `--attach`、不干扰该窗口 |
 | 已跑基线验证（起草前评估阶段） | `node --test internal/ui/testdata/instance_actions.test.mjs internal/ui/testdata/web_lifecycle.test.mjs`：64 pass / 0 fail / 0 skip（起草基线 `develop` 上实跑，证明现状测试全绿）。计划文档写完后未重跑代码测试（未改代码） |
 
@@ -43,7 +43,7 @@
 | T02 | 制作迭代 `.figcraft` 设计稿与首轮导出验证 | Phase 0 | T01（已 DONE） | **DONE** |
 | T03 | owner 逐张评审、修订与最终裁定 | Phase 0 | T02（已 DONE） | **DONE**（v2 APPROVE，2026-12-26） |
 | T04 | 正式设计归档 `ui/`、同步 `sidebar-states.figcraft` 动作页与漂移 PNG、`ui/README.md`、正式路径终验 | Phase 0 | T03 | **DONE**（2026-12-26） |
-| T10 | PR1：顶栏实例按钮单点投影、busy spinner、`starting/stopping` 交接与主文档 | PR1 | T04 | PENDING（已解锁） |
+| T10 | PR1：顶栏实例按钮单点投影、busy spinner、`starting/stopping` 交接与主文档 | PR1 | T04（已 DONE） | **DONE**（2026-12-26，测试与主文档全绿） |
 | T11 | PR2：Start modal `Start` 与 DSH missing busy 一致化 | PR2 | T10 | PENDING |
 | T12 | PR3：Worktree 与模板目录按钮 busy/防重/超时对账 | PR3 | T11 | PENDING |
 | T13 | PR4：LLM、Open Terminal/Finder 补齐与 replacement `Retry` | PR4 | T12 | PENDING |
@@ -157,7 +157,7 @@
 
 ### T10 — PR1：顶栏 v2 纯按钮状态机与 busy spinner
 
-- **状态**：`PENDING`（已解锁：T03 owner APPROVE、T04 正式归档 DONE）
+- **状态**：`DONE`（2026-12-26 实现与验证完成；随 PR1 独立原子提交落地）
 - **目标**：删除顶栏 `#instance-state-text` 与全部 `Starting…`/`Stopping…` 顶栏文字；4 个固定按钮按 `PRD-CHANGE.md` v2 §3.4 纯按钮状态机投影（Start P4/P3 Stage 1 只转 Start → Stage 2 Start 续转+Stop 可点 → ready 切稳态；Stop S1 2s/S2a 可再点/S2b Retry Stop；Delete 只转自身；单 spinner、可见即 enabled 或 busy、无灰占位按钮）；同步顶栏相关主文档与测试。
 - **允许文件**（严格仅这些）：
   - `internal/ui/static/index.html`
@@ -181,6 +181,23 @@
   3. 本 PR 收尾单包：`go test ./internal/ui -count=1`（确认计数守卫与 38/44 钉值未破坏）。
   4. 预算每个命令失败定位后最多针对性复跑 2 轮，仍红则停下报告根因；Node skip 不得写成 Node 行为通过。
 - **完成判据**：上述测试真实全绿；diff 文件严格在允许清单；D1（仅 PR1 范围）/D2/D4/D6/D7 已同步且只描述 PR1 已落地事实；本卡记录实际命令结果、是否有 slice 列表调整及结果；只有用户明确要求提交时才作为一个原子提交提交并通过 `TASK.md` §5 隐私检查。
+
+- **完成记录（2026-12-26，全部实跑）**：
+  - **实现（`internal/ui/static/index.html`）**：删除 `<span id="instance-state-text">`、旧 `#instance-state-text` CSS 与 JS 全部 `stateText` 引用；`restart-btn` 保持 `class="instance-action-start"`（不加 `.primary`，浅底深字 + 深色 `currentColor` 弧）、`delete-btn` 保持 `.danger`；新增 `START_STOP_REVEAL_MS=2000`、`STOP_RETRY_UNLOCK_MS=2000`、`START_INTENT_MAX_MS=PENDING_CONFIRM_TIMEOUT_MS` 与组合 `const startIntentById...` 声明（7 个 Map/Set 一条 `const` 语句便于测试 slice）。纯函数 `getInstanceActionModel(inst, ctx)` 返回 `{show, busy}`（`busy⇒show`、`busy.retry===false`、最多 1 个 busy；P0→P1→P2a→P2b→P2c→P3→P4→P5→P6）；`buildInstancePhaseContext` 组装 `ctx`（含 `now/startIntent/stopIntent/localSpawnDone/deleteBusy/stopPending/startPending/observedStartElapsedMs/observedStoppingElapsedMs`）；`reconcileInstanceActionPhases` 幂等管理 Map 与一次性 `setTimeout`（零 `setInterval`，回调校验 entry 引用相等并调本地 `renderHeader`→守卫后的 `renderInstanceActions`），调用点为 `refresh()` 快照赋值与 `checkPendingConfirmed()` 之后 `render()` 前（带 `typeof` 守卫）、三个入口 intent 变更处与 timer 回调。`projectInstanceActions(inst, presetModel)` 单点写 `hidden`/`disabled`/`aria-busy` 与 `noticeEl`（`hidden/textContent/title`），只写 `restartBtn.textContent="Start"` 与固定 `title`；`pendingRepl` 全隐藏并隐藏 notice；焦点仅在 `focusedAction.hidden` 变 true 时回落 `.tab.active`（`tabIndex=-1, preventScroll:true`）→ `blur()`。`instanceActionAllowedForId` 只读同一模型 + `pendingReplacementFor` 拦截；`instanceActionInFlight` 声明、入口 add/delete 与 `acquirePending` 30s 回调残留引用全部删除（全文件 grep 0 命中 `instanceActionInFlight`/`stateText`/`instance-state-text`）。`restartOperation` 在原 `isCurrentPending`/`timedOut` 检查之后、`await refresh()` 之前恰插一行 `markStartSpawnDone(requestedID)`；新增 `clearStartIntentIfSettled`。`syncPendingButtons` 先处理 modal Start（PR1 保持原 `disabled` 行为），再 `if (typeof renderInstanceActions === "function") renderInstanceActions()`，不再直接写顶栏按钮或读 `lifecyclePresentation().actions`；`lifecyclePresentation` 本身未改（继续服务 tab `title`/`aria-label` 与 Web 主面板/renderer）。CSS 新增 `#instance-actions` 白名单 `::before` spinner（12×12、`margin-right:6px`、`border:2px solid currentColor`、`border-right-color:transparent`、`animation: spin 0.8s linear infinite`）、`:disabled` `.6` 与 `:disabled[aria-busy="true"]` `.85`/`progress`、`#instance-actions #instance-pending-notice` 单行省略、reduced-motion 停转名单补该项、`button:hover` 原位改 `button:hover:not(:disabled)`（`:hover` 计数仍 26，未新增任何 `:hover` 字面量）。脚本缩进与注释均匀度守 `TestIndexHTMLInlineScriptIsIndented`，全文件 0 新增 CJK（守 `TestUICopyIsEnglishOnly`）。
+  - **实施校准（已同步写回 `PRD-CHANGE.md` 修订记录“PR1 实施校准记录”与主文档）**：① `ctx` 增 `stopPending`/`startPending`（P4 兼容 `(c.startIntent || c.startPending)`），使 dsh missing 直接调 `restartOperation` 的 npx restart leg 在旧终态卡也转 `Start`（PR1 独立满足 `web_lifecycle` 既有断言，不依赖 PR2 modal `setBusy`）；② `stopIntent` 增 `pendingHttp`（pre-transition `running`/`unhealthy` 窗口在 HTTP 未完成时保持 S1，HTTP 完成仍 `running`/`unhealthy` 即清回 P5，同时满足“running 点 Stop 同步 S1”与“回 running 清 intent”）与 `priorFailureCleared`（`Retry Stop` 刚点下时掩蔽快照残留旧 `stop_attempt_failed` 使首帧即进 S1，标记清除后新失败仍立即 S2b）；③ `startIntent` 30s 到期只删本地 entry 并重投影顶栏、不额外 `refresh()`（30s notice 与 pending 释放归 `acquirePending` 原 timer 负责，避免与本地快照竞争）。
+  - **slice 列表最小适配与文件清单说明（无新增/删除/改名任何 `test(` 用例，无断言改动）**：T10 卡原允许清单只列了 `instance_actions.test.mjs`/`ui_test.go` 与条件性 `web_lifecycle.test.mjs`，但实施前 grep 发现另有 3 个测试文件按字面量 `sliceStatement("const instanceActionInFlight")` slice 已删除声明，不更新 slice 列表会直接加载即抛错。对这 3 个文件**只改 slice 加载列表**：
+    - `internal/ui/testdata/terminal_status.test.mjs`：删除 `const instanceActionInFlight` slice 行，替换为 `START_STOP_REVEAL_MS`/`STOP_RETRY_UNLOCK_MS`/`START_INTENT_MAX_MS`/`startIntentById` 组合 `const` 与 `buildInstancePhaseContext`/`reconcileInstanceActionPhases` 的**真实源码 slice**（`getInstanceActionModel`/`instanceActionAllowedForId`/`syncPendingButtons`/`stopInstance` 等原有 slice 不变）；`^test(` 行数前后均为 **106**（`TestTerminalStatusChangelogCount` 实测通过）；其余 `stopInstance` banner 3 个用例断言未改一字且全绿。
+    - `internal/ui/testdata/web_delete_autoselect.test.mjs`、`web_ghost_select.test.mjs`：各只删 `sliceStatement(indexSource, "const instanceActionInFlight")` 一行（其按钮 DOM 不在 `els` 中，`projectInstanceActions` 在守卫行提前 return，测试全部原样通过）。Go `diff` 已逐行核对两文件各 `-1` 行、`terminal_status` 净增真实 slice 行。
+    - `internal/ui/testdata/web_lifecycle.test.mjs` 与 `web_lifecycle_test.go` **零 diff**（`web_lifecycle` 44 tests / 38 contract runs 精确保持，`wantContractRuns=38`/`wantTotal=44` 未动）。
+    - `internal/ui/terminal_status_test.go` 仅更新 `TestInstanceActionStateHandling` 上方 9 行 doc comment 使其描述 v2 行为（0 代码/常量/测试逻辑变化，超出 T10 卡单列 `ui_test.go` 之处属系统要求的过时注释同步，已在此登记）。
+  - **测试与主文档**：`instance_actions.test.mjs` 重写为 **32 个**顶层 `test(`（基线 20 个，只增不减；harness 移除 `instance-state-text` stub、加入 `retry-stop-btn`/`instance-pending-notice`，slice 真实 `getInstanceActionModel`/`buildInstancePhaseContext`/`reconcileInstanceActionPhases`/`projectInstanceActions`/`renderInstanceActions`/`syncPendingButtons`/三个 operation 与入口函数，注入 `FakeDate` 与 fake `setTimeout/clearTimeout` 手动推进时钟，零 sleep；覆盖 27,648 组 `ctx`×status 不变量、1999/2000ms 边界、P4 不出 Stop、S1 409 不提前解锁、S2a 旧 HTTP 挂起合并不双 POST 且旧 settle 不提前解锁与释放后发新 POST 两分支、S2b 提前失败与 `Retry Stop` 残留标记、终态优先与强制调用旧 timer 回调失效、Stage 2 取消单 spinner、跨页 starting/stopping 观察、reconcile 幂等不重复 timer、Delete 隔离、焦点与真实 `renderTabs`/`refresh` 链）。`ui_test.go` 仅在文件末尾追加 `TestHeaderButtonBusyAnchors`（未改任何既有 Go 测试断言）。D1（`docs/PRD.md` §7 仅 PR1 条目并明确标注 PR2–PR4 未包含）/D2（§7.1 表头与顶栏 v2 映射）/D4（`docs/ARCHITECTURE.md` §4）/D6（`docs/API.md` §5.9 实例前端小节交叉引用 `### Stop`）/D7（`CHANGELOG.md` Unreleased 一条，写 `Covered by` 测试函数名，不含任何受管计数短语）已同步。
+  - **实际验证命令与结果**（Go 均带 `GOCACHE=/tmp/mw-button-busy-go/gocache TMPDIR=/tmp/mw-button-busy-go/tmp`）：
+    1. `node --test internal/ui/testdata/instance_actions.test.mjs` → **tests 32 / pass 32 / fail 0 / skipped 0**（Node 在 PATH，非 skip）。
+    2. 既有受影响 Node 套件直接预跑：`terminal_status`、`web_lifecycle`、`web_delete_autoselect`、`web_ghost_select`、`sidebar_default_worktree`、`sidebar_wt_rename` 合计 **198 pass / 0 fail**；`web_lifecycle` 单独 `--test-reporter=spec` 核对 **44 tests / 44 pass / 38 `✔ contract:` 行**。
+    3. 聚焦 Go（T10 卡正则 + `TestHeaderButtonBusyAnchors` + `TestTerminalStatusChangelogCount`）→ **ok `myworktree/internal/ui`**（一次通过，21.674s）；文档写入后 `TestResponsiveLayerChangelogCounts`/`TestTerminalStatusChangelogCount`/`TestHeaderButtonBusyAnchors`/`TestWebLifecycleHandling` 单独 `-v` 复核全部 PASS。
+    4. 收尾单包 `go test ./internal/ui -count=1` → **ok `myworktree/internal/ui`**（文档写入前一次 40.965s 绿，文档与 CHANGELOG 写入后终跑一次 **22.897s 绿**）。
+    5. 未跑全仓 `go test ./...`（留 T22 按交付门禁规则决定一次）；未启动浏览器/daemon（留 T21 沙盒登记）。
+  - **提交与隐私**：owner 已授权本地原子提交，PR1 作为一个独立原子提交（实现 + 直接测试 + 对应主文档/CHANGELOG + 本卡记录，含上述 slice 列表与注释必要适配）；提交前完成 §5 隐私扫描（结果见下条）。push 与建 PR 留待全部 PR 完成并经独立 sub-agent 评审 APPROVE 后执行。
 
 ### T11 — PR2：Start modal `Start` 与 DSH missing busy
 
