@@ -1369,23 +1369,36 @@ func TestHelperProcess(t *testing.T) {
 // does only after its SIGTERM disposition is installed.
 func readReady(t *testing.T, ptmx *os.File) {
 	t.Helper()
-	if err := ptmx.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		t.Fatalf("SetReadDeadline: %v", err)
-	}
-	defer ptmx.SetReadDeadline(time.Time{})
-	var seen []byte
-	buf := make([]byte, 64)
-	for !strings.Contains(string(seen), "READY") {
-		n, err := ptmx.Read(buf)
-		if n > 0 {
-			seen = append(seen, buf[:n]...)
+	// darwin PTY masters do not support SetReadDeadline; bound a read goroutine with a timer.
+	done := make(chan error, 1)
+	go func() {
+		var seen []byte
+		buf := make([]byte, 64)
+		for !strings.Contains(string(seen), "READY") {
+			n, err := ptmx.Read(buf)
+			if n > 0 {
+				seen = append(seen, buf[:n]...)
+			}
 			if strings.Contains(string(seen), "READY") {
+				done <- nil
+				return
+			}
+			if err != nil {
+				done <- fmt.Errorf("%w (got %q)", err, seen)
 				return
 			}
 		}
+		done <- nil
+	}()
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	select {
+	case err := <-done:
 		if err != nil {
-			t.Fatalf("waiting for helper READY: %v (got %q)", err, seen)
+			t.Fatalf("waiting for helper READY: %v", err)
 		}
+	case <-timer.C:
+		t.Fatal("timed out after 3s waiting for helper READY")
 	}
 }
 
