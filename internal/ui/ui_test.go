@@ -4181,3 +4181,85 @@ func TestWorktreeButtonBusyAnchors(t *testing.T) {
 		t.Fatal("modal-import-wt must call el.showModal() before awaiting the unmanaged scan")
 	}
 }
+
+// TestMiscButtonBusyAnchors pins static PR4 button-busy-ux anchors on served
+// HTML/CSS/JS: five-selector ::before whitelist plus reduced-motion including
+// .spinner, #btnAIGenerate specificity override after .muted, LLM Test/Save/
+// Cancel ids, replacement-retry-btn id and shortcut aria-busy bindings.
+// Behavioral tests live in testdata/button_busy_ux.test.mjs.
+func TestMiscButtonBusyAnchors(t *testing.T) {
+	bodyText := fetchIndexHTML(t)
+
+	for _, anchor := range []string{
+		`<button type="button" id="llm-test-btn" onclick="testLLMConnection()">Test Connection</button>`,
+		`<button class="primary" id="llm-save-btn" onclick="saveLLMSettings()">Save</button>`,
+		`<button id="llm-cancel-btn" onclick="closeLLMSettingsDialog()">Cancel</button>`,
+		`id="replacement-retry-btn"`,
+		`title="Open Terminal" aria-busy="${String(isTermLoading)}"`,
+		`title="Open Finder" aria-busy="${String(isFinderLoading)}"`,
+	} {
+		if !strings.Contains(bodyText, anchor) {
+			t.Fatalf("GET / missing PR4 anchor %q", anchor)
+		}
+	}
+
+	styleStart := strings.Index(bodyText, "<style>")
+	styleEnd := strings.Index(bodyText, "</style>")
+	style := bodyText[styleStart:styleEnd]
+
+	for _, sel := range []string{
+		`#btnAIGenerate[aria-busy="true"]::before`,
+		`#btnLLMSettings[aria-busy="true"]::before`,
+		`#instance-status-panel button[aria-busy="true"]::before`,
+	} {
+		if strings.Count(style, sel) < 2 {
+			t.Fatalf("GET / expected %q in both base spinner rule and reduced-motion list (found %d)", sel, strings.Count(style, sel))
+		}
+	}
+
+	rmAt := strings.Index(style, "@media (prefers-reduced-motion: reduce)")
+	if rmAt < 0 {
+		t.Fatal("GET / missing prefers-reduced-motion block")
+	}
+	rmEnd := strings.Index(style[rmAt:], "animation: none;")
+	rmBlock := style[rmAt : rmAt+rmEnd]
+	if !strings.Contains(rmBlock, ".spinner,") {
+		t.Fatal("GET / reduced-motion list must include .spinner")
+	}
+
+	mutedAt := strings.Index(style, "#btnAIGenerate.muted {")
+	busyAiAt := strings.Index(style, `#btnAIGenerate[aria-busy="true"] {`)
+	if mutedAt < 0 || busyAiAt < mutedAt {
+		t.Fatal("GET / #btnAIGenerate[aria-busy] override must exist after #btnAIGenerate.muted")
+	}
+	busyAiBody := style[busyAiAt : busyAiAt+strings.Index(style[busyAiAt:], "}")+1]
+	if !strings.Contains(busyAiBody, "opacity: 0.85;") || !strings.Contains(busyAiBody, "cursor: progress;") {
+		t.Fatal("GET / #btnAIGenerate busy override missing opacity/cursor")
+	}
+
+	clean := stripJSComments(bodyText)
+	genStart := strings.Index(clean, "async function generateBranchName(")
+	genEndRel := strings.Index(clean[genStart:], "let llmConfigBusyAction")
+	if genStart < 0 || genEndRel < 0 {
+		t.Fatal("generateBranchName slice boundaries not found")
+	}
+	gen := clean[genStart : genStart+genEndRel]
+	if strings.Contains(gen, "updateAIGenerateButtonState(") {
+		t.Fatal("generateBranchName must not call updateAIGenerateButtonState (extra config GET)")
+	}
+	for _, want := range []string{`runWithButtonBusy("llm-generate", { timeoutMs: 30000`, `"Generating..."`, `btn.setAttribute("aria-busy", String(busyNow))`} {
+		if !strings.Contains(gen, want) {
+			t.Fatalf("generateBranchName missing anchor %q", want)
+		}
+	}
+
+	rtStart := strings.Index(clean, "async function retryReplacementContinuation(")
+	rtEndRel := strings.Index(clean[rtStart:], "function handleReplacementContinuation(")
+	if rtStart < 0 || rtEndRel < 0 {
+		t.Fatal("retryReplacementContinuation slice boundaries not found")
+	}
+	rt := clean[rtStart : rtStart+rtEndRel]
+	if !strings.Contains(rt, `runWithButtonBusy("replacement-retry", { timeoutMs: 0`) || !strings.Contains(rt, "() => refresh()") {
+		t.Fatal("retryReplacementContinuation must wrap single refresh() promise with timeoutMs 0")
+	}
+}

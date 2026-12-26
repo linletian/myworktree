@@ -14,7 +14,7 @@
 | 项 | 当前记录 |
 |---|---|
 | 分支与基线 | `feature/button-busy-ux`，从 `develop` `8ab6755` 切出；切分支前工作树干净 |
-| 当前进展 | 计划/设计提交：`c9237d9`（初始计划）、`e0c18b7`（v2 定稿 + T04 `ui/` 正式设计归档，Phase 0 关闭）。产品切片本地原子提交（尚未 push）：PR1 `bdb8917`（顶栏 v2 纯按钮状态机，T10 DONE）、PR2 `b5b226e`（Start modal `aria-busy` 与 DSH missing busy，T11 DONE）。**PR3（T12 Worktree/Import/Delete/Force delete/tags 铅笔 busy/防重/超时对账）已完成实现、测试与主文档 D1/D5/D6/D7 并全包测试全绿**，随本次 PR3 原子提交落地；T13（PR4）解锁。按 owner 指令，代码全部实现后自调 sub-agent 独立评审修订至 APPROVE，再提交推送并创建到 `develop` 的 PR |
+| 当前进展 | 计划/设计提交：`c9237d9`（初始计划）、`e0c18b7`（v2 定稿 + T04 `ui/` 正式设计归档，Phase 0 关闭）。产品切片本地原子提交（尚未 push）：PR1 `bdb8917`（T10 顶栏 v2 纯按钮状态机）、PR2 `b5b226e`（T11 Start modal/DSH missing）、PR3 `aed7e89`（T12 Worktree/Import/Delete/Force/tags）。**PR4（T13 LLM/Open Terminal `aria-busy`/replacement `Retry`）已完成实现、测试、D1/D3/D5/D6/D7 主文档与 D8 README 核对（0 改动）并全包测试全绿**，随本次 PR4 原子提交落地；T14（PR5）按 O4 永久 `EXCLUDED`，T20–T22 终验与独立 sub-agent 评审随后进行。所有 push 与建 PR 均在独立评审 APPROVE 之后执行 |
 | 本机 FigCraft 状态（已就绪） | owner 确认已安装 App 后定位到内置 CLI：`/Applications/FigCraft.app/Contents/MacOS/figcraft-cli`（不在 `PATH` 中），版本 `figcraft-cli 0.21.0`。本机用户自己的 `FigCraft` GUI 正在运行：所有自动化显式用 `mcp --headless` 或独立 CLI 子命令，不 `--attach`、不干扰该窗口 |
 | 已跑基线验证（起草前评估阶段） | `node --test internal/ui/testdata/instance_actions.test.mjs internal/ui/testdata/web_lifecycle.test.mjs`：64 pass / 0 fail / 0 skip（起草基线 `develop` 上实跑，证明现状测试全绿）。计划文档写完后未重跑代码测试（未改代码） |
 
@@ -46,7 +46,7 @@
 | T10 | PR1：顶栏实例按钮单点投影、busy spinner、`starting/stopping` 交接与主文档 | PR1 | T04（已 DONE） | **DONE**（2026-12-26，测试与主文档全绿） |
 | T11 | PR2：Start modal `Start` 与 DSH missing busy 一致化 | PR2 | T10（已 DONE） | **DONE**（2026-12-26，测试与主文档全绿） |
 | T12 | PR3：Worktree 与模板目录按钮 busy/防重/超时对账 | PR3 | T11（已 DONE） | **DONE**（2026-12-26，测试与主文档全绿） |
-| T13 | PR4：LLM、Open Terminal/Finder 补齐与 replacement `Retry` | PR4 | T12 | PENDING |
+| T13 | PR4：LLM、Open Terminal/Finder 补齐与 replacement `Retry` | PR4 | T12（已 DONE） | **DONE**（2026-12-26，测试与主文档全绿） |
 | T14 | PR5（条件项）：终端 `Refresh & Scroll to Bottom` busy | 条件 | O4 已确认不纳入 | **EXCLUDED**（owner 2026-12-26 确认） |
 | T20 | 主文档、设计真源/PNG、代码与 CHANGELOG 一致性终核（含 D8 README 核对复核） | 终验 | T10、T11、T12、T13 | PENDING |
 | T21 | 独立沙盒真实页面场景验收（或明确 Not verified）与沙盒清理 | 终验 | T10–T13 定向测试绿 | PENDING |
@@ -260,7 +260,7 @@
 
 ### T13 — PR4：LLM、Open Terminal/Finder 与 replacement `Retry`
 
-- **状态**：`PENDING`（依赖 T12）
+- **状态**：`DONE`（2026-12-26 实现与验证完成；随 PR4 独立原子提交落地）
 - **允许文件**：
   - `internal/ui/static/index.html`
   - `internal/ui/testdata/button_busy_ux.test.mjs`（追加）
@@ -275,6 +275,22 @@
   2. `go test ./internal/ui -run '^(TestButtonBusyUXHandling|TestInstanceActionStateHandling|TestUICopyIsEnglishOnly|TestIndexHTMLInlineScriptIsIndented|TestTouchInteractionAnchors|TestResponsiveLayerChangelogCounts|TestTerminalStatusChangelogCount)$' -count=1`
   3. 收尾 `go test ./internal/ui -count=1`。
 - **完成判据**：测试全绿（含两个 CHANGELOG 计数守卫）；D1/D3/D5/D6/D7 与 D8 核对记录齐备；若用户要求提交则独立原子提交 + 隐私扫描。
+
+- **完成记录（2026-12-26，全部实跑）**：
+  - **实现（全部在 `internal/ui/static/index.html`）**：
+    - `generateBranchName`：空 task 先原 `alert` return（零锁）；非空经 `runWithButtonBusy("llm-generate", { timeoutMs: 30000, onChange: syncGenBusy }, ...)` 同步取锁并同步置 `disabled`/`aria-busy="true"`/`"Generating..."`，单个 `signal` 串行传给 `api("/api/llm/config", { signal })` 与 `api("/api/llm/generate", { method: "POST", body: JSON.stringify({ task_description: task }), signal })`（同一 `AbortController` 与同一 30s timer），两者同在原错误前缀 `alert("AI generation failed: " + e.message)` 的 `try/catch` 内；`!cfg.available` 调原 `openLLMSettingsDialog()` 后 return。释放只经 `runWithButtonBusy` token 校验 `finally` + `onChange` 恢复 `disabled=false`/`aria-busy="false"`/`"AI Generate"`，不调 `updateAIGenerateButtonState`、不动 `.muted`。CSS 在 `#btnAIGenerate.muted` 之后加 `#btnAIGenerate:disabled, #btnAIGenerate[aria-busy="true"]`（`opacity:.85; cursor:progress`），`#btnAIGenerate[aria-busy="true"]` 特异性 `(1,1,1)` 压 `.muted`。
+    - LLM Settings：HTML Test/Save/Cancel 加 `id="llm-test-btn"`/`"llm-save-btn"`/`"llm-cancel-btn"`（原标签、`type`、`onclick` 不变），`✕` 类与结构不变经 `document.querySelector("#dialog-llm-settings .modal-close-btn")` 选中。新增模块 `let llmConfigBusyAction = null`（单条 `let` 便于测试 slice）、`refreshLlmConfigButtons`（busy 时四按钮 `disabled=true`，仅 `llmConfigBusyAction` 对应 Test/Save `aria-busy="true"`，其余含 Cancel/✕ `aria-busy="false"`；`_llmBusyCancelBound` 只绑一次 `cancel` 监听按 `loadingActions.has("llm-config")` `preventDefault()`）与 `runLlmConfigBusy`（锁占用早退无副作用；task `finally` 在仍持锁时先清 `llmConfigBusyAction=null` 再由锁 `finally` 释放锁并统一恢复按钮）。`testLLMConnection`/`saveLLMSettings` 原表单字段、PATCH body 键与文案（`Testing...`/`OK! Generated: ...`/`Failed: ...`、Save 成功 `await loadLLMSettingsVisibility(); closeLLMSettingsDialog();` 在 task 内、失败 `Save failed: ...`）全部保留并给 PATCH 与 POST `/test` 传 `signal`；DOM 写入全在持锁 task 内，被拦截的调用不改结果区也不隐藏 `errorDiv`。`closeLLMSettingsDialog` 不设锁内拦截保证 Save 成功关窗。`openLLMSettingsDialog` 已 `open` 早退，`"llm-open-settings"` + 15s 锁给 `#btnLLMSettings` 写 `disabled`/`aria-busy`（`.form-actions` 内自动 spinner），保留原填表/`onLLMProtocolChange()`/失败写 `errorDiv` 后 `showModal()` 流程，锁 `finally` 恢复入口。
+    - Open Terminal/Finder：`shortcuts` 两个 `<span class="wt-action-btn ...">` 只加 `aria-busy="${String(isTermLoading)}"` / `aria-busy="${String(isFinderLoading)}"`；`openTerminal`/`openFinder` 代码 0 改动（10s 手动锁与 `!state.renamingWT` 原样）。`.spinner` 加入唯一 `prefers-reduced-motion` `animation: none` 名单；合并后的基础 `::before` 规则恰含契约五个白名单选择器（无裸 `button[aria-busy]`、无 `.icon-btn`/`.term-ctrl-btn`/`.modal-close-btn`）。
+    - replacement `Retry`：`renderInstanceStatusPanel` 的 `pendingReplacementFor` 分支按钮加 `id="replacement-retry-btn"` 并按 `loadingActions.has("replacement-retry")` 输出 `disabled` 与 `aria-busy`（文字仍 `Retry`）；`retryReplacementContinuation` 锁在飞时返回在飞 promise（不重复执行），否则保留原 `replacementCheckFired = null; cancelReplacementRetry();` 后返回 `runWithButtonBusy("replacement-retry", { timeoutMs: 0, onChange }, () => refresh())`（`onChange` 守卫调 `renderInstanceStatusPanel`），包住同一个既有 `refresh()` promise 不加 abort timer、不改 `refresh` 签名（锚点 `async function refresh() {` 实测仍在）。
+    - 注释锚点纪律：首轮 `TestMiscButtonBusyAnchors` 与 Node 静态测试抓到函数内注释写了 `updateAIGenerateButtonState()` 字面量——改写为纯英文说明性注释（锚点字面量不进注释），源码与测试断言均未放宽。
+  - **测试**：`button_busy_ux.test.mjs` 追加 PR4 **10 个** `test(`（连同 PR2 9 + PR3 13 共 **32 个**）并新建 `createPr4Harness`（slice 真实 `runWithButtonBusy` 与全部 LLM 函数、`renderInstanceStatusPanel`/`retryReplacementContinuation`/`pendingReplacementFor`/`cancelReplacementRetry`/`hideWebPanels`，注入 fake `setTimeout`/`AbortController`/`api` 记录每次 `signal` 与 body，覆盖 30s/15s 手动触发 timer abort、锁内重入、双向互斥、结果/错误不被被拦截调用改写、Save 关窗后按钮复位、恢复零额外 config GET、`.muted` 不动、`replacement-retry` 单 `refresh` promise 与零 timer）。PR3 测试中一条“shortcuts 无 `aria-busy`”的阶段限定断言随 PR4 加 `aria-busy` 更新为校验空闲 shortcuts `aria-busy="false"`，并在 PR4 用例中精确断言 `.loading`/`aria-busy`/`title`/`onclick` 对应关系（非放宽覆盖）。`ui_test.go` 仅在末尾新增 `TestMiscButtonBusyAnchors` 静态锚点（改为精确索引切片 async 函数，未误用 `sliceJSFunction`）；PR2 CSS 测试选择器定位同步适配五选择器逗号块与 reduced-motion 之后的基础块定位（加强为更精确定位，非删断言）。
+  - **D8 README 核对记录（无需改动）**：
+    - 命令 1：`grep -n "Starting\|Stopping\|Starting…\|Stopping…\|AI Generate\|Test Connection\|Restart\|Retry Stop\|Force delete\|Import" README.md README.zh-CN.md` → **0 命中**。
+    - 命令 2（宽词）：`grep -n "Start\|Stop\|Delete\|LLM\|Worktree\|分支\|按钮" README.md README.zh-CN.md` → `README.md` 命中行 25, 52, 56, 60, 162, 298, 310, 313, 314, 366, 405, 411, 420；`README.zh-CN.md` 对应同类中文行（22, 25, 37, 49, 52, 60, 69, 103, 291, 303, 305–307, 323–324, 368, 404）。逐段核对：命中的模板按钮点选/取消（#191，L0 本地选中未变）、Start/list/stop 能力描述、升级与 reasonix 说明、远程 dsh `minRemoteVersion` 版本过低禁用 Start（`updateDshStartAvailability` 能力阻断分支仍 `disabled=true` 且原文案不变）均与 PR4 后行为一致；两份 README 均无顶栏 `Starting…`/`Stopping…` 文字、LLM `AI Generate`/`Test Connection` busy 反馈或 Worktree busy 按钮的既有描述。按 D8“有相关段落才改、无则不强行添加”规则，**`README.md` 与 `README.zh-CN.md` 0 改动**，无中英不同步。
+  - **实际验证结果**（Go 均带隔离 `GOCACHE`/`TMPDIR`）：
+    1. `node --test --test-timeout=10000 internal/ui/testdata/button_busy_ux.test.mjs internal/ui/testdata/instance_actions.test.mjs` → **64 tests / 64 pass / 0 fail / 0 skipped**（`button_busy_ux` 32 + `instance_actions` 32，Node 实跑非 skip）。
+    2. 聚焦 Go（含 `TestButtonBusyUXHandling`、`TestMiscButtonBusyAnchors`、`TestHeaderButtonBusyAnchors`、`TestWorktreeButtonBusyAnchors`、英文/缩进/hover 守卫、两个 CHANGELOG 计数守卫、`TestWebLifecycleHandling`）→ **ok `myworktree/internal/ui`**（12.977s）。
+    3. 收尾单包 `go test ./internal/ui -count=1`：文档/CHANGELOG 写入前 **ok**（40.598s）；全部主文档与 CHANGELOG 写入后终跑 **ok `myworktree/internal/ui`**（42.918s）；`TASK.md` 登记后再对 PR3/PR4 文档换行做修正并复核状态。
 
 ### T14 — PR5（条件项）：终端 `Refresh & Scroll to Bottom`
 

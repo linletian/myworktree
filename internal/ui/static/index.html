@@ -1741,8 +1741,12 @@
             .dsh-loading-spinner,
             .opencode-loading-spinner,
             .web-ring-spin,
+            .spinner,
             #instance-actions button[aria-busy="true"]::before,
-            .form-actions button[aria-busy="true"]::before {
+            .form-actions button[aria-busy="true"]::before,
+            #btnAIGenerate[aria-busy="true"]::before,
+            #btnLLMSettings[aria-busy="true"]::before,
+            #instance-status-panel button[aria-busy="true"]::before {
                 animation: none;
             }
         }
@@ -1789,7 +1793,10 @@
         }
 
         #instance-actions button[aria-busy="true"]::before,
-        .form-actions button[aria-busy="true"]::before {
+        .form-actions button[aria-busy="true"]::before,
+        #btnAIGenerate[aria-busy="true"]::before,
+        #btnLLMSettings[aria-busy="true"]::before,
+        #instance-status-panel button[aria-busy="true"]::before {
             content: "";
             display: inline-block;
             box-sizing: border-box;
@@ -2561,6 +2568,12 @@
                 cursor: pointer;
             }
 
+            #btnAIGenerate:disabled,
+            #btnAIGenerate[aria-busy="true"] {
+                opacity: 0.85;
+                cursor: progress;
+            }
+
             #terminal-controls {
                 position: absolute;
                 top: 20px;
@@ -3061,10 +3074,10 @@
                 <label><input type="checkbox" id="llmReasoningSplit" /> Enable reasoning_split (for providers that support it)</label>
             </div>
             <div class="form-actions">
-                <button type="button" onclick="testLLMConnection()">Test Connection</button>
+                <button type="button" id="llm-test-btn" onclick="testLLMConnection()">Test Connection</button>
                 <span id="llm-test-result" style="font-size:12px;flex:1;"></span>
-                <button onclick="closeLLMSettingsDialog()">Cancel</button>
-                <button class="primary" onclick="saveLLMSettings()">Save</button>
+                <button id="llm-cancel-btn" onclick="closeLLMSettingsDialog()">Cancel</button>
+                <button class="primary" id="llm-save-btn" onclick="saveLLMSettings()">Save</button>
             </div>
         </div>
     </dialog>
@@ -4708,9 +4721,19 @@
         }
 
         async function retryReplacementContinuation() {
+            if (loadingActions.has("replacement-retry")) {
+                const activeRun = buttonBusyRuns.get("replacement-retry");
+                if (activeRun && activeRun.promise) return activeRun.promise;
+                return;
+            }
             replacementCheckFired = null;
             cancelReplacementRetry();
-            return refresh();
+            const onRetryChange = () => {
+                if (typeof renderInstanceStatusPanel === "function") renderInstanceStatusPanel();
+            };
+            // Lock follows the single existing refresh() promise (no new
+            // timeout abort and no change to refresh's signature).
+            return runWithButtonBusy("replacement-retry", { timeoutMs: 0, onChange: onRetryChange }, () => refresh());
         }
 
         // Runs inside refresh() after the single snapshot is applied and
@@ -7873,10 +7896,10 @@
 
                 return `
                 <div class="wt-actions">
-                    <span class="wt-action-btn ${isTermLoading ? 'loading' : ''}" title="Open Terminal" onclick="openTerminal('${escapeHtml(id)}', event)">
+                    <span class="wt-action-btn ${isTermLoading ? 'loading' : ''}" title="Open Terminal" aria-busy="${String(isTermLoading)}" onclick="openTerminal('${escapeHtml(id)}', event)">
                         ${termIcon}
                     </span>
-                    <span class="wt-action-btn ${isFinderLoading ? 'loading' : ''}" title="Open Finder" onclick="openFinder('${escapeHtml(id)}', event)">
+                    <span class="wt-action-btn ${isFinderLoading ? 'loading' : ''}" title="Open Finder" aria-busy="${String(isFinderLoading)}" onclick="openFinder('${escapeHtml(id)}', event)">
                         ${finderIcon}
                     </span>
                 </div>`;
@@ -8293,7 +8316,7 @@
                 panel.innerHTML =
                     '<div class="instance-status-title">Replacement target unavailable</div> ' +
                     '<div class="instance-status-detail">The replacement target is not available yet. The previous instance is kept as a placeholder.</div> ' +
-                    '<button onclick="retryReplacementContinuation()" title="Retry">Retry</button>';
+                    '<button id="replacement-retry-btn" onclick="retryReplacementContinuation()" title="Retry" ' + (loadingActions.has("replacement-retry") ? 'disabled aria-busy="true"' : 'aria-busy="false"') + '>Retry</button>';
                 hideWebPanels();
                 return;
             }
@@ -13944,54 +13967,118 @@
                 alert("Please enter a task description first.");
                 return;
             }
-            // Check if LLM is configured; if not, open settings directly
-            const cfg = await api("/api/llm/config");
-            if (!cfg.available) {
-                openLLMSettingsDialog();
-                return;
-            }
+            if (loadingActions.has("llm-generate") || buttonBusyRuns.has("llm-generate")) return;
             const btn = document.getElementById("btnAIGenerate");
-            btn.disabled = true;
-            btn.textContent = "Generating...";
-            try {
-                const res = await api("/api/llm/generate", {
-                    method: "POST",
-                    body: JSON.stringify({ task_description: task })
+            const syncGenBusy = () => {
+                const busyNow = loadingActions.has("llm-generate");
+                if (!btn) return;
+                btn.disabled = busyNow;
+                btn.setAttribute("aria-busy", String(busyNow));
+                btn.textContent = busyNow ? "Generating..." : "AI Generate";
+            };
+            // One 30s lock and AbortController covers both the config preflight
+            // GET and the generate POST serially. On release restore the button
+            // attributes directly without issuing an extra config GET.
+            return runWithButtonBusy("llm-generate", { timeoutMs: 30000, onChange: syncGenBusy }, async ({ signal }) => {
+                try {
+                    const cfg = await api("/api/llm/config", { signal });
+                    if (!cfg.available) {
+                        openLLMSettingsDialog();
+                        return;
+                    }
+                    const res = await api("/api/llm/generate", {
+                        method: "POST",
+                        body: JSON.stringify({ task_description: task }),
+                        signal
+                    });
+                    document.getElementById("wtBranchName").value = res.branch_name;
+                    document.getElementById("wtBranchPreview").textContent = "Preview: " + res.branch_name;
+                } catch (e) {
+                    alert("AI generation failed: " + e.message);
+                }
+            });
+        }
+
+        // Shared Test/Save source for the "llm-config" mutual-exclusion lock.
+        let llmConfigBusyAction = null;
+
+        function refreshLlmConfigButtons() {
+            const busy = loadingActions.has("llm-config");
+            const dialog = document.getElementById("dialog-llm-settings");
+            if (dialog && typeof dialog.addEventListener === "function" && !dialog._llmBusyCancelBound) {
+                dialog._llmBusyCancelBound = true;
+                dialog.addEventListener("cancel", (ev) => {
+                    if (loadingActions.has("llm-config") && ev && typeof ev.preventDefault === "function") {
+                        ev.preventDefault();
+                    }
                 });
-                document.getElementById("wtBranchName").value = res.branch_name;
-                document.getElementById("wtBranchPreview").textContent = "Preview: " + res.branch_name;
-            } catch (e) {
-                alert("AI generation failed: " + e.message);
-            } finally {
-                btn.disabled = false;
-                btn.textContent = "AI Generate";
             }
+            const testBtn = document.getElementById("llm-test-btn");
+            const saveBtn = document.getElementById("llm-save-btn");
+            const cancelBtn = document.getElementById("llm-cancel-btn");
+            const closeBtn = (typeof document.querySelector === "function")
+                ? document.querySelector("#dialog-llm-settings .modal-close-btn") : null;
+            for (const [btn, src] of [[testBtn, "test"], [saveBtn, "save"]]) {
+                if (!btn) continue;
+                btn.disabled = busy;
+                btn.setAttribute("aria-busy", String(!!(busy && llmConfigBusyAction === src)));
+            }
+            for (const btn of [cancelBtn, closeBtn]) {
+                if (!btn) continue;
+                btn.disabled = busy;
+                btn.setAttribute("aria-busy", "false");
+            }
+        }
+
+        function runLlmConfigBusy(source, task) {
+            if (loadingActions.has("llm-config") || buttonBusyRuns.has("llm-config")) return;
+            llmConfigBusyAction = source;
+            return runWithButtonBusy("llm-config", {
+                timeoutMs: 30000,
+                onChange: refreshLlmConfigButtons,
+            }, async (ctx) => {
+                try {
+                    return await task(ctx);
+                } finally {
+                    if (loadingActions.has("llm-config")) llmConfigBusyAction = null;
+                }
+            });
         }
 
         // Open the LLM Settings dialog.
         async function openLLMSettingsDialog() {
             const dialog = document.getElementById("dialog-llm-settings");
-            const errorDiv = document.getElementById("llm-settings-error");
-            errorDiv.style.display = "none";
-            try {
-                const cfg = await api("/api/llm/config");
-                document.getElementById("llmProtocol").value = cfg.protocol || "openai";
-                document.getElementById("llmAPIAddress").value = cfg.api_address || "";
-                document.getElementById("llmModel").value = cfg.model || "";
-                document.getElementById("llmAPIKey").value = "";
-                document.getElementById("llmReasoningSplit").checked = cfg.reasoning_split || false;
-                const maskedEl = document.getElementById("llm-api-key-masked");
-                if (cfg.api_key_masked) {
-                    maskedEl.textContent = "Current: " + cfg.api_key_masked;
-                } else {
-                    maskedEl.textContent = "";
+            if ((dialog && dialog.open) || loadingActions.has("llm-open-settings") || buttonBusyRuns.has("llm-open-settings")) return;
+            const entryBtn = document.getElementById("btnLLMSettings");
+            const syncEntryBusy = () => {
+                const busyNow = loadingActions.has("llm-open-settings");
+                if (!entryBtn) return;
+                entryBtn.disabled = busyNow;
+                entryBtn.setAttribute("aria-busy", String(busyNow));
+            };
+            await runWithButtonBusy("llm-open-settings", { timeoutMs: 15000, onChange: syncEntryBusy }, async ({ signal }) => {
+                const errorDiv = document.getElementById("llm-settings-error");
+                errorDiv.style.display = "none";
+                try {
+                    const cfg = await api("/api/llm/config", { signal });
+                    document.getElementById("llmProtocol").value = cfg.protocol || "openai";
+                    document.getElementById("llmAPIAddress").value = cfg.api_address || "";
+                    document.getElementById("llmModel").value = cfg.model || "";
+                    document.getElementById("llmAPIKey").value = "";
+                    document.getElementById("llmReasoningSplit").checked = cfg.reasoning_split || false;
+                    const maskedEl = document.getElementById("llm-api-key-masked");
+                    if (cfg.api_key_masked) {
+                        maskedEl.textContent = "Current: " + cfg.api_key_masked;
+                    } else {
+                        maskedEl.textContent = "";
+                    }
+                    onLLMProtocolChange();
+                } catch (e) {
+                    errorDiv.textContent = "Failed to load config: " + e.message;
+                    errorDiv.style.display = "block";
                 }
-                onLLMProtocolChange();
-            } catch (e) {
-                errorDiv.textContent = "Failed to load config: " + e.message;
-                errorDiv.style.display = "block";
-            }
-            dialog.showModal();
+                dialog.showModal();
+            });
         }
 
         // Close the LLM Settings dialog.
@@ -14011,50 +14098,56 @@
 
         // Save LLM settings.
         async function saveLLMSettings() {
-            const protocol = document.getElementById("llmProtocol").value;
-            const apiKey = document.getElementById("llmAPIKey").value.trim();
-            const apiAddress = document.getElementById("llmAPIAddress").value.trim();
-            const model = document.getElementById("llmModel").value.trim();
-            const reasoningSplit = document.getElementById("llmReasoningSplit").checked;
-            const errorDiv = document.getElementById("llm-settings-error");
-            errorDiv.style.display = "none";
-            try {
-                await api("/api/llm/config", {
-                    method: "PATCH",
-                    body: JSON.stringify({ protocol, api_key: apiKey, api_address: apiAddress, model, reasoning_split: reasoningSplit })
-                });
-                // Update the LLM settings button visibility
-                await loadLLMSettingsVisibility();
-                closeLLMSettingsDialog();
-            } catch (e) {
-                errorDiv.textContent = "Save failed: " + e.message;
-                errorDiv.style.display = "block";
-            }
-        }
-
-        // Test the LLM connection.
-        async function testLLMConnection() {
-            const resultEl = document.getElementById("llm-test-result");
-            resultEl.textContent = "Testing...";
-            resultEl.style.color = "var(--text-muted)";
-            try {
-                // First save current config
+            return runLlmConfigBusy("save", async ({ signal }) => {
                 const protocol = document.getElementById("llmProtocol").value;
                 const apiKey = document.getElementById("llmAPIKey").value.trim();
                 const apiAddress = document.getElementById("llmAPIAddress").value.trim();
                 const model = document.getElementById("llmModel").value.trim();
                 const reasoningSplit = document.getElementById("llmReasoningSplit").checked;
-                await api("/api/llm/config", {
-                    method: "PATCH",
-                    body: JSON.stringify({ protocol, api_key: apiKey, api_address: apiAddress, model, reasoning_split: reasoningSplit })
-                });
-                const res = await api("/api/llm/test", { method: "POST" });
-                resultEl.textContent = "OK! Generated: " + res.branch_name;
-                resultEl.style.color = "var(--additions)";
-            } catch (e) {
-                resultEl.textContent = "Failed: " + e.message;
-                resultEl.style.color = "var(--danger-text)";
-            }
+                const errorDiv = document.getElementById("llm-settings-error");
+                errorDiv.style.display = "none";
+                try {
+                    await api("/api/llm/config", {
+                        method: "PATCH",
+                        body: JSON.stringify({ protocol, api_key: apiKey, api_address: apiAddress, model, reasoning_split: reasoningSplit }),
+                        signal
+                    });
+                    // Update the LLM settings button visibility
+                    await loadLLMSettingsVisibility();
+                    closeLLMSettingsDialog();
+                } catch (e) {
+                    errorDiv.textContent = "Save failed: " + e.message;
+                    errorDiv.style.display = "block";
+                }
+            });
+        }
+
+        // Test the LLM connection.
+        async function testLLMConnection() {
+            return runLlmConfigBusy("test", async ({ signal }) => {
+                const resultEl = document.getElementById("llm-test-result");
+                resultEl.textContent = "Testing...";
+                resultEl.style.color = "var(--text-muted)";
+                try {
+                    // First save current config
+                    const protocol = document.getElementById("llmProtocol").value;
+                    const apiKey = document.getElementById("llmAPIKey").value.trim();
+                    const apiAddress = document.getElementById("llmAPIAddress").value.trim();
+                    const model = document.getElementById("llmModel").value.trim();
+                    const reasoningSplit = document.getElementById("llmReasoningSplit").checked;
+                    await api("/api/llm/config", {
+                        method: "PATCH",
+                        body: JSON.stringify({ protocol, api_key: apiKey, api_address: apiAddress, model, reasoning_split: reasoningSplit }),
+                        signal
+                    });
+                    const res = await api("/api/llm/test", { method: "POST", signal });
+                    resultEl.textContent = "OK! Generated: " + res.branch_name;
+                    resultEl.style.color = "var(--additions)";
+                } catch (e) {
+                    resultEl.textContent = "Failed: " + e.message;
+                    resultEl.style.color = "var(--danger-text)";
+                }
+            });
         }
 
         // Load and update the LLM Settings button visibility and AI Generate button state.

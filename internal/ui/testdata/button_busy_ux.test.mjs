@@ -150,10 +150,13 @@ function createModalHarness({ remote = false, activeTab = "dsh-web", fetchDshCap
 }
 
 test("PR2 CSS anchors: form-actions busy spinner in base and reduced-motion lists, busy opacity .85 over .55", () => {
-  const baseAt = styleBlock.indexOf(".form-actions button[aria-busy=\"true\"]::before {");
-  assert.ok(baseAt >= 0, "base ::before spinner block includes .form-actions selector");
-  const baseRule = styleBlock.slice(styleBlock.lastIndexOf("}", baseAt) + 1, styleBlock.indexOf("}", baseAt) + 1);
-  assert.ok(baseRule.includes("#instance-actions button[aria-busy=\"true\"]::before,"), "header and form-actions selectors merged in one rule block");
+  const disabledBusyAnchor = styleBlock.indexOf('#instance-actions button:disabled[aria-busy="true"] {');
+  const formSel = '.form-actions button[aria-busy="true"]::before';
+  const baseAt = styleBlock.indexOf(formSel, disabledBusyAnchor);
+  assert.ok(disabledBusyAnchor >= 0 && baseAt > disabledBusyAnchor, "base ::before spinner block includes .form-actions selector after disabled rules");
+  const baseStart = styleBlock.lastIndexOf("}", baseAt) + 1;
+  const baseRule = styleBlock.slice(baseStart, styleBlock.indexOf("}", baseAt) + 1);
+  assert.ok(baseRule.includes('#instance-actions button[aria-busy="true"]::before,'), "header and form-actions selectors merged in one rule block");
 
   const rmAt = styleBlock.indexOf("@media (prefers-reduced-motion: reduce)");
   const rmEnd = styleBlock.indexOf("}", styleBlock.indexOf("animation: none", rmAt));
@@ -529,6 +532,7 @@ function makeWtNode(tag = "div") {
   };
   el.setAttribute = (k, v) => { el._attrs[k] = String(v); };
   el.getAttribute = (k) => (k in el._attrs ? el._attrs[k] : null);
+  el.removeAttribute = (k) => { delete el._attrs[k]; };
   el.addEventListener = (type, fn) => {
     (el._listeners[type] || (el._listeners[type] = [])).push(fn);
   };
@@ -1128,8 +1132,8 @@ test("renderSidebar row tail swaps to 12px spinner in 18px aria-busy box on acti
   h.api.renderSidebar();
   assert.ok(h.wtList.innerHTML.includes('onclick="deleteWorktree(\'w1\', event)"'), "idle delete control restored after lock release");
 
-  // PR3 non-goal: Open Terminal/Finder span templates untouched (no aria-busy added in PR3).
-  assert.ok(!h.wtList.innerHTML.includes('class="wt-action-btn') || !/class="wt-action-btn[^"]*"[^>]*aria-busy/.test(h.wtList.innerHTML), "shortcut wt-action-btn spans carry no aria-busy in PR3");
+  // PR4 adds aria-busy to shortcut spans; idle shortcuts report aria-busy="false" here.
+  assert.ok(h.wtList.innerHTML.includes('aria-busy="false"'), "idle shortcut spans report aria-busy=false");
 });
 
 test("deleteWorktree guards, per-id lock, renamingWT repaint guard, dirty routing after unlock, ignored_destroyed alert and timeout reconcile", async () => {
@@ -1303,4 +1307,637 @@ test("openTagsDir pencil busy: tags-open lock, loading class + aria-busy, .spinn
   assert.equal(hTo.tagsBtn.innerHTML, PENCIL_SVG, "pencil restored after 10s timeout abort");
   assert.equal(hTo.tagsBtn.classList.contains("loading"), false);
   assert.equal(hTo.tagsBtn.getAttribute("aria-busy"), "false");
+});
+
+// --- PR4 LLM / shortcuts / replacement Retry harness -------------------------
+
+function createPr4Harness(options = {}) {
+  const byId = {};
+  const addBtn = (id, text, onclick) => {
+    const b = makeWtNode("button");
+    b.id = id;
+    b.textContent = text;
+    b.setAttribute("onclick", onclick || "");
+    byId[id] = b;
+    return b;
+  };
+  const addEl = (id, tag) => {
+    const e = makeWtNode(tag || "div");
+    e.id = id;
+    byId[id] = e;
+    return e;
+  };
+
+  const wtTask = addEl("wtTask"); wtTask.value = options.task !== undefined ? options.task : "fix login race";
+  const wtBranchName = addEl("wtBranchName"); wtBranchName.value = "";
+  const wtBranchPreview = addEl("wtBranchPreview"); wtBranchPreview.textContent = "Branch name preview";
+  const btnAIGenerate = addBtn("btnAIGenerate", "AI Generate", "generateBranchName()");
+  if (options.muted) btnAIGenerate.classList.add("muted");
+  const btnLLMSettings = addBtn("btnLLMSettings", "LLM Settings", "openLLMSettingsDialog()");
+  btnLLMSettings.style.display = "inline-block";
+
+  const llmDlg = addEl("dialog-llm-settings", "dialog");
+  llmDlg.open = options.dialogOpen === undefined ? true : options.dialogOpen;
+  let llmCloseCalls = 0;
+  const origLlmClose = llmDlg.close;
+  llmDlg.close = function () { llmCloseCalls++; origLlmClose.call(this); };
+  const llmTestBtn = addBtn("llm-test-btn", "Test Connection", "testLLMConnection()");
+  const llmSaveBtn = addBtn("llm-save-btn", "Save", "saveLLMSettings()");
+  const llmCancelBtn = addBtn("llm-cancel-btn", "Cancel", "closeLLMSettingsDialog()");
+  const llmCloseBtn = makeWtNode("button");
+  llmCloseBtn.className = "modal-close-btn";
+  llmCloseBtn.setAttribute("onclick", "closeLLMSettingsDialog()");
+
+  const llmError = addEl("llm-settings-error"); llmError.style.display = "none"; llmError.textContent = "";
+  const llmResult = addEl("llm-test-result"); llmResult.textContent = ""; llmResult.style.color = "";
+  const llmProtocol = addEl("llmProtocol"); llmProtocol.value = "openai";
+  const llmAPIAddress = addEl("llmAPIAddress"); llmAPIAddress.value = "https://api.example.invalid/v1";
+  const llmModel = addEl("llmModel"); llmModel.value = "demo-model";
+  const llmAPIKey = addEl("llmAPIKey"); llmAPIKey.value = "   ";
+  const llmReasoningSplit = addEl("llmReasoningSplit"); llmReasoningSplit.checked = false;
+  addEl("llm-api-key-masked");
+  addEl("llm-model-hint");
+
+  addEl("opencode-panel").hidden = true;
+  addEl("dsh-panel").hidden = true;
+  const workspace = addEl("workspace");
+  workspace.firstChild = null;
+  workspace.insertBefore = (node) => { byId[node.id] = node; return node; };
+  const panel = addEl("instance-status-panel");
+  panel.hidden = true;
+
+  const document = {
+    getElementById: (id) => byId[id] || null,
+    createElement: (tag) => makeWtNode(tag),
+    querySelector: (sel) => (sel === "#dialog-llm-settings .modal-close-btn" ? llmCloseBtn : null),
+    querySelectorAll: () => [],
+  };
+  const state = {
+    activeInst: null,
+    instances: [],
+    replacements: {},
+    renamingWT: null,
+  };
+
+  let nextTimerID = 1;
+  const timers = new Map();
+  const fakeSetTimeout = (fn, ms = 0) => { const id = nextTimerID++; timers.set(id, { id, fn, ms }); return id; };
+  const fakeClearTimeout = (id) => { timers.delete(id); };
+
+  const apiCalls = [];
+  const alerts = [];
+  const api = (path, opts = {}) => {
+    apiCalls.push({
+      path,
+      method: opts.method || "GET",
+      body: opts.body ? JSON.parse(opts.body) : undefined,
+      signal: opts.signal,
+    });
+    return (options.apiImpl || (() => Promise.resolve({ available: true, is_secure: true })))(path, opts);
+  };
+  let refreshCalls = 0;
+  const refresh = () => {
+    refreshCalls++;
+    return options.refreshImpl ? options.refreshImpl() : Promise.resolve();
+  };
+  const isRemoteAccess = () => !!options.remote;
+  const onLLMProtocolSpy = () => {};
+
+  const factory = new Function(
+    "document", "state", "window", "api", "alert", "refresh", "isRemoteAccess",
+    "AbortController", "setTimeout", "clearTimeout", "clearInterval", "console",
+    `
+    ${sliceStatement(script, "let loadingActions")}
+    ${sliceStatement(script, "const buttonBusyRuns")}
+    ${sliceStatement(script, "const WEB_UI_KINDS")}
+    ${sliceStatement(script, "let llmConfigBusyAction")}
+    let replacementCheckFired = null;
+    let replacementRetry = null;
+    let lifecycleElapsedTimer = null;
+    ${sliceBlock(script, "function runWithButtonBusy(")}
+    ${sliceBlock(script, "function cancelReplacementRetry(")}
+    ${sliceBlock(script, "function pendingReplacementFor(")}
+    ${sliceBlock(script, "function hideWebPanels(")}
+    ${sliceBlock(script, "function renderInstanceStatusPanel(")}
+    ${sliceBlock(script, "async function retryReplacementContinuation(")}
+    ${sliceBlock(script, "async function generateBranchName(")}
+    ${sliceBlock(script, "function refreshLlmConfigButtons(")}
+    ${sliceBlock(script, "function runLlmConfigBusy(")}
+    ${sliceBlock(script, "async function openLLMSettingsDialog(")}
+    ${sliceBlock(script, "function closeLLMSettingsDialog(")}
+    ${sliceBlock(script, "function onLLMProtocolChange(")}
+    ${sliceBlock(script, "async function saveLLMSettings(")}
+    ${sliceBlock(script, "async function testLLMConnection(")}
+    ${sliceBlock(script, "async function loadLLMSettingsVisibility(")}
+    ${sliceBlock(script, "function updateLLMSettingsButtonVisibility(")}
+    ${sliceBlock(script, "function updateAIGenerateButtonVisual(")}
+    return {
+      runWithButtonBusy, loadingActions, buttonBusyRuns,
+      generateBranchName, refreshLlmConfigButtons, runLlmConfigBusy,
+      openLLMSettingsDialog, closeLLMSettingsDialog, saveLLMSettings, testLLMConnection,
+      loadLLMSettingsVisibility, updateAIGenerateButtonVisual, retryReplacementContinuation,
+      renderInstanceStatusPanel,
+      _llmConfigBusyAction() { return llmConfigBusyAction; },
+      _replacementCheckFired() { return replacementCheckFired; },
+    };
+    `,
+  );
+  const apiObj = factory(
+    document, state, {}, api, (m) => alerts.push(String(m)), refresh, isRemoteAccess,
+    AbortController, fakeSetTimeout, fakeClearTimeout, () => {}, { error() {}, log() {} },
+  );
+  return {
+    api: apiObj, byId, document, state, apiCalls, alerts, timers,
+    wtTask, wtBranchName, wtBranchPreview, btnAIGenerate, btnLLMSettings,
+    llmDlg, llmTestBtn, llmSaveBtn, llmCancelBtn, llmCloseBtn, llmError, llmResult,
+    llmProtocol, llmAPIAddress, llmModel, llmAPIKey, llmReasoningSplit, panel,
+    fireTimerByDelay: (ms) => {
+      const hit = [...timers.values()].find((t) => t.ms === ms);
+      if (!hit) throw new Error("no fake timer with ms=" + ms);
+      timers.delete(hit.id);
+      hit.fn();
+    },
+    get refreshCalls() { return refreshCalls; },
+    get llmCloseCalls() { return llmCloseCalls; },
+  };
+}
+
+function replacementRetryTag(h) {
+  const m = h.panel.innerHTML.match(/<button id="replacement-retry-btn"[^>]*>Retry<\/button>/);
+  assert.ok(m, `replacement-retry-btn tag present in panel HTML: ${h.panel.innerHTML}`);
+  return m[0];
+}
+
+// --- PR4 tests -----------------------------------------------------------------
+
+test("PR4 static CSS/HTML/source anchors: 5-selector ::before list, reduced-motion .spinner + ::before, .muted specificity, LLM ids and no extra GET in generateBranchName", () => {
+  const ALLOWED = [
+    '#instance-actions button[aria-busy="true"]::before',
+    '.form-actions button[aria-busy="true"]::before',
+    '#btnAIGenerate[aria-busy="true"]::before',
+    '#btnLLMSettings[aria-busy="true"]::before',
+    '#instance-status-panel button[aria-busy="true"]::before',
+  ];
+  const disabledRuleAt = styleBlock.indexOf('#instance-actions button:disabled[aria-busy="true"]');
+  const firstSelAt = styleBlock.indexOf(ALLOWED[0], disabledRuleAt);
+  assert.ok(disabledRuleAt >= 0 && firstSelAt > disabledRuleAt, "base ::before block located after disabled rules (not reduced-motion)");
+  const openBraceAt = styleBlock.indexOf("{", firstSelAt);
+  const baseSelHeader = styleBlock.slice(firstSelAt, openBraceAt);
+  for (const sel of ALLOWED) assert.ok(baseSelHeader.includes(sel), `base ::before selector block includes ${sel}`);
+  const baseRule = styleBlock.slice(firstSelAt, styleBlock.indexOf("}", openBraceAt) + 1);
+  assert.ok(baseRule.includes("width: 12px") && baseRule.includes("margin-right: 6px"), "merged spinner params intact");
+
+  const rmAt = styleBlock.indexOf("@media (prefers-reduced-motion: reduce)");
+  const rmInnerStart = styleBlock.indexOf("{", rmAt) + 1;
+  const rmInnerRuleOpen = styleBlock.indexOf("{", rmInnerStart);
+  const rmSelHeader = styleBlock.slice(rmInnerStart, rmInnerRuleOpen);
+  for (const sel of ALLOWED) assert.ok(rmSelHeader.includes(sel), `reduced-motion selector list includes ${sel}`);
+  assert.ok(rmSelHeader.split(",").map((s) => s.trim()).includes(".spinner"), "reduced-motion list includes .spinner");
+
+  const mutedAt = styleBlock.indexOf("#btnAIGenerate.muted {");
+  const busyAiAt = styleBlock.indexOf("#btnAIGenerate[aria-busy=\"true\"] {");
+  assert.ok(mutedAt >= 0 && busyAiAt > mutedAt, "AI Generate busy override rule placed after .muted rule");
+  const aiPairAt = styleBlock.lastIndexOf("#btnAIGenerate:disabled", busyAiAt);
+  const aiPairBlock = styleBlock.slice(aiPairAt, styleBlock.indexOf("}", busyAiAt) + 1);
+  assert.ok(aiPairAt > mutedAt && aiPairBlock.includes("#btnAIGenerate[aria-busy=\"true\"]"), "busy/disabled AI Generate selector pair present after .muted");
+  const busyAiBody = styleBlock.slice(busyAiAt, styleBlock.indexOf("}", busyAiAt) + 1);
+  assert.ok(busyAiBody.includes("opacity: 0.85;") && busyAiBody.includes("cursor: progress;"), "AI Generate busy opacity/cursor override present");
+
+  assert.ok(indexSource.includes('<button type="button" id="llm-test-btn" onclick="testLLMConnection()">Test Connection</button>'));
+  assert.ok(indexSource.includes('<button class="primary" id="llm-save-btn" onclick="saveLLMSettings()">Save</button>'));
+  assert.ok(indexSource.includes('<button id="llm-cancel-btn" onclick="closeLLMSettingsDialog()">Cancel</button>'));
+  assert.ok(indexSource.includes('id="llm-settings"') || indexSource.includes('id="dialog-llm-settings"'));
+
+  const genSrc = sliceBlock(script, "async function generateBranchName(");
+  assert.ok(!genSrc.includes("updateAIGenerateButtonState("), "generateBranchName must not call updateAIGenerateButtonState (extra GET)");
+  assert.ok(!genSrc.includes('classList.add("muted")') && !genSrc.includes('classList.remove("muted")'), "generateBranchName does not mutate .muted mechanism");
+  assert.ok(script.includes("async function refresh() {"), "refresh() signature unchanged (no params added)");
+
+  const tplEditTest = sliceBlock(script, "function updateAIGenerateButtonState(");
+  assert.ok(tplEditTest.includes("/api/llm/config"), "updateAIGenerateButtonState kept for existing callers like openModal create-wt");
+  assert.ok(sliceBlock(script, "async function openModal(").includes("updateAIGenerateButtonState()"), "openModal modal-create-wt still calls updateAIGenerateButtonState");
+});
+
+test("AI Generate: empty task alerts before lock with zero busy/API; lock starts before config GET and covers generate with ONE shared signal, restores without extra GET or .muted change", async () => {
+  const emptyH = createPr4Harness({ task: "   " });
+  await emptyH.api.generateBranchName();
+  assert.deepEqual(emptyH.alerts, ["Please enter a task description first."]);
+  assert.equal(emptyH.apiCalls.length, 0);
+  assert.equal(emptyH.api.loadingActions.has("llm-generate"), false);
+
+  const cfgD = deferred();
+  const genD = deferred();
+  const h = createPr4Harness({
+    muted: true,
+    apiImpl: (path) => {
+      if (path === "/api/llm/config") return cfgD.promise;
+      if (path === "/api/llm/generate") return genD.promise;
+      return Promise.resolve({});
+    },
+  });
+  const p = h.api.generateBranchName();
+  // Preflight config GET still in flight, yet button is already busy with spinner + Generating... text.
+  assert.equal(h.btnAIGenerate.disabled, true, "AI Generate disabled before config GET resolves");
+  assert.equal(h.btnAIGenerate.textContent, "Generating...");
+  assert.equal(h.btnAIGenerate.getAttribute("aria-busy"), "true", "aria-busy true during config preflight (beats .muted)");
+  assert.equal(h.api.loadingActions.has("llm-generate"), true);
+  assert.equal(h.apiCalls.length, 1);
+  assert.equal(h.apiCalls[0].path, "/api/llm/config");
+  assert.equal(h.apiCalls[0].method, "GET");
+  assert.ok(h.apiCalls[0].signal, "config GET carries signal");
+  const timerCountAtStart = h.timers.size;
+
+  await h.api.generateBranchName(); // reentry during preflight ignored
+  assert.equal(h.apiCalls.length, 1, "reentry during config preflight sends zero extra requests");
+
+  cfgD.resolve({ available: true });
+  await settle(5);
+  assert.equal(h.apiCalls.length, 2);
+  assert.equal(h.apiCalls[1].path, "/api/llm/generate");
+  assert.equal(h.apiCalls[1].method, "POST");
+  assert.deepEqual(h.apiCalls[1].body, { task_description: "fix login race" }, "generate body unchanged");
+  assert.equal(h.apiCalls[1].signal, h.apiCalls[0].signal, "config and generate share ONE AbortController signal");
+  assert.equal(h.timers.size, timerCountAtStart, "no second timeout timer added for generate stage (one 30s total budget)");
+  assert.equal(h.btnAIGenerate.getAttribute("aria-busy"), "true", "still busy during generate POST");
+  assert.equal(h.btnAIGenerate.textContent, "Generating...");
+
+  await h.api.generateBranchName(); // reentry during generate ignored
+  assert.equal(h.apiCalls.filter((c) => c.path === "/api/llm/generate").length, 1);
+
+  genD.resolve({ branch_name: "feat-login-race" });
+  await p;
+  assert.equal(h.wtBranchName.value, "feat-login-race");
+  assert.equal(h.wtBranchPreview.textContent, "Preview: feat-login-race");
+  assert.equal(h.btnAIGenerate.disabled, false);
+  assert.equal(h.btnAIGenerate.getAttribute("aria-busy"), "false");
+  assert.equal(h.btnAIGenerate.textContent, "AI Generate");
+  assert.equal(h.btnAIGenerate.classList.contains("muted"), true, ".muted class left untouched by generateBranchName");
+  assert.equal(h.apiCalls.filter((c) => c.path === "/api/llm/config").length, 1, "restore did NOT issue an extra /api/llm/config GET");
+  assert.equal(h.timers.size, 0, "30s timer cleared on completion");
+  assert.equal(h.api.loadingActions.has("llm-generate"), false);
+});
+
+test("AI Generate unavailable config opens LLM Settings via its own entry lock; config/generate failure alerts original message and unlocks", async () => {
+  const hOpen = createPr4Harness({
+    apiImpl: (path) => {
+      if (path === "/api/llm/config") return Promise.resolve({ available: false, protocol: "openai" });
+      return Promise.resolve({});
+    },
+  });
+  await hOpen.api.generateBranchName();
+  await settle(10);
+  assert.equal(hOpen.llmDlg.open, true, "unavailable config opens LLM Settings dialog");
+  assert.equal(hOpen.api.loadingActions.has("llm-generate"), false, "llm-generate lock released");
+  assert.equal(hOpen.api.loadingActions.has("llm-open-settings"), false, "llm-open-settings lock released after config fill");
+  assert.equal(hOpen.btnAIGenerate.textContent, "AI Generate");
+  assert.equal(hOpen.btnAIGenerate.disabled, false);
+  assert.equal(hOpen.alerts.length, 0);
+
+  const hFail = createPr4Harness({
+    apiImpl: (path) => {
+      if (path === "/api/llm/config") return Promise.reject(new Error("config preflight failed"));
+      return Promise.resolve({});
+    },
+  });
+  await hFail.api.generateBranchName();
+  assert.deepEqual(hFail.alerts, ["AI generation failed: config preflight failed"], "config failure caught with original alert prefix");
+  assert.equal(hFail.btnAIGenerate.disabled, false);
+  assert.equal(hFail.btnAIGenerate.getAttribute("aria-busy"), "false");
+  assert.equal(hFail.btnAIGenerate.textContent, "AI Generate");
+
+  const hGenFail = createPr4Harness({
+    apiImpl: (path) => {
+      if (path === "/api/llm/config") return Promise.resolve({ available: true });
+      if (path === "/api/llm/generate") return Promise.reject(new Error("model error"));
+      return Promise.resolve({});
+    },
+  });
+  await hGenFail.api.generateBranchName();
+  assert.deepEqual(hGenFail.alerts, ["AI generation failed: model error"]);
+  assert.equal(hGenFail.btnAIGenerate.disabled, false);
+  assert.equal(hGenFail.api.loadingActions.size, 0);
+});
+
+test("AI Generate single 30s budget aborts config preflight or generate POST and unlocks cleanly", async () => {
+  // Abort during config preflight.
+  const hCfg = createPr4Harness({
+    apiImpl: (path, opts) => new Promise((_, rej) => {
+      opts.signal.addEventListener("abort", () => rej(Object.assign(new Error("aborted"), { name: "AbortError" })));
+    }),
+  });
+  const pCfg = hCfg.api.generateBranchName();
+  assert.equal([...hCfg.timers.values()].filter((t) => t.ms === 30000).length, 1, "exactly one 30s timer for llm-generate");
+  hCfg.fireTimerByDelay(30000);
+  await pCfg;
+  assert.equal(hCfg.alerts.length, 1);
+  assert.ok(hCfg.alerts[0].startsWith("AI generation failed: "));
+  assert.equal(hCfg.btnAIGenerate.disabled, false);
+  assert.equal(hCfg.btnAIGenerate.getAttribute("aria-busy"), "false");
+
+  // Abort during generate POST after fast config preflight.
+  const hGen = createPr4Harness({
+    apiImpl: (path, opts) => {
+      if (path === "/api/llm/config") return Promise.resolve({ available: true });
+      return new Promise((_, rej) => {
+        opts.signal.addEventListener("abort", () => rej(Object.assign(new Error("aborted"), { name: "AbortError" })));
+      });
+    },
+  });
+  const pGen = hGen.api.generateBranchName();
+  await settle(5);
+  assert.equal(hGen.apiCalls.length, 2);
+  assert.equal([...hGen.timers.values()].filter((t) => t.ms === 30000).length, 1, "still one shared 30s timer during generate stage");
+  hGen.fireTimerByDelay(30000);
+  await pGen;
+  assert.equal(hGen.alerts.length, 1);
+  assert.equal(hGen.btnAIGenerate.disabled, false);
+  assert.equal(hGen.btnAIGenerate.textContent, "AI Generate");
+});
+
+test("LLM Test busy: Test spins only itself, Save/Cancel/X disabled non-busy, Esc blocked, saves config PATCH before POST /test with unchanged body, result text flow", async () => {
+  const patchD = deferred();
+  const testD = deferred();
+  const h = createPr4Harness({
+    apiImpl: (path, opts) => {
+      if (path === "/api/llm/config" && opts.method === "PATCH") return patchD.promise;
+      if (path === "/api/llm/test") return testD.promise;
+      throw new Error("unexpected api call " + path);
+    },
+  });
+  h.llmAPIKey.value = "  sk-fake-test-key  ";
+  h.llmReasoningSplit.checked = true;
+
+  const p = h.api.testLLMConnection();
+  assert.equal(h.llmTestBtn.disabled, true);
+  assert.equal(h.llmTestBtn.getAttribute("aria-busy"), "true", "Test button carries spinner aria-busy");
+  assert.equal(h.llmTestBtn.textContent, "Test Connection", "Test button textContent unchanged (spinner via CSS)");
+  assert.equal(h.llmSaveBtn.disabled, true);
+  assert.equal(h.llmSaveBtn.getAttribute("aria-busy"), "false", "Save disabled but not spinning");
+  assert.equal(h.llmCancelBtn.disabled, true);
+  assert.equal(h.llmCancelBtn.getAttribute("aria-busy"), "false");
+  assert.equal(h.llmCloseBtn.disabled, true);
+  assert.equal(h.llmCloseBtn.getAttribute("aria-busy"), "false");
+  assert.equal(h.llmResult.textContent, "Testing...");
+  assert.equal(dispatchDialogEvent(h.llmDlg, "cancel").defaultPrevented, true, "Esc cancel blocked during LLM Test busy");
+  assert.equal(h.llmDlg.open, true);
+
+  assert.equal(h.apiCalls.length, 1);
+  assert.equal(h.apiCalls[0].method, "PATCH");
+  assert.equal(h.apiCalls[0].path, "/api/llm/config");
+  assert.deepEqual(h.apiCalls[0].body, {
+    protocol: "openai", api_key: "sk-fake-test-key", api_address: "https://api.example.invalid/v1",
+    model: "demo-model", reasoning_split: true,
+  }, "Test PATCH body keys and trimmed values unchanged");
+  assert.ok(h.apiCalls[0].signal);
+
+  // Reentrant Test/Save while Test busy: neither runs nor clobbers state.
+  await h.api.testLLMConnection();
+  await h.api.saveLLMSettings();
+  assert.equal(h.apiCalls.length, 1, "reentrant Test/Save during Test busy send zero extra requests");
+  assert.equal(h.llmResult.textContent, "Testing...", "blocked Test did not overwrite result text");
+  assert.equal(h.api._llmConfigBusyAction(), "test", "llmConfigBusyAction stays with active Test");
+
+  patchD.resolve({ ok: true });
+  await settle(5);
+  assert.equal(h.apiCalls.length, 2);
+  assert.equal(h.apiCalls[1].path, "/api/llm/test");
+  assert.equal(h.apiCalls[1].method, "POST");
+  assert.equal(h.apiCalls[1].body, undefined, "POST /api/llm/test body unchanged (none)");
+  assert.equal(h.apiCalls[1].signal, h.apiCalls[0].signal);
+  assert.equal(h.llmTestBtn.getAttribute("aria-busy"), "true", "Test remains busy until test POST settles");
+
+  testD.resolve({ branch_name: "ok-branch" });
+  await p;
+  assert.equal(h.llmResult.textContent, "OK! Generated: ok-branch");
+  assert.equal(h.llmResult.style.color, "var(--additions)");
+  for (const b of [h.llmTestBtn, h.llmSaveBtn, h.llmCancelBtn, h.llmCloseBtn]) {
+    assert.equal(b.disabled, false);
+    assert.equal(b.getAttribute("aria-busy"), "false");
+  }
+  assert.equal(h.llmTestBtn.textContent, "Test Connection");
+  assert.equal(h.llmSaveBtn.textContent, "Save");
+  assert.equal(h.llmDlg.open, true, "Test does not close LLM Settings dialog");
+  assert.equal(dispatchDialogEvent(h.llmDlg, "cancel").defaultPrevented, false, "Esc guard released after Test finishes");
+});
+
+test("LLM Test failure and 30s timeout show original Failed: result text and unlock Test/Save/Cancel/X", async () => {
+  const hFail = createPr4Harness({
+    apiImpl: (path, opts) => {
+      if (path === "/api/llm/config") return Promise.resolve({});
+      if (path === "/api/llm/test") return Promise.reject(new Error("401 unauthorized"));
+      return Promise.resolve({});
+    },
+  });
+  await hFail.api.testLLMConnection();
+  assert.equal(hFail.llmResult.textContent, "Failed: 401 unauthorized");
+  assert.equal(hFail.llmResult.style.color, "var(--danger-text)");
+  assert.equal(hFail.llmTestBtn.disabled, false);
+  assert.equal(hFail.llmSaveBtn.disabled, false);
+
+  const hTo = createPr4Harness({
+    apiImpl: (path, opts) => new Promise((_, rej) => {
+      opts.signal.addEventListener("abort", () => rej(Object.assign(new Error("aborted"), { name: "AbortError" })));
+    }),
+  });
+  const p = hTo.api.testLLMConnection();
+  hTo.fireTimerByDelay(30000);
+  await p;
+  assert.ok(hTo.llmResult.textContent.startsWith("Failed: "), "timeout produces Failed: result text");
+  for (const b of [hTo.llmTestBtn, hTo.llmSaveBtn, hTo.llmCancelBtn, hTo.llmCloseBtn]) {
+    assert.equal(b.disabled, false, "timeout never wedges LLM dialog buttons disabled");
+    assert.equal(b.getAttribute("aria-busy"), "false");
+  }
+  assert.equal(hTo.api.loadingActions.has("llm-config"), false);
+  assert.equal(hTo.api._llmConfigBusyAction(), null, "llmConfigBusyAction cleared after timeout settle");
+});
+
+test("LLM Save and Test share llm-config mutex both ways; Save success runs loadLLMSettingsVisibility+close and restores hidden buttons; Save failure writes errorDiv", async () => {
+  // Save holds lock -> Test blocked without touching result text.
+  const savePatchD = deferred();
+  const h = createPr4Harness({
+    apiImpl: (path, opts) => {
+      if (path === "/api/llm/config" && opts.method === "PATCH") return savePatchD.promise;
+      if (path === "/api/llm/config" && (!opts.method || opts.method === "GET")) return Promise.resolve({ is_secure: true, available: true });
+      return Promise.resolve({});
+    },
+  });
+  h.btnAIGenerate.classList.add("muted"); // will be removed by real updateAIGenerateButtonVisual via loadLLMSettingsVisibility
+  const pSave = h.api.saveLLMSettings();
+  assert.equal(h.llmSaveBtn.getAttribute("aria-busy"), "true");
+  assert.equal(h.llmSaveBtn.textContent, "Save", "Save button label unchanged");
+  assert.equal(h.llmTestBtn.getAttribute("aria-busy"), "false");
+  assert.equal(h.llmTestBtn.disabled, true);
+
+  await h.api.testLLMConnection(); // blocked by llm-config lock
+  assert.equal(h.apiCalls.length, 1, "Test blocked while Save holds llm-config lock (only Save PATCH sent)");
+  assert.equal(h.llmResult.textContent, "", "blocked Test left llm-test-result untouched");
+
+  savePatchD.resolve({});
+  await pSave;
+  assert.equal(h.llmCloseCalls, 1, "Save success closed dialog once");
+  assert.equal(h.llmDlg.open, false);
+  assert.equal(h.llmTestBtn.disabled, false, "closed dialog buttons restored for next open");
+  assert.equal(h.llmSaveBtn.disabled, false);
+  assert.equal(h.llmSaveBtn.getAttribute("aria-busy"), "false");
+  assert.equal(h.btnAIGenerate.classList.contains("muted"), false, "real loadLLMSettingsVisibility updated AI Generate visual");
+  assert.equal(h.apiCalls.filter((c) => c.path === "/api/llm/config" && c.method === "GET").length, 1, "loadLLMSettingsVisibility ran its single config GET");
+
+  // Test holds lock -> blocked Save does not hide existing errorDiv.
+  const testPatchD = deferred();
+  const h2 = createPr4Harness({
+    apiImpl: (path, opts) => {
+      if (path === "/api/llm/config" && opts.method === "PATCH") return testPatchD.promise;
+      return Promise.resolve({ branch_name: "b" });
+    },
+  });
+  h2.llmError.style.display = "block";
+  h2.llmError.textContent = "prior save error";
+  const pTest = h2.api.testLLMConnection();
+  await h2.api.saveLLMSettings();
+  assert.equal(h2.apiCalls.filter((c) => c.method === "PATCH").length, 1, "Save blocked while Test holds lock");
+  assert.equal(h2.llmError.style.display, "block", "blocked Save did not hide existing error div");
+  assert.equal(h2.llmError.textContent, "prior save error");
+  testPatchD.resolve({});
+  await pTest;
+
+  // Save explicit failure writes original Save failed: text and keeps dialog open, unlocks all buttons.
+  const h3 = createPr4Harness({
+    apiImpl: (path, opts) => {
+      if (path === "/api/llm/config" && opts.method === "PATCH") return Promise.reject(new Error("invalid base url"));
+      return Promise.resolve({});
+    },
+  });
+  await h3.api.saveLLMSettings();
+  assert.equal(h3.llmError.textContent, "Save failed: invalid base url");
+  assert.equal(h3.llmError.style.display, "block");
+  assert.equal(h3.llmDlg.open, true, "failed Save keeps dialog open");
+  for (const b of [h3.llmTestBtn, h3.llmSaveBtn, h3.llmCancelBtn, h3.llmCloseBtn]) {
+    assert.equal(b.disabled, false);
+    assert.equal(b.getAttribute("aria-busy"), "false");
+  }
+});
+
+test("openLLMSettingsDialog entry #btnLLMSettings busy lock (15s), fills form and showModal on success, failure writes errorDiv then showModal, already-open and reentry guards", async () => {
+  const cfgD = deferred();
+  const h = createPr4Harness({
+    dialogOpen: false,
+    apiImpl: () => cfgD.promise,
+  });
+  const p = h.api.openLLMSettingsDialog();
+  assert.equal(h.btnLLMSettings.disabled, true, "entry button disabled synchronously before config GET");
+  assert.equal(h.btnLLMSettings.getAttribute("aria-busy"), "true", "entry button aria-busy true for .form-actions spinner");
+  assert.equal(h.llmDlg.open, false, "dialog opens after config fetch as in original flow");
+  assert.equal(h.llmDlg.showModalCalls, 0);
+
+  await h.api.openLLMSettingsDialog(); // reentry blocked by lock
+  assert.equal(h.apiCalls.length, 1, "reentry during config fetch issues zero extra config GETs");
+
+  cfgD.resolve({ protocol: "anthropic", api_address: "https://api.anthropic.com.invalid/v1", model: "demo-anth", reasoning_split: true, api_key_masked: "****abcd" });
+  await p;
+  assert.equal(h.llmDlg.open, true);
+  assert.equal(h.llmDlg.showModalCalls, 1);
+  assert.equal(h.llmProtocol.value, "anthropic");
+  assert.equal(h.llmAPIAddress.value, "https://api.anthropic.com.invalid/v1");
+  assert.equal(h.llmModel.value, "demo-anth");
+  assert.equal(h.llmAPIKey.value, "");
+  assert.equal(h.llmReasoningSplit.checked, true);
+  assert.equal(h.byId["llm-api-key-masked"].textContent, "Current: ****abcd");
+  assert.equal(h.byId["llm-model-hint"].textContent, "Enter model name manually", "onLLMProtocolChange called after fill");
+  assert.equal(h.btnLLMSettings.disabled, false);
+  assert.equal(h.btnLLMSettings.getAttribute("aria-busy"), "false");
+
+  // Already-open guard returns immediately without config GET.
+  const callsBefore = h.apiCalls.length;
+  await h.api.openLLMSettingsDialog();
+  assert.equal(h.apiCalls.length, callsBefore, "already-open dialog skips config GET");
+
+  // Failure fallback: errorDiv text + showModal still called, entry unlocked in finally.
+  const hFail = createPr4Harness({
+    dialogOpen: false,
+    apiImpl: () => Promise.reject(new Error("config load failed")),
+  });
+  await hFail.api.openLLMSettingsDialog();
+  assert.equal(hFail.llmError.textContent, "Failed to load config: config load failed");
+  assert.equal(hFail.llmError.style.display, "block");
+  assert.equal(hFail.llmDlg.open, true, "failure fallback still shows LLM Settings dialog");
+  assert.equal(hFail.btnLLMSettings.disabled, false);
+  assert.equal(hFail.btnLLMSettings.getAttribute("aria-busy"), "false");
+
+  // 15s budget timer aborts signal and also follows fallback cleanly.
+  const hTo = createPr4Harness({
+    dialogOpen: false,
+    apiImpl: (path, opts) => new Promise((_, rej) => {
+      opts.signal.addEventListener("abort", () => rej(Object.assign(new Error("aborted"), { name: "AbortError" })));
+    }),
+  });
+  const pTo = hTo.api.openLLMSettingsDialog();
+  hTo.fireTimerByDelay(15000);
+  await pTo;
+  assert.equal(hTo.llmDlg.open, true);
+  assert.ok(hTo.llmError.textContent.startsWith("Failed to load config: "));
+  assert.equal(hTo.btnLLMSettings.disabled, false);
+});
+
+test("Open Terminal and Open Finder shortcut spans expose aria-busy matching loadingActions while keeping manual 10s lock code", () => {
+  const h = createWtHarness();
+  h.api.renderSidebar();
+  assert.match(h.wtList.innerHTML, /<span class="wt-action-btn " title="Open Terminal" aria-busy="false" onclick="openTerminal\('w1', event\)">/);
+  assert.match(h.wtList.innerHTML, /<span class="wt-action-btn " title="Open Finder" aria-busy="false" onclick="openFinder\('w1', event\)">/);
+
+  h.api.loadingActions.add("term:w1");
+  h.api.renderSidebar();
+  assert.match(h.wtList.innerHTML, /<span class="wt-action-btn loading" title="Open Terminal" aria-busy="true" onclick="openTerminal\('w1', event\)">/);
+  assert.match(h.wtList.innerHTML, /<span class="wt-action-btn " title="Open Finder" aria-busy="false" onclick="openFinder\('w1', event\)">/);
+  assert.ok(h.wtList.innerHTML.includes('class="spinner"'), "loading shortcut shows .spinner SVG");
+
+  assert.ok(sliceBlock(script, "async function openTerminal(").includes("10000"), "openTerminal manual 10s timeout unchanged");
+  assert.ok(sliceBlock(script, "async function openFinder(").includes("10000"), "openFinder manual 10s timeout unchanged");
+});
+
+test("replacement Retry: id and lock-driven disabled/aria-busy in renderInstanceStatusPanel, wraps single refresh() promise with timeoutMs 0 and dedupes clicks", async () => {
+  const h = createPr4Harness();
+  h.state.instances = [{ id: "old-1", kind: "pty", status: "stopped" }];
+  h.state.replacements = { "old-1": "target-missing" };
+  h.state.activeInst = "old-1";
+  h.panel.dataset.status = "stopping";
+
+  h.api.renderInstanceStatusPanel();
+  const idleTag = replacementRetryTag(h);
+  assert.ok(!idleTag.includes("disabled"), "idle replacement Retry enabled");
+  assert.ok(idleTag.includes('aria-busy="false"'), "idle replacement Retry aria-busy=false");
+  assert.equal(h.panel.dataset.status, "replaced");
+  assert.equal(h.panel.getAttribute("aria-label"), "Replacement target unavailable");
+
+  const refreshD = deferred();
+  const h2 = createPr4Harness({ refreshImpl: () => refreshD.promise });
+  h2.state.instances = [{ id: "old-1", kind: "pty", status: "stopped" }];
+  h2.state.replacements = { "old-1": "target-missing" };
+  h2.state.activeInst = "old-1";
+  h2.api.renderInstanceStatusPanel();
+
+  const p1 = h2.api.retryReplacementContinuation();
+  assert.equal(h2.refreshCalls, 1, "first Retry invokes refresh() exactly once");
+  assert.equal(h2.api.loadingActions.has("replacement-retry"), true, "replacement-retry lock taken synchronously");
+  assert.equal(h2.timers.size, 0, "timeoutMs:0 schedules no abort timer");
+  const busyTag = replacementRetryTag(h2);
+  assert.ok(busyTag.includes("disabled"), "busy replacement Retry has disabled attribute");
+  assert.ok(busyTag.includes('aria-busy="true"'), "busy replacement Retry has aria-busy=true for panel ::before spinner");
+  assert.ok(h2.panel.innerHTML.includes(">Retry</button>"), "Retry label unchanged");
+
+  // Lock-aware panel repaint keeps spinner while lock held.
+  h2.api.renderInstanceStatusPanel();
+  assert.ok(replacementRetryTag(h2).includes("disabled"));
+
+  const p2 = h2.api.retryReplacementContinuation();
+  const p3 = h2.api.retryReplacementContinuation();
+  assert.equal(h2.refreshCalls, 1, "reentrant Retry calls never issue a second refresh()");
+  assert.ok(h2.api._replacementCheckFired() === null, "replacementCheckFired reset");
+
+  refreshD.resolve();
+  await Promise.all([p1, p2, p3]);
+  assert.equal(h2.refreshCalls, 1, "settle does not trigger extra refresh calls");
+  assert.equal(h2.api.loadingActions.has("replacement-retry"), false, "lock released when refresh() promise settles");
+  const afterTag = replacementRetryTag(h2);
+  assert.ok(!afterTag.includes("disabled"), "replacement Retry re-enabled after refresh settles");
+  assert.ok(afterTag.includes('aria-busy="false"'));
 });
