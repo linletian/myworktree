@@ -305,6 +305,15 @@ Example:
 }
 ```
 
+Built-in defaults (`dev`, `docs`, `review`, plus the web-kind reference tags `opencode-web` and `dsh-web`) are merged at load time as the base layer: global `tags.json` overlays the defaults and project `tags.json` overlays global, overriding per `id`. `GET /api/tags` returns the merged set sorted by `id` ascending.
+
+In **Start Instance → Terminal**, each PTY tag renders as a side-by-side button whose primary label is its template id (`opencode-web` and `dsh-web` are excluded here and started from their own tabs). On hover-capable desktops, hovering a button shows its full command plus `cwd` / `preStart` / env key summary in `title`. On touch / non-hover devices (`@media (hover: none)`, e.g. iPadOS Safari without a trackpad), where `title` tooltips are not shown on tap, each button also displays a secondary command line below the name (single-line ellipsis when long) so you can see what a template runs before selecting it. Screen readers receive the full untruncated command via `aria-label` (`<id> — <command>`, or just `<id>` for a command-less template):
+
+- Clicking a button fills **Custom Command** with the tag's `command` and **Name** with its `id`, and selects that template as the submitted `tag_id`. Clicking the already-selected button again deselects it back to no template (`tag_id: ""`, input text kept, same as the old `-- select --` option).
+- Opening the dialog defaults to **no template selected** (empty Custom Command and Name). With Custom Command also left empty, Start submits `tag_id: ""` and opens a plain interactive shell.
+- When `tag_id` is non-empty, the server resolves and runs the tag's own `command` (plus `cwd`/`preStart`/`env`) and ignores any manually edited `command` in the request. To run an ad-hoc Custom Command, deselect the template button first (so `tag_id` is `""`).
+- **OpenCode-Web** and **DSH-Web** tabs are unaffected by Terminal template selection and always submit their own fixed `kind` and `tag_id`.
+
 ## Local testing & CI
 
 Run local checks before opening a PR:

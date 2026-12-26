@@ -2041,8 +2041,8 @@ func TestTouchInteractionAnchors(t *testing.T) {
 			}
 		}
 	}
-	if hovers != 24 {
-		t.Fatalf("GET / should carry the 24 known :hover selectors inside hover-capability blocks (22 from R11, the PR #110 tab restore, and the quick-keys key hover), found %d — an added or removed hover rule must update this test (issues #100 L3 R11, #110, quick keys)", hovers)
+	if hovers != 26 {
+		t.Fatalf("GET / should carry the 26 known :hover selectors inside hover-capability blocks (22 from R11, the PR #110 tab restore, the quick-keys key hover, and 2 template-btn hovers from #191), found %d — an added or removed hover rule must update this test (issues #100 L3 R11, #110, #191, quick keys)", hovers)
 	}
 	for selector, found := range globalRules {
 		if !found {
