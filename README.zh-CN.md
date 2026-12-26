@@ -321,8 +321,9 @@ go build -o mw ./cmd/mw
 GitHub Actions（`.github/workflows/go-ci.yml`）会在以下场景运行：
 - push 到 `develop` 和 `main`
 - 目标分支为 `develop` 或 `main` 的 Pull Request（`opened`、`synchronize`、`reopened`、`ready_for_review`）
+- 手动触发（`workflow_dispatch`，例如 `gh workflow run go-ci.yml --ref <branch>`）；手动触发要求默认分支（`main`）上的工作流已包含 `workflow_dispatch`
 
-工作流会在 Ubuntu 和 macOS 上校验 `gofmt`、执行 `go test ./...`，并构建两个二进制。
+工作流会在 Ubuntu 和 macOS 上校验 `gofmt`，执行 `go test ./...`、浏览器层 Node 测试和限定范围的 `-race` 测试，运行收窄到 tag 专项用例的 `ttymetrics` / `viewportdebug` 测试，并构建两个二进制及其 tag 变体。同一 PR 有新运行时会自动取消该 PR 尚未完成的旧 `go-ci` 运行；push 和手动触发的运行不会被取消。`develop` 上的 push 导致 `go-ci` 失败时会新建或更新同一个跟踪 issue（标题 `develop go-ci CI failure tracking`），下一次 `develop` push 通过后自动关闭该 issue。
 
 带 `v*` 标签的发布会触发 `.github/workflows/release.yml`，产出 darwin `amd64` / `arm64` 压缩包和 SHA256 校验文件。
 
