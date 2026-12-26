@@ -119,6 +119,20 @@ type Config struct {
 	// expiry of a session nobody refreshed (§2.5 第 2 条). No TTL is read
 	// from the environment and no debug route consults it (§5.F 第 8 条).
 	LeaseClock authn.Clock
+	// IssueSelfMainLease is the narrow bridge to the owning daemon's existing
+	// main-lease issuer (app.Server.authIssueMainLease, wired by portalConfig).
+	// After handleAuth verifies the current holder token and CSRF, it plants
+	// THAT daemon's fixed 24h main lease alongside the portal lease so self
+	// Open enters the main site through the ordinary same-host Cookie. The
+	// audience is fixed by the issuer's Server, never by a registry row, port
+	// or browser input; ordinary portal renewal never calls it. Production
+	// always wires it; nil leaves unwired hand-built fixtures on the portal
+	// lease alone. masterToken is the verified raw holder master token: an
+	// implementation must use it only to mint this daemon's main lease and
+	// must never log, persist, echo or otherwise expose it or the minted lease.
+	// A false return never blocks the 200 login response or changes its body;
+	// handleAuth logs one static token-free warning when it sees false.
+	IssueSelfMainLease func(w http.ResponseWriter, r *http.Request, masterToken string) bool
 }
 
 type Portal struct {
@@ -1155,15 +1169,24 @@ func (p *Portal) handleAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// T51 §5.F 第 6 条 / §2.5 第 3 条: a successful dashboard login plants
-	// ONLY this holder's mw_portal_<instance_id>_lease (sliding now+24h) and
-	// the Max-Age=0 clear of the legacy mw_token — the master token never
-	// enters a cookie again, so a stolen jar expires with the lease. The
-	// minted lease carries purpose=portal and THIS daemon's audience, so it
-	// opens no main/dsh session on this or any other process (§2.5 第 4 条).
-	// A mint failure changes neither the 200 nor the JSON body: the same
-	// never-blocks rule T16/T45 apply to issuance and legacy cleanup.
+	// Issue #189 revises the self half of the #139/#143 rule: after the current
+	// holder's token and CSRF pass, plant BOTH this holder's sliding portal
+	// lease (purpose=portal, which alone still opens no main/dsh session) and,
+	// through the app-wired issuer bound to this Server's daemonID, the same
+	// daemon's fixed 24h main lease so self Open needs no second token prompt.
+	// Neither cookie carries the master token, neither issuer runs on failed
+	// logins, and no dsh or external-daemon lease is minted here. The main lease
+	// is fixed at mint and is NOT renewed by refreshAuthCookie below. Both
+	// issuers receive the SAME verified non-empty master and authn.MaxLeaseTTL,
+	// and portalConfig binds p.instanceID == s.daemonID, so their token and
+	// audience guards pass or fail together in production (never-blocks rule:
+	// a mint failure changes neither the 200 nor the JSON body). On a false
+	// self-main callback return, log one static warning so even a callback
+	// implementation that logs nothing itself cannot fail silently.
 	p.issuePortalLease(w, r, master)
+	if p.cfg.IssueSelfMainLease != nil && !p.cfg.IssueSelfMainLease(w, r, master) {
+		log.Printf("[portal] warning: self main lease not issued")
+	}
 
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
