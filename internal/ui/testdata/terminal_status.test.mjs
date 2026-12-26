@@ -609,8 +609,13 @@ const stopInstanceFactory = new Function("deps", `
   ${sliceBlock(inlineScript(indexSource), "function isInstancePendingStatus")}
   ${sliceBlock(inlineScript(indexSource), "function isInstanceTerminalStatus")}
   ${sliceStatement(inlineScript(indexSource), "const INSTANCE_TERMINAL_ACTION_STATUSES")}
-  ${sliceStatement(inlineScript(indexSource), "const instanceActionInFlight")}
+  ${sliceStatement(inlineScript(indexSource), "const START_STOP_REVEAL_MS")}
+  ${sliceStatement(inlineScript(indexSource), "const STOP_RETRY_UNLOCK_MS")}
+  ${sliceStatement(inlineScript(indexSource), "const START_INTENT_MAX_MS")}
+  ${sliceStatement(inlineScript(indexSource), "const startIntentById")}
   ${sliceBlock(inlineScript(indexSource), "function getInstanceActionModel")}
+  ${sliceBlock(inlineScript(indexSource), "function buildInstancePhaseContext")}
+  ${sliceBlock(inlineScript(indexSource), "function reconcileInstanceActionPhases")}
   ${sliceBlock(inlineScript(indexSource), "function instanceActionAllowedForId")}
   let pendingAction = null;
   const pendingActionsByKey = new Map();

@@ -1736,15 +1736,6 @@
             animation: opencode-loading-spin 0.8s linear infinite;
         }
 
-        @media (prefers-reduced-motion: reduce) {
-            .instance-status-spinner,
-            .dsh-loading-spinner,
-            .opencode-loading-spinner,
-            .web-ring-spin {
-                animation: none;
-            }
-        }
-
         .new-tab-btn {
             padding: 4px 8px;
             cursor: pointer;
@@ -1776,9 +1767,53 @@
                 display: flex;
             }
 
-        #instance-state-text {
-            color: var(--text-secondary);
-            font-size: 12px;
+        #instance-actions button:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+        }
+
+        #instance-actions button:disabled[aria-busy="true"] {
+            opacity: 0.85;
+            cursor: progress;
+        }
+
+        #instance-actions button[aria-busy="true"]::before,
+        .form-actions button[aria-busy="true"]::before,
+        #btnAIGenerate[aria-busy="true"]::before,
+        #btnLLMSettings[aria-busy="true"]::before,
+        #instance-status-panel button[aria-busy="true"]::before {
+            content: "";
+            display: inline-block;
+            box-sizing: border-box;
+            width: 12px;
+            height: 12px;
+            margin-right: 6px;
+            vertical-align: -1.5px;
+            border: 2px solid currentColor;
+            border-right-color: transparent;
+            border-radius: 50%;
+            animation: spin 0.8s linear infinite;
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            .instance-status-spinner,
+            .dsh-loading-spinner,
+            .opencode-loading-spinner,
+            .web-ring-spin,
+            .spinner,
+            #instance-actions button[aria-busy="true"]::before,
+            .form-actions button[aria-busy="true"]::before,
+            #btnAIGenerate[aria-busy="true"]::before,
+            #btnLLMSettings[aria-busy="true"]::before,
+            #instance-status-panel button[aria-busy="true"]::before {
+                animation: none;
+            }
+        }
+
+        #instance-actions #instance-pending-notice {
+            max-width: min(360px, 26vw);
+            overflow: hidden;
+            text-overflow: ellipsis;
             white-space: nowrap;
         }
 
@@ -2282,6 +2317,11 @@
             cursor: not-allowed;
         }
 
+        .form-actions button:disabled[aria-busy="true"] {
+            opacity: 0.85;
+            cursor: progress;
+        }
+
         .form-actions {
             margin-top: 16px;
             display: flex;
@@ -2491,7 +2531,7 @@
         }
 
             @media (hover: hover) {
-            button:hover {
+            button:hover:not(:disabled) {
                 background: var(--button-hover-bg);
                 border-color: var(--button-border);
             }
@@ -2526,6 +2566,12 @@
                 border-color: var(--button-border);
                 color: var(--status-stopped);
                 cursor: pointer;
+            }
+
+            #btnAIGenerate:disabled,
+            #btnAIGenerate[aria-busy="true"] {
+                opacity: 0.85;
+                cursor: progress;
             }
 
             #terminal-controls {
@@ -2856,7 +2902,6 @@
                     <button id="stop-btn" onclick="stopInstance()" title="Stop" hidden>Stop</button>
                     <button id="retry-stop-btn" onclick="stopInstance()" title="Retry Stop" hidden disabled>Retry Stop</button>
                     <button id="delete-btn" class="danger" onclick="deleteInstance()" title="Delete" hidden>Delete</button>
-                    <span id="instance-state-text" hidden></span>
                     <div id="instance-pending-notice" class="instance-status-detail" hidden></div>
                 </div>
             </div>
@@ -2985,7 +3030,7 @@
                 <button type="button" id="btnLLMSettings" onclick="openLLMSettingsDialog()" style="display:none;">LLM Settings</button>
                 <div style="flex:1;"></div>
                 <button onclick="closeModal('modal-create-wt')">Cancel</button>
-                <button class="primary" onclick="doCreateWorktree()">Create</button>
+                <button class="primary" id="wt-create-submit" onclick="doCreateWorktree()">Create</button>
             </div>
         </div>
     </dialog>
@@ -3029,10 +3074,10 @@
                 <label><input type="checkbox" id="llmReasoningSplit" /> Enable reasoning_split (for providers that support it)</label>
             </div>
             <div class="form-actions">
-                <button type="button" onclick="testLLMConnection()">Test Connection</button>
+                <button type="button" id="llm-test-btn" onclick="testLLMConnection()">Test Connection</button>
                 <span id="llm-test-result" style="font-size:12px;flex:1;"></span>
-                <button onclick="closeLLMSettingsDialog()">Cancel</button>
-                <button class="primary" onclick="saveLLMSettings()">Save</button>
+                <button id="llm-cancel-btn" onclick="closeLLMSettingsDialog()">Cancel</button>
+                <button class="primary" id="llm-save-btn" onclick="saveLLMSettings()">Save</button>
             </div>
         </div>
     </dialog>
@@ -3058,7 +3103,7 @@
             </div>
             <div class="form-actions">
                 <button onclick="closeModal('modal-import-wt')">Cancel</button>
-                <button class="primary" onclick="doImportWorktree()">Import</button>
+                <button class="primary" id="wt-import-submit" data-import-key="manual" onclick="doImportWorktree()">Import</button>
             </div>
         </div>
     </dialog>
@@ -3381,6 +3426,12 @@
         // Global State
 
         let loadingActions = new Set(); // Stores keys like "term:<id>" or "finder:<id>"
+        const buttonBusyRuns = new Map();
+        const IMPORT_SCAN_TIMEOUT_MS = 15000;
+        let importScanSeq = 0,
+            importScanController = null,
+            importCloseBound = false,
+            importBusySource = null;
 
         // Drag and drop state
         let dragState = {
@@ -3980,53 +4031,321 @@
             return "stopped";
         }
 
-        // Instance-action visibility model (issue #176): the instance status
-        // is the single source of truth for which of Restart / Stop / Delete
-        // is shown; the per-id in-flight set only disables visible buttons.
-        // Terminal actions use an explicit stopped/failed/exited whitelist —
-        // isInstanceTerminalStatus() is the complement of live+pending, so
-        // unknown/absent statuses would otherwise wrongly open Restart+Delete.
+        // Terminal statuses use an explicit whitelist so unknown or absent
+        // statuses stay fail-closed. Header button visibility and busy state
+        // come only from getInstanceActionModel below (pure button machine).
         const INSTANCE_TERMINAL_ACTION_STATUSES = new Set(['stopped', 'failed', 'exited']);
-        const instanceActionInFlight = new Set();
+        const START_STOP_REVEAL_MS = 2000;
+        const STOP_RETRY_UNLOCK_MS = 2000;
+        const START_INTENT_MAX_MS = PENDING_CONFIRM_TIMEOUT_MS;
+        const startIntentById = new Map(),
+            stopIntentById = new Map(),
+            deleteBusyIds = new Set(),
+            observedStartingSince = new Map(),
+            observedStoppingSince = new Map(),
+            obsStartTimerIds = new Map(),
+            obsStopTimerIds = new Map();
 
-        function getInstanceActionModel(inst, flight) {
-            const model = { Stop: false, Restart: false, Delete: false, disabled: false, stateText: "" };
-            if (!inst) return model;
-            model.disabled = !!(flight && flight.has(inst.id));
-            if (isInstanceLiveStatus(inst.status)) {
-                model.Stop = true;
-            } else if (isInstancePendingStatus(inst.status)) {
-                if (inst.status === 'starting') {
-                    model.Stop = true;
-                    model.stateText = "Starting\u2026";
-                } else if (inst.status === 'stopping') {
-                    model.stateText = "Stopping\u2026";
-                }
-                // Pending only: use the design copy above (capitalised,
-                // single-character ellipsis U+2026), not
-                // instanceStatusLabel's lowercase "starting..."/"stopping..."
-                // wording (kept for Transport/tab) nor its "stopped" default
-                // for unknown/absent statuses.
-            } else if (INSTANCE_TERMINAL_ACTION_STATUSES.has(inst.status)) {
-                model.Restart = true;
-                model.Delete = true;
+        // Pure header action model returning show and busy maps for the four
+        // fixed buttons. Reads no module Map, never calls Date.now or timers.
+        // Invariants: busy implies show, retry busy is always false, and at
+        // most one button is busy at a time. ctx fields: now, startIntent,
+        // stopIntent, localSpawnDone, deleteBusy, stopPending, startPending,
+        // observedStartElapsedMs, observedStoppingElapsedMs.
+        function getInstanceActionModel(inst, ctx) {
+            const model = (show, busy) => {
+                const s = show || {};
+                const b = busy || {};
+                return {
+                    show: { restart: !!s.restart, stop: !!s.stop, retry: !!s.retry, delete: !!s.delete },
+                    busy: {
+                        restart: !!(b.restart && s.restart),
+                        stop: !!(b.stop && s.stop),
+                        retry: false,
+                        delete: !!(b.delete && s.delete),
+                    },
+                };
+            };
+            if (!inst || !['starting', 'running', 'unhealthy', 'stopping', 'stopped', 'failed', 'exited'].includes(inst.status)) {
+                return model(null, null);
             }
-            return model;
+            const c = ctx || {};
+            const now = typeof c.now === 'number' ? c.now : 0;
+            const si = c.stopIntent || null;
+            // A Retry Stop clicked while the previous attempt failure flag is
+            // still on the row masks that stale flag until it clears once.
+            const stopFailed = !!(inst.stop_attempt_failed && !(si && si.phase === 'active' && si.priorFailureCleared === false));
+            if (c.deleteBusy === true && INSTANCE_TERMINAL_ACTION_STATUSES.has(inst.status)) {
+                return model({ delete: true }, { delete: true });
+            }
+            if (inst.status === 'stopping' && stopFailed) {
+                return model({ retry: true }, null);
+            }
+            if (!stopFailed) {
+                const s2a = (si && si.phase === 'ready' && (inst.status === 'starting' || inst.status === 'stopping'))
+                    || (!si && inst.status === 'stopping' && (c.observedStoppingElapsedMs || 0) >= STOP_RETRY_UNLOCK_MS);
+                if (s2a) return model({ stop: true }, null);
+                const s1 = (si && si.phase === 'active' && ['starting', 'stopping', 'running', 'unhealthy'].includes(inst.status))
+                    || (!si && inst.status === 'stopping' && (c.observedStoppingElapsedMs || 0) < STOP_RETRY_UNLOCK_MS)
+                    || (!si && c.stopPending === true && (inst.status === 'running' || inst.status === 'unhealthy'));
+                if (s1) return model({ stop: true }, { stop: true });
+            }
+            if (inst.status === 'starting') {
+                const stage2 = !!(inst.pid && inst.pid > 0)
+                    || c.localSpawnDone === true
+                    || (c.startIntent
+                        ? (now - c.startIntent.startedAt >= START_STOP_REVEAL_MS)
+                        : ((c.observedStartElapsedMs || 0) >= START_STOP_REVEAL_MS));
+                return model({ restart: true, stop: stage2 }, { restart: true });
+            }
+            if ((c.startIntent || c.startPending === true) && INSTANCE_TERMINAL_ACTION_STATUSES.has(inst.status)) {
+                return model({ restart: true }, { restart: true });
+            }
+            if (inst.status === 'running' || inst.status === 'unhealthy') {
+                return model({ stop: true }, null);
+            }
+            return model({ restart: true, delete: true }, null);
+        }
+
+        // Reads the current intent Maps and clock into an explicit ctx for the
+        // pure model. Never mutates Maps or schedules timers.
+        function buildInstancePhaseContext(inst) {
+            const now = Date.now();
+            if (!inst) {
+                return {
+                    now, startIntent: null, stopIntent: null, localSpawnDone: false,
+                    deleteBusy: false, stopPending: false, startPending: false,
+                    observedStartElapsedMs: 0, observedStoppingElapsedMs: 0,
+                };
+            }
+            let startIntent = startIntentById.get(inst.id) || null;
+            if (!startIntent) {
+                for (const entry of startIntentById.values()) {
+                    const replID = state.replacements && state.replacements[entry.originID];
+                    if (replID === inst.id || (entry.originID && inst.restarted_from === entry.originID)) {
+                        startIntent = entry;
+                        break;
+                    }
+                }
+            }
+            const stopIntent = stopIntentById.get(inst.id) || null;
+            let observedStartElapsedMs = 0;
+            if (!startIntent && inst.status === 'starting') {
+                const createdMs = Date.parse(inst.created_at);
+                observedStartElapsedMs = Number.isFinite(createdMs)
+                    ? Math.max(0, now - createdMs)
+                    : Math.max(0, now - (observedStartingSince.has(inst.id) ? observedStartingSince.get(inst.id) : now));
+            }
+            const observedStoppingElapsedMs = (!stopIntent && inst.status === 'stopping')
+                ? Math.max(0, now - (observedStoppingSince.has(inst.id) ? observedStoppingSince.get(inst.id) : now))
+                : 0;
+            return {
+                now,
+                startIntent,
+                stopIntent,
+                localSpawnDone: !!(startIntent && startIntent.localSpawnDone),
+                deleteBusy: deleteBusyIds.has(inst.id) || !!findPendingFor(inst.id, ['delete']),
+                stopPending: !!findPendingFor(inst.id, ['stop']),
+                startPending: !!findPendingFor(inst.id, ['restart', 'start']),
+                observedStartElapsedMs,
+                observedStoppingElapsedMs,
+            };
+        }
+
+        // Aligns intent Maps and one-shot timers (setTimeout only, never
+        // setInterval). Timer callbacks verify Map entry identity first and
+        // only re-project the header; callers own full renders.
+        function reconcileInstanceActionPhases() {
+            const now = Date.now();
+            const list = Array.isArray(state.instances) ? state.instances : [];
+            const isTerm = (s) => s === 'stopped' || s === 'failed' || s === 'exited';
+            const clearTimer = (entry) => {
+                if (entry && entry.timerID !== null && entry.timerID !== undefined) {
+                    clearTimeout(entry.timerID);
+                    entry.timerID = null;
+                }
+            };
+            const findInst = (id) => list.find(i => i && i.id === id) || null;
+            const hasLocalStart = (inst) => {
+                if (!inst) return false;
+                if (startIntentById.has(inst.id)) return true;
+                for (const entry of startIntentById.values()) {
+                    const replID = state.replacements && state.replacements[entry.originID];
+                    if (replID === inst.id || (entry.originID && inst.restarted_from === entry.originID)) return true;
+                }
+                return false;
+            };
+            const renderHeader = () => {
+                if (typeof renderInstanceActions === 'function') renderInstanceActions();
+            };
+
+            for (const [key, entry] of Array.from(startIntentById.entries())) {
+                if (startIntentById.get(key) !== entry) continue;
+                const replID = state.replacements && state.replacements[entry.originID];
+                const target = (replID && findInst(replID)) || list.find(i => i && i.restarted_from === entry.originID) || null;
+                const originInst = findInst(entry.originID);
+                if (now - entry.startedAt >= START_INTENT_MAX_MS) {
+                    clearTimer(entry);
+                    startIntentById.delete(key);
+                    continue;
+                }
+                if ((target && target.status !== 'starting')
+                    || (!target && originInst && originInst.status !== 'starting' && !isTerm(originInst.status))) {
+                    clearTimer(entry);
+                    startIntentById.delete(key);
+                    continue;
+                }
+                const startingRow = (target && target.status === 'starting') ? target
+                    : ((originInst && originInst.status === 'starting') ? originInst : null);
+                const progressStage2 = !!(startingRow && ((startingRow.pid && startingRow.pid > 0) || entry.localSpawnDone));
+                if (entry.timerID === null || entry.timerID === undefined) {
+                    let delay;
+                    let isReveal = false;
+                    if (!entry.revealTimerDone && !progressStage2) {
+                        delay = Math.max(0, entry.startedAt + START_STOP_REVEAL_MS - now);
+                        isReveal = true;
+                    } else {
+                        entry.revealTimerDone = true;
+                        delay = Math.max(0, entry.startedAt + START_INTENT_MAX_MS - now);
+                    }
+                    entry.timerID = setTimeout(() => {
+                        if (startIntentById.get(key) !== entry) return;
+                        entry.timerID = null;
+                        if (isReveal) entry.revealTimerDone = true;
+                        reconcileInstanceActionPhases();
+                        renderHeader();
+                    }, delay);
+                }
+            }
+
+            for (const [key, entry] of Array.from(stopIntentById.entries())) {
+                if (stopIntentById.get(key) !== entry) continue;
+                const inst = findInst(entry.id);
+                if (!inst || isTerm(inst.status)) {
+                    clearTimer(entry);
+                    stopIntentById.delete(key);
+                    continue;
+                }
+                if (!inst.stop_attempt_failed) entry.priorFailureCleared = true;
+                if (inst.status !== 'starting' && inst.status !== 'stopping') {
+                    // Pre-transition window after clicking Stop on running or
+                    // unhealthy: hold S1 while this click's HTTP call is open.
+                    if (!entry.pendingHttp) {
+                        clearTimer(entry);
+                        stopIntentById.delete(key);
+                    } else if (entry.phase === 'active' && (entry.timerID === null || entry.timerID === undefined)) {
+                        const remLive = Math.max(0, entry.startedAt + STOP_RETRY_UNLOCK_MS - now);
+                        entry.timerID = setTimeout(() => {
+                            if (stopIntentById.get(key) !== entry) return;
+                            entry.timerID = null;
+                            if (entry.phase === 'active') entry.phase = 'ready';
+                            reconcileInstanceActionPhases();
+                            renderHeader();
+                        }, remLive);
+                    }
+                    continue;
+                }
+                if (inst.status === 'stopping' && inst.stop_attempt_failed === true && entry.priorFailureCleared !== false) {
+                    clearTimer(entry);
+                    entry.phase = 'ready';
+                    continue;
+                }
+                if (entry.phase === 'active') {
+                    const rem = entry.startedAt + STOP_RETRY_UNLOCK_MS - now;
+                    if (rem <= 0) {
+                        clearTimer(entry);
+                        entry.phase = 'ready';
+                    } else if (entry.timerID === null || entry.timerID === undefined) {
+                        entry.timerID = setTimeout(() => {
+                            if (stopIntentById.get(key) !== entry) return;
+                            entry.timerID = null;
+                            if (entry.phase === 'active') entry.phase = 'ready';
+                            reconcileInstanceActionPhases();
+                            renderHeader();
+                        }, rem);
+                    }
+                } else {
+                    clearTimer(entry);
+                }
+            }
+
+            for (const [key, tid] of Array.from(obsStopTimerIds.entries())) {
+                const inst = findInst(key);
+                if (!inst || inst.status !== 'stopping' || inst.stop_attempt_failed || stopIntentById.has(key)) {
+                    if (tid !== null && tid !== undefined) clearTimeout(tid);
+                    obsStopTimerIds.delete(key);
+                }
+            }
+            for (const key of Array.from(observedStoppingSince.keys())) {
+                const inst = findInst(key);
+                if (!inst || inst.status !== 'stopping' || inst.stop_attempt_failed || stopIntentById.has(key)) {
+                    observedStoppingSince.delete(key);
+                }
+            }
+            for (const inst of list) {
+                if (!inst || inst.status !== 'stopping' || inst.stop_attempt_failed || stopIntentById.has(inst.id)) continue;
+                if (!observedStoppingSince.has(inst.id)) observedStoppingSince.set(inst.id, now);
+                const rem = observedStoppingSince.get(inst.id) + STOP_RETRY_UNLOCK_MS - now;
+                if (rem > 0 && !obsStopTimerIds.has(inst.id)) {
+                    const id = inst.id;
+                    let tid = null;
+                    tid = setTimeout(() => {
+                        if (obsStopTimerIds.get(id) !== tid) return;
+                        obsStopTimerIds.delete(id);
+                        reconcileInstanceActionPhases();
+                        renderHeader();
+                    }, rem);
+                    obsStopTimerIds.set(id, tid);
+                }
+            }
+
+            for (const [key, tid] of Array.from(obsStartTimerIds.entries())) {
+                const inst = findInst(key);
+                if (!inst || inst.status !== 'starting') {
+                    if (tid !== null && tid !== undefined) clearTimeout(tid);
+                    obsStartTimerIds.delete(key);
+                }
+            }
+            for (const key of Array.from(observedStartingSince.keys())) {
+                const inst = findInst(key);
+                if (!inst || inst.status !== 'starting') observedStartingSince.delete(key);
+            }
+            for (const inst of list) {
+                if (!inst || inst.status !== 'starting' || hasLocalStart(inst)) continue;
+                const createdMs = Date.parse(inst.created_at);
+                if (!Number.isFinite(createdMs) && !observedStartingSince.has(inst.id)) {
+                    observedStartingSince.set(inst.id, now);
+                }
+                const originMs = Number.isFinite(createdMs) ? createdMs : observedStartingSince.get(inst.id);
+                const rem = originMs + START_STOP_REVEAL_MS - now;
+                if (rem > 0 && !obsStartTimerIds.has(inst.id)) {
+                    const id = inst.id;
+                    let tid = null;
+                    tid = setTimeout(() => {
+                        if (obsStartTimerIds.get(id) !== tid) return;
+                        obsStartTimerIds.delete(id);
+                        reconcileInstanceActionPhases();
+                        renderHeader();
+                    }, rem);
+                    obsStartTimerIds.set(id, tid);
+                }
+            }
         }
 
         // Re-check a captured id against the latest state before any request:
-        // the active selection may have moved and the polled status may have
-        // changed since the click. Returns false for unknown/absent records,
-        // disallowed actions, and ids already in flight (fail closed).
+        // fail-closed on unknown/absent records and while the model shows no
+        // enabled button for that action. Never consults a separate in-flight
+        // Set; HTTP dedup stays in acquirePending.
         function instanceActionAllowedForId(action, id) {
-            if (!id || instanceActionInFlight.has(id)) return false;
+            if (!id) return false;
             const inst = state.instances.find(i => i.id === id);
             if (!inst) return false;
-            // Issue #167 C3: Retry Stop on stopping only when a stop attempt failed.
-            if (action === "Stop" && inst.status === "stopping") {
-                return inst.stop_attempt_failed === true;
-            }
-            return getInstanceActionModel(inst, instanceActionInFlight)[action] === true;
+            if (typeof pendingReplacementFor === 'function' && pendingReplacementFor(id)) return false;
+            const m = getInstanceActionModel(inst, buildInstancePhaseContext(inst));
+            if (action === 'Restart') return !!(m.show.restart && !m.busy.restart);
+            if (action === 'Delete') return !!(m.show.delete && !m.busy.delete);
+            if (action === 'Stop') return !!((m.show.stop && !m.busy.stop) || (m.show.retry && !m.busy.retry));
+            return false;
         }
 
         // ---- connection overlay (issue #137) ------------------------------
@@ -4402,9 +4721,19 @@
         }
 
         async function retryReplacementContinuation() {
+            if (loadingActions.has("replacement-retry")) {
+                const activeRun = buttonBusyRuns.get("replacement-retry");
+                if (activeRun && activeRun.promise) return activeRun.promise;
+                return;
+            }
             replacementCheckFired = null;
             cancelReplacementRetry();
-            return refresh();
+            const onRetryChange = () => {
+                if (typeof renderInstanceStatusPanel === "function") renderInstanceStatusPanel();
+            };
+            // Lock follows the single existing refresh() promise (no new
+            // timeout abort and no change to refresh's signature).
+            return runWithButtonBusy("replacement-retry", { timeoutMs: 0, onChange: onRetryChange }, () => refresh());
         }
 
         // Runs inside refresh() after the single snapshot is applied and
@@ -4542,11 +4871,6 @@
                 if (pendingActionsByKey.get(key) !== pending || pending.timedOut) return;
                 pending.timedOut = true;
                 pendingActionsByKey.delete(key);
-                // Release the #176 per-id entry lock too on bounded timeout so
-                // a still-hung POST cannot block an explicit later retry.
-                if (!pending.createPending && typeof instanceActionInFlight !== "undefined") {
-                    instanceActionInFlight.delete(pending.id);
-                }
                 syncPendingActionMirror();
                 // Bounded confirmation elapsed: show an unconfirmed
                 // result only — never infer success or failure.
@@ -4579,43 +4903,32 @@
         // matrix allows when their pending releases). Re-renders of the action
         // buttons consult findPendingFor directly, so the disabled state
         // survives refresh-driven repaints.
+        // Shared modal createPending predicate (iterates the Map directly,
+        // never spreads values into an array).
+        function isCreatePendingActive() {
+            for (const p of pendingActionsByKey.values()) {
+                if (p.createPending && !p.timedOut) return true;
+            }
+            return false;
+        }
+
+        // Modal Start writes disabled and aria-busy from createPending only
+        // (L2 contract: Cancel/close/tabs stay usable). Header buttons are
+        // owned solely by projectInstanceActions via renderInstanceActions,
+        // so this delegates instead of writing header disabled flags.
         function syncPendingButtons() {
             const modal = document.getElementById("modal-start-instance");
             const modalButtons = modal
                 ? [...modal.querySelectorAll("button")].filter(b => (b.getAttribute("onclick") || "").includes("doStartInstance"))
                 : [];
-            const createPendingActive = [...pendingActionsByKey.values()].some(p => p.createPending && !p.timedOut);
+            const createPendingActive = (typeof isCreatePendingActive === "function")
+                ? isCreatePendingActive()
+                : [...pendingActionsByKey.values()].some(p => p.createPending && !p.timedOut);
             for (const btn of modalButtons) {
                 btn.disabled = createPendingActive;
+                btn.setAttribute("aria-busy", String(createPendingActive));
             }
-            const actionButtons = document.getElementById("instance-actions");
-            if (!actionButtons) return;
-            const activeID = state.activeInst;
-            const inst = activeID && state.instances ? state.instances.find(i => i.id === activeID) : null;
-            const stopPending = !!findPendingFor(activeID, ["stop"]);
-            const startPending = !!findPendingFor(activeID, ["restart", "start"]);
-            const deletePending = !!findPendingFor(activeID, ["delete"]);
-            for (const btn of actionButtons.querySelectorAll("button")) {
-                const label = (btn.textContent || "").trim();
-                const onclick = btn.getAttribute("onclick") || "";
-                const isStopEntry = /^(Stop|Retry Stop)$/.test(label) || onclick.includes("stopInstance()");
-                const isStartEntry = label === "Start" || label === "Restart" || onclick.includes("restartInstance()");
-                const isDeleteEntry = label === "Delete" || onclick.includes("deleteInstance()");
-                if (!isStopEntry && !isStartEntry && !isDeleteEntry) continue;
-                if ((isStopEntry && stopPending) || (isStartEntry && startPending) || (isDeleteEntry && deletePending)) {
-                    btn.disabled = true;
-                    continue;
-                }
-                if (inst && typeof lifecyclePresentation === "function") {
-                    const pres = lifecyclePresentation(inst);
-                    if (label === "Retry Stop") btn.disabled = !pres.actions.retryStop;
-                    else if (isStopEntry) btn.disabled = !pres.actions.stop;
-                    else if (isStartEntry) btn.disabled = !pres.actions.start;
-                    else if (isDeleteEntry) btn.disabled = !pres.actions.delete;
-                } else {
-                    btn.disabled = false;
-                }
-            }
+            if (typeof renderInstanceActions === "function") renderInstanceActions();
         }
 
         // Called inside refresh() once a fresh snapshot is applied: polling
@@ -4700,6 +5013,7 @@
                         handleReplacementContinuation(seq);
                     }
                     checkPendingConfirmed();
+                    if (typeof reconcileInstanceActionPhases === "function") reconcileInstanceActionPhases();
                     reconcileTrackedWebFrames();
                     pruneLastKnown();
                     reconcileTerminalSessions();
@@ -7582,10 +7896,10 @@
 
                 return `
                 <div class="wt-actions">
-                    <span class="wt-action-btn ${isTermLoading ? 'loading' : ''}" title="Open Terminal" onclick="openTerminal('${escapeHtml(id)}', event)">
+                    <span class="wt-action-btn ${isTermLoading ? 'loading' : ''}" title="Open Terminal" aria-busy="${String(isTermLoading)}" onclick="openTerminal('${escapeHtml(id)}', event)">
                         ${termIcon}
                     </span>
-                    <span class="wt-action-btn ${isFinderLoading ? 'loading' : ''}" title="Open Finder" onclick="openFinder('${escapeHtml(id)}', event)">
+                    <span class="wt-action-btn ${isFinderLoading ? 'loading' : ''}" title="Open Finder" aria-busy="${String(isFinderLoading)}" onclick="openFinder('${escapeHtml(id)}', event)">
                         ${finderIcon}
                     </span>
                 </div>`;
@@ -7654,6 +7968,10 @@
                 const nameCell = state.renamingWT === w.id
                     ? `<input id="wt-rename-input-${wIdEsc}" class="wt-rename-input" value="${escapeHtml(renameValue)}" oninput="state.renamingWTValue = this.value" onkeydown="handleWTRenameKeydown('${wIdEsc}', event)" onblur="commitWTRename('${wIdEsc}', event)">`
                     : escapeHtml(w.name);
+                const isWtDeleting = loadingActions.has("wt-delete:" + w.id);
+                const wtDeleteAction = isWtDeleting
+                    ? `<span style="display:inline-flex;width:18px;height:18px;align-items:center;justify-content:center;cursor:wait;" aria-busy="true"><svg class="spinner" viewBox="0 0 24 24" width="12" height="12" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="2" x2="12" y2="6"></line><line x1="12" y1="18" x2="12" y2="22"></line><line x1="4.93" y1="4.93" x2="7.76" y2="7.76"></line><line x1="16.24" y1="16.24" x2="19.07" y2="19.07"></line><line x1="2" y1="12" x2="6" y2="12"></line><line x1="18" y1="12" x2="22" y2="12"></line><line x1="4.93" y1="19.07" x2="7.76" y2="16.24"></line><line x1="16.24" y1="7.76" x2="19.07" y2="4.93"></line></svg></span>`
+                    : `<span style="font-size:10px;cursor:pointer;padding:2px 4px;" aria-busy="false" onclick="deleteWorktree('${wIdEsc}', event)">✕</span>`;
                 return `
             <li class="wt-item ${isActive ? 'active' : ''}" onclick="selectWorktree('${wIdEsc}')" ondblclick="startWTRename('${wIdEsc}', event)" title="Double-click to rename">
               <div class="wt-name">${nameCell}</div>
@@ -7661,7 +7979,7 @@
                 <span>🌱</span> ${escapeHtml(w.branch)}${divergeBadges(w.id)}
                 <div class="wt-row-actions" style="margin-left: auto; display: flex; gap: 4px; align-items: center;">
                     ${shortcuts(w.id)}
-                    ${isActive ? `<span style="font-size:10px;cursor:pointer;padding:2px 4px;" onclick="deleteWorktree('${wIdEsc}', event)">✕</span>` : ''}
+                    ${isActive ? wtDeleteAction : ''}
                 </div>
               </div>
             </li>
@@ -7998,7 +8316,7 @@
                 panel.innerHTML =
                     '<div class="instance-status-title">Replacement target unavailable</div> ' +
                     '<div class="instance-status-detail">The replacement target is not available yet. The previous instance is kept as a placeholder.</div> ' +
-                    '<button onclick="retryReplacementContinuation()" title="Retry">Retry</button>';
+                    '<button id="replacement-retry-btn" onclick="retryReplacementContinuation()" title="Retry" ' + (loadingActions.has("replacement-retry") ? 'disabled aria-busy="true"' : 'aria-busy="false"') + '>Retry</button>';
                 hideWebPanels();
                 return;
             }
@@ -8315,72 +8633,51 @@
             if (dshPanel) dshPanel.hidden = true;
         }
 
-        // Project the action model onto #instance-actions. Captures focus on
-        // an action button before hiding it and, only when that button is
-        // hidden by this projection, falls back to the pending state text,
-        // then the active tab, then blur — never stealing focus from other
-        // controls on ordinary re-renders.
-        function projectInstanceActions(inst) {
+        // Single writer for the four fixed header buttons and the pending
+        // notice. Writes hidden, disabled and aria-busy from the model only;
+        // never rebuilds DOM and never changes the three non-Start labels.
+        // Focus falls back only when the focused button becomes hidden:
+        // active tab first, then blur. Tests may pass presetModel to project
+        // without touching intent Maps.
+        function projectInstanceActions(inst, presetModel) {
             const restartBtn = document.getElementById("restart-btn");
             const stopBtn = document.getElementById("stop-btn");
             const deleteBtn = document.getElementById("delete-btn");
-            const stateText = document.getElementById("instance-state-text");
-            if (!restartBtn || !stopBtn || !deleteBtn || !stateText) return;
+            if (!restartBtn || !stopBtn || !deleteBtn) return;
             const retryBtn = document.getElementById("retry-stop-btn");
             const noticeEl = document.getElementById("instance-pending-notice");
             const focusedAction = [restartBtn, stopBtn, deleteBtn, retryBtn].filter(Boolean).find(b => document.activeElement === b) || null;
             const pendingRepl = !!(inst && typeof pendingReplacementFor === "function" && pendingReplacementFor(inst.id));
-            if (pendingRepl) {
-                restartBtn.hidden = true;
-                stopBtn.hidden = true;
-                deleteBtn.hidden = true;
-                if (retryBtn) retryBtn.hidden = true;
-                stateText.hidden = true;
-                stateText.textContent = "";
-                if (noticeEl) { noticeEl.hidden = true; noticeEl.textContent = ""; }
-                return;
-            }
-            const model = getInstanceActionModel(inst, instanceActionInFlight);
-            // Merged #176 + #167 contract: status-driven visibility from the
-            // action model, #167 terminal label "Start" (never "Restart"),
-            // #167 Retry Stop on stopping by stop_attempt_failed, and
-            // disabling by BOTH #176's per-id in-flight set and #167's
-            // per-key pending entries. Stable DOM nodes are never rebuilt
-            // via innerHTML, so focus and #176's fallback stay intact.
+            const model = presetModel || (pendingRepl
+                ? { show: { restart: false, stop: false, retry: false, delete: false }, busy: { restart: false, stop: false, retry: false, delete: false } }
+                : getInstanceActionModel(inst, buildInstancePhaseContext(inst)));
             restartBtn.textContent = "Start";
             restartBtn.setAttribute("title", "Start");
-            const startPending = !!(inst && findPendingFor(inst.id, ["restart", "start"]));
-            const stopPending = !!(inst && findPendingFor(inst.id, ["stop"]));
-            const deletePending = !!(inst && findPendingFor(inst.id, ["delete"]));
+            stopBtn.setAttribute("title", "Stop");
+            if (retryBtn) retryBtn.setAttribute("title", "Retry Stop");
+            deleteBtn.setAttribute("title", "Delete");
             const projection = [
-                [restartBtn, model.Restart, model.disabled || startPending],
-                [stopBtn, model.Stop, model.disabled || stopPending],
-                [deleteBtn, model.Delete, model.disabled || deletePending],
+                [restartBtn, model.show.restart, model.busy.restart],
+                [stopBtn, model.show.stop, model.busy.stop],
+                [deleteBtn, model.show.delete, model.busy.delete],
             ];
+            if (retryBtn) projection.push([retryBtn, model.show.retry, model.busy.retry]);
             for (const [btn, visible, busy] of projection) {
+                const isBusy = !!(visible && busy);
                 btn.hidden = !visible;
-                btn.disabled = !!(visible && busy);
-                btn.setAttribute("aria-busy", String(!!(visible && busy)));
+                btn.disabled = isBusy;
+                btn.setAttribute("aria-busy", String(isBusy));
             }
-            if (retryBtn) {
-                const retryVisible = !!(inst && inst.status === "stopping");
-                const retryCapable = !!(retryVisible && inst.stop_attempt_failed === true);
-                retryBtn.hidden = !retryVisible;
-                retryBtn.disabled = !(retryCapable && !stopPending && !model.disabled);
-                retryBtn.setAttribute("aria-busy", String(!!(retryVisible && (stopPending || model.disabled))));
-            }
-            stateText.hidden = !model.stateText;
-            stateText.textContent = model.stateText;
             if (noticeEl) {
-                const showNotice = !!(pendingNotice && inst && (!pendingNotice.id || pendingNotice.id === inst.id));
+                const showNotice = !!(pendingNotice && inst && !pendingRepl && (!pendingNotice.id || pendingNotice.id === inst.id));
                 noticeEl.hidden = !showNotice;
                 noticeEl.textContent = showNotice ? pendingNotice.text : "";
+                noticeEl.title = showNotice ? pendingNotice.text : "";
             }
             if (focusedAction && focusedAction.hidden) {
                 const tabsContainer = document.getElementById("tabs-container");
-                const target = model.stateText ? stateText
-                    : (tabsContainer && typeof tabsContainer.querySelector === "function"
-                        ? tabsContainer.querySelector(".tab.active") : null);
+                const target = tabsContainer && typeof tabsContainer.querySelector === "function"
+                    ? tabsContainer.querySelector(".tab.active") : null;
                 if (target) {
                     target.tabIndex = -1;
                     if (typeof target.focus === "function") target.focus({ preventScroll: true });
@@ -8819,9 +9116,123 @@
             maybeDestroyInactiveStoppedSession(previousID);
         }
 
+        // Generic non-instance L1 busy helper (button-busy-ux). Shares the
+        // loadingActions Set with term:/finder: without touching their manual
+        // paths; token guard prevents stale finally from deleting a newer lock.
+        function runWithButtonBusy(key, options, task) {
+            const opts = options || {};
+            const existing = buttonBusyRuns.get(key);
+            if (existing) return existing.promise;
+            if (loadingActions.has(key)) return Promise.resolve();
+            const token = {};
+            const controller = typeof AbortController === "function" ? new AbortController() : null;
+            const run = { token, controller, timer: null, promise: null };
+            buttonBusyRuns.set(key, run);
+            loadingActions.add(key);
+            const notify = () => {
+                if (typeof opts.onChange === "function") {
+                    try { opts.onChange(loadingActions.has(key) || buttonBusyRuns.has(key)); } catch (_) {}
+                }
+            };
+            notify();
+            const taskCtx = { signal: controller ? controller.signal : undefined, key, token };
+            let taskPromise;
+            try {
+                taskPromise = Promise.resolve(task(taskCtx));
+            } catch (e) {
+                taskPromise = Promise.reject(e);
+            }
+            const finish = taskPromise.finally(() => {
+                if (run.timer !== null && run.timer !== undefined) clearTimeout(run.timer);
+                run.timer = null;
+                if (buttonBusyRuns.get(key) === run && run.token === token) {
+                    buttonBusyRuns.delete(key);
+                    loadingActions.delete(key);
+                }
+                notify();
+            });
+            run.promise = finish;
+            // Side-branch catch suppresses unhandledrejection noise for
+            // fire-and-forget callers; callers awaiting finish still get outcome.
+            finish.catch(() => {});
+            if (opts.timeoutMs > 0) {
+                run.timer = setTimeout(() => {
+                    if (buttonBusyRuns.get(key) !== run) return;
+                    run.timer = null;
+                    if (controller && typeof controller.abort === "function") controller.abort();
+                }, opts.timeoutMs);
+            }
+            return finish;
+        }
+
+        function isButtonBusyTimeoutOrNetwork(e) {
+            return !e || !e.status || e.name === "AbortError";
+        }
+
+        function buttonBusyUncertainMessage() {
+            return "The request timed out or the network result is unclear. Latest data has been refreshed; please check whether it already took effect before retrying.";
+        }
+
+        function isL1DialogCloseButton(b, dialogId) {
+            if (!b) return false;
+            if (b.classList && typeof b.classList.contains === "function" && b.classList.contains("modal-close-btn")) return true;
+            const onclick = (b.getAttribute && b.getAttribute("onclick")) || "";
+            if (onclick.includes("closeWorktreeDirtyDialog()")) return dialogId === "modal-wt-dirty";
+            return onclick.includes("closeModal('" + dialogId + "')") || onclick.includes('closeModal("' + dialogId + '")');
+        }
+
+        // L1 form write busy locks Cancel and close (X) plus Esc cancel event
+        // (listener bound once per dialog via flag). Read-only scans never call
+        // this with busy=true, so Import scanning stays closable.
+        function syncL1DialogCloseBusy(dialogId, busy, isBusyNow) {
+            const dlg = document.getElementById(dialogId);
+            if (!dlg) return;
+            if (typeof dlg.addEventListener === "function" && !dlg._l1BusyCancelBound) {
+                dlg._l1BusyCancelBound = true;
+                dlg.addEventListener("cancel", (ev) => {
+                    if (typeof isBusyNow === "function" && isBusyNow() && ev && typeof ev.preventDefault === "function") {
+                        ev.preventDefault();
+                    }
+                });
+            }
+            const buttons = typeof dlg.querySelectorAll === "function" ? dlg.querySelectorAll("button") : [];
+            for (const b of buttons) {
+                if (isL1DialogCloseButton(b, dialogId)) b.disabled = !!busy;
+            }
+        }
+
+        function safeRenderSidebarForBusy() {
+            if (!state.renamingWT && typeof renderSidebar === "function") renderSidebar();
+        }
+
+        function syncCreateBusy() {
+            const busy = loadingActions.has("wt-create");
+            const btn = document.getElementById("wt-create-submit");
+            if (btn) {
+                btn.disabled = busy;
+                btn.setAttribute("aria-busy", String(busy));
+            }
+            syncL1DialogCloseBusy("modal-create-wt", busy, () => loadingActions.has("wt-create"));
+        }
+
+        function syncImportButtonsBusy() {
+            const busy = loadingActions.has("wt-import");
+            if (!busy) importBusySource = null;
+            const btns = typeof document.querySelectorAll === "function"
+                ? document.querySelectorAll("#wt-import-submit, #import-candidates .import-row-submit")
+                : [];
+            for (const btn of btns) {
+                btn.disabled = busy;
+                const match = !!(busy && importBusySource !== null && btn.dataset && btn.dataset.importKey === importBusySource);
+                btn.setAttribute("aria-busy", String(match));
+            }
+            syncL1DialogCloseBusy("modal-import-wt", busy, () => loadingActions.has("wt-import"));
+        }
+
         // Actions
         async function openModal(id) {
             const el = document.getElementById(id);
+            if (!el) return;
             if (id === 'modal-create-wt') {
                 document.getElementById("wtTask").value = "";
                 document.getElementById("wtBranchName").value = "";
@@ -8830,13 +9241,37 @@
                 updateAIGenerateButtonState();
             }
             if (id === 'modal-import-wt') {
-                // Pre-load candidates
+                // Already-open guard stays inside this branch only (never on
+                // generic openModal) so promptStartInstance reset flow is safe.
+                if (el.open) return;
                 const list = document.getElementById("import-candidates");
-                list.style.display = 'none';
-                list.innerHTML = '<div style="padding:8px;color:var(--text-secondary)">Scanning...</div>';
+                if (list) {
+                    list.style.display = 'block';
+                    list.innerHTML = '<div style="padding:8px;color:var(--text-secondary)">Scanning...</div>';
+                }
+                if (!importCloseBound && typeof el.addEventListener === "function") {
+                    importCloseBound = true;
+                    el.addEventListener("close", () => {
+                        importScanSeq++;
+                        if (importScanController) {
+                            try { importScanController.abort(); } catch (_) {}
+                            importScanController = null;
+                        }
+                    });
+                }
+                // Show dialog synchronously before starting the async scan.
+                el.showModal();
+                const seq = ++importScanSeq;
+                if (importScanController) {
+                    try { importScanController.abort(); } catch (_) {}
+                }
+                const controller = new AbortController();
+                importScanController = controller;
+                const timeoutId = setTimeout(() => controller.abort(), IMPORT_SCAN_TIMEOUT_MS);
                 try {
-                    const res = await api("/api/worktrees/unmanaged");
-                    const items = res.candidates || [];
+                    const res = await api("/api/worktrees/unmanaged", { signal: controller.signal });
+                    if (seq !== importScanSeq || !el.open) return;
+                    const items = (res && res.candidates) || [];
                     if (items.length === 0) {
                         list.innerHTML = '<div style="padding:8px;color:var(--text-secondary);text-align:center">No unmanaged worktrees found</div>';
                     } else {
@@ -8860,6 +9295,8 @@
                             const btn = document.createElement("button");
                             btn.style.cssText = "padding: 2px 8px; font-size: 11px; white-space: nowrap;";
                             btn.textContent = "Import";
+                            btn.className = "import-row-submit";
+                            btn.dataset.importKey = c.path;
                             btn.addEventListener("click", (evt) => {
                                 evt.stopPropagation();
                                 doImportWorktreePath(c.path);
@@ -8872,10 +9309,17 @@
                         }
                     }
                     list.style.display = 'block';
+                    if (typeof syncImportButtonsBusy === "function") syncImportButtonsBusy();
                 } catch (e) {
-                    list.innerHTML = `<div style="padding:8px;color:var(--danger-text)">Error: ${e.message}</div>`;
+                    if (seq !== importScanSeq || !el.open) return;
+                    const msg = (e && e.message) ? e.message : String(e);
+                    list.innerHTML = '<div style="padding:8px;color:var(--danger-text)">Error: ' + escapeHtml(msg) + '</div>';
                     list.style.display = 'block';
+                } finally {
+                    clearTimeout(timeoutId);
+                    if (importScanController === controller) importScanController = null;
                 }
+                return;
             }
             if (id === 'modal-start-instance' && typeof switchStartInstanceTab === 'function') {
                 switchStartInstanceTab('terminal');
@@ -8977,7 +9421,7 @@
             const btn = modal ? modal.querySelector('#start-instance-btn') : null;
             const warn = document.getElementById('dsh-remote-warning');
             if (!(onDsh && remote)) {
-                if (btn) btn.disabled = false;
+                if (btn) btn.disabled = isCreatePendingActive();
                 if (warn) warn.hidden = true;
                 return;
             }
@@ -9012,61 +9456,86 @@
                 btn.disabled = true;
                 return;
             }
-            btn.disabled = false;
+            btn.disabled = isCreatePendingActive();
             warn.hidden = true;
         }
 
         // API Calls
         async function doCreateWorktree() {
+            if (loadingActions.has("wt-create") || buttonBusyRuns.has("wt-create")) return;
+            // Snapshot form values synchronously before taking the lock.
+            const body = {
+                task_description: document.getElementById("wtTask").value,
+                base_ref: document.getElementById("wtBaseSelect").value === "__custom__"
+                    ? document.getElementById("wtBaseCustom").value
+                    : document.getElementById("wtBaseSelect").value,
+                adopt_if_exists: document.getElementById("wtAdopt").checked,
+                branch_name: document.getElementById("wtBranchName").value.trim()
+            };
             try {
-                const body = {
-                    task_description: document.getElementById("wtTask").value,
-                    base_ref: document.getElementById("wtBaseSelect").value === "__custom__"
-                        ? document.getElementById("wtBaseCustom").value
-                        : document.getElementById("wtBaseSelect").value,
-                    adopt_if_exists: document.getElementById("wtAdopt").checked,
-                    branch_name: document.getElementById("wtBranchName").value.trim()
-                };
-                const res = await api("/api/worktrees", { method: "POST", body: JSON.stringify(body) });
-                closeModal("modal-create-wt");
-                await refresh();
-                selectWorktreeByID(res.id);
+                await runWithButtonBusy("wt-create", { timeoutMs: 30000, onChange: syncCreateBusy }, async ({ signal }) => {
+                    const res = await api("/api/worktrees", { method: "POST", body: JSON.stringify(body), signal });
+                    closeModal("modal-create-wt");
+                    await refresh();
+                    selectWorktreeByID(res.id);
+                });
             } catch (e) {
-                alert(e);
+                if (isButtonBusyTimeoutOrNetwork(e)) {
+                    try { await refresh(); } catch (_) {}
+                    alert(buttonBusyUncertainMessage());
+                } else {
+                    alert(e);
+                }
             }
         }
 
         async function doImportWorktreePath(path) {
             document.getElementById("wtImportName").value = path;
-            await doImportWorktree();
+            await doImportWorktree(path);
         }
 
-        async function doImportWorktree() {
+        async function doImportWorktree(sourceKey = "manual") {
+            if (loadingActions.has("wt-import") || buttonBusyRuns.has("wt-import")) return;
+            const input = document.getElementById("wtImportName");
+            const name = input.value;
+            importBusySource = sourceKey || "manual";
             try {
-                const name = document.getElementById("wtImportName").value;
-                const res = await api("/api/worktrees/import", { method: "POST", body: JSON.stringify({ name }) });
-                closeModal("modal-import-wt");
-                document.getElementById("wtImportName").value = "";
-                await refresh();
-                selectWorktreeByID(res.id);
-            } catch (e) { alert(e); }
+                await runWithButtonBusy("wt-import", { timeoutMs: 30000, onChange: syncImportButtonsBusy }, async ({ signal }) => {
+                    const res = await api("/api/worktrees/import", { method: "POST", body: JSON.stringify({ name }), signal });
+                    closeModal("modal-import-wt");
+                    if (input.value === name) input.value = "";
+                    await refresh();
+                    selectWorktreeByID(res.id);
+                });
+            } catch (e) {
+                if (isButtonBusyTimeoutOrNetwork(e)) {
+                    try { await refresh(); } catch (_) {}
+                    alert(buttonBusyUncertainMessage());
+                } else {
+                    alert(e);
+                }
+            }
         }
 
         async function deleteWorktree(id, ev) {
             ev.stopPropagation();
+            const key = "wt-delete:" + id;
+            if (loadingActions.has(key) || buttonBusyRuns.has(key)) return;
             if (!confirm("Delete worktree?")) return;
             try {
-                const res = await api("/api/worktrees/delete", { method: "POST", body: JSON.stringify({ id }) });
-                if (state.activeWT === id) state.activeWT = null;
-                await refresh();
-                // Issue #102 review: a clean-looking delete still destroys
-                // every gitignored file with the directory — surface the
-                // count instead of letting it vanish silently.
-                if (res && res.ignored_destroyed > 0) {
-                    alert("Worktree deleted. Note: " + res.ignored_destroyed + " gitignored " +
-                        (res.ignored_destroyed === 1 ? "entry" : "entries") +
-                        " (build caches, logs, backups that existed only in this worktree) were destroyed with the directory.");
-                }
+                await runWithButtonBusy(key, { timeoutMs: 30000, onChange: safeRenderSidebarForBusy }, async ({ signal }) => {
+                    const res = await api("/api/worktrees/delete", { method: "POST", body: JSON.stringify({ id }), signal });
+                    if (state.activeWT === id) state.activeWT = null;
+                    await refresh();
+                    // Issue #102 review: a clean-looking delete still destroys
+                    // every gitignored file with the directory — surface the
+                    // count instead of letting it vanish silently.
+                    if (res && res.ignored_destroyed > 0) {
+                        alert("Worktree deleted. Note: " + res.ignored_destroyed + " gitignored " +
+                            (res.ignored_destroyed === 1 ? "entry" : "entries") +
+                            " (build caches, logs, backups that existed only in this worktree) were destroyed with the directory.");
+                    }
+                });
             } catch (e) {
                 // Issue #102: a dirty-worktree refusal is structured — open
                 // the details dialog (breakdown, full git status output,
@@ -9075,7 +9544,12 @@
                     showWorktreeDirtyDialog(id, e.body);
                     return;
                 }
-                alert(e);
+                if (isButtonBusyTimeoutOrNetwork(e)) {
+                    try { await refresh(); } catch (_) {}
+                    alert(buttonBusyUncertainMessage());
+                } else {
+                    alert(e);
+                }
             }
         }
 
@@ -9091,6 +9565,7 @@
         // closeWorktreeDirtyDialog — reset the dangling state the same way
         // (issue #102 review).
         document.getElementById('modal-wt-dirty').addEventListener('cancel', () => {
+            if (loadingActions.has("wt-force-delete")) return;
             dirtyDeleteID = null;
         });
 
@@ -9120,6 +9595,10 @@
             const btn = document.getElementById('wt-dirty-force');
             btn.dataset.confirm = "";
             btn.textContent = "Force delete";
+            btn.disabled = false;
+            btn.setAttribute("aria-busy", "false");
+            errorEl.textContent = "";
+            syncL1DialogCloseBusy("modal-wt-dirty", false, () => loadingActions.has("wt-force-delete"));
             document.getElementById('modal-wt-dirty').showModal();
         }
 
@@ -9141,20 +9620,37 @@
                 btn.textContent = "Confirm force delete? All changes and gitignored files are destroyed";
                 return;
             }
+            if (loadingActions.has("wt-force-delete") || buttonBusyRuns.has("wt-force-delete")) return;
             const errorEl = document.getElementById('wt-dirty-error');
+            const syncForceBusy = () => {
+                const busyNow = loadingActions.has("wt-force-delete");
+                btn.disabled = busyNow;
+                btn.setAttribute("aria-busy", String(busyNow));
+                syncL1DialogCloseBusy("modal-wt-dirty", busyNow, () => loadingActions.has("wt-force-delete"));
+            };
             try {
-                await api("/api/worktrees/delete", { method: "POST", body: JSON.stringify({ id, force: true }) });
-                closeWorktreeDirtyDialog();
-                if (state.activeWT === id) state.activeWT = null;
-                await refresh();
+                await runWithButtonBusy("wt-force-delete", { timeoutMs: 30000, onChange: syncForceBusy }, async ({ signal }) => {
+                    await api("/api/worktrees/delete", { method: "POST", body: JSON.stringify({ id, force: true }), signal });
+                    if (dirtyDeleteID === id) closeWorktreeDirtyDialog();
+                    if (state.activeWT === id) state.activeWT = null;
+                    await refresh();
+                });
             } catch (e) {
+                if (id !== dirtyDeleteID) return;
                 btn.dataset.confirm = "";
                 btn.textContent = "Force delete";
+                btn.disabled = false;
+                btn.setAttribute("aria-busy", "false");
                 errorEl.hidden = false;
-                // A structured refusal body carries the human summary in
-                // body.message — e.message alone is the raw error CODE
-                // ("worktree_dirty") for those (issue #102 review).
-                errorEl.textContent = (e && e.body && e.body.message) || (e && e.message) || String(e);
+                if (isButtonBusyTimeoutOrNetwork(e)) {
+                    errorEl.textContent = buttonBusyUncertainMessage();
+                    try { await refresh(); } catch (_) {}
+                } else {
+                    // A structured refusal body carries the human summary in
+                    // body.message — e.message alone is the raw error CODE
+                    // ("worktree_dirty") for those (issue #102 review).
+                    errorEl.textContent = (e && e.body && e.body.message) || (e && e.message) || String(e);
+                }
             }
         }
 
@@ -9371,15 +9867,60 @@
         async function stopInstance() {
             const stoppedId = state.activeInst;
             if (!instanceActionAllowedForId("Stop", stoppedId)) return;
-            instanceActionInFlight.add(stoppedId);
+            const clickedInst = state.instances.find(i => i.id === stoppedId);
+            const prev = stopIntentById.get(stoppedId);
+            if (prev && prev.timerID !== null && prev.timerID !== undefined) clearTimeout(prev.timerID);
+            const entry = {
+                id: stoppedId,
+                phase: "active",
+                startedAt: Date.now(),
+                timerID: null,
+                pendingHttp: true,
+                priorFailureCleared: !(clickedInst && clickedInst.status === "stopping" && clickedInst.stop_attempt_failed === true),
+            };
+            stopIntentById.set(stoppedId, entry);
+            reconcileInstanceActionPhases();
             try {
                 renderWorkspace();
                 const result = await stopOperation(stoppedId);
                 if (result && result.error) alert(result.error);
             } catch (e) { alert(e); }
             finally {
-                instanceActionInFlight.delete(stoppedId);
+                // Only the matching click's entry loses its HTTP-open flag; an
+                // old settle never clears a newer S1 phase or timer.
+                if (stopIntentById.get(stoppedId) === entry) entry.pendingHttp = false;
+                reconcileInstanceActionPhases();
                 renderWorkspace();
+            }
+        }
+
+        // Records the spawn-committed milestone on an already existing local
+        // start intent. Never creates an intent (dsh missing calls
+        // restartOperation directly and must not fabricate a click intent).
+        function markStartSpawnDone(requestedID) {
+            if (!requestedID) return;
+            const entry = startIntentById.get(requestedID);
+            if (!entry || Date.now() - entry.startedAt >= START_INTENT_MAX_MS) return;
+            entry.localSpawnDone = true;
+            if (typeof renderInstanceActions === "function") renderInstanceActions();
+        }
+
+        // Drops a startIntent once neither the replacement target nor the
+        // origin instance is starting anymore (pre-commit failure, 409 or
+        // post-commit terminal target), so the card returns to steady state.
+        function clearStartIntentIfSettled(originID) {
+            if (!originID) return;
+            const entry = startIntentById.get(originID);
+            if (!entry) return;
+            const list = Array.isArray(state.instances) ? state.instances : [];
+            const replID = state.replacements && state.replacements[originID];
+            const target = (replID && list.find(i => i && i.id === replID)) || list.find(i => i && i.restarted_from === originID) || null;
+            const originInst = list.find(i => i && i.id === originID) || null;
+            const anyStarting = (target && target.status === 'starting') || (originInst && originInst.status === 'starting');
+            if (!anyStarting) {
+                if (entry.timerID !== null && entry.timerID !== undefined) clearTimeout(entry.timerID);
+                entry.timerID = null;
+                startIntentById.delete(originID);
             }
         }
 
@@ -9396,6 +9937,7 @@
                 try {
                     const res = await api("/api/instances/restart", { method: "POST", body: JSON.stringify({ id: requestedID }) });
                     if (!isCurrentPending(pending.generation) || pending.timedOut) return { ok: false };
+                    markStartSpawnDone(requestedID);
                     await refresh();
                     // Re-read the live selection after refresh: refresh may
                     // have released this pending via status confirmation
@@ -9464,14 +10006,21 @@
         async function restartInstance() {
             const restartedId = state.activeInst;
             if (!instanceActionAllowedForId("Restart", restartedId)) return;
-            instanceActionInFlight.add(restartedId);
+            const prev = startIntentById.get(restartedId);
+            if (prev && prev.timerID !== null && prev.timerID !== undefined) clearTimeout(prev.timerID);
+            startIntentById.set(restartedId, {
+                originID: restartedId, startedAt: Date.now(),
+                localSpawnDone: false, timerID: null, revealTimerDone: false,
+            });
+            reconcileInstanceActionPhases();
             try {
                 renderWorkspace();
                 const result = await restartOperation(restartedId);
                 if (result && result.error) alert(result.error);
             } catch (e) { alert(e); }
             finally {
-                instanceActionInFlight.delete(restartedId);
+                clearStartIntentIfSettled(restartedId);
+                reconcileInstanceActionPhases();
                 renderWorkspace();
             }
         }
@@ -9523,14 +10072,16 @@
             const deletedId = state.activeInst;
             if (!instanceActionAllowedForId("Delete", deletedId)) return;
             if (!confirm("Delete instance?")) return; // Cancel: no lock, no request.
-            instanceActionInFlight.add(deletedId);
+            deleteBusyIds.add(deletedId);
+            reconcileInstanceActionPhases();
             try {
                 renderWorkspace();
                 const result = await deleteOperation(deletedId);
                 if (result && result.error) alert(result.error);
             } catch (e) { alert(e); }
             finally {
-                instanceActionInFlight.delete(deletedId);
+                deleteBusyIds.delete(deletedId);
+                reconcileInstanceActionPhases();
                 renderWorkspace();
             }
         }
@@ -12793,15 +13344,27 @@
         }
 
         async function openTagsDir(event) {
-            event.stopPropagation();
-            try {
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 10000);
-                try {
-                    await api("/api/tags/open-dir", { method: "POST", signal: controller.signal });
-                } finally {
-                    clearTimeout(timeoutId);
+            if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+            const key = "tags-open";
+            if (loadingActions.has(key) || buttonBusyRuns.has(key)) return;
+            const btn = document.getElementById("template-edit-btn");
+            const spinnerSvg = '<svg class="spinner" viewBox="0 0 24 24" width="12" height="12" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="2" x2="12" y2="6"></line><line x1="12" y1="18" x2="12" y2="22"></line><line x1="4.93" y1="4.93" x2="7.76" y2="7.76"></line><line x1="16.24" y1="16.24" x2="19.07" y2="19.07"></line><line x1="2" y1="12" x2="6" y2="12"></line><line x1="18" y1="12" x2="22" y2="12"></line><line x1="4.93" y1="19.07" x2="7.76" y2="16.24"></line><line x1="16.24" y1="7.76" x2="19.07" y2="4.93"></line></svg>';
+            const onTagsBusyChange = () => {
+                const busyNow = loadingActions.has(key);
+                if (!btn) return;
+                btn.classList.toggle("loading", busyNow);
+                btn.setAttribute("aria-busy", String(busyNow));
+                if (busyNow) {
+                    if (!btn._tagsOriginalHtml) btn._tagsOriginalHtml = btn.innerHTML;
+                    btn.innerHTML = spinnerSvg;
+                } else if (btn._tagsOriginalHtml) {
+                    btn.innerHTML = btn._tagsOriginalHtml;
                 }
+            };
+            try {
+                await runWithButtonBusy(key, { timeoutMs: 10000, onChange: onTagsBusyChange }, async ({ signal }) => {
+                    await api("/api/tags/open-dir", { method: "POST", signal });
+                });
             } catch (e) {
                 console.error("Failed to open tags dir:", e);
                 alert("Failed to open tags directory: " + e.message);
@@ -13404,54 +13967,118 @@
                 alert("Please enter a task description first.");
                 return;
             }
-            // Check if LLM is configured; if not, open settings directly
-            const cfg = await api("/api/llm/config");
-            if (!cfg.available) {
-                openLLMSettingsDialog();
-                return;
-            }
+            if (loadingActions.has("llm-generate") || buttonBusyRuns.has("llm-generate")) return;
             const btn = document.getElementById("btnAIGenerate");
-            btn.disabled = true;
-            btn.textContent = "Generating...";
-            try {
-                const res = await api("/api/llm/generate", {
-                    method: "POST",
-                    body: JSON.stringify({ task_description: task })
+            const syncGenBusy = () => {
+                const busyNow = loadingActions.has("llm-generate");
+                if (!btn) return;
+                btn.disabled = busyNow;
+                btn.setAttribute("aria-busy", String(busyNow));
+                btn.textContent = busyNow ? "Generating..." : "AI Generate";
+            };
+            // One 30s lock and AbortController covers both the config preflight
+            // GET and the generate POST serially. On release restore the button
+            // attributes directly without issuing an extra config GET.
+            return runWithButtonBusy("llm-generate", { timeoutMs: 30000, onChange: syncGenBusy }, async ({ signal }) => {
+                try {
+                    const cfg = await api("/api/llm/config", { signal });
+                    if (!cfg.available) {
+                        openLLMSettingsDialog();
+                        return;
+                    }
+                    const res = await api("/api/llm/generate", {
+                        method: "POST",
+                        body: JSON.stringify({ task_description: task }),
+                        signal
+                    });
+                    document.getElementById("wtBranchName").value = res.branch_name;
+                    document.getElementById("wtBranchPreview").textContent = "Preview: " + res.branch_name;
+                } catch (e) {
+                    alert("AI generation failed: " + e.message);
+                }
+            });
+        }
+
+        // Shared Test/Save source for the "llm-config" mutual-exclusion lock.
+        let llmConfigBusyAction = null;
+
+        function refreshLlmConfigButtons() {
+            const busy = loadingActions.has("llm-config");
+            const dialog = document.getElementById("dialog-llm-settings");
+            if (dialog && typeof dialog.addEventListener === "function" && !dialog._llmBusyCancelBound) {
+                dialog._llmBusyCancelBound = true;
+                dialog.addEventListener("cancel", (ev) => {
+                    if (loadingActions.has("llm-config") && ev && typeof ev.preventDefault === "function") {
+                        ev.preventDefault();
+                    }
                 });
-                document.getElementById("wtBranchName").value = res.branch_name;
-                document.getElementById("wtBranchPreview").textContent = "Preview: " + res.branch_name;
-            } catch (e) {
-                alert("AI generation failed: " + e.message);
-            } finally {
-                btn.disabled = false;
-                btn.textContent = "AI Generate";
             }
+            const testBtn = document.getElementById("llm-test-btn");
+            const saveBtn = document.getElementById("llm-save-btn");
+            const cancelBtn = document.getElementById("llm-cancel-btn");
+            const closeBtn = (typeof document.querySelector === "function")
+                ? document.querySelector("#dialog-llm-settings .modal-close-btn") : null;
+            for (const [btn, src] of [[testBtn, "test"], [saveBtn, "save"]]) {
+                if (!btn) continue;
+                btn.disabled = busy;
+                btn.setAttribute("aria-busy", String(!!(busy && llmConfigBusyAction === src)));
+            }
+            for (const btn of [cancelBtn, closeBtn]) {
+                if (!btn) continue;
+                btn.disabled = busy;
+                btn.setAttribute("aria-busy", "false");
+            }
+        }
+
+        function runLlmConfigBusy(source, task) {
+            if (loadingActions.has("llm-config") || buttonBusyRuns.has("llm-config")) return;
+            llmConfigBusyAction = source;
+            return runWithButtonBusy("llm-config", {
+                timeoutMs: 30000,
+                onChange: refreshLlmConfigButtons,
+            }, async (ctx) => {
+                try {
+                    return await task(ctx);
+                } finally {
+                    if (loadingActions.has("llm-config")) llmConfigBusyAction = null;
+                }
+            });
         }
 
         // Open the LLM Settings dialog.
         async function openLLMSettingsDialog() {
             const dialog = document.getElementById("dialog-llm-settings");
-            const errorDiv = document.getElementById("llm-settings-error");
-            errorDiv.style.display = "none";
-            try {
-                const cfg = await api("/api/llm/config");
-                document.getElementById("llmProtocol").value = cfg.protocol || "openai";
-                document.getElementById("llmAPIAddress").value = cfg.api_address || "";
-                document.getElementById("llmModel").value = cfg.model || "";
-                document.getElementById("llmAPIKey").value = "";
-                document.getElementById("llmReasoningSplit").checked = cfg.reasoning_split || false;
-                const maskedEl = document.getElementById("llm-api-key-masked");
-                if (cfg.api_key_masked) {
-                    maskedEl.textContent = "Current: " + cfg.api_key_masked;
-                } else {
-                    maskedEl.textContent = "";
+            if ((dialog && dialog.open) || loadingActions.has("llm-open-settings") || buttonBusyRuns.has("llm-open-settings")) return;
+            const entryBtn = document.getElementById("btnLLMSettings");
+            const syncEntryBusy = () => {
+                const busyNow = loadingActions.has("llm-open-settings");
+                if (!entryBtn) return;
+                entryBtn.disabled = busyNow;
+                entryBtn.setAttribute("aria-busy", String(busyNow));
+            };
+            await runWithButtonBusy("llm-open-settings", { timeoutMs: 15000, onChange: syncEntryBusy }, async ({ signal }) => {
+                const errorDiv = document.getElementById("llm-settings-error");
+                errorDiv.style.display = "none";
+                try {
+                    const cfg = await api("/api/llm/config", { signal });
+                    document.getElementById("llmProtocol").value = cfg.protocol || "openai";
+                    document.getElementById("llmAPIAddress").value = cfg.api_address || "";
+                    document.getElementById("llmModel").value = cfg.model || "";
+                    document.getElementById("llmAPIKey").value = "";
+                    document.getElementById("llmReasoningSplit").checked = cfg.reasoning_split || false;
+                    const maskedEl = document.getElementById("llm-api-key-masked");
+                    if (cfg.api_key_masked) {
+                        maskedEl.textContent = "Current: " + cfg.api_key_masked;
+                    } else {
+                        maskedEl.textContent = "";
+                    }
+                    onLLMProtocolChange();
+                } catch (e) {
+                    errorDiv.textContent = "Failed to load config: " + e.message;
+                    errorDiv.style.display = "block";
                 }
-                onLLMProtocolChange();
-            } catch (e) {
-                errorDiv.textContent = "Failed to load config: " + e.message;
-                errorDiv.style.display = "block";
-            }
-            dialog.showModal();
+                dialog.showModal();
+            });
         }
 
         // Close the LLM Settings dialog.
@@ -13471,50 +14098,56 @@
 
         // Save LLM settings.
         async function saveLLMSettings() {
-            const protocol = document.getElementById("llmProtocol").value;
-            const apiKey = document.getElementById("llmAPIKey").value.trim();
-            const apiAddress = document.getElementById("llmAPIAddress").value.trim();
-            const model = document.getElementById("llmModel").value.trim();
-            const reasoningSplit = document.getElementById("llmReasoningSplit").checked;
-            const errorDiv = document.getElementById("llm-settings-error");
-            errorDiv.style.display = "none";
-            try {
-                await api("/api/llm/config", {
-                    method: "PATCH",
-                    body: JSON.stringify({ protocol, api_key: apiKey, api_address: apiAddress, model, reasoning_split: reasoningSplit })
-                });
-                // Update the LLM settings button visibility
-                await loadLLMSettingsVisibility();
-                closeLLMSettingsDialog();
-            } catch (e) {
-                errorDiv.textContent = "Save failed: " + e.message;
-                errorDiv.style.display = "block";
-            }
-        }
-
-        // Test the LLM connection.
-        async function testLLMConnection() {
-            const resultEl = document.getElementById("llm-test-result");
-            resultEl.textContent = "Testing...";
-            resultEl.style.color = "var(--text-muted)";
-            try {
-                // First save current config
+            return runLlmConfigBusy("save", async ({ signal }) => {
                 const protocol = document.getElementById("llmProtocol").value;
                 const apiKey = document.getElementById("llmAPIKey").value.trim();
                 const apiAddress = document.getElementById("llmAPIAddress").value.trim();
                 const model = document.getElementById("llmModel").value.trim();
                 const reasoningSplit = document.getElementById("llmReasoningSplit").checked;
-                await api("/api/llm/config", {
-                    method: "PATCH",
-                    body: JSON.stringify({ protocol, api_key: apiKey, api_address: apiAddress, model, reasoning_split: reasoningSplit })
-                });
-                const res = await api("/api/llm/test", { method: "POST" });
-                resultEl.textContent = "OK! Generated: " + res.branch_name;
-                resultEl.style.color = "var(--additions)";
-            } catch (e) {
-                resultEl.textContent = "Failed: " + e.message;
-                resultEl.style.color = "var(--danger-text)";
-            }
+                const errorDiv = document.getElementById("llm-settings-error");
+                errorDiv.style.display = "none";
+                try {
+                    await api("/api/llm/config", {
+                        method: "PATCH",
+                        body: JSON.stringify({ protocol, api_key: apiKey, api_address: apiAddress, model, reasoning_split: reasoningSplit }),
+                        signal
+                    });
+                    // Update the LLM settings button visibility
+                    await loadLLMSettingsVisibility();
+                    closeLLMSettingsDialog();
+                } catch (e) {
+                    errorDiv.textContent = "Save failed: " + e.message;
+                    errorDiv.style.display = "block";
+                }
+            });
+        }
+
+        // Test the LLM connection.
+        async function testLLMConnection() {
+            return runLlmConfigBusy("test", async ({ signal }) => {
+                const resultEl = document.getElementById("llm-test-result");
+                resultEl.textContent = "Testing...";
+                resultEl.style.color = "var(--text-muted)";
+                try {
+                    // First save current config
+                    const protocol = document.getElementById("llmProtocol").value;
+                    const apiKey = document.getElementById("llmAPIKey").value.trim();
+                    const apiAddress = document.getElementById("llmAPIAddress").value.trim();
+                    const model = document.getElementById("llmModel").value.trim();
+                    const reasoningSplit = document.getElementById("llmReasoningSplit").checked;
+                    await api("/api/llm/config", {
+                        method: "PATCH",
+                        body: JSON.stringify({ protocol, api_key: apiKey, api_address: apiAddress, model, reasoning_split: reasoningSplit }),
+                        signal
+                    });
+                    const res = await api("/api/llm/test", { method: "POST", signal });
+                    resultEl.textContent = "OK! Generated: " + res.branch_name;
+                    resultEl.style.color = "var(--additions)";
+                } catch (e) {
+                    resultEl.textContent = "Failed: " + e.message;
+                    resultEl.style.color = "var(--danger-text)";
+                }
+            });
         }
 
         // Load and update the LLM Settings button visibility and AI Generate button state.

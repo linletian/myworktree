@@ -6,10 +6,13 @@
 
 | 范围 | 设计真源 | 导出 / 预览 | 当前状态 |
 | --- | --- | --- | --- |
-| Issue #116 / #100 主 UI 响应式、状态化动作与高度契约 | [sidebar-states.figcraft](sidebar-states.figcraft)；当前视觉标杆：[preview-safe-area.html](preview-safe-area.html) | 本目录 16 张 PNG；[preview-responsive.html](preview-responsive.html) | FigCraft 已按 safe-area 基线复刻；既有 PNG 未随迁移重出 |
+| Issue #116 / #100 主 UI 响应式、状态化动作与高度契约 | [sidebar-states.figcraft](sidebar-states.figcraft)；当前视觉标杆：[preview-safe-area.html](preview-safe-area.html) | 本目录 16 张 PNG；[preview-responsive.html](preview-responsive.html) | FigCraft 已按 safe-area 基线复刻；2026-12-26 仅将 `desktop-action-states`（`id=140`）画板同步为 v2 顶栏纯按钮状态机并从源重出 `desktop-action-states.png`（`2880×2706`，scale 2），其余 15 个画板与 15 张 PNG 未改动、未重出 |
+| 全站按钮异步 Busy UX 与顶栏纯按钮状态机 | [button-busy-ux/button-busy-ux.figcraft](button-busy-ux/button-busy-ux.figcraft) | `button-busy-ux/` 内 8 张 PNG：`notes-decisions`、`component-button-states`、`header-instance-actions-matrix`、`header-narrow-coarse`、`modal-start-and-dsh`、`worktree-actions-busy`、`llm-and-misc-buttons`、`local-instant-and-excluded`（均 scale 1 从正式源 `export`） | 2026-12-26 owner T03 APPROVE、T04 正式归档；`info` 1 页 / 8 画板 / 1530 nodes / `missingFonts=[]`；全站按钮 busy 组件参数与 L0/L1/L2 细则唯一正式真源，`docs/plans/button-busy-ux/` 仅保留计划与迭代评审档案 |
 | 终端 quick-keys 及其与主壳层的契约 | [quick-keys/quick-keys-panel.figcraft](quick-keys/quick-keys-panel.figcraft) | `quick-keys/` 内 7 张 PNG | FigCraft 已复刻；既有 7 张 PNG 未随迁移重出 |
 | Issue #118 Portal 响应式 | [portal-responsive.figcraft](portal-responsive.figcraft) | 本目录 10 张 PNG；历史稿在 [archived/portal-responsive.pen](archived/portal-responsive.pen) 及原 `docs/plans/fix-issue116/design/` 路径 | FigCraft 已复刻；既有 PNG 未随迁移重出 |
 | Issue #139 Portal 进程边界与最小元数据 | [portal-process-scope/portal-process-scope.figcraft](portal-process-scope/portal-process-scope.figcraft) | `portal-process-scope/` 内 4 张 PNG：notes-decisions、scene-holder-self-and-external、scene-external-open、scene-narrow-external | 2026-12-17 T04 仲裁 APPROVE；`docs/plans/fix-issue139/design/` 保留计划/评审记录 |
+
+顶栏动作状态的两个真源分工：`button-busy-ux/button-busy-ux.figcraft` 承载全站按钮 busy/disabled/spinner/reduced-motion 完整矩阵与逐面契约；`sidebar-states.figcraft` 的 `desktop-action-states` 画板同步顶栏 4 固定按钮（`Start`/`Stop`/`Retry Stop`/`Delete`）在七态、`starting`/`stopping` 各阶段与 fail-closed 下的组合对照（无顶栏 `Starting…`/`Stopping…` 状态文字，`#instance-state-text` 已移除），并指向 `button-busy-ux/` 查组件细则。模拟稿中 `Start` 的绿底仅用于 `.primary` 变体或强调示意；产品 `restart-btn` 保留既有 `instance-action-start` class 与默认浅底深字配色（busy spinner 取 `currentColor`），`delete-btn` 保留 `.danger` 红字浅底，实施时不因示意图给 `restart-btn` 加 `.primary`。完整哈希、`info` 与导出证据见 [button-busy-ux 评审与归档记录](../docs/plans/button-busy-ux/design/README.md)。
 
 ## 维护纪律
 
