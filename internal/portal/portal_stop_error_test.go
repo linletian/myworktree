@@ -16,8 +16,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -49,10 +51,62 @@ func t12bFreePort(t *testing.T) int {
 	return port
 }
 
+// t12bHandlerBarrier installs a pre-Start wrapHandler seam and returns a stall
+// function that blocks until one real client request has been Accepted and is
+// executing inside the barrier handler (issue #194). Dial/Write success alone
+// only proves the kernel listen backlog holds the connection: if Stop closes
+// the listener before Accept, Shutdown sees no non-idle activeConn and returns
+// nil. Once the handler has signalled entered and blocks on unblock, the
+// connection is StateActive until release runs, so Stop's Shutdown must wait
+// for its bound.
+func t12bHandlerBarrier(p *Portal) func(t *testing.T, port int) (release func()) {
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	const stallPath = "/t12b-stop-bound-barrier"
+	p.wrapHandler = func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != stallPath {
+				next.ServeHTTP(w, r)
+				return
+			}
+			close(entered)
+			<-unblock
+		})
+	}
+	return func(t *testing.T, port int) (release func()) {
+		t.Helper()
+		conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			close(unblock)
+			t.Fatalf("dial the portal: %v", err)
+		}
+		if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: portal\r\nConnection: close\r\n\r\n", stallPath); err != nil {
+			_ = conn.Close()
+			close(unblock)
+			t.Fatalf("send the barrier request: %v", err)
+		}
+		var once sync.Once
+		release = func() {
+			once.Do(func() {
+				close(unblock)
+				_ = conn.Close()
+			})
+		}
+		select {
+		case <-entered:
+			return release
+		case <-time.After(15 * time.Second):
+			release()
+			t.Fatal("server never entered the barrier handler")
+			return nil
+		}
+	}
+}
+
 // TestPortalStopReportsShutdownBoundError: a request that never finishes (a
-// half-written request line, so the server is still reading headers) forces the
-// shutdown bound, and Stop hands that error to the caller — the fact the daemon
-// needs in order to KEEP its token file.
+// handler blocked on the barrier's release channel, so the connection stays
+// StateActive) forces the shutdown bound, and Stop hands that error to the
+// caller — the fact the daemon needs in order to KEEP its token file.
 func TestPortalStopReportsShutdownBoundError(t *testing.T) {
 	registry := t.TempDir()
 	port := t12bFreePort(t)
@@ -62,22 +116,18 @@ func TestPortalStopReportsShutdownBoundError(t *testing.T) {
 		RegistryDir: registry,
 		DataDir:     t.TempDir(),
 	})
+	stall := t12bHandlerBarrier(p)
 	p.shutdownTimeout = 120 * time.Millisecond
 	if err := p.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	t12bWaitHolder(t, p)
 
-	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-	if err != nil {
-		t.Fatalf("dial the portal: %v", err)
-	}
-	defer conn.Close()
-	if _, err := conn.Write([]byte("GET /api/list HTTP/1.1\r\nHost: portal\r\n")); err != nil {
-		t.Fatalf("stall the request: %v", err)
-	}
+	release := stall(t, port)
+	defer release()
 
-	err = p.Stop()
+	err := p.Stop()
+	release()
 	if err == nil {
 		t.Fatal("Stop must report the shutdown bound it hit")
 	}
@@ -139,21 +189,17 @@ func TestPortalStopBoundIsProductionDefault(t *testing.T) {
 	// Deliberately no shutdownTimeout: the zero value must fall back to the
 	// production bound, so a stalled request is waited for (and the error
 	// reported), not answered instantly.
+	stall := t12bHandlerBarrier(p)
 	if err := p.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	t12bWaitHolder(t, p)
-	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-	if err != nil {
-		t.Fatalf("dial the portal: %v", err)
-	}
-	defer conn.Close()
-	if _, err := conn.Write([]byte("GET /api/list HTTP/1.1\r\nHost: portal\r\n")); err != nil {
-		t.Fatalf("stall the request: %v", err)
-	}
+	release := stall(t, port)
+	defer release()
 	t0 := time.Now()
-	err = p.Stop()
+	err := p.Stop()
 	elapsed := time.Since(t0)
+	release()
 	if err == nil {
 		t.Fatal("a stalled request must be reported")
 	}
