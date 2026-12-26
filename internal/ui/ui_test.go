@@ -3994,7 +3994,8 @@ func TestPreviewUsesMarkdownWorkerAndLazyHighlight(t *testing.T) {
 // labels, projects four fixed buttons from the pure getInstanceActionModel
 // with a single CSS ::before spinner driven by aria-busy="true", disables
 // global button hover on :disabled inside the hover-capability media block
-// (without changing the 26 :hover count), and gives the retained 30s
+// (without changing the 26 :hover count), keeps ::before selectors inside the
+// plan whitelist, and gives the retained 30s
 // Result unconfirmed notice single-line ellipsis.
 func TestHeaderButtonBusyAnchors(t *testing.T) {
 	bodyText := fetchIndexHTML(t)
@@ -4016,13 +4017,34 @@ func TestHeaderButtonBusyAnchors(t *testing.T) {
 	style := bodyText[styleStart:styleEnd]
 
 	spinSel := `#instance-actions button[aria-busy="true"]::before`
-	disabledBusyAt := strings.Index(style, `#instance-actions button:disabled[aria-busy="true"] {`)
-	spinAt := strings.Index(style[disabledBusyAt:], spinSel+" {")
-	if disabledBusyAt < 0 || spinAt < 0 {
-		t.Fatal("GET / missing #instance-actions disabled[aria-busy] and whitelisted ::before spinner rules")
+	allowedSpinSelectors := map[string]bool{
+		`#instance-actions button[aria-busy="true"]::before`:           true,
+		`.form-actions button[aria-busy="true"]::before`:                true,
+		`#btnAIGenerate[aria-busy="true"]::before`:                      true,
+		`#btnLLMSettings[aria-busy="true"]::before`:                     true,
+		`#instance-status-panel button[aria-busy="true"]::before`:       true,
 	}
-	spinStartAbs := disabledBusyAt + spinAt
+	disabledBusyAt := strings.Index(style, `#instance-actions button:disabled[aria-busy="true"] {`)
+	if disabledBusyAt < 0 {
+		t.Fatal("GET / missing #instance-actions disabled[aria-busy] rule")
+	}
+	spinRel := strings.Index(style[disabledBusyAt:], spinSel)
+	if spinRel < 0 {
+		t.Fatal("GET / missing base whitelisted ::before spinner rule after disabled rules")
+	}
+	spinStartAbs := disabledBusyAt + spinRel
+	spinOpenRel := strings.Index(style[spinStartAbs:], "{")
 	spinEndRel := strings.Index(style[spinStartAbs:], "}")
+	if spinOpenRel < 0 || spinEndRel < spinOpenRel {
+		t.Fatal("GET / malformed ::before spinner rule block")
+	}
+	selHeader := style[spinStartAbs : spinStartAbs+spinOpenRel]
+	for _, part := range strings.Split(selHeader, ",") {
+		cleaned := strings.TrimSpace(part)
+		if cleaned != "" && !allowedSpinSelectors[cleaned] {
+			t.Fatalf("GET / ::before spinner selector %q outside plan whitelist", cleaned)
+		}
+	}
 	spinRule := style[spinStartAbs : spinStartAbs+spinEndRel+1]
 	for _, decl := range []string{
 		`content: "";`,
@@ -4039,8 +4061,11 @@ func TestHeaderButtonBusyAnchors(t *testing.T) {
 	}
 
 	for _, line := range strings.Split(style, "\n") {
-		if strings.Contains(line, `button[aria-busy="true"]::before`) && !strings.HasPrefix(strings.TrimSpace(line), "#instance-actions button[aria-busy=") {
-			t.Fatalf("GET / unwhitelisted aria-busy ::before selector in PR1 stylesheet: %q", strings.TrimSpace(line))
+		if strings.Contains(line, `button[aria-busy="true"]::before`) {
+			cleaned := strings.TrimRight(strings.TrimSpace(line), ",{ ")
+			if !allowedSpinSelectors[cleaned] {
+				t.Fatalf("GET / unwhitelisted aria-busy ::before selector in stylesheet: %q", cleaned)
+			}
 		}
 	}
 

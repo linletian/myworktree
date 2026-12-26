@@ -1741,7 +1741,8 @@
             .dsh-loading-spinner,
             .opencode-loading-spinner,
             .web-ring-spin,
-            #instance-actions button[aria-busy="true"]::before {
+            #instance-actions button[aria-busy="true"]::before,
+            .form-actions button[aria-busy="true"]::before {
                 animation: none;
             }
         }
@@ -1787,7 +1788,8 @@
             cursor: progress;
         }
 
-        #instance-actions button[aria-busy="true"]::before {
+        #instance-actions button[aria-busy="true"]::before,
+        .form-actions button[aria-busy="true"]::before {
             content: "";
             display: inline-block;
             box-sizing: border-box;
@@ -2306,6 +2308,11 @@
         .form-actions button:disabled {
             opacity: 0.55;
             cursor: not-allowed;
+        }
+
+        .form-actions button:disabled[aria-busy="true"] {
+            opacity: 0.85;
+            cursor: progress;
         }
 
         .form-actions {
@@ -4867,18 +4874,30 @@
         // matrix allows when their pending releases). Re-renders of the action
         // buttons consult findPendingFor directly, so the disabled state
         // survives refresh-driven repaints.
-        // Modal Start keeps its createPending disabled projection here (PR2
-        // adds aria-busy). Header buttons are owned solely by
-        // projectInstanceActions via renderInstanceActions, so this delegates
-        // instead of writing header disabled flags a second time.
+        // Shared modal createPending predicate (iterates the Map directly,
+        // never spreads values into an array).
+        function isCreatePendingActive() {
+            for (const p of pendingActionsByKey.values()) {
+                if (p.createPending && !p.timedOut) return true;
+            }
+            return false;
+        }
+
+        // Modal Start writes disabled and aria-busy from createPending only
+        // (L2 contract: Cancel/close/tabs stay usable). Header buttons are
+        // owned solely by projectInstanceActions via renderInstanceActions,
+        // so this delegates instead of writing header disabled flags.
         function syncPendingButtons() {
             const modal = document.getElementById("modal-start-instance");
             const modalButtons = modal
                 ? [...modal.querySelectorAll("button")].filter(b => (b.getAttribute("onclick") || "").includes("doStartInstance"))
                 : [];
-            const createPendingActive = [...pendingActionsByKey.values()].some(p => p.createPending && !p.timedOut);
+            const createPendingActive = (typeof isCreatePendingActive === "function")
+                ? isCreatePendingActive()
+                : [...pendingActionsByKey.values()].some(p => p.createPending && !p.timedOut);
             for (const btn of modalButtons) {
                 btn.disabled = createPendingActive;
+                btn.setAttribute("aria-busy", String(createPendingActive));
             }
             if (typeof renderInstanceActions === "function") renderInstanceActions();
         }
@@ -9222,7 +9241,7 @@
             const btn = modal ? modal.querySelector('#start-instance-btn') : null;
             const warn = document.getElementById('dsh-remote-warning');
             if (!(onDsh && remote)) {
-                if (btn) btn.disabled = false;
+                if (btn) btn.disabled = isCreatePendingActive();
                 if (warn) warn.hidden = true;
                 return;
             }
@@ -9257,7 +9276,7 @@
                 btn.disabled = true;
                 return;
             }
-            btn.disabled = false;
+            btn.disabled = isCreatePendingActive();
             warn.hidden = true;
         }
 

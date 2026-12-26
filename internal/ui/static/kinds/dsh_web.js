@@ -78,6 +78,8 @@ class DshWebRenderer {
         // on ENTRY into the terminal bucket — see syncStatus().
         this._syncPrevStatus = new Map();
         this._missingRecoveryChecked = new Set();
+        this._missingActionInFlight = false;
+        this._missingOpToken = 0;
         // Issue #167 T24: per-instance iframe navigation session.
         // {id, navigationGeneration, state: idle|loading|ready|error}.
         // frameState describes only the current iframe document; it is
@@ -1092,52 +1094,74 @@ class DshWebRenderer {
     }
 
     async _chooseMissingAction(id, action) {
+        // Entry guard covers npx/install busy and any in-flight restart leg
+        // before any await or two-step confirm branch.
+        if (this._missingActionInFlight) return;
         const dlg = document.getElementById('modal-dsh-missing');
         const progress = document.getElementById('dsh-missing-progress');
         const errorEl = document.getElementById('dsh-missing-error');
-        const setBusy = (busy, text) => {
-            const buttons = dlg.querySelectorAll('button');
-            for (const b of buttons) b.disabled = busy;
+        const setBusy = (busy, text, busyButtonId) => {
+            this._missingActionInFlight = busy;
+            const buttons = dlg ? dlg.querySelectorAll('button') : [];
+            for (const b of buttons) {
+                b.disabled = busy;
+                b.setAttribute('aria-busy', String(!!(busy && busyButtonId && b.id === busyButtonId)));
+            }
             if (progress) {
                 progress.hidden = !busy;
                 if (text) progress.textContent = text;
             }
-            if (errorEl) errorEl.hidden = true;
+            // Only entering busy hides errorEl; setBusy(false) never hides it
+            // so failure text written after unlock stays visible.
+            if (busy && errorEl) errorEl.hidden = true;
+            if (!busy) {
+                const btnInstall = document.getElementById('dsh-missing-install');
+                if (btnInstall) btnInstall.textContent = 'Install now (npm install -g)';
+            }
         };
+        if (action === 'install' && this._installConfirmFor !== id) {
+            // Two-step confirm: the install rewrites the global npm
+            // prefix (may touch every user's environment when the
+            // daemon runs as root) — make the user click twice. First click
+            // only swaps copy and never enters busy.
+            this._installConfirmFor = id;
+            const btn = document.getElementById('dsh-missing-install');
+            if (btn) btn.textContent = 'Confirm install? This runs npm install -g and modifies the global npm prefix (needs write permission, ~30s)';
+            return;
+        }
+        if (action !== 'npx' && action !== 'install') {
+            // Cancel: keep the instance failed (per the dialog
+            // contract) but do not nag — suppress the dialog until
+            // a restart yields a new outcome. Polling continues.
+            this._dismissedMissingFor = id;
+            this._closeMissingDialog();
+            return;
+        }
+
+        const opToken = (this._missingOpToken || 0) + 1;
+        this._missingOpToken = opToken;
+        let failed = false;
+        let failureText = 'Operation failed';
         try {
             if (action === 'npx') {
                 this._dismissedMissingFor = null;
+                setBusy(true, 'Launching with npx…', 'dsh-missing-npx');
                 await api('/api/instances/dsh/launch', {
                     method: 'POST',
                     body: JSON.stringify({ id, mode: 'npx' }),
                 });
-            } else if (action === 'install') {
-                // Two-step confirm: the install rewrites the global npm
-                // prefix (may touch every user's environment when the
-                // daemon runs as root) — make the user click twice.
-                if (this._installConfirmFor !== id) {
-                    this._installConfirmFor = id;
-                    const btn = document.getElementById('dsh-missing-install');
-                    if (btn) btn.textContent = 'Confirm install? This runs npm install -g and modifies the global npm prefix (needs write permission, ~30s)';
-                    return;
-                }
+                setBusy(true, 'Restarting the instance…', 'dsh-missing-npx');
+            } else {
                 this._installConfirmFor = null;
                 this._dismissedMissingFor = null;
-                setBusy(true, 'Running npm install -g @deepseek-ai/dsh …');
+                setBusy(true, 'Running npm install -g @deepseek-ai/dsh …', 'dsh-missing-install');
                 const res = await api('/api/instances/dsh/install', {
                     method: 'POST',
                     body: JSON.stringify({ id }),
                 });
                 if (res && res.resolved_bin) {
-                    setBusy(true, 'Installed: ' + res.resolved_bin + ' — restarting the instance…');
+                    setBusy(true, 'Installed: ' + res.resolved_bin + ' — restarting the instance…', 'dsh-missing-install');
                 }
-            } else {
-                // Cancel: keep the instance failed (per the dialog
-                // contract) but do not nag — suppress the dialog until
-                // a restart yields a new outcome. Polling continues.
-                this._dismissedMissingFor = id;
-                this._closeMissingDialog();
-                return;
             }
             // Restart the failed instance with the new launch mode through
             // the unified operation helper (issue #167 T23): it owns the
@@ -1150,17 +1174,20 @@ class DshWebRenderer {
                 this._closeMissingDialog();
                 return;
             }
-            setBusy(false);
-            if (errorEl) {
-                errorEl.hidden = false;
-                errorEl.textContent = (result && result.error && (result.error.message || result.error)) || 'Operation failed';
-            }
-            return;
+            failed = true;
+            failureText = (result && result.error && (result.error.message || result.error)) || 'Operation failed';
         } catch (e) {
-            setBusy(false);
-            if (errorEl) {
-                errorEl.hidden = false;
-                errorEl.textContent = (e && (e.message || e)) || 'Operation failed';
+            failed = true;
+            failureText = (e && (e.message || e)) || 'Operation failed';
+        } finally {
+            // Token check keeps an older operation's late settle from
+            // clearing a newer operation's busy projection.
+            if (this._missingOpToken === opToken) {
+                setBusy(false);
+                if (failed && errorEl) {
+                    errorEl.textContent = failureText;
+                    errorEl.hidden = !!(dlg && !dlg.open);
+                }
             }
         }
     }

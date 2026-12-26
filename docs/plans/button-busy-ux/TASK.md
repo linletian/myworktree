@@ -44,7 +44,7 @@
 | T03 | owner 逐张评审、修订与最终裁定 | Phase 0 | T02（已 DONE） | **DONE**（v2 APPROVE，2026-12-26） |
 | T04 | 正式设计归档 `ui/`、同步 `sidebar-states.figcraft` 动作页与漂移 PNG、`ui/README.md`、正式路径终验 | Phase 0 | T03 | **DONE**（2026-12-26） |
 | T10 | PR1：顶栏实例按钮单点投影、busy spinner、`starting/stopping` 交接与主文档 | PR1 | T04（已 DONE） | **DONE**（2026-12-26，测试与主文档全绿） |
-| T11 | PR2：Start modal `Start` 与 DSH missing busy 一致化 | PR2 | T10 | PENDING |
+| T11 | PR2：Start modal `Start` 与 DSH missing busy 一致化 | PR2 | T10（已 DONE） | **DONE**（2026-12-26，测试与主文档全绿） |
 | T12 | PR3：Worktree 与模板目录按钮 busy/防重/超时对账 | PR3 | T11 | PENDING |
 | T13 | PR4：LLM、Open Terminal/Finder 补齐与 replacement `Retry` | PR4 | T12 | PENDING |
 | T14 | PR5（条件项）：终端 `Refresh & Scroll to Bottom` busy | 条件 | O4 已确认不纳入 | **EXCLUDED**（owner 2026-12-26 确认） |
@@ -201,7 +201,7 @@
 
 ### T11 — PR2：Start modal `Start` 与 DSH missing busy
 
-- **状态**：`PENDING`（依赖 T10）
+- **状态**：`DONE`（2026-12-26 实现与验证完成；随 PR2 独立原子提交落地）
 - **允许文件**：
   - `internal/ui/static/index.html`（`isCreatePendingActive` 或等价逻辑、`syncPendingButtons` modal 段、`updateDshStartAvailability` 的 `btn.disabled` 出口、`.form-actions` busy spinner/busy opacity CSS 及 reduced-motion 对应项）
   - `internal/ui/static/kinds/dsh_web.js`（仅 `_chooseMissingAction` 与内部 `setBusy`）
@@ -216,8 +216,15 @@
   2. `go test ./internal/ui -run '^(TestButtonBusyUXHandling|TestInstanceActionStateHandling|TestWebLifecycleHandling|TestUICopyIsEnglishOnly|TestIndexHTMLInlineScriptIsIndented|TestStartInstanceModalFormInfosAreEnglish|TestStartInstanceModalTabLabelsAndWrap|TestTouchInteractionAnchors)$' -count=1`
   3. 收尾 `go test ./internal/ui -count=1`（确认 `TestWebLifecycleHandling` 的 38/44 钉值未动）。
 - **完成判据**：测试全绿；允许清单无越界；文档同步 PR2 范围；本卡记录证据；若用户要求提交则独立原子提交 + 隐私扫描。
-
-### T12 — PR3：Worktree 与模板目录按钮 busy
+- **完成记录（2026-12-26，全部实跑）**：
+  - **实现**：`internal/ui/static/index.html` 新增 `isCreatePendingActive()`（直接遍历 `pendingActionsByKey.values()` 无数组展开），`syncPendingButtons` modal 段写 `disabled` 与 `aria-busy` 并保持先 modal 后 `typeof renderInstanceActions === "function"` 委托（带 `typeof` 守卫的 `createPendingActive` 回退使 `terminal_status`/`sidebar_*` 旧 slice harness 零改动继续通过），`updateDshStartAvailability` 非 remote 分支与最终通过分支 `btn.disabled` 改 `isCreatePendingActive()`（探测在飞/失败/不支持 `true` 分支不动）；CSS 合并 `.form-actions button[aria-busy="true"]::before` 进基础 spinner 逗号选择器块与 reduced-motion 名单，新增 `.form-actions button:disabled[aria-busy="true"]`（`opacity:0.85; cursor:progress`）保留非 busy `.55`。`internal/ui/static/kinds/dsh_web.js` 构造函数加 `_missingActionInFlight=false`/`_missingOpToken=0`，重写 `_chooseMissingAction`（入口 `_missingActionInFlight` 守卫在前，install 首击仅确认文案不 busy，npx 调 `setBusy` 显示 `'Launching with npx…'`→`'Restarting the instance…'`，install 保留原 npm install progress 与 resolved_bin 文案，统一 `finally` 按 `opToken` 守卫先 `setBusy(false)` 再按 `failed` 显示 `errorEl` 并恢复 install idle 文案，`setBusy` 只在 `busy===true` 隐藏 `errorEl`）。未改 `restartOperation`/`acquirePending`/L2 关窗合同/后端路由，未加客户端 abort。所有 UI 文案英文无 CJK（`TestUICopyIsEnglishOnly` 通过），无新增 `:hover` 字面量。
+  - **测试与锚点说明**：新建 `internal/ui/button_busy_ux_test.go`（`TestButtonBusyUXHandling` 仿 `template_buttons_test.go` 独立模式，不钉用例数）与 `internal/ui/testdata/button_busy_ux.test.mjs`（本卡落地 **9 个** `test(` 用例，覆盖 CSS 锚点、`isCreatePendingActive` 与 timedOut 忽略、modal Start `disabled`/`aria-busy` 与 Cancel/tab 保持可用、`updateDshStartAvailability` 非 remote/remote 探测中途晚返回 pass 不误解锁与能力阻断分支、DSH `npx` 首帧/重入拒绝/进度切换/成功关窗复位、npx 失败 `errorEl` 可见、install 二次确认/触发方 spinner 与兄弟不转/idle 文案恢复/restart 失败不吞错误、Cancel 零 busy 零请求、`opToken` 不匹配的旧 `finally` 不清新操作 busy/不写旧错误）。因 PR2 按契约 §3.3.A 将 spinner 基础规则合并为逗号选择器块，对 PR1 的两处测试锚点做了**白名单集合成员**升级（仍严格拒绝 `.icon-btn`/`.term-ctrl-btn`/`.modal-close-btn`/裸 `button[aria-busy]`）：`instance_actions.test.mjs` 静态守卫解析基础块 selector header 每个逗号项必须在 5 个计划白名单内且每行 `::before` 去除尾 `,`/` {` 后在白名单内；`ui_test.go` `TestHeaderButtonBusyAnchors` 同样改为定位 `spinSel` 后解析 `{` 前 selector header 逐项查白名单 map。两测试原意（白名单、12px/6px/currentColor 参数、reduced-motion 覆盖、无 `stateText`）完全保留。
+  - **实际验证结果**（Go 均带隔离 `GOCACHE`/`TMPDIR`）：
+    1. `node --test internal/ui/testdata/button_busy_ux.test.mjs internal/ui/testdata/instance_actions.test.mjs` → 合计 **41 tests / 41 pass / 0 fail / 0 skipped**（PR2 新文件 9 + PR1 文件 32）。
+    2. 旧 slice 回归 Node（`terminal_status`、`sidebar_default_worktree`、`sidebar_wt_rename`）→ **138 pass / 0 fail / 0 skipped**。
+    3. T11 聚焦 Go（卡内正则 + `TestHeaderButtonBusyAnchors` + `TestTerminalStatusHandling`）→ **ok `myworktree/internal/ui`**（11.188s，一次通过）。
+    4. 文档/CHANGELOG 写入前 `go test ./internal/ui -count=1` 全绿（22.154s）；写入后计数守卫/锚点/`TestWebLifecycleHandling` 聚焦复核 `ok`（5.135s），收尾单包 `go test ./internal/ui -count=1` 再次全绿 `ok`（22.529s）。
+  - **隐私与提交**：按 §9 对 staged 新增行与 commit message 扫描 0 命中后独立原子提交（本地提交，push/PR 待全部 PR 完成且独立评审 APPROVE 后统一执行）。 — PR3：Worktree 与模板目录按钮 busy
 
 - **状态**：`PENDING`（依赖 T11）
 - **允许文件**：

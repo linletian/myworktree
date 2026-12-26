@@ -400,17 +400,31 @@ test("v2 static guards: no stateText DOM/CSS/JS, hover guard, whitelisted spinne
   assert.equal(styleBlock.replace(/\/\*[\s\S]*?\*\//g, "").split(":hover").length - 1, 26, ":hover selector count outside CSS comments stays 26");
 
   const spinSel = '#instance-actions button[aria-busy="true"]::before';
+  const ALLOWED_SPIN_SELECTORS = new Set([
+    '#instance-actions button[aria-busy="true"]::before',
+    '.form-actions button[aria-busy="true"]::before',
+    '#btnAIGenerate[aria-busy="true"]::before',
+    '#btnLLMSettings[aria-busy="true"]::before',
+    '#instance-status-panel button[aria-busy="true"]::before',
+  ]);
   const disabledBusyAt = styleBlock.indexOf('#instance-actions button:disabled[aria-busy="true"] {');
-  const spinAt = styleBlock.indexOf(spinSel + " {", disabledBusyAt);
+  const spinAt = styleBlock.indexOf(spinSel, disabledBusyAt);
   assert.ok(disabledBusyAt >= 0 && spinAt > disabledBusyAt, "base whitelisted header ::before spinner rule exists after disabled rules");
-  const spinRule = styleBlock.slice(spinAt, styleBlock.indexOf("}", spinAt) + 1);
+  const spinRuleEnd = styleBlock.indexOf("}", spinAt);
+  const spinSelectorHeader = styleBlock.slice(spinAt, styleBlock.indexOf("{", spinAt));
+  for (const selPart of spinSelectorHeader.split(",")) {
+    const cleaned = selPart.trim();
+    if (cleaned) assert.ok(ALLOWED_SPIN_SELECTORS.has(cleaned), `base spinner selector ${cleaned} in plan whitelist`);
+  }
+  const spinRule = styleBlock.slice(spinAt, spinRuleEnd + 1);
   for (const decl of ["content: \"\"", "width: 12px", "height: 12px", "margin-right: 6px", "border: 2px solid currentColor", "border-right-color: transparent", "animation: spin 0.8s linear infinite"]) {
     assert.ok(spinRule.includes(decl), `spinner rule has ${decl}`);
   }
   const busyPseudoLines = styleBlock.split("\n").filter((l) => l.includes('button[aria-busy="true"]::before'));
   assert.ok(busyPseudoLines.length >= 2, "base and reduced-motion ::before selectors both present");
   for (const line of busyPseudoLines) {
-    assert.ok(line.trim().startsWith("#instance-actions button[aria-busy="), `every ::before selector is scoped to header whitelist: ${line.trim()}`);
+    const cleaned = line.trim().replace(/[,{\s]+$/, "");
+    assert.ok(ALLOWED_SPIN_SELECTORS.has(cleaned), `every ::before selector in plan whitelist: ${cleaned}`);
   }
 
   const rmAt = styleBlock.indexOf("@media (prefers-reduced-motion: reduce)");
