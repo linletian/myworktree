@@ -406,6 +406,12 @@ test("static markup: Terminal tab has a button group instead of a Template selec
   const cssBlock = indexSource.slice(cssStart, cssStart + 1400);
   assert.ok(cssBlock.includes("display: flex") && cssBlock.includes("flex-wrap: wrap"), "buttons lay out side-by-side and wrap");
   assert.ok(cssBlock.includes(".template-btn.active"), "selected button has an active visual state");
+
+  const cmdBaseAt = indexSource.indexOf(".template-buttons .template-btn-cmd {");
+  assert.ok(cmdBaseAt >= 0 && cmdBaseAt < cssStart + 2000, ".template-btn-cmd base CSS block must exist near template buttons");
+  const cmdCss = indexSource.slice(cmdBaseAt, cmdBaseAt + 700);
+  assert.ok(cmdCss.includes("display: none"), "command subtitle is hidden by default on hover desktops");
+  assert.ok(cmdCss.includes("@media (hover: none)") && cmdCss.includes("display: block") && cmdCss.includes("text-overflow: ellipsis"), "command subtitle becomes visible and ellipsized on touch (hover: none)");
 });
 
 test("renderModals renders one side-by-side button per PTY template named by template id, none selected by default", () => {
@@ -413,16 +419,36 @@ test("renderModals renders one side-by-side button per PTY template named by tem
   env.api.renderModals();
 
   const btns = env.buttons();
-  assert.deepEqual(btns.map((b) => b.textContent), ["docs", "dev", "review"], "buttons show template id only, excluding web kinds");
+  assert.deepEqual(btns.map((b) => b.querySelector(".template-btn-name").textContent), ["docs", "dev", "review"], "visible primary label is template id only, excluding web kinds");
   assert.deepEqual(btns.map((b) => b.dataset.tagId), ["docs", "dev", "review"]);
-  for (const b of btns) {
+  const expectedAria = ["docs — pwd", "dev — pwd", "review — npm run review"];
+  const expectedCmd = ["pwd", "pwd", "npm run review"];
+  for (let i = 0; i < btns.length; i++) {
+    const b = btns[i];
     assert.equal(b.tagName, "BUTTON");
     assert.equal(b.getAttribute("type"), "button");
     assert.equal(b.getAttribute("aria-pressed"), "false");
     assert.equal(b.classList.contains("active"), false);
+    assert.equal(b.getAttribute("aria-label"), expectedAria[i], "aria-label carries full command for screen readers even where title is not shown");
+    const cmdEl = b.querySelector(".template-btn-cmd");
+    assert.ok(cmdEl, "touch-visible command subtitle element rendered");
+    assert.equal(cmdEl.textContent, expectedCmd[i]);
+    assert.equal(cmdEl.getAttribute("aria-hidden"), "true", "visual cmd span hidden from AT so untruncated aria-label is the single label");
   }
   assert.ok(btns[2].title.includes("npm run review") && btns[2].title.includes("cwd: packages/web") && btns[2].title.includes("pre: npm ci"), "button tooltip keeps command and tag details");
   assert.equal(env.api.getSelectedTagId(), "");
+});
+
+test("templates without a non-blank command omit command subtitle and use bare id aria-label", () => {
+  const env = createEnv({ tags: [{ id: "bare", command: "", env: {} }, { id: "blankcmd", command: "   ", env: {} }] });
+  env.api.renderModals();
+
+  const btns = env.buttons();
+  assert.equal(btns.length, 2);
+  for (const b of btns) {
+    assert.equal(b.querySelector(".template-btn-cmd"), null, "no empty command subtitle for command-less template");
+    assert.equal(b.getAttribute("aria-label"), b.querySelector(".template-btn-name").textContent);
+  }
 });
 
 test("clicking a button fills Custom Command and Name and selects it; clicking another switches; re-clicking deselects", () => {
@@ -539,7 +565,7 @@ test("2s poll re-renders preserve selection, focus and DOM nodes; tag edits sync
 
   env.state.tags = [...env.state.tags, { id: "build", command: "make build", env: {} }];
   env.api.renderModals();
-  assert.deepEqual(env.buttons().map((b) => b.textContent), ["docs", "dev", "review", "build"]);
+  assert.deepEqual(env.buttons().map((b) => b.querySelector(".template-btn-name").textContent), ["docs", "dev", "review", "build"]);
   assert.equal(env.api.getSelectedTagId(), "review");
   assert.equal(env.buttons().find((b) => b.dataset.tagId === "review").classList.contains("active"), true);
 
@@ -563,7 +589,9 @@ test("template ids with HTML/quotes are escaped and submitted verbatim", async (
   assert.equal(env.els.tagButtons.querySelectorAll("button").length, 2, "no markup breakout from escaped id");
   assert.equal(env.els.tagButtons.querySelectorAll("script, img, b").length, 0);
   const btn = env.buttons()[0];
-  assert.equal(btn.textContent, weirdId);
+  assert.equal(btn.querySelector(".template-btn-name").textContent, weirdId);
+  assert.equal(btn.querySelector(".template-btn-cmd").textContent, 'echo "<b>" && ls');
+  assert.equal(btn.getAttribute("aria-label"), `${weirdId} — echo "<b>" && ls`);
   assert.equal(btn.dataset.tagId, weirdId);
 
   btn.click();

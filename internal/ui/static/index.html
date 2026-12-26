@@ -2228,6 +2228,25 @@
             outline-offset: 2px;
         }
 
+        .template-buttons .template-btn-cmd {
+            display: none;
+        }
+
+        @media (hover: none) {
+            .template-buttons .template-btn-cmd {
+                display: block;
+                margin-top: 2px;
+                max-width: min(220px, 64vw);
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+                font-size: 11px;
+                font-weight: 400;
+                line-height: 1.3;
+                color: var(--text-secondary);
+            }
+        }
+
         .form-info {
             background: var(--hover-bg);
             border: 1px solid var(--border-color);
@@ -8474,9 +8493,12 @@
             const sig = JSON.stringify(ptyTags.map(t => [t.id, tagButtonTooltip(t)]));
             if (sig !== templateButtonsSig) {
                 templateButtonsSig = sig;
-                container.innerHTML = ptyTags.map(t =>
-                    `<button type="button" class="template-btn" data-tag-id="${escapeHtml(t.id)}" aria-pressed="false" title="${escapeHtml(tagButtonTooltip(t))}" onclick="onTemplateButtonClick(this.dataset.tagId)">${escapeHtml(t.id)}</button>`
-                ).join("");
+                container.innerHTML = ptyTags.map(t => {
+                    const hasCmd = !!(t.command && t.command.trim());
+                    const ariaLabel = hasCmd ? `${t.id} — ${t.command}` : t.id;
+                    const cmdSpan = hasCmd ? `<span class="template-btn-cmd" aria-hidden="true">${escapeHtml(t.command)}</span>` : "";
+                    return `<button type="button" class="template-btn" data-tag-id="${escapeHtml(t.id)}" aria-pressed="false" aria-label="${escapeHtml(ariaLabel)}" title="${escapeHtml(tagButtonTooltip(t))}" onclick="onTemplateButtonClick(this.dataset.tagId)"><span class="template-btn-name">${escapeHtml(t.id)}</span>${cmdSpan}</button>`;
+                }).join("");
             }
             syncTemplateButtonSelection();
         }

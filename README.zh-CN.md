@@ -300,7 +300,7 @@ Tag 会从以下位置合并加载：
 
 加载时会在文件配置之前先合并内置默认模板（`dev`、`docs`、`review`，以及 Web 类型引用模板 `opencode-web`、`dsh-web`）：全局文件按 `id` 覆盖默认值，项目文件再按 `id` 覆盖全局文件。`GET /api/tags` 返回合并结果并按 `id` 升序排列。
 
-在 **Start Instance → Terminal** 页签中，每个 PTY 模板渲染为一个并排的按钮，按钮文案仅为模板 `id`（`opencode-web` 和 `dsh-web` 不在此显示，分别从各自页签启动）。鼠标悬停按钮可在 `title` 中看到完整命令及 `cwd` / `preStart` / 环境变量名摘要：
+在 **Start Instance → Terminal** 页签中，每个 PTY 模板渲染为一个并排的按钮，主标签为模板 `id`（`opencode-web` 和 `dsh-web` 不在此显示，分别从各自页签启动）。支持悬停的桌面端鼠标悬停可在 `title` 中看到完整命令及 `cwd` / `preStart` / 环境变量名摘要；在触摸/无悬停设备（`@media (hover: none)`，例如未接妙控键盘触控板的 iPadOS Safari，点按不会弹出 `title` 提示）上，按钮名称下方还会显示一行可见的命令副文案（超长时单行省略号截断），点选前即可看到模板会执行什么命令。读屏辅助通过 `aria-label` 获取完整未截断的 `<id> — <command>`（无命令模板则为纯 `id`）：
 
 - 点选按钮会用模板的 `command` 回填 **Custom Command**、用模板 `id` 回填 **Name**，并以该模板作为提交的 `tag_id`。再次点击已选中的按钮可取消选中回到未选状态（`tag_id` 为空，输入框文字保留，与原下拉框选回 `-- select --` 一致）。
 - 打开弹窗时**默认不选中任何模板**（Custom Command 与 Name 均为空）。若 Custom Command 也保持为空，点击 Start 会提交空 `tag_id` 并打开普通交互式 shell。
