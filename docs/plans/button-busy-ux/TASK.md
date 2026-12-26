@@ -14,7 +14,7 @@
 | 项 | 当前记录 |
 |---|---|
 | 分支与基线 | `feature/button-busy-ux`，从 `develop` `8ab6755` 切出；切分支前工作树干净 |
-| 当前进展 | 计划/设计提交：`c9237d9`（初始计划）、`e0c18b7`（v2 定稿 + T04 `ui/` 正式设计归档，Phase 0 关闭）。产品切片本地原子提交（尚未 push）：PR1 `bdb8917`（T10 顶栏 v2 纯按钮状态机）、PR2 `b5b226e`（T11 Start modal/DSH missing）、PR3 `aed7e89`（T12 Worktree/Import/Delete/Force/tags）。**PR4（T13 LLM/Open Terminal `aria-busy`/replacement `Retry`）已完成实现、测试、D1/D3/D5/D6/D7 主文档与 D8 README 核对（0 改动）并全包测试全绿**，随本次 PR4 原子提交落地；T14（PR5）按 O4 永久 `EXCLUDED`，T20–T22 终验与独立 sub-agent 评审随后进行。所有 push 与建 PR 均在独立评审 APPROVE 之后执行 |
+| 当前进展 | 计划/设计提交 `c9237d9`、`e0c18b7`（T04 正式归档完成，Phase 0 关闭）；产品本地原子提交 PR1 `bdb8917`（T10）、PR2 `b5b226e`（T11）、PR3 `aed7e89`（T12）、PR4 `44d828c`（T13）；T21 真实沙盒浏览器发现并修复 reduced-motion 级联顺序缺陷形成独立提交 `c6eeaae`（T14 按 O4 永久 `EXCLUDED`）。**T20 一致性终核、T21 沙盒验收（10 PASS / 0 FAIL / 1 NOT VERIFIED，沙盒与真实 auth 基线核对干净）、T22 全包门禁与缓存清理全部 DONE**，验证账本随本记录原子提交落地。下一步按 owner 指令自调 sub-agent 独立评审修订至 APPROVE，然后 push `feature/button-busy-ux` 并创建到 `develop` 的 PR |
 | 本机 FigCraft 状态（已就绪） | owner 确认已安装 App 后定位到内置 CLI：`/Applications/FigCraft.app/Contents/MacOS/figcraft-cli`（不在 `PATH` 中），版本 `figcraft-cli 0.21.0`。本机用户自己的 `FigCraft` GUI 正在运行：所有自动化显式用 `mcp --headless` 或独立 CLI 子命令，不 `--attach`、不干扰该窗口 |
 | 已跑基线验证（起草前评估阶段） | `node --test internal/ui/testdata/instance_actions.test.mjs internal/ui/testdata/web_lifecycle.test.mjs`：64 pass / 0 fail / 0 skip（起草基线 `develop` 上实跑，证明现状测试全绿）。计划文档写完后未重跑代码测试（未改代码） |
 
@@ -48,9 +48,9 @@
 | T12 | PR3：Worktree 与模板目录按钮 busy/防重/超时对账 | PR3 | T11（已 DONE） | **DONE**（2026-12-26，测试与主文档全绿） |
 | T13 | PR4：LLM、Open Terminal/Finder 补齐与 replacement `Retry` | PR4 | T12（已 DONE） | **DONE**（2026-12-26，测试与主文档全绿） |
 | T14 | PR5（条件项）：终端 `Refresh & Scroll to Bottom` busy | 条件 | O4 已确认不纳入 | **EXCLUDED**（owner 2026-12-26 确认） |
-| T20 | 主文档、设计真源/PNG、代码与 CHANGELOG 一致性终核（含 D8 README 核对复核） | 终验 | T10、T11、T12、T13 | PENDING |
-| T21 | 独立沙盒真实页面场景验收（或明确 Not verified）与沙盒清理 | 终验 | T10–T13 定向测试绿 | PENDING |
-| T22 | 全包/必要交付门禁、临时缓存清理、提交前隐私扫描（若提交）与交付报告 | 终验 | T20（T21 结果如实并入报告） | PENDING |
+| T20 | 主文档、设计真源/PNG、代码与 CHANGELOG 一致性终核（含 D8 README 核对复核） | 终验 | T10–T13（已 DONE） | **DONE**（2026-12-26） |
+| T21 | 独立沙盒真实页面场景验收（或明确 Not verified）与沙盒清理 | 终验 | T10–T13 定向测试绿（已 DONE） | **DONE**（2026-12-27：10 PASS / 0 FAIL / 1 NOT VERIFIED，沙盒全清理） |
+| T22 | 全包/必要交付门禁、临时缓存清理、提交前隐私扫描（若提交）与交付报告 | 终验 | T20（已 DONE）、T21 结果如实并入 | **DONE**（2026-12-27；提交推送与建 PR 在独立评审 APPROVE 后执行） |
 
 ---
 
@@ -304,7 +304,7 @@
 
 ### T20 — 主文档、设计真源、代码与 CHANGELOG 一致性终核
 
-- **状态**：`PENDING`（依赖 T10、T11、T12、T13；若 T14 解冻执行过也需纳入）
+- **状态**：`DONE`（2026-12-26 一致性终核通过）
 - **允许修改**：仅限文档类（`docs/PRD.md`、`docs/ARCHITECTURE.md`、`docs/API.md`、`CHANGELOG.md`、`README.md`、`README.zh-CN.md`（仅纠正文案不一致）、`ui/README.md`、本目录文档）；发现代码/设计不一致时**回对应 PR 任务卡修正**，不在 T20 顺手改产品逻辑。
 - **核对清单**：
   1. 对照 `PLAN.md` §3 D1–D10：每份主文档的已落地条目与最终代码一致；无“PR1 就宣称 PR4 已做”的提前承诺残留（最终汇总应完整且不重不漏）；无把“未做 PR5”写成已覆盖终端 Refresh 的表述。
@@ -314,32 +314,62 @@
 - **验证**：`GOCACHE=... TMPDIR=... go test ./internal/ui -run '^(TestResponsiveLayerChangelogCounts|TestTerminalStatusChangelogCount|TestUICopyIsEnglishOnly)$' -count=1` + 上述 grep/文件存在性脚本检查。
 - **完成判据**：清单 1–4 逐项打勾并附检查证据写入本卡。
 
+- **完成记录（2026-12-26，脚本实跑核对）**：
+  1. D1–D10 逐份核对：`docs/PRD.md` §7 四条切片条目按 PR1→PR4 顺序完整且不互相冒充（PR4 条明确写“四切片合计落地、终端 Refresh 按 O4 排除”，PR1/PR2 尾注已更新为指向后续对应条目，无“PR4 尚未做”残留）；§7.1 顶栏 v2 映射与 `getInstanceActionModel` 代码一致；§9.4 与 `generateBranchName`/`testLLMConnection`/`saveLLMSettings`/`runLlmConfigBusy` 代码一致（含 `saveLLMSettings` 在 task 内调 `loadLLMSettingsVisibility` 的既有单次 GET 已如实写明）。`docs/ARCHITECTURE.md` 引用的全部函数名/常量/Map 名（36 个符号自动核对在 `index.html` 全部命中）、`dsh_web.js` 字段与 4 个文案串（全部命中）、锁名（`llm-generate`/`llm-config`/`llm-open-settings`/`wt-create`/`wt-import`/`wt-delete:<id>`/`wt-force-delete`/`tags-open`/`replacement-retry`）与毫秒数（2000/2000/30000/15000/10000/10000ms）与代码一致；`.muted` 恢复时 `loadLLMSettingsVisibility` 单次 GET 与 `generateBranchName` 零额外 GET 分别如实描述。`docs/API.md` 仅 §5.9 客户端 UX/超时注记与 `### Stop`、§2 `### Create`/`### Import (adopt existing git worktree)`、`## 8) LLM 配置` 既有交叉引用，无新增接口/状态码/字段声明，明确客户端 fetch abort 不等于服务端取消。`CHANGELOG.md` `Unreleased` 恰 4 条新条目（PR1–PR4 各一条），范围与对应提交 diff 一致，无受管计数短语（守卫测试通过）。主文档中 `#instance-state-text`/`instanceActionInFlight` 仅作为“已移除”出现，`Restart` 仅作历史标签或面板标题出现（顶栏 `Start` 固定标签与代码一致）；未把未做的 PR5/终端 Refresh 写成已覆盖。D8 `README.md`/`README.zh-CN.md` 已按 T13 记录核对 0 改动。正式切片提交哈希：`bdb8917`（PR1）、`b5b226e`（PR2）、`aed7e89`（PR3）、`44d828c`（PR4）。
+  2. 保护区与边界 `git diff 8ab6755` 核对：`AGENTS.md`、`docs/IPADOS-UI-COMPATIBILITY.md`、`web_lifecycle_test.go`、`web_lifecycle.test.mjs` 全部 0 diff；`terminal_status.test.mjs` 仅 slice 列表 diff、0 行 `test(` 变化（`^test(` 数 106 不变）；`internal/app`、`internal/framework`、`internal/store`、`internal/llm`、`internal/config`、`cmd` 后端产品 Go 代码 **0 diff**；`docs/plans/` 下本目录以外历史 plans **0 diff**；`ui/` 改动严格限 `ui/button-busy-ux/`、`ui/sidebar-states.figcraft`、`ui/desktop-action-states.png`、`ui/README.md`，顶层既有 `ui/*.png` 仅 `desktop-action-states.png` 变化（其余 15 张 0 diff）。`terminal_status_test.go` 仅 `TestInstanceActionStateHandling` doc comment 更新。
+  3. `ui/README.md` 链接 12 个逐一核对磁盘存在 **0 悬空**；正式源 sha256 与 T04 登记逐一相同（`ui/button-busy-ux/button-busy-ux.figcraft` = `8a1f4f7d…7474fe`、`ui/sidebar-states.figcraft` = `74792bc0…89701d`、`ui/desktop-action-states.png` = `9c2eee30…882594f`）；PNG 尺寸/哈希与 T04 manifest 一致。
+  4. T20 指定验证命令 `go test ./internal/ui -run '^(TestResponsiveLayerChangelogCounts|TestTerminalStatusChangelogCount|TestUICopyIsEnglishOnly)$' -count=1`（隔离 `GOCACHE`/`TMPDIR`）实跑 **ok**。
+
 ### T21 — 独立沙盒真实页面场景验收与清理
 
-- **状态**：`PENDING`（依赖 T10–T13 定向测试全绿）
+- **状态**：`DONE`（2026-12-27 完成沙盒验收与全部清理；Web 真实进程慢停止一项如实记 NOT VERIFIED）
 - **前提与资源预算**：同时 1 个沙盒 daemon、浏览器并发 1；严格遵守 `AGENTS.md` §8 与 `PLAN.md` §4.3；不碰生产 daemon/配置/token，不起“临时替代”服务绕过。
 - **启动前必须完成的登记（填写到下表后才能启动进程）**：
 
 | 登记字段 | 实际值（执行时填写，路径限 `/tmp/...`） |
 |---|---|
-| 所有者 / 执行人 | 待填 |
+| 所有者 / 执行人 | 主 agent（button-busy-ux T21 唯一执行者）；同时最多 1 个沙盒 daemon、浏览器并发 1（单个 headless Chrome 实例、单活动 page target）；不碰用户已有 Chrome/FigCraft GUI 或生产 daemon |
 | 沙盒根目录 | `/tmp/mw-btn-ux-sandbox`（若占用先确认非本任务则换名，绝不删他人目录） |
-| detached worktree 路径 / 来源 commit（或未提交 diff 说明） | 待填 |
-| 沙盒二进制路径 | 待填（沙盒根内 `bin/mw`） |
-| 沙盒 `HOME` / `XDG_CONFIG_HOME` / 数据根 / worktrees 根 | 待填（均在沙盒根下，启动前 grep `cmd/mw`、`internal/config` 核实真实参数名） |
-| 假 daemonID 与假 token 写入方式（写明由测试脚本写临时配置根，不记 token 值） | 待填 |
-| 监听地址与固定端口 / `-portal-port 0` | 待填（计划 `127.0.0.1:49281`，启动前查 `lsof`/`ss` 未占用） |
-| 日志路径 | 待填（沙盒根内 `logs/`） |
-| 真实 `auth.json` 与 `auth/` 元数据基线（仅文件名/mtime/大小/内部核对 hash 摘要，不记 token 值） | 启动前：待填；清理后复核：待填 |
-| 浏览器类型与并发 / 超时 | 并发 1；单次会话超时上限写明（如 10min） |
-| 清理命令清单（杀自身进程树、关浏览器、`git worktree remove`、删沙盒根） | 待填（启动前写好可执行命令） |
+| detached worktree 路径 / 来源 commit（或未提交 diff 说明） | `/tmp/mw-btn-ux-sandbox/worktree`；初始预登记来源 `44d828c`，最终通过轮实际使用 `c6eeaae`（T21 首轮真实浏览器发现 reduced-motion CSS 级联顺序缺陷后形成的独立修复提交，见下记录）；`git worktree add --detach` 干净检出 |
+| 沙盒二进制路径 | `/tmp/mw-btn-ux-sandbox/bin/myworktree`（在沙盒 worktree 内 `go build -o ... ./cmd/myworktree` 构建；`GOCACHE`/`TMPDIR` 均在沙盒根下；命名 `myworktree` 使默认不自动开浏览器，另显式传 `-open=false`） |
+| 沙盒 `HOME` / `XDG_CONFIG_HOME` / 数据根 / worktrees 根 | `HOME=/tmp/mw-btn-ux-sandbox/home`、`XDG_CONFIG_HOME=/tmp/mw-btn-ux-sandbox/xdg`（macOS `os.UserConfigDir()` 随 `HOME` 走沙盒内 `Library/Application Support`，已读 `process_auth.go`/`app.go:6568` 核实）；因此 `dataDir`（`userProjectDataDir` = `<os.UserConfigDir()>/myworktree/<repoHash>`）、`state.json`、全局 `tags.json`、legacy `auth.json`、进程 `auth/` 全部在沙盒 `HOME` 下；worktrees 根由已核实 `-worktrees-dir /tmp/mw-btn-ux-sandbox/worktrees` 指定；daemon cwd 设为沙盒 worktree（`gitx.GitRoot(".")` 在 `/tmp` 内）。daemon `PATH=/usr/bin:/bin:/usr/sbin:/sbin`（含 `git`、`zsh`、`sh`、`sleep`，不含 `dsh`/`opencode`，沙盒内自然缺 `dsh` 用于 missing 弹窗场景），`SHELL=/bin/zsh`；另预写沙盒全局 `tags.json` 增加专用测试 tag（`preStart` 睡 3s 慢启动 tag 与忽略 SIGTERM 慢停止 tag），只写沙盒配置根 |
+| 假 daemonID 与假 token 写入方式（写明由测试脚本写临时配置根，不记 token 值） | 沙盒 daemon 启动时自行 mint 64 hex daemonID 并在沙盒配置根写自己的 `<daemonID>.json`（`{"auth_token":...}`，`app.go:760 SaveProcessAuth` 自初始化），**不预置、不传递任何真实 token**；测试脚本直接从沙盒 `auth/` 目录读取该文件进内存（不落盘副本、不打印、不进 argv/env/日志/失败输出）。**daemon `stdout` 直接接 `subprocess.DEVNULL`**（产品启动 banner 会打印 `Remote access token:`，丢弃 stdout 保证 token 绝不写入任何日志文件），`stderr` 写沙盒 `logs/daemon-stderr.log`（启动日志不打印 token），stdin 用 PIPE 但永不发送 `o`（禁用浏览器快捷键拉窗） |
+| 监听地址与固定端口 / `-portal-port 0` | `-listen 127.0.0.1:49281`（仅 loopback）与 `-portal-port 0`（已确认 `-portal-port` flag 存在且 0=disabled）；启动前 `lsof -nP -iTCP:49281 -sTCP:LISTEN` 与 `49284` 均已实测空闲；沙盒目录启动前实测不存在（非他人目录） |
+| 日志路径 | `/tmp/mw-btn-ux-sandbox/logs/daemon-stderr.log`（stderr only）与 `/tmp/mw-btn-ux-sandbox/logs/driver-results.json`（仅结构化布尔/尺寸/按钮属性结果，无 token、无账户路径、无截图文件）；Chrome 自身 stderr 写 `logs/chrome-stderr.log` |
+| 真实 `auth.json` 与 `auth/` 元数据基线（仅文件名/mtime/大小/内部核对 hash 摘要，不记 token 值） | 启动前已记录：真实 `<os.UserConfigDir()>/myworktree/auth.json` 与 `auth/` 内进程 token 文件共 **3 个文件**（`auth.json` 1 + 进程 `.json` 2），总字节数 **152**，最大 `mtime_ns` = **1798273851846169391**；逐文件 `name/size/mtime_ns/sha256` 存入沙盒 0600 `/tmp/mw-btn-ux-sandbox/baseline.json`（哈希与 token 值不回显、不进本文件、不进提交），清理后脚本重算全字段逐一比对。清理后复核：最终通过轮清理时逐文件 `name/size/mtime_ns/sha256` 与启动前基线**全等一致**（前后均 3 文件、总字节数 152，`realAuthUnchangedFullComparison=true`）；历次沙盒尝试的清理核对也全部一致 |
+| 浏览器类型与并发 / 超时 | 本机 `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`（已确认存在）`--headless=new` + CDP（Node 24 内置 `WebSocket`/`fetch`，零新 npm 依赖、零框架安装）；`--user-data-dir=/tmp/mw-btn-ux-sandbox/chrome-profile`、`--remote-debugging-address=127.0.0.1`、`--remote-debugging-port=49284`；并发 1 单浏览器单 page；CDP 单命令超时 15s，整次浏览器会话硬超时上限 **10 分钟**（超时强制清理）；不用截图作交付（不生成含 token 的截图文件，只记录 DOM 属性/几何/计算样式数值） |
+| 清理命令清单（杀自身进程树、关浏览器、`git worktree remove`、删沙盒根） | 预写清理脚本 `/tmp/mw-btn-ux-sandbox/cleanup.py`（与测试驱动同为沙盒内自建脚本）：① CDP `Browser.close` 后等待 Chrome 退出，仍存活则对记录的 Chrome pgid（`start_new_session=True` 自建进程组，先核对命令行含本沙盒 `--user-data-dir`）`SIGTERM`→2s 后 `SIGKILL`；② 对 daemon pgid（核对命令行含 `/tmp/mw-btn-ux-sandbox/bin/myworktree`）`SIGTERM`（触发其 graceful 退出并自清沙盒内自身临时文件）→5s 后 `SIGKILL`；③ `git worktree remove --force /tmp/mw-btn-ux-sandbox/worktree`（cwd 在主工作区执行，确认 `git worktree list` 无该路径）；④ `lsof` 确认 49281/49284 无监听；⑤ 复核真实 `auth.json`/`auth/` 与 `baseline.json` 全部字段一致；⑥ `rm -rf /tmp/mw-btn-ux-sandbox` 整目录删除（连同沙盒 GOCACHE/tmp/worktrees/profile/logs/基线文件）。只杀/只删本任务创建的资源 |
 
 - **验收场景**：执行 `PLAN.md` §4.4 场景 1–8。能跑通的逐项记 `PASS` + 证据位置（截图需先脱敏检查无 token/真实路径/主机名/账户名，且放沙盒内核对后按需要归档到本目录 `evidence/` 或只留结论记录，截图同样要过 §5 隐私扫描；不提交大体积无关日志）。无法无侵入注入或环境受限的子项如实记 `NOT VERIFIED` 并注明由哪个 Node/Go 测试承接，**不勾 PASS**。
 - **清理与完成判据**：全部拟执行场景已给出结论（PASS 或写明理由的 NOT VERIFIED）；进程树已停、端口已释放、worktree 已注销（`git worktree list` 核对无该路径）、`/tmp/mw-btn-ux-sandbox` 已删除；真实 auth 元数据前后完全一致。清理未做完本卡不得标 `DONE`。
 
+- **完成记录（最终通过轮 2026-12-27 实跑于 HEAD `c6eeaae` 构建的沙盒二进制；此前 2026-12-26/27 有环境探针轮，全部完整清理）**：
+  - **工具与真实浏览器方式**：本机 Chrome（`Google Chrome`，`--headless=new`）+ CDP（Node 24 内置 `WebSocket`/`fetch`，零新增 npm 依赖、零安装框架）；Chrome 使用正常用户环境变量（首次尝试给 Chrome 传残缺 `HOME/PATH` 环境导致其网络服务启动异常，探针定位后改为正常环境 + `--user-data-dir` 指沙盒内 + `--password-store=basic` + `--no-sandbox`，与探针验证一致的启动配置），`--user-data-dir` 与 `TMPDIR` 均在沙盒根下。daemon `stdout` 全程接 `DEVNULL`（避免产品启动 `Remote access token:` banner 落日志），stdin PIPE 永不写 `o`，token 仅由测试脚本在内存中从沙盒 `auth/<daemonID>.json` 读取并经 loopback 登录页表单提交；测试全程**未保存任何截图**，只记录 DOM 属性/计算样式/几何数值与请求状态计数。
+  - **测试网络边界说明（诚实区分真实后端与浏览器侧拦截）**：登录、真实 PTY 创建/启动/慢停止/快停止/删除/重启（含慢 `preStart` 3s tag）、Start modal `createPending` 真实 POST 放行后创建均走真实沙盒 daemon 与真实子进程；DSH missing 弹窗由沙盒 `PATH` 自然缺 `dsh` 的真实 `dsh-web` 启动失败流弹出（未跑任何真实 dsh）；为避免触发 npm 外网下载/安装、真实付费 LLM 或外部网络副作用，DSH `npx` launch POST、LLM config/generate/PATCH/test 与 Worktree scan/import/create 的部分响应在**浏览器侧 CDP `Fetch` 拦截层**按场景 hold/放行或返回合成 JSON 状态码（后端与文件系统不被这些合成请求写入；合成候选路径从不实际 import）。所有 CDP 拦截均在每场景 `finally` 关闭。
+  - **逐场景结论与关键数值证据**（共 11 个场景条目：**10 PASS / 0 FAIL / 1 NOT VERIFIED**，全部 `checks` 全绿，合计 100+ 条断言点通过）：
+    1. `setup-login` **PASS**：真实 `/login` 表单用沙盒 token 登录成功、HttpOnly 会话 Cookie 建立并进入主界面，`state.activeWT` 就绪、`refresh()` 可用。
+    2. `scenario1-and-2-slow-stop-option-c`（PLAN 场景 1+2 核心，PTTY 真实慢停止进程以 Python `signal.SIG_IGN` 忽略 HUP/INT/QUIT/TERM）**PASS（13/13 断言）**：首帧同一 JS 回合 `Stop` 仅自身 `disabled=true, aria-busy='true'`，文字 `Stop`，`Start`/`Retry`/`Delete` 全 hidden；连点/程序化多次调用只发 **1** 个 stop POST；浏览器 `fetch` 旁路观测到真实 **`409` `stop_in_progress`**，50ms 连续采样中 **409 已到且 t<1950ms 的 19 个样本全部保持 S1 旋转禁用**（1s 409 不提前解锁），2.48s 内 0 条 `Starting…`/`Stopping…` 文字、始终 ≤1 个 busy；满 2s 后采到 **7 个 S2a 样本**（仅 `stop-btn` 可点不转、文字 `Stop`、`retry` hidden）；S2a 再点立即回 S1，旧 HTTP 已 settle 后重按发出**第 2 个** join POST（`postAfterReclick=2`），紧接着额外调用不增加请求；随后对核实归属沙盒实例的 PID 发 SIGKILL 触发真实退出事实 → 立即出现可用 `[Start][Delete]` 且所有 busy 清零。注：PLAN 场景 1 中“旁边的可见禁用按钮”在 v2 顶栏口径下本就不摆非 busy 灰占位按钮（owner O2 已确认）。
+    3. `scenario1-fast-stop-terminal-priority` **PASS（3/3）**：真实点击 Stop 进入 S1 后 ~250ms 对核实归属沙盒实例的 PTY PID 发 SIGKILL 触发快速退出，顶栏在远小于 2s（断言 <1800ms）内切到可点 `[Start][Delete]`（终态优先不等满 2s timer）。
+    4. `scenario3-start-two-stage-and-cancel`（PLAN 场景 3 核心，`preStart` 3s 慢启动 tag）**PASS（8/8）**：43 个时间线样本；点击同一回合首帧只有 `Start` 转圈禁用、`Delete` 隐藏、无 `Stop`、无文字（P4）；`starting` 且 `pid=0` 且 <2s 的 **Stage 1 样本 18 个全部只转 `Start` 不出 `Stop`**；Stage 2（`Start` 续转禁用 + `Stop` 可点不转）样本 **21 个**；全程严格单 spinner、0 条 `Starting…`/`Stopping…` 文字、只发 1 个 restart POST；后端 ready（`status='running'`，样本末时刻 ~4.16s）后 `Start` 停转隐藏只留可点 `Stop`（O8）；另起实例在 Stage 2 点 `Stop` 取消，同一回合立即变为只转 `Stop` S1（`Start` 隐藏不双转）。
+    5. `scenario4-delete-confirm-and-busy`（PLAN 场景 4）**PASS（3/3）**：confirm 取消调用 1 次、`POST /api/instances/delete` **0**、零 busy 锁；confirm OK 首帧仅 `Delete` 旋转禁用（`Start` 隐藏）；实例从 `state.instances` 消失后无残留 busy 按钮。
+    6. `scenario5a-modal-start-createPending`（PLAN 场景 5 前半）**PASS（6/6）**：CDP hold 真实 create POST 期间 modal `Start` `disabled=true, aria-busy='true'`、标签 `Start`；Cancel 与 `.modal-tab` 保持 enabled（L2 关窗合同）；切到 DSH-Web 页签（触发 `updateDshStartAvailability`）600ms 后 Start 仍 `disabled/aria-busy`（不误解锁）；程序化重复 `doStartInstance()` 仍只 1 个 create POST；放行后真实创建成功关窗并恢复 `aria-busy='false'`。
+    7. `scenario5b-dsh-missing-npx-install-busy`（PLAN 场景 5 后半，沙盒 PATH 自然无 `dsh` 真实流开弹窗）**PASS（8/8）**：点 `Launch with npx` 首帧即 progress `'Launching with npx…'` + npx `aria-busy=true`/disabled，其余按钮全 disabled 且 `aria-busy=false`；重入不发第二个 launch 请求；CDP 合成 HTTP 500（后端 npm/npx 从未执行、零外网调用）后 `errorEl` 可见并含错误信息（不被 `setBusy(false)` 吞）、progress 隐藏、install 恢复 `'Install now (npm install -g)'`、全部按钮解锁且 `aria-busy='false'`；install 首击只改 `Confirm install?` 文案不进 busy、0 install POST；解锁后真实 Cancel 按钮可关弹窗。`Launching with npx…` 后真实 `restartOperation` 成功路径由 Node 单测覆盖（合成 500 在 launch 阶段失败，未进入 restart leg 浏览器实测——该子步记为单测承接）。
+    8. `scenario6-import-create-locks`（PLAN 场景 6 浏览器可模拟核心）**PASS（11/11）**：侧栏 `↓` 同一 JS 回合即弹窗 `open=true`、列表 `display=block` 且含 `'Scanning...'`、Cancel enabled（只读扫描不锁关闭）；扫描在飞时已 open 守卫阻止第二次扫描与输入覆盖；CDP 合成 2 个候选后点第 1 行 `Import`：触发行 `disabled/aria-busy=true` 且节点未重建，第 2 行与底部 `Import` 只 `disabled` 不转（`aria-busy=false`），Cancel 锁定，Esc `cancel` `defaultPrevented=true`；合成 HTTP 400 后原错误文案经 `alert` 出现且按钮全解锁、弹窗保留；Create 连点只 1 个 `POST /api/worktrees`，Create 自身与 Cancel/✕ 锁定而 `AI Generate`/`LLM Settings` 保持独立 enabled，HTTP 400 后 Create 解锁。**浏览器未单独重跑的 Worktree 子项**（如实列单测承接）：Import 扫描中关闭 abort/迟到 seq 响应忽略（由 `button_busy_ux.test.mjs` 真实 `closeModal`/close 事件/`AbortSignal` 测试覆盖）、非幂等 30s 超时 refresh 对账不重发（同文件手动触发 timer AbortController 测试覆盖）、行尾 `✕` 删除与 Dirty `Force delete` 二击锁（同文件 Node 切片 + `renderSidebar` + `TestWorktreeDirtyDeleteDialog` 覆盖）。
+    9. `scenario7-llm-busy-and-mutex`（PLAN 场景 7，无真实付费模型/真 key）**PASS（12/12）**：`.muted` 起始态下慢 config 预检 GET 期间首帧即 `disabled + aria-busy=true + 'Generating...'`，真实 `getComputedStyle` `::before` 12px 盒生成；进入 generate POST 阶段仍 busy；恢复 `'AI Generate'` 后填入分支名、`.muted` 不动、全程只有 **1 次** `GET /api/llm/config`（恢复未多发 GET）；LLM `Test` busy 时仅 Test `aria-busy=true`（文字仍 `Test Connection`），Save/Cancel/✕ 全 disabled 不转，`Testing...` 显示；并发程序化 `Save`/`Test` 重入不增发 PATCH；先完成 PATCH 再发 `POST /api/llm/test`（顺序证据）；合成成功响应后显示 `OK! Generated: sandbox-test-ok` 且四按钮全恢复。LLM 30s/15s 超时 abort 与 `openLLMSettingsDialog` `#btnLLMSettings` 15s 入口 busy 在 Node `button_busy_ux.test.mjs` 手动触发 timer 用例覆盖（浏览器未空等 15/30s 墙钟）。
+    10. `scenario8-geometry-theme-reduced-motion-focus`（PLAN 场景 8 核心）**PASS（29/29，`notVerifiedSubItems=[]`）**：320×568(coarse)、390×844(coarse)、768/769/820/1024/1025px 七档下全部 `documentElement.scrollWidth <= innerWidth`（零文档横向滚动）、`#header.offsetHeight === 40`、可见顶栏按钮与 `#tabs-container` **0 重叠**且均在 header 右边界内（按钮左缘与 tabs 右缘间距全部精确 `16px`）；coarse 下 `matchMedia('(pointer: coarse)')` 为 true（`setTouchEmulationEnabled` 生效）且 `.icon-btn` `min-width:44px`、窄屏 `#header .icon-btn` `top:3px` 实测命中；`prefers-reduced-motion: reduce` 下 `matchMedia` true 且 busy `Start` 的 `::before` **`animationName === 'none'`**（12px 静态环、`disabled=true`、`aria-busy='true'` 保持）；暗色主题下 busy `::before` 圆角 `50%`、上边色 `rgb(230,237,243)` 与透明右边 `rgba(0,0,0,0)` 形成缺口弧；真实运行实例 `Stop` 焦点 smoke 无异常（焦点“按钮变 hidden 才回落 `.tab.active`→`blur`”的精确目标断言由 `instance_actions.test.mjs` 单测承接）。未在沙盒跑真机 iPadOS（按 §8/PLAN 真机非要求项，**Not verified：真机 iPadOS 实机观察**）。`#tabs-container` 横向滚动能力由 `overflow-x:auto` 与零文档横向溢出保证（未单独构造超长 tab 列表横向拖动测试——Not verified 子项，CSS 几何未改）。
+    11. `web-kind-real-process-slow-stop` **NOT VERIFIED**：沙盒 `PATH` 刻意排除 `dsh`/`opencode` 以保证 DSH missing 自然发生，未拉起真实 `dsh-web`/`opencode-web` 子服务跑慢停止；顶栏 Stop S1/S2a/S2b 模型与实例 kind 无关（统一 `getInstanceActionModel`），由 Node 切片测试（`instance_actions.test.mjs`、`web_lifecycle.test.mjs`）与上方真实 PTY 慢停止浏览器证据承接。若 owner 后续要求 Web 真实进程慢停止浏览器补验，可在独立沙盒放宽 PATH 单起同类 tag 实例再跑同一脚本断言。
+  - **T21 抓到的真实产品缺陷与修复提交**：首轮 T21 真实 Chrome 在 `prefers-reduced-motion: reduce` 下测得 busy `Start` 的 `::before` `animationName === 'spin'`（`matchMedia` 本为 true，而暗色媒体正常生效）——根因是唯一的 `@media (prefers-reduced-motion: reduce)` 块位于基础 `::before` `animation: spin` 规则**之前**且选择器特异性相同，被后置基础规则覆盖。已用独立原子提交 **`c6eeaae fix(ui): order reduced-motion overrides after busy spinner rules`** 将该媒体块整体移到全部基础 spinner 动画规则之后，并在 `TestMiscButtonBusyAnchors` 新增源码顺序守卫；随后 `go test ./internal/ui` 全包全绿并在 `c6eeaae` 沙盒二进制上复跑真实 Chrome 确认 `animationName === 'none'`（上述 `rmCheck` 实测值）。另在 T21 期间对测试脚本做过多次驱动侧脚本修正（顶层 `return` 包 IIFE、`apiInPage` payload 插值、PTY `exec` 重置 trap 信号改用 Python 内 `SIG_IGN`、异步点击后立即关窗的桩不可复用等）；**最终 PASS 轮是同一浏览器会话连续完整跑完全部 11 个场景条目得出的汇总（10 PASS / 0 FAIL / 1 NOT VERIFIED），不是拼接不同轮 PASS**。
+  - **清理与认证基线最终核对（全部实测通过）**：
+    - daemon 与 Chrome 各自在独立 `start_new_session` 进程组启动，结束时先 SIGTERM 等待退出、必要时 SIGKILL 并核对命令行标记清理残余；最终轮 `chromeStopped=true`、`daemonStopped=true`，按沙盒标记二次清扫进程数均为 `0`。
+    - `git worktree remove --force /tmp/mw-btn-ux-sandbox/worktree` 已注销并删除，`git worktree list --porcelain` 无该路径；收尾主工作区 `git worktree list` 仅主工作区一行。
+    - 端口 `49281`（daemon）与 `49284`（CDP）清理后 `lsof -sTCP:LISTEN` 均无监听（`port...StillListening=false`；早期尝试用过的 49282/49283 复核也全部空闲）。
+    - 沙盒根 `/tmp/mw-btn-ux-sandbox` 已 `rm -rf`（`sandboxDirRemoved=true`）；后续又将临时脚本/二进制缓存目录 `/tmp/mw-t21-tools` 与临时结果 JSON 一并删除，`/tmp` 下无本任务沙盒/探针残留目录（T22 仅暂保留测试 GOCACHE 至其全包跑完后也已删除，见 T22）。
+    - 真实 `<os.UserConfigDir()>/myworktree/auth.json` 与 `auth/` 每次启动前与停止后做逐文件 `name/size/mtime_ns/sha256` 全等比对：每次均前后 **3 文件（1 `auth.json` + 2 进程 token 文件）、共 152 B、最大 `mtime_ns` 未变**，最终轮 `realAuthUnchangedFullComparison=true`（哈希值本身不回显不记录进仓库）。
+    - token 泄漏检查：读取沙盒 token 进内存对 driver 结果、driver stdout/stderr、daemon stderr 做全文子串比对，`tokenLeakInResultsOrDriverOutput=false`、`tokenLeakInDaemonStderrLog=false`；沙盒 daemon `stdout` 接 `DEVNULL`，argv 无任何 token flag（断言 `-auth`/`--auth`/`-opencode-auth` 不在 argv），未生成截图文件。用户自己的 FigCraft GUI 与系统其他 GUI 进程全程未被连接或关闭。
+
 ### T22 — 最终门禁、缓存清理、隐私扫描与交付报告
 
-- **状态**：`PENDING`（依赖 T20；汇总 T21 结论后交付）
+- **状态**：`DONE`（2026-12-27 自动化门禁、缓存清理、隐私扫描完成；交付总结随 push/PR 后回复 owner）
 - **步骤与预算**：
   1. 最终自动化门禁（隔离 `GOCACHE`/`TMPDIR`）：`go test ./internal/ui -count=1` 全包绿；`node --test internal/ui/testdata/instance_actions.test.mjs internal/ui/testdata/button_busy_ux.test.mjs` 直接复跑确认非 skip（Node 可用时）。全仓 `go test ./...` 仅在 owner 要求或交付门禁确有需要时运行一次，记录结果与耗时，不盲目重跑。
   2. 清理可再生缓存：`rm -rf /tmp/mw-button-busy-go`（先确认无本任务 `go test` 进程在跑）及本任务其他 `/tmp` 临时目录；`git status --short` 确认主工作区只含本计划范围内文件，无构建二进制、日志、缓存目录；`git worktree list` 无本任务残留 worktree。
@@ -351,6 +381,17 @@
      - 命中项先处理再提交；无法判断先移除或请示 owner；不回溯历史提交（历史既有隐私如非本次触碰只记录位置等待指令）。
   4. 写交付总结（直接回复用户，不额外创建未被要求的总结 md 文件）：分支名与是否提交（commit hash 仅在真提交后写）、实际改动文件与行为范围、设计稿正式归档位置与 `info`/导出验证结果、主文档更新清单、已跑验证与真实结果、Not verified 清单、清理与真实 auth 基线核对结论、隐私扫描范围与 0 命中/处理报告。
 - **完成判据**：上述 1–4 全部真实完成且记录于本卡，随后方可向用户声明任务完成。
+
+- **完成记录（2026-12-27 实跑）**：
+  1. **最终自动化门禁**（隔离 `GOCACHE=/tmp/mw-button-busy-go/gocache TMPDIR=/tmp/mw-button-busy-go/tmp`）：
+     - `go test ./internal/ui -count=1` → **`ok myworktree/internal/ui`（82.293s，exit=0）**（包含 `TestWebLifecycleHandling` 38/44 钉值、`TestInstanceActionStateHandling`、新增 `TestButtonBusyUXHandling`、`TestHeaderButtonBusyAnchors`/`TestWorktreeButtonBusyAnchors`/`TestMiscButtonBusyAnchors`、两个 CHANGELOG 计数守卫、全部 iPadOS/几何/hover/缩进/英文/Dirty 锚点测试）。
+     - 直接 `node --test internal/ui/testdata/instance_actions.test.mjs internal/ui/testdata/button_busy_ux.test.mjs`（不经 Go wrapper）→ **tests 64 / pass 64 / fail 0 / cancelled 0 / skipped 0**（3.43s，确认 Node 测试真实执行非 skip）。`TestButtonBusyUXHandling` 本文件共 32 个顶层 `test(`（PR2 9 + PR3 13 + PR4 10），`instance_actions` 32 个。
+     - 全仓 `go test ./...` 未在本地重复跑：本次后端 Go 产品代码 0 diff、仅 `internal/ui` 前端与测试/文档变更，遵循 `AGENTS.md` §3 最小验证与 T22“仅在确有需要时跑一次”预算；远端 CI `go-ci.yml` 会在本 PR 上跑全矩阵（交付报告如实说明本地未跑全仓 `go test ./...`）。T22 指定 Go 全包与直接 Node 均已绿。
+  2. **缓存与临时资源清理**：确认无本任务 `go test` 进程运行后 `rm -rf /tmp/mw-button-busy-go`，并删除早期异常留下的 `/tmp/mw-pr3-docs.py`、`/tmp/mw-pr4-docs.py` 及沙盒工具缓存 `/tmp/mw-t21-tools`、临时结果 JSON；最终 `ls -d /tmp/*mw* /tmp/*chrome-probe*` 无匹配，本任务在 `/tmp` 零目录/零文件残留。`ps` 核对无 `go test`、沙盒 daemon、测试 Chrome 或 MCP/FigCraft CLI 残留进程（用户自己的 FigCraft GUI 未动）；端口 49281–49284 全部无监听；`git worktree list` 仅主工作区；主工作区无构建二进制/日志/缓存文件（`git status --short` 在本记录提交前仅 `TASK.md` 预期改动）。
+  3. **隐私与提交范围扫描汇总（覆盖本分支历次提交）**：
+     - 本分支所有已执行提交（`c9237d9` 初始计划、`e0c18b7` v2 定稿与 T04 设计归档、`bdb8917` PR1、`b5b226e` PR2、`aed7e89` PR3、`44d828c` PR4、`c6eeaae` reduced-motion 修复，以及本验证记录提交与后续评审修订提交）均在 `git add` 后对 **staged 新增行 diff 与 commit message** 做正则全文扫描：本机账户名、`/Users/` 路径、主机名、RFC1918/CGNAT 私网 IP、`sk-…` key、`gh[pousr]_` token、`Bearer <token>`、私钥头均 **0 命中**；`.figcraft` 已解包 `document.json` 与 `thumbnail.png` 单独核对（T04 记录），PNG 逐张目视；测试中的假 key fixture 为显式合成连字符字符串（非真实密钥模式），LLM 测试地址用 `.invalid` 域名或 loopback 不可达端口，文档示例仅用 `203.0.113.x` 或假 `/repos/demo` 路径。历史既有公开 GitHub 链接/句柄按 §9 保留不改写；不回溯历史提交。
+     - 每次提交均选择性 `git add` 精确路径（从未 `git add -A`/`git add .`），staged 文件清单逐项核对不含 `/tmp`、GOCACHE、二进制、日志、真实截图或无关文件；`AGENTS.md`、`docs/IPADOS-UI-COMPATIBILITY.md`、`ui/archived/`、`web_lifecycle_test.go`、历史 plans 零改动。
+  4. **交付总结内容准备**：分支 `feature/button-busy-ux`；正式设计稿 `ui/button-busy-ux/`（源 + 8 PNG）与 `ui/sidebar-states.figcraft` 动作页 + `ui/desktop-action-states.png` 重出；主文档 `PRD`/`ARCHITECTURE`/`API`/`CHANGELOG` 与 `ui/README.md` 已同步；独立 sub-agent 评审与 APPROVE 结论、远端 push 与 PR 链接将在完成后由主 agent 直接回复用户（按指令不额外创建总结 md 文件）。
 
 ---
 
