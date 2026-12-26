@@ -342,7 +342,7 @@ mw config clear-auth --instance <daemonID>            # 保留 {"auth_token":""}
 - 浏览器只保存 per-daemon lease Cookie：`mw_main_<daemonID>_lease`、`mw_dsh_<daemonID>_lease`、`mw_portal_<daemonID>_lease`。主站/dsh 固定 24 小时；当前 Portal holder 的 lease 在每次 Cookie 认证成功后滑动续期 24 小时。旧版 `mw_token` 只清理，不迁移、不接受，因此升级后的浏览器或 daemon 重启（audience 更换）都需要重新登录。
 - 主站首次 Token bootstrap 成功后会清除地址栏 Token，后续同源 API/WS/SSE 使用 lease Cookie。显式保存的 `?token=` 书签仍可在 master token 有效时申请新 lease。同一 daemon 的多个标签页共享并替换同用途 Cookie，已建连接仍按原 expiry 断开；不同 daemon 使用不同 Cookie 名，不再相互覆盖。
 - Cookie 按 **host 而非端口**发送。同 host 其他端口上的恶意服务可以收到 `mw_*` lease 并重放给原 daemon；per-daemon 名称和 purpose/audience 只防覆盖与跨 daemon 认证，不提供跨端口保密。需要消除该残余风险时，应使用独立 hostname 或等价部署边界。
-- Portal 登录只接受当前 holder 所属 daemon 的 Token，并与主站/dsh 会话独立。Portal 登出只清自己的 Portal lease 和 legacy `mw_token`，不清其他 daemon 的主站/dsh/Portal Cookie。
+- Portal 登录只接受当前 holder 所属 daemon 的 Token，成功时同时种下该 holder 的 Portal lease 与同一 daemon 的 main lease，因此 **self** Open 不再需要第二次输入 Token。portal purpose 的 lease 本身仍不能访问主站/dsh，main lease 不随 Portal 请求滑动续期，Portal 登录也不签发 dsh 或其他 daemon 的 lease。external daemon 继续独立认证：Portal 不读取、验证或代签其他 daemon 的 token/lease。Portal 登出只清自己的 Portal lease 和 legacy `mw_token`，不清任何 daemon 的 main/dsh Cookie（含 self main lease，它在自己的到期/撤销边界内继续有效），也不清其他 daemon 的 Portal Cookie。
 
 ### 升级、关闭与残留文件
 
@@ -356,11 +356,12 @@ graceful Shutdown 停止新请求、join Token loader 使用方，普通 HTTP �
 
 - 自动发现跨仓库注册的 daemon。当前 holder 的 **self** 行保留既有详情；其他进程均为 **external**，只显示名称、固定“详情未共享”说明、独立登录提示和可达时的 Open。external 的 PID、路径、hash、instance ID、启动时间、alive 与其他详情由服务端省略，不是仅用 CSS 遮罩。
 - Portal 与 daemon 登录页各显示一行英文项目提示——`This Portal belongs to <脱敏项目>.` 与 `Currently signing in to project <脱敏项目>.`——只展示当前 holder/daemon 自身项目目录名的脱敏形式（不含完整项目名、路径、daemonID、token、复制按钮或取 token 命令）；原 `Enter your auth token to continue` 副标题已移除。该提示用于长期运行后识别项目，不是认证输入。
-- Open 使用当前页面 protocol/hostname 与 `open_port`，在新窗口打开固定 `/` URL，带 `noopener noreferrer` 和 no-referrer，不带 query、fragment、token、lease、handoff 或自动 SSO；目标 daemon 按需弹出自己的登录。`/s/<repo-hash>/` 反向代理仍未实现。
-- 仅使用当前 holder 的 **HttpOnly lease Cookie**（`mw_portal_<daemonID>_lease`）认证仪表板；旧版 `mw_token` 会被清除且不再接受。`/api/*?token=` 仍是无状态 master-token API 调用，不建立浏览器会话；请通过显式仪表板登录建立会话。
-- holder 迁移后，旧 holder 的 Portal lease 在新 holder 处失效；必须使用新 holder 所属 daemon 的 Token 重新登录，以计算新的唯一 self 行。
-- 登录/登出端点采用 **CSRF 防护**（double-submit cookie 模式）。Portal lease 具备 24 小时**滑动过期**机制（每次 Cookie 认证成功后刷新）；Bearer/query master-token API 调用不会续期。
-- 登出只清当前 Portal lease 和 legacy `mw_token`，绝不清其他 daemon 的主站/dsh/Portal Cookie。
+- Open 使用当前页面 protocol/hostname 与 `open_port`，在新窗口打开固定 `/` URL，带 `noopener noreferrer` 和 no-referrer，不带 query、fragment、token、lease、handoff、postMessage 或自动 SSO。**self** Open 在该 main lease 有效期间通过 Portal 登录时种下的 main lease 直接进入 holder 主站；若 main lease 缺失、过期或被撤销，主站仍显示自己的登录页。**external** Open 仍要求目标 daemon 自己的登录，除非浏览器已有该目标自己的有效 main lease。`/s/<repo-hash>/` 反向代理仍未实现。
+- 仪表板 API 仅使用当前 holder 的 **HttpOnly lease Cookie**（`mw_portal_<daemonID>_lease`）认证；旧版 `mw_token` 会被清除且不再接受，main/dsh lease 也不能认证仪表板。`/api/*?token=` 仍是无状态 master-token API 调用，不建立浏览器会话；请通过显式仪表板登录建立会话。
+- 显式仪表板登录只为当前 holder daemon 种下 `mw_portal_<daemonID>_lease` 与 `mw_main_<daemonID>_lease`，绝不为 external 行所属 daemon 签发 lease：Portal 不读取或验证 external token，self main 的 audience 由服务端接线固定而不是取自 registry 行。
+- holder 迁移后，旧 holder 的 Portal lease 在新 holder 处失效；必须使用新 holder 所属 daemon 的 Token 重新登录，以计算新的唯一 self 行，且只种下新 holder 自己的 portal/main lease。
+- 登录/登出端点采用 **CSRF 防护**（double-submit cookie 模式）。Portal lease 具备 24 小时**滑动过期**机制（每次 Cookie 认证成功后刷新）；这些请求不续 self main lease，Bearer/query master-token API 调用也不续期。
+- 登出只清当前 Portal lease 和 legacy `mw_token`，绝不清任何 daemon 的主站/dsh Cookie，也不清其他 daemon 的 Portal Cookie。因此 Portal 登出后 self main（及 external 的 main/dsh）会话在各自到期或 token 撤销前仍然有效。
 
 设置 `--portal-port 0` 仅关闭 Portal 注册/监听：该 daemon 不会出现在其他 Portal 列表中，且自身 Token 生命周期不变。
 

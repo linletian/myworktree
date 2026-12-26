@@ -651,8 +651,9 @@ var errDaemonInstanceIDMissing = errors.New("daemon instance id is empty")
 // Server only — never generated here, never taken from server.json.
 //
 // Everything else is the pre-existing shape (bind host, registry dir, repo
-// attribution); a failing os.UserConfigDir still degrades to the same
-// warn-and-empty-base behaviour it had before this extraction.
+// attribution) plus the self-main issuer bound to this Server's
+// authIssueMainLease (issue #189); a failing os.UserConfigDir still degrades to
+// the same warn-and-empty-base behaviour it had before this extraction.
 func (s *Server) portalConfig(instancePort int) (portal.Config, error) {
 	if s.daemonID == "" {
 		return portal.Config{}, errDaemonInstanceIDMissing
@@ -680,6 +681,10 @@ func (s *Server) portalConfig(instancePort int) (portal.Config, error) {
 		RepoHash:     gitx.HashPath(s.root),
 		WorktreePath: s.root,
 		InstanceID:   s.daemonID,
+		// Issue #189: self Open reuses the main lease minted at Portal login.
+		// Binding the method value here fixes audience and master-token source
+		// to THIS Server; Portal never passes an audience, row or target port.
+		IssueSelfMainLease: s.authIssueMainLease,
 	}, nil
 }
 
