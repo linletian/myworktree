@@ -653,9 +653,10 @@ func TestTTYWSAuthRevokedWithStalledPeerExitsWithinOneWriteBound(t *testing.T) {
 	// its own start, which is at most one timeout before this instant, so the
 	// teardown is due no later than one timeout from the revocation (plus
 	// scheduling slack, not a second timeout).
-	reclaimed := waitTTYClients(t, srv, instID, 0, timeout+250*time.Millisecond)
-	if el := reclaimed.Sub(revokeAt); el > timeout {
-		t.Fatalf("the stalled handler was released %s after the revocation, want at most the %s write bound", el, timeout)
+	const slack = 250 * time.Millisecond
+	reclaimed := waitTTYClients(t, srv, instID, 0, timeout+slack)
+	if el := reclaimed.Sub(revokeAt); el > timeout+slack {
+		t.Fatalf("the stalled handler was released %s after the revocation, want at most the %s write bound plus %s scheduling slack", el, timeout, slack)
 	}
 	// The slices below are 1 s because a FIN that follows a flushed-but-stalled
 	// write can legitimately sit behind a retransmit timer; what must NOT
