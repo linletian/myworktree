@@ -10084,22 +10084,9 @@
         // 404 means already deleted elsewhere, and 409 means state changed.
         async function deleteOperation(deletedId) {
             if (!deletedId) return { ok: false };
-            // Bound how long Delete busy waits on refresh(): a hung snapshot
-            // GET must never hold Delete's button lock forever (30s pending
-            // timer also releases deleteBusyIds for a hung delete POST).
-            const refreshBounded = async () => {
-                let timerID = null;
-                try {
-                    const p = Promise.resolve(refresh()).catch(() => {});
-                    await Promise.race([
-                        p,
-                        new Promise((resolve) => { timerID = setTimeout(resolve, 5000); })
-                    ]);
-                } catch (_) {
-                } finally {
-                    if (timerID !== null && timerID !== undefined) clearTimeout(timerID);
-                }
-            };
+            // Reuse the shared bounded refresh helper so Delete busy never waits
+            // on a hung snapshot GET forever (5s cap; 30s timer also releases deleteBusyIds).
+            const refreshBounded = refreshBoundedSnapshot;
             const acquired = acquirePending({ id: deletedId, action: "delete" });
             if (!acquired.isNew) return acquired.pending.promise;
             const pending = acquired.pending;

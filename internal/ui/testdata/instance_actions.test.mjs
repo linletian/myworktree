@@ -266,6 +266,7 @@ function createHarness(options = {}) {
     ${sliceBlockQuoted(inlineScript, "async function stopInstance")}
     ${sliceBlockQuoted(inlineScript, "async function restartOperation")}
     ${sliceBlockQuoted(inlineScript, "async function restartInstance")}
+    ${sliceBlockQuoted(inlineScript, "async function refreshBoundedSnapshot(")}
     ${sliceBlockQuoted(inlineScript, "async function deleteOperation")}
     ${sliceBlockQuoted(inlineScript, "async function deleteInstance")}
     ${options.useRealRenderTabs ? `
