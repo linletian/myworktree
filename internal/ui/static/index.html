@@ -4728,8 +4728,20 @@
             }
             replacementCheckFired = null;
             cancelReplacementRetry();
+            let restoreRetryFocus = !!(typeof document !== "undefined" && document.activeElement && document.activeElement.id === "replacement-retry-btn");
             const onRetryChange = () => {
                 if (typeof renderInstanceStatusPanel === "function") renderInstanceStatusPanel();
+                if (!restoreRetryFocus || typeof document === "undefined") return;
+                const activeEl = document.activeElement;
+                if (activeEl && activeEl !== document.body) return;
+                const nextBtn = document.getElementById("replacement-retry-btn");
+                if (!nextBtn) {
+                    restoreRetryFocus = false;
+                    return;
+                }
+                if (!nextBtn.disabled && typeof nextBtn.focus === "function") {
+                    nextBtn.focus({ preventScroll: true });
+                }
             };
             // Lock follows the single existing refresh() promise (no new
             // timeout abort and no change to refresh's signature).

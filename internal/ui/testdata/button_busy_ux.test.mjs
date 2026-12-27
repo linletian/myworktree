@@ -1366,12 +1366,43 @@ function createPr4Harness(options = {}) {
   const panel = addEl("instance-status-panel");
   panel.hidden = true;
 
+  const docBody = makeWtNode("body");
   const document = {
+    body: docBody,
+    activeElement: docBody,
     getElementById: (id) => byId[id] || null,
     createElement: (tag) => makeWtNode(tag),
     querySelector: (sel) => (sel === "#dialog-llm-settings .modal-close-btn" ? llmCloseBtn : null),
     querySelectorAll: () => [],
   };
+  const basePanelInnerHTML = Object.getOwnPropertyDescriptor(panel, "innerHTML");
+  Object.defineProperty(panel, "innerHTML", {
+    configurable: true,
+    get() { return basePanelInnerHTML.get.call(panel); },
+    set(v) {
+      const html = String(v);
+      const prevBtn = byId["replacement-retry-btn"];
+      const hadFocus = !!(prevBtn && document.activeElement === prevBtn);
+      basePanelInnerHTML.set.call(panel, html);
+      const tagMatch = html.match(/<button id="replacement-retry-btn"[^>]*>/);
+      if (tagMatch) {
+        const b = makeWtNode("button");
+        b.id = "replacement-retry-btn";
+        b.disabled = tagMatch[0].includes(" disabled ");
+        b.focusCalls = 0;
+        b.focus = (opts) => {
+          if (b.disabled) return;
+          b.focusCalls++;
+          b.lastFocusOpts = opts;
+          document.activeElement = b;
+        };
+        byId["replacement-retry-btn"] = b;
+      } else {
+        delete byId["replacement-retry-btn"];
+      }
+      if (hadFocus) document.activeElement = docBody;
+    },
+  });
   const state = {
     activeInst: null,
     instances: [],
@@ -1992,4 +2023,58 @@ test("replacement Retry: id and lock-driven disabled/aria-busy in renderInstance
   const afterTag = replacementRetryTag(h2);
   assert.ok(!afterTag.includes("disabled"), "replacement Retry re-enabled after refresh settles");
   assert.ok(afterTag.includes('aria-busy="false"'));
+});
+
+test("replacement Retry focus restore: refocuses re-enabled Retry after settle when focus stayed on body, never steals moved focus, stops when button disappears", async () => {
+  const setupReplacement = (h) => {
+    h.state.instances = [{ id: "old-1", kind: "pty", status: "stopped" }];
+    h.state.replacements = { "old-1": "target-missing" };
+    h.state.activeInst = "old-1";
+    h.api.renderInstanceStatusPanel();
+  };
+
+  const d1 = deferred();
+  const h1 = createPr4Harness({ refreshImpl: () => d1.promise });
+  setupReplacement(h1);
+  const firstBtn = h1.byId["replacement-retry-btn"];
+  assert.ok(firstBtn && !firstBtn.disabled);
+  h1.document.activeElement = firstBtn;
+
+  const p1 = h1.api.retryReplacementContinuation();
+  const busyBtn = h1.byId["replacement-retry-btn"];
+  assert.notEqual(busyBtn, firstBtn, "innerHTML repaint replaces Retry node");
+  assert.equal(busyBtn.disabled, true);
+  assert.equal(h1.document.activeElement, h1.document.body, "focus falls back to body while replaced button is disabled");
+
+  d1.resolve();
+  await p1;
+  const settledBtn = h1.byId["replacement-retry-btn"];
+  assert.equal(settledBtn.disabled, false);
+  assert.equal(settledBtn.focusCalls, 1, "focused Retry restored exactly once on unlock repaint");
+  assert.deepEqual(settledBtn.lastFocusOpts, { preventScroll: true });
+  assert.equal(h1.document.activeElement, settledBtn, "activeElement is the re-enabled Retry button after settle");
+
+  const d2 = deferred();
+  const h2 = createPr4Harness({ refreshImpl: () => d2.promise });
+  setupReplacement(h2);
+  h2.document.activeElement = h2.byId["replacement-retry-btn"];
+  const p2 = h2.api.retryReplacementContinuation();
+  const otherControl = makeWtNode("button");
+  otherControl.id = "other-focus-target";
+  h2.document.activeElement = otherControl;
+  d2.resolve();
+  await p2;
+  assert.equal(h2.document.activeElement, otherControl, "focus moved elsewhere during busy is never stolen back");
+
+  const h3 = createPr4Harness({
+    refreshImpl: () => {
+      h3.state.replacements = {};
+      return Promise.resolve();
+    },
+  });
+  setupReplacement(h3);
+  h3.document.activeElement = h3.byId["replacement-retry-btn"];
+  await h3.api.retryReplacementContinuation();
+  assert.equal(h3.byId["replacement-retry-btn"], undefined, "Retry removed once replacement resolved");
+  assert.equal(h3.document.activeElement, h3.document.body, "focus left alone when Retry no longer rendered");
 });
