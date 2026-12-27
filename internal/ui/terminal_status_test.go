@@ -1037,12 +1037,13 @@ func TestIosImeBridgeMatchesVendoredBundle(t *testing.T) {
 	}
 }
 
-// TestInstanceActionStateHandling runs the Node unit tests for the issue #176
-// instance-action state handling (testdata/instance_actions.test.mjs): the
-// Restart / Stop / Delete buttons follow the polled instance status, handlers
-// re-verify the captured id before any request, a per-id in-flight lock
-// de-duplicates same-instance clicks, and hidden focused buttons fall back to
-// the pending state text, then the active tab, then blur. Same arrangement as
+// TestInstanceActionStateHandling runs the Node unit tests for the header
+// instance-action pure button state machine (testdata/instance_actions.test.mjs):
+// Start / Stop / Retry Stop / Delete project hidden, disabled and aria-busy from
+// getInstanceActionModel (Start two-stage progress/2s reveal to Stop, Stop S1 2s
+// then S2a or S2b Retry Stop), handlers re-verify ids via the same model before
+// any request, acquirePending deduplicates HTTP submits, and hidden focused
+// buttons fall back to the active tab then blur. Same arrangement as
 // TestTerminalStatusHandling: the file lives in testdata/ because static/* is
 // embedded and served to every browser. Skips when node is absent.
 func TestInstanceActionStateHandling(t *testing.T) {

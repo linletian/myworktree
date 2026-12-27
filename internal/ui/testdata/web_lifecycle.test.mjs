@@ -1882,6 +1882,8 @@ contract("contract: pending releases on status confirmation and bounded timeout 
   try {
     const instance = makeInstance("bounded-release", "dsh-web", "running");
     bounded.seed([instance], instance.id);
+    // Controller GET snapshot mirrors the row because Stop S1 timeout now triggers one refresh().
+    bounded.setSnapshot([instance], {}, 1);
     await bounded.select(instance.id);
     bounded.controller.holdNext("POST", "/api/instances/stop");
     const promise = bounded.call("stopInstance()");
@@ -1890,6 +1892,7 @@ contract("contract: pending releases on status confirmation and bounded timeout 
       bounded.clock.advance(2000);
       await settle(5);
     }
+    await bounded.refresh();
     const text = mainText(bounded) + " " + visibleText(bounded.document.getElementById("instance-actions"));
     checker.check(() => assert.equal(countRequests(bounded, "POST", "/api/instances/stop"), 1, "bounded confirmation never resends Stop"));
     checker.check(() => assert.match(text, /unconfirmed|not confirmed|not yet confirmed|could not confirm|unverified|not verified/i, "bounded confirmation displays an unconfirmed result"));
