@@ -50,6 +50,10 @@
   3. **Non-blocking note（行内评论 `5066192237`，`refreshBounded` 不取消后台 refresh 导致全局轮询可能静默冻结）分析成立，作为已知残留记录（本 PR 不改全局 `refresh()` 契约）**：`refresh()` 无 fetch 超时、`refreshInFlight` 仅在其内部 `finally` 清除；若某个快照 GET 永久 pending 且不 reject，即使 `refreshBounded` 解除了按钮锁，后台 `refreshInFlight` 仍会永远指向该挂起 promise，后续所有 `refresh()`（含 2s 轮询）都在入口早退复用它，导致快照与 DOM 静默不再更新且 `showConnectionFailure` 不触发。该问题为 `refresh()` 既有全局超时缺失（非本 PR 引入），评审明确标注 Not a blocker。**处理**：按评审提供的记录备选方案，作为已知残留明确记录到本账本与 PR #200 description 的 `Not verified` 小节；本 PR 不修改全局 `refresh()` 的签名/超时/abort 机制（因其被 2s 轮询及全站各操作共享，加超时/abort 会改变断连横幅与大量既有契约语义，需另开独立任务专项设计验证）。
   4. **验证与同步**：`button_busy_ux.test.mjs` 共 38 用例全过、全量 Node 773 pass / 0 fail / 0 skipped；`go test ./internal/ui -count=1` 通过（含更新后的 `ui_test.go` 锚点与全部 CHANGELOG 计数守卫测试）；`gofmt` 干净。`API.md`/`PRD.md`/`ARCHITECTURE.md`/`CHANGELOG.md` 已同步上述全部口径（含修正上一轮文档中“锁外 catch refresh 不变”的过时句）。
 
+- **PR #200 第三轮新增评审（review `6521421135`，基于 `5a15242`；确认 Round 2 全部 resolved、无新阻断问题，附 2 条非阻断 Minor）处理记录（2026-12-27）**：
+  1. **Minor A（review body 末尾，ordering window confirmation only）**：评审确认“锁在 catch 警告 alert 前释放、最多 5s 内按钮已可点而对账未完成”的顺序与已记录“reconcile, then prompt”契约和原行为一致，明确不要求改代码，只建议若保留该窗口则在 PR description 的 Known residual 写明。判定：事实准确且为既定契约顺序，**代码不改**，已按要求在 PR description 的 Known residual 中补写该 ≤5s 窗口（以及 Force 为 prompt-first 的差异）。
+  2. **Minor B（行内评论 `5066401393`，`deleteOperation` 局部重复 `refreshBounded` 定义）判定正确**：模块级 `refreshBoundedSnapshot(maxMs = 5000)` 提取后，`deleteOperation` 内仍保留一份硬编码 5000ms 的相同 race/clearTimeout/swallow 局部副本（且签名略分叉），纯去重无行为变化。处理：将局部定义替换为 `const refreshBounded = refreshBoundedSnapshot;`（保留局部别名使下方调用点零改动），在 `instance_actions.test.mjs` 的 slice 列表补 `${sliceBlockQuoted(inlineScript, "async function refreshBoundedSnapshot(")}`（全仓仅该 harness slice `deleteOperation`）。纯重构原子提交独立可回退；全量 Node 773 pass / 0 fail / 0 skipped、`go test ./internal/ui -count=1` 通过（`ok` 208.924s）、`gofmt` 干净。
+
 ---
 
 ## 1. 已核对的现状事实（基线证据 + 本次新核后端事实）
