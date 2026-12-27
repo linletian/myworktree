@@ -4883,6 +4883,7 @@
                 if (pendingActionsByKey.get(key) !== pending || pending.timedOut) return;
                 pending.timedOut = true;
                 pendingActionsByKey.delete(key);
+                if (pending.action === "delete" && pending.id) deleteBusyIds.delete(pending.id);
                 syncPendingActionMirror();
                 // Bounded confirmation elapsed: show an unconfirmed
                 // result only — never infer success or failure.
@@ -8680,6 +8681,20 @@
                 btn.disabled = isBusy;
                 btn.setAttribute("aria-busy", String(isBusy));
             }
+            // Safari/WebKit can leave a stale ::before spin animation attached
+            // after aria-busy flips back to false; drop that stuck pseudo-element
+            // with one display:none reflow and restore any focus on the button.
+            for (const [btn] of projection) {
+                if (btn.hidden || btn.getAttribute("aria-busy") === "true" || typeof btn.getAnimations !== "function") continue;
+                if (btn.getAnimations({ subtree: true }).some(a => a && a.animationName === "spin")) {
+                    const hadFocus = document.activeElement === btn;
+                    btn.hidden = true;
+                    void btn.offsetHeight;
+                    btn.hidden = false;
+                    void btn.offsetHeight;
+                    if (hadFocus && typeof btn.focus === "function") btn.focus({ preventScroll: true });
+                }
+            }
             if (noticeEl) {
                 const showNotice = !!(pendingNotice && inst && !pendingRepl && (!pendingNotice.id || pendingNotice.id === inst.id));
                 noticeEl.hidden = !showNotice;
@@ -10045,6 +10060,20 @@
         // 404 means already deleted elsewhere, and 409 means state changed.
         async function deleteOperation(deletedId) {
             if (!deletedId) return { ok: false };
+            // Bound how long Delete busy waits on refresh(): a hung snapshot
+            // GET must never hold Delete's button lock forever (30s pending
+            // timer also releases deleteBusyIds for a hung delete POST).
+            const refreshBounded = async () => {
+                let timerID = null;
+                try {
+                    await Promise.race([
+                        Promise.resolve().then(() => refresh()).catch(() => {}),
+                        new Promise((resolve) => { timerID = setTimeout(resolve, 5000); })
+                    ]);
+                } finally {
+                    if (timerID !== null && timerID !== undefined) clearTimeout(timerID);
+                }
+            };
             const acquired = acquirePending({ id: deletedId, action: "delete" });
             if (!acquired.isNew) return acquired.pending.promise;
             const pending = acquired.pending;
@@ -10057,23 +10086,26 @@
                         const renderer = (window.KindRenderers || {})[kind];
                         if (renderer && typeof renderer.destroyFrame === 'function') renderer.destroyFrame(deletedId);
                     }
-                    await refresh();
+                    await refreshBounded();
                     return { ok: true };
                 } catch (e) {
                     if (pending.timedOut || !isCurrentPending(pending.generation)) {
-                        try { await refresh(); } catch (_) {}
+                        await refreshBounded();
                         return { ok: false };
                     }
                     if (e && (e.status === 409 || e.status === 404)) {
                         // 409 invalid_instance_state / 404 already deleted:
                         // converge on the latest snapshot, never alert.
-                        await refresh();
+                        await refreshBounded();
                         return { ok: false, conflict: true };
                     }
                     if (e && e.status === 410 && e.body && e.body.error === "instance_replaced" && e.body.new_id) {
                         await followReplacedInstance(deletedId, e.body.new_id);
                         return { ok: true };
                     }
+                    // Best-effort snapshot convergence before alert so a row
+                    // already removed server-side is not left on stale tabs.
+                    await refreshBounded();
                     return { ok: false, error: e };
                 } finally {
                     releasePending(pending.generation);

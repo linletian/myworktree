@@ -1294,6 +1294,132 @@ test("Delete confirm cancel has zero lock; OK spins only Delete (Start hidden), 
   assert.equal(h.api.deleteBusyIds.size, 0, "delete lock released in finally");
 });
 
+test("Delete busy releases at 30s pending timeout even when delete POST stays hung", async () => {
+  const delD = deferred();
+  const h = createHarness({
+    confirmImpl: () => true,
+    apiImpl(path) {
+      if (path === "/api/instances/delete") return delD.promise;
+      return Promise.resolve({});
+    },
+  });
+  setInstance(h, "stopped");
+  h.api.renderInstanceActions();
+
+  const p = h.api.deleteInstance();
+  assert.equal(h.api.deleteBusyIds.has("A"), true);
+  assert.equal(h.els["delete-btn"].getAttribute("aria-busy"), "true");
+  assert.equal(h.els["delete-btn"].disabled, true);
+
+  h.advanceClock(30000);
+  assert.equal(h.api.deleteBusyIds.has("A"), false, "30s timer also releases deleteBusyIds");
+  assert.equal(h.api._pendingCount(), 0, "pending map entry removed at 30s");
+  assert.ok(h.api._getPendingNotice() && h.api._getPendingNotice().text.includes("Result unconfirmed"), "30s unconfirmed notice preserved");
+  assert.equal(h.els["delete-btn"].getAttribute("aria-busy"), "false", "Delete stops spinning at 30s bound");
+  assert.equal(h.els["delete-btn"].disabled, false, "Delete enabled again after 30s timeout");
+  assert.deepEqual(visibleActions(h), ["del", "start"], "steady terminal actions restored after 30s timeout");
+
+  delD.resolve({ status: "ok" });
+  await p;
+  assert.equal(h.api.deleteBusyIds.size, 0);
+});
+
+test("Delete busy waits at most 5s for post-delete refresh when refresh hangs", async () => {
+  const refreshD = deferred();
+  const h = createHarness({
+    confirmImpl: () => true,
+    apiImpl(path) {
+      if (path === "/api/instances/delete") return Promise.resolve({ status: "ok" });
+      return Promise.resolve({});
+    },
+  });
+  h.setRefreshImpl(() => refreshD.promise);
+  setInstance(h, "stopped");
+
+  const p = h.api.deleteInstance();
+  await settle();
+  assert.equal(h.api.deleteBusyIds.has("A"), true, "Delete busy held briefly while post-delete refresh is pending");
+  assert.equal(h.els["delete-btn"].getAttribute("aria-busy"), "true");
+
+  h.advanceClock(4999);
+  await settle(2);
+  assert.equal(h.els["delete-btn"].getAttribute("aria-busy"), "true", "still bounded below 5s");
+
+  h.advanceClock(1);
+  await settle();
+  await p;
+  assert.equal(h.api.deleteBusyIds.size, 0, "deleteBusyIds released after 5s refresh bound");
+  assert.equal(h.api._pendingCount(), 0, "pending released after 5s refresh bound");
+  assert.equal(h.els["delete-btn"].getAttribute("aria-busy"), "false", "Delete stops busy after 5s refresh bound");
+  assert.equal(h.alerts.length, 0, "slow refresh on successful delete never alerts");
+  assert.equal(h.api._getPendingNotice(), null, "5s refresh bound does not produce 30s unconfirmed notice");
+  refreshD.resolve();
+});
+
+test("Delete non-409/404/410 error reconciles via bounded refresh before alerting", async () => {
+  let h;
+  let alertsAtRefresh = -1;
+  h = createHarness({
+    confirmImpl: () => true,
+    apiImpl(path) {
+      if (path === "/api/instances/delete") return Promise.reject(Object.assign(new Error("bad state"), { status: 400 }));
+      return Promise.resolve({});
+    },
+    refreshImpl: () => {
+      alertsAtRefresh = h.alerts.length;
+      h.state.instances = [];
+      return Promise.resolve();
+    },
+  });
+  setInstance(h, "stopped");
+
+  await h.api.deleteInstance();
+  assert.equal(h.refreshCalls, 1, "error path runs one reconciliation refresh");
+  assert.equal(alertsAtRefresh, 0, "refresh ran before alert");
+  assert.equal(h.alerts.length, 1);
+  assert.ok(String(h.alerts[0]).includes("bad state"), "original error still surfaced once");
+  assert.equal(h.api.deleteBusyIds.size, 0);
+  assert.equal(h.els["delete-btn"].getAttribute("aria-busy"), "false");
+});
+
+test("Header self-heal drops stale non-busy spin pseudo animation via reflow and restores focus; never touches busy or clean buttons", () => {
+  const h = createHarness();
+  setInstance(h, "stopped");
+  const del = h.els["delete-btn"];
+  let anims = [{ animationName: "spin" }];
+  let lastOpts = null;
+  let reflows = 0;
+  let focusCalls = 0;
+  del.getAnimations = (opts) => { lastOpts = opts; return anims; };
+  Object.defineProperty(del, "offsetHeight", { configurable: true, get() { reflows++; return 27; } });
+  del.focus = (o) => { focusCalls++; del._focusOpts = o; h.document.activeElement = del; };
+  h.document.activeElement = del;
+
+  h.api.renderInstanceActions();
+  assert.deepEqual(lastOpts, { subtree: true }, "checks subtree animations to include ::before pseudo animation");
+  assert.ok(reflows >= 2, "stale non-busy spin animation triggers display reflow cycle");
+  assert.equal(del.hidden, false, "button visibility restored after reflow");
+  assert.equal(del.getAttribute("aria-busy"), "false", "aria-busy unchanged");
+  assert.equal(focusCalls, 1, "focused button regains focus after reflow");
+  assert.deepEqual(del._focusOpts, { preventScroll: true });
+  assert.equal(h.document.activeElement, del);
+
+  // Simulate reflow cleared pseudo animation -> subsequent renders do nothing.
+  del.getAnimations = (opts) => { lastOpts = opts; return []; };
+  const reflowsAfterHeal = reflows;
+  h.api.renderInstanceActions();
+  assert.equal(reflows, reflowsAfterHeal, "no reflow when no stale spin animation present");
+  assert.equal(focusCalls, 1, "focus untouched when no heal needed");
+
+  // Busy button with spin animation must NEVER be touched by self-heal.
+  anims = [{ animationName: "spin" }];
+  del.getAnimations = (opts) => { lastOpts = opts; return anims; };
+  h.api.deleteBusyIds.add("A");
+  h.api.renderInstanceActions();
+  assert.equal(reflows, reflowsAfterHeal, "busy spinner animation is never cleared by self-heal");
+  assert.equal(del.getAttribute("aria-busy"), "true", "busy button stays aria-busy true");
+});
+
 test("first renderWorkspace throw still releases delete/start intent cleanup and alerts once", async () => {
   // Stop/restart/delete try/finally structure releases local intent state even when first render throws.
   const h = createHarness({ failFirstRenderWorkspace: true, confirmImpl: () => true });
