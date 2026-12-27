@@ -2240,6 +2240,47 @@ test("replacement Retry bounded on hung refresh: timeoutMs stays 0 (run.timer nu
   assert.equal(h.api.loadingActions.has("replacement-retry"), false);
 });
 
+test("L1 catch reconciliation is bounded at 5s so timeout/network warning alert is never starved by a hung refresh", async () => {
+  const cases = [
+    { name: "create", key: "wt-create", start: (api) => api.doCreateWorktree() },
+    { name: "import", key: "wt-import", start: (api) => api.doImportWorktree() },
+    { name: "row-delete", key: "wt-delete:w1", start: (api) => api.deleteWorktree("w1", { stopPropagation() {} }) },
+  ];
+  for (const c of cases) {
+    const hung = deferred();
+    const h = createWtHarness({
+      apiImpl: (path) => (path.startsWith("/api/worktrees")) ? Promise.reject(new Error("synthetic network drop")) : Promise.resolve({}),
+      refreshImpl: () => hung.promise,
+    });
+    h.setConfirmResult(true);
+    const p = c.start(h.api);
+    await settle();
+    assert.equal(h.api.loadingActions.has(c.key), false, `${c.name}: lock already released by finally before catch`);
+    assert.equal(h.alerts.length, 0, `${c.name}: warning still awaiting bounded reconcile before firing`);
+    h.fireTimerByDelay(5000);
+    await p;
+    assert.equal(h.alerts.length, 1, `${c.name}: check-before-retry warning alert fires after at most 5s reconcile despite permanently hung refresh`);
+    assert.ok(h.alerts[0].startsWith("The request timed out or the network result is unclear"), `${c.name}: original warning copy preserved`);
+    assert.equal(h.timers.size, 0, `${c.name}: no leftover timers`);
+  }
+
+  // Force delete keeps prompt-before-reconcile order and now bounds its trailing reconcile too.
+  const hungF = deferred();
+  const hf = createWtHarness({
+    apiImpl: () => Promise.reject(new Error("synthetic network drop")),
+    refreshImpl: () => hungF.promise,
+  });
+  hf.api.showWorktreeDirtyDialog("w1", { dirty: { entries: 1, deleted: 0, modified: 1, untracked: 0 } });
+  hf.forceBtn.dataset.confirm = "1";
+  const pf = hf.api.forceDeleteDirtyWorktree();
+  await settle();
+  assert.ok(hf.byId["wt-dirty-error"].textContent.startsWith("The request timed out or the network result is unclear"), "Force delete writes warning into errorEl before reconcile");
+  assert.equal(hf.forceBtn.disabled, false);
+  hf.fireTimerByDelay(5000);
+  await pf;
+  assert.equal(hf.timers.size, 0, "Force delete bounded reconcile timer cleaned at 5s");
+});
+
 test("replacement Retry focus restore: refocuses re-enabled Retry after settle when focus stayed on body, never steals moved focus, stops when button disappears", async () => {
   const setupReplacement = (h) => {
     h.state.instances = [{ id: "old-1", kind: "pty", status: "stopped" }];

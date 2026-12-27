@@ -9535,7 +9535,7 @@
                 });
             } catch (e) {
                 if (isButtonBusyTimeoutOrNetwork(e)) {
-                    try { await refresh(); } catch (_) {}
+                    await refreshBoundedSnapshot();
                     alert(buttonBusyUncertainMessage());
                 } else {
                     alert(e);
@@ -9563,7 +9563,7 @@
                 });
             } catch (e) {
                 if (isButtonBusyTimeoutOrNetwork(e)) {
-                    try { await refresh(); } catch (_) {}
+                    await refreshBoundedSnapshot();
                     alert(buttonBusyUncertainMessage());
                 } else {
                     alert(e);
@@ -9599,7 +9599,7 @@
                     return;
                 }
                 if (isButtonBusyTimeoutOrNetwork(e)) {
-                    try { await refresh(); } catch (_) {}
+                    await refreshBoundedSnapshot();
                     alert(buttonBusyUncertainMessage());
                 } else {
                     alert(e);
@@ -9698,7 +9698,7 @@
                 errorEl.hidden = false;
                 if (isButtonBusyTimeoutOrNetwork(e)) {
                     errorEl.textContent = buttonBusyUncertainMessage();
-                    try { await refresh(); } catch (_) {}
+                    await refreshBoundedSnapshot();
                 } else {
                     // A structured refusal body carries the human summary in
                     // body.message — e.message alone is the raw error CODE
