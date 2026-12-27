@@ -928,14 +928,14 @@ test("Stop S1 survives 1s 409 stop_in_progress pending release and enters S2a at
   assert.equal(after409.stop.disabled, true);
   assert.equal(h.api.stopIntentById.get("A").phase, "active", "409 settle did not set phase ready");
 
-  h.advanceClock(1000); // t=2000ms -> S1 timer fires
+  h.advanceClock(4000); // t=5000ms -> S1 timer fires
   const s2a = headerSnapshot(h);
   assert.deepEqual(s2a.visible, ["stop"]);
   assert.equal(s2a.stop.busy, "false");
   assert.equal(s2a.stop.disabled, false);
   assert.equal(s2a.stop.text, "Stop");
   assert.equal(h.els["retry-stop-btn"].hidden, true, "S2a uses stop-btn, retry hidden");
-  assertHeaderInvariants(h, "S2a at 2s");
+  assertHeaderInvariants(h, "S2a at 5s");
 });
 
 test("S2a re-click while old HTTP still hung merges via acquirePending (no concurrent second POST) and old settle never unlocks new S1", async () => {
@@ -952,7 +952,7 @@ test("S2a re-click while old HTTP still hung merges via acquirePending (no concu
 
   h.state.instances = [{ id: "A", kind: "pty", worktree_id: "wt1", status: "stopping", stop_attempt_failed: false }];
   syncAndRender(h);
-  h.advanceClock(2000); // S1 timer -> S2a while old HTTP still hung
+  h.advanceClock(5000); // S1 timer -> S2a while old HTTP still hung
   assert.equal(h.els["stop-btn"].disabled, false, "S2a reached with old HTTP hung");
   assert.equal(h.els["stop-btn"].getAttribute("aria-busy"), "false");
   assert.equal(h.api.instanceActionAllowedForId("Stop", "A"), true, "S2a guard allows Stop even with hung old HTTP");
@@ -971,10 +971,10 @@ test("S2a re-click while old HTTP still hung merges via acquirePending (no concu
   assert.equal(h.els["stop-btn"].getAttribute("aria-busy"), "true", "new S1 still spinning after old settle");
   assert.equal(h.els["stop-btn"].disabled, true);
 
-  h.advanceClock(1999);
+  h.advanceClock(4999);
   assert.equal(h.els["stop-btn"].getAttribute("aria-busy"), "true", "new S1 own clock not reset by old timer");
   h.advanceClock(1);
-  assert.equal(h.els["stop-btn"].getAttribute("aria-busy"), "false", "new S1 own 2s timer transitions to S2a");
+  assert.equal(h.els["stop-btn"].getAttribute("aria-busy"), "false", "new S1 own 5s timer transitions to S2a");
   assert.equal(h.els["stop-btn"].disabled, false);
 });
 
@@ -998,7 +998,7 @@ test("S2a re-click after old HTTP released sends one new POST and blocks immedia
   setInstance(h, "running");
   await h.api.stopInstance();
   assert.equal(callNum, 1);
-  h.advanceClock(2000); // S2a
+  h.advanceClock(5000); // S2a
 
   const pSecond = h.api.stopInstance();
   assert.equal(callNum, 2, "after old HTTP released, S2a click issues one fresh stop POST");
@@ -1056,7 +1056,7 @@ test("S2b stop_attempt_failed beats timer immediately; Retry Stop click returns 
   h.state.instances[0].stop_attempt_failed = false;
   syncAndRender(h);
   assert.equal(h.api.stopIntentById.get("A").priorFailureCleared, true);
-  h.advanceClock(100); // still well inside 2s
+  h.advanceClock(100); // still well inside 5s
   h.state.instances[0].stop_attempt_failed = true;
   syncAndRender(h);
   assert.deepEqual(visibleActions(h), ["retry"], "fresh failure of current attempt immediately shows Retry Stop");
@@ -1083,7 +1083,7 @@ test("Stop terminal priority at 300ms ignores timer and stale timer callback can
   h.advanceClock(300);
   h.state.instances = [{ id: "A", kind: "pty", worktree_id: "wt1", status: "stopped" }];
   syncAndRender(h);
-  assert.deepEqual(visibleActions(h), ["del", "start"], "terminal before 2s shows Start+Delete immediately");
+  assert.deepEqual(visibleActions(h), ["del", "start"], "terminal before 5s shows Start+Delete immediately");
   assert.equal(h.api.stopIntentById.size, 0, "terminal priority deletes stopIntent");
   assert.equal(h.timers.has(oldTimerId), false, "old timer cleared");
 
@@ -1153,13 +1153,13 @@ test("External cross-tab starting and stopping use same machine via created_at, 
   h.advanceClock(2000);
   assert.deepEqual(visibleActions(h), ["start", "stop"], "fallback observedStart timer reaches Stage 2 without poll");
 
-  // External stopping observed at 0ms: S1; at 1999ms: S1; at 2000ms timer: S2a; terminal: clean.
+  // External stopping observed at 0ms: S1; at 4999ms: S1; at 5000ms timer: S2a; terminal: clean.
   setInstance(h, "stopping", { stop_attempt_failed: false });
   h.api.reconcileInstanceActionPhases();
   h.api.renderInstanceActions();
   assert.deepEqual(visibleActions(h), ["stop"]);
   assert.equal(h.els["stop-btn"].getAttribute("aria-busy"), "true", "external stopping first window is S1 spinning");
-  h.advanceClock(1999);
+  h.advanceClock(4999);
   assert.equal(h.els["stop-btn"].getAttribute("aria-busy"), "true");
   h.advanceClock(1);
   assert.equal(h.els["stop-btn"].getAttribute("aria-busy"), "false", "external stopping observed timer reaches S2a");
@@ -1382,6 +1382,76 @@ test("Delete non-409/404/410 error reconciles via bounded refresh before alertin
   assert.equal(h.els["delete-btn"].getAttribute("aria-busy"), "false");
 });
 
+test("Stop S1 holds busy until 5000ms (aligns with 5s stop grace) and triggers one background refresh on timeout unlock", async () => {
+  const d = deferred();
+  const h = createHarness({
+    apiImpl(path) {
+      if (path === "/api/instances/stop") return d.promise;
+      return Promise.resolve({});
+    },
+  });
+  setInstance(h, "running");
+  h.api.renderInstanceActions();
+  const refreshBefore = h.refreshCalls;
+
+  const p = h.api.stopInstance();
+  h.advanceClock(4999);
+  await settle(2);
+  assert.equal(h.els["stop-btn"].getAttribute("aria-busy"), "true", "still S1 busy at 4999ms");
+  assert.equal(h.els["stop-btn"].disabled, true);
+  assert.equal(h.refreshCalls, refreshBefore, "no timeout sync refresh before 5s timer fires");
+
+  h.advanceClock(1);
+  await settle(20);
+  assert.equal(h.els["stop-btn"].getAttribute("aria-busy"), "false", "S2a Stop enabled at 5s timeout");
+  assert.equal(h.els["stop-btn"].disabled, false);
+  assert.ok(h.refreshCalls > refreshBefore, "5s timeout triggers background refresh to sync status");
+  const afterFirstSync = h.refreshCalls;
+  h.advanceClock(3000);
+  await settle(5);
+  assert.equal(h.refreshCalls, afterFirstSync, "one-shot timer does not repeat sync refresh");
+
+  h.state.instances = [{ id: "A", kind: "pty", worktree_id: "wt1", status: "running" }];
+  d.resolve({});
+  await p;
+});
+
+test("Terminal greys on Stop click frame and throughout stopping, restores on running return, starting-only never greys", async () => {
+  const d = deferred();
+  const h = createHarness({
+    confirmImpl: () => true,
+    apiImpl(path) {
+      if (path === "/api/instances/stop") return d.promise;
+      return Promise.resolve({});
+    },
+  });
+  const term = h.document.getElementById("terminal-container");
+  setInstance(h, "starting", { pid: 1, created_at: new Date(h.nowMs).toISOString() });
+  h.api.renderWorkspace();
+  assert.equal(term.style.opacity, "1", "starting-only instance is never greyed (issue #80)");
+  assert.equal(term.style.filter, "none");
+
+  setInstance(h, "running");
+  h.api.renderWorkspace();
+  const p = h.api.stopInstance();
+  assert.equal(term.style.opacity, "0.6", "terminal greys immediately on Stop click frame before status flips");
+  assert.equal(term.style.filter, "grayscale(100%)");
+
+  h.state.instances = [{ id: "A", kind: "pty", worktree_id: "wt1", status: "stopping" }];
+  h.api.renderWorkspace();
+  assert.equal(term.style.opacity, "0.6", "terminal stays grey throughout stopping wait");
+  assert.equal(term.style.filter, "grayscale(100%)");
+
+  h.state.instances = [{ id: "A", kind: "pty", worktree_id: "wt1", status: "running" }];
+  d.resolve({});
+  await p;
+  assert.equal(term.style.opacity, "1", "cancel failure back to running restores terminal brightness");
+  assert.equal(term.style.filter, "none");
+  setInstance(h, "stopped");
+  h.api.renderWorkspace();
+  assert.equal(term.style.opacity, "0.6", "terminal status keeps original grey style");
+});
+
 test("Header self-heal drops stale non-busy spin pseudo animation via reflow and restores focus; never touches busy or clean buttons", () => {
   const h = createHarness();
   setInstance(h, "stopped");
@@ -1568,7 +1638,7 @@ test("real refresh() reconciles before render and drives v2 sequence across poll
   await h.api.refresh(); // stopping S1 external
   assert.deepEqual(visibleActions(h), ["stop"]);
   assert.equal(h.els["stop-btn"].getAttribute("aria-busy"), "true");
-  h.advanceClock(2000); // S2a
+  h.advanceClock(5000); // S2a
   assert.equal(h.els["stop-btn"].getAttribute("aria-busy"), "false");
   assert.equal(h.els["stop-btn"].disabled, false);
 

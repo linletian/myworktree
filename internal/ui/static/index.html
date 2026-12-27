@@ -4036,7 +4036,7 @@
         // come only from getInstanceActionModel below (pure button machine).
         const INSTANCE_TERMINAL_ACTION_STATUSES = new Set(['stopped', 'failed', 'exited']);
         const START_STOP_REVEAL_MS = 2000;
-        const STOP_RETRY_UNLOCK_MS = 2000;
+        const STOP_RETRY_UNLOCK_MS = 5000;
         const START_INTENT_MAX_MS = PENDING_CONFIRM_TIMEOUT_MS;
         const startIntentById = new Map(),
             stopIntentById = new Map(),
@@ -4238,9 +4238,13 @@
                         entry.timerID = setTimeout(() => {
                             if (stopIntentById.get(key) !== entry) return;
                             entry.timerID = null;
-                            if (entry.phase === 'active') entry.phase = 'ready';
+                            let unlocked = false;
+                            if (entry.phase === 'active') { entry.phase = 'ready'; unlocked = true; }
                             reconcileInstanceActionPhases();
                             renderHeader();
+                            if (unlocked && typeof refresh === 'function') {
+                                Promise.resolve().then(() => refresh()).catch(() => {});
+                            }
                         }, remLive);
                     }
                     continue;
@@ -4259,9 +4263,13 @@
                         entry.timerID = setTimeout(() => {
                             if (stopIntentById.get(key) !== entry) return;
                             entry.timerID = null;
-                            if (entry.phase === 'active') entry.phase = 'ready';
+                            let unlocked = false;
+                            if (entry.phase === 'active') { entry.phase = 'ready'; unlocked = true; }
                             reconcileInstanceActionPhases();
                             renderHeader();
+                            if (unlocked && typeof refresh === 'function') {
+                                Promise.resolve().then(() => refresh()).catch(() => {});
+                            }
                         }, rem);
                     }
                 } else {
@@ -8758,9 +8766,9 @@
                 projectInstanceActions(inst);
 
                 // Styling for a terminal-bucket instance (terminal kinds only).
-                // A pending instance is greyed out by no means: it is a live
-                // process that has not finished coming up yet (issue #80).
-                if (!pendingReplacement && !isWeb && inst && isInstanceTerminalStatus(inst.status)) {
+                // Local Stop click / stopping waits are greyed immediately; a
+                // starting-only instance is never greyed (issue #80).
+                if (!pendingReplacement && !isWeb && inst && (isInstanceTerminalStatus(inst.status) || inst.status === "stopping" || (typeof stopIntentById !== "undefined" && stopIntentById.has(inst.id)))) {
                     termContainer.style.opacity = "0.6";
                     termContainer.style.filter = "grayscale(100%)";
                     const session = getActiveTerminalSession();
