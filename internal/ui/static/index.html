@@ -9170,7 +9170,22 @@
                 }
             };
             notify();
-            const taskCtx = { signal: controller ? controller.signal : undefined, key, token };
+            // Bounded snapshot refresh for write tasks' in-lock post-write refresh:
+            // signal cannot abort refresh(), so cap how long task settlement waits on it.
+            // Lock release still follows taskPromise.finally (never on timer alone).
+            const refreshBounded = async (maxMs = 5000) => {
+                if (typeof refresh !== "function") return;
+                let timerID = null;
+                try {
+                    await Promise.race([
+                        Promise.resolve().then(() => refresh()).catch(() => {}),
+                        new Promise((resolve) => { timerID = setTimeout(resolve, maxMs); })
+                    ]);
+                } finally {
+                    if (timerID !== null && timerID !== undefined) clearTimeout(timerID);
+                }
+            };
+            const taskCtx = { signal: controller ? controller.signal : undefined, key, token, refreshBounded };
             let taskPromise;
             try {
                 taskPromise = Promise.resolve(task(taskCtx));
@@ -9511,10 +9526,10 @@
                 branch_name: document.getElementById("wtBranchName").value.trim()
             };
             try {
-                await runWithButtonBusy("wt-create", { timeoutMs: 30000, onChange: syncCreateBusy }, async ({ signal }) => {
+                await runWithButtonBusy("wt-create", { timeoutMs: 30000, onChange: syncCreateBusy }, async ({ signal, refreshBounded }) => {
                     const res = await api("/api/worktrees", { method: "POST", body: JSON.stringify(body), signal });
                     closeModal("modal-create-wt");
-                    await refresh();
+                    await refreshBounded();
                     selectWorktreeByID(res.id);
                 });
             } catch (e) {
@@ -9538,11 +9553,11 @@
             const name = input.value;
             importBusySource = sourceKey || "manual";
             try {
-                await runWithButtonBusy("wt-import", { timeoutMs: 30000, onChange: syncImportButtonsBusy }, async ({ signal }) => {
+                await runWithButtonBusy("wt-import", { timeoutMs: 30000, onChange: syncImportButtonsBusy }, async ({ signal, refreshBounded }) => {
                     const res = await api("/api/worktrees/import", { method: "POST", body: JSON.stringify({ name }), signal });
                     closeModal("modal-import-wt");
                     if (input.value === name) input.value = "";
-                    await refresh();
+                    await refreshBounded();
                     selectWorktreeByID(res.id);
                 });
             } catch (e) {
@@ -9561,10 +9576,10 @@
             if (loadingActions.has(key) || buttonBusyRuns.has(key)) return;
             if (!confirm("Delete worktree?")) return;
             try {
-                await runWithButtonBusy(key, { timeoutMs: 30000, onChange: safeRenderSidebarForBusy }, async ({ signal }) => {
+                await runWithButtonBusy(key, { timeoutMs: 30000, onChange: safeRenderSidebarForBusy }, async ({ signal, refreshBounded }) => {
                     const res = await api("/api/worktrees/delete", { method: "POST", body: JSON.stringify({ id }), signal });
                     if (state.activeWT === id) state.activeWT = null;
-                    await refresh();
+                    await refreshBounded();
                     // Issue #102 review: a clean-looking delete still destroys
                     // every gitignored file with the directory — surface the
                     // count instead of letting it vanish silently.
@@ -9667,11 +9682,11 @@
                 syncL1DialogCloseBusy("modal-wt-dirty", busyNow, () => loadingActions.has("wt-force-delete"));
             };
             try {
-                await runWithButtonBusy("wt-force-delete", { timeoutMs: 30000, onChange: syncForceBusy }, async ({ signal }) => {
+                await runWithButtonBusy("wt-force-delete", { timeoutMs: 30000, onChange: syncForceBusy }, async ({ signal, refreshBounded }) => {
                     await api("/api/worktrees/delete", { method: "POST", body: JSON.stringify({ id, force: true }), signal });
                     if (dirtyDeleteID === id) closeWorktreeDirtyDialog();
                     if (state.activeWT === id) state.activeWT = null;
-                    await refresh();
+                    await refreshBounded();
                 });
             } catch (e) {
                 if (id !== dirtyDeleteID) return;

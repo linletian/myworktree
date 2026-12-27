@@ -1394,6 +1394,101 @@ test("closeModal boundary: L1 user close controls and Esc lock during write busy
   assert.equal(dispatchDialogEvent(h.dirtyDlg, "cancel").defaultPrevented, false);
 });
 
+test("L1 write tasks bound in-lock post-write refresh at 5s so a hung snapshot GET never holds locks forever (no premature unlock before 5s, no alert on refresh-only stall/failure)", async () => {
+  // 1. Create worktree (wt-create)
+  const cD = deferred();
+  const h1 = createWtHarness({
+    apiImpl: (path) => path === "/api/worktrees" ? Promise.resolve({ id: "w-new" }) : Promise.resolve({}),
+    refreshImpl: () => cD.promise,
+  });
+  h1.createDlg.showModal();
+  const p1 = h1.api.doCreateWorktree();
+  await settle();
+  assert.equal(h1.api.loadingActions.has("wt-create"), true, "Create lock still held while post-write refresh is inside its 5s bound");
+  assert.equal(h1.createSubmit.disabled, true);
+  assert.equal(h1.createCancel.disabled, true);
+  h1.fireTimerByDelay(5000);
+  await p1;
+  assert.equal(h1.api.loadingActions.has("wt-create"), false, "Create lock released after bounded refresh settles at 5s");
+  assert.equal(h1.api.buttonBusyRuns.has("wt-create"), false);
+  assert.equal(h1.createSubmit.disabled, false);
+  assert.equal(h1.createCancel.disabled, false);
+  assert.equal(h1.createClose.disabled, false);
+  assert.equal(h1.timers.size, 0, "both 5s refresh timer and 30s abort timer cleaned");
+  assert.equal(h1.alerts.length, 0, "successful Create with stalled post-write refresh does not alert failure");
+  assert.ok(h1.selectedIds.includes("w-new"), "post-refresh selection still runs after bounded timeout");
+
+  // 2. Import worktree (wt-import)
+  const iD = deferred();
+  const h2 = createWtHarness({
+    apiImpl: (path) => path === "/api/worktrees/import" ? Promise.resolve({ id: "w-imp" }) : Promise.resolve({}),
+    refreshImpl: () => iD.promise,
+  });
+  h2.importDlg.showModal();
+  const p2 = h2.api.doImportWorktree();
+  await settle();
+  assert.equal(h2.api.loadingActions.has("wt-import"), true);
+  assert.equal(h2.importCancel.disabled, true);
+  h2.fireTimerByDelay(5000);
+  await p2;
+  assert.equal(h2.api.loadingActions.has("wt-import"), false, "Import lock released after bounded refresh");
+  assert.equal(h2.api.buttonBusyRuns.has("wt-import"), false);
+  assert.equal(h2.importSubmit.disabled, false);
+  assert.equal(h2.importCancel.disabled, false);
+  assert.equal(h2.importClose.disabled, false);
+  assert.equal(h2.timers.size, 0);
+  assert.equal(h2.alerts.length, 0);
+
+  // 3. Row Delete worktree (wt-delete:<id>) — same in-lock post-write refresh shape
+  const rD = deferred();
+  const h3 = createWtHarness({
+    apiImpl: () => Promise.resolve({ ignored_destroyed: 0 }),
+    refreshImpl: () => rD.promise,
+  });
+  h3.setConfirmResult(true);
+  const p3 = h3.api.deleteWorktree("w1", { stopPropagation() {} });
+  await settle();
+  assert.equal(h3.api.loadingActions.has("wt-delete:w1"), true, "row Delete lock held during bounded refresh window");
+  h3.fireTimerByDelay(5000);
+  await p3;
+  assert.equal(h3.api.loadingActions.has("wt-delete:w1"), false, "row Delete lock released after bounded refresh");
+  assert.equal(h3.api.buttonBusyRuns.size, 0);
+  assert.equal(h3.alerts.length, 0);
+
+  // 4. Force delete dirty worktree (wt-force-delete)
+  const fD = deferred();
+  const h4 = createWtHarness({
+    apiImpl: () => Promise.resolve({ ignored_destroyed: 0 }),
+    refreshImpl: () => fD.promise,
+  });
+  h4.api.showWorktreeDirtyDialog("w1", { dirty: { entries: 1, deleted: 0, modified: 1, untracked: 0 } });
+  h4.forceBtn.dataset.confirm = "1";
+  const p4 = h4.api.forceDeleteDirtyWorktree();
+  await settle();
+  assert.equal(h4.api.loadingActions.has("wt-force-delete"), true);
+  assert.equal(h4.forceBtn.disabled, true);
+  assert.equal(h4.dirtyCancel.disabled, true);
+  h4.fireTimerByDelay(5000);
+  await p4;
+  assert.equal(h4.api.loadingActions.has("wt-force-delete"), false, "Force delete lock released after bounded refresh");
+  assert.equal(h4.api.buttonBusyRuns.has("wt-force-delete"), false);
+  assert.equal(h4.forceBtn.disabled, false);
+  assert.equal(h4.dirtyCancel.disabled, false);
+  assert.equal(h4.dirtyClose.disabled, false);
+  assert.equal(h4.timers.size, 0);
+
+  // 5. Post-success refresh rejection never misreported as write failure and releases lock immediately.
+  const h5 = createWtHarness({
+    apiImpl: (path) => path === "/api/worktrees" ? Promise.resolve({ id: "w-ok" }) : Promise.resolve({}),
+    refreshImpl: () => Promise.reject(new Error("snapshot GET failed")),
+  });
+  await h5.api.doCreateWorktree();
+  assert.equal(h5.alerts.length, 0, "refresh rejection after successful POST is swallowed by bounded refresh, not alerted as write failure");
+  assert.equal(h5.api.loadingActions.has("wt-create"), false);
+  assert.equal(h5.api.buttonBusyRuns.has("wt-create"), false);
+  assert.equal(h5.timers.size, 0);
+});
+
 // --- PR4 LLM / shortcuts / replacement Retry harness -------------------------
 
 function createPr4Harness(options = {}) {
