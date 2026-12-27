@@ -4268,7 +4268,7 @@ func TestMiscButtonBusyAnchors(t *testing.T) {
 		t.Fatal("retryReplacementContinuation slice boundaries not found")
 	}
 	rt := clean[rtStart : rtStart+rtEndRel]
-	if !strings.Contains(rt, `runWithButtonBusy("replacement-retry", { timeoutMs: 0`) || !strings.Contains(rt, "() => refresh()") {
-		t.Fatal("retryReplacementContinuation must wrap single refresh() promise with timeoutMs 0")
+	if !strings.Contains(rt, `runWithButtonBusy("replacement-retry", { timeoutMs: 0`) || !strings.Contains(rt, "refreshBounded") || strings.Contains(rt, "() => refresh()") {
+		t.Fatal("retryReplacementContinuation must await single refresh() promise via refreshBounded with timeoutMs 0")
 	}
 }

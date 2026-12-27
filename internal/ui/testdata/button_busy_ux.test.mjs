@@ -729,6 +729,7 @@ function createWtHarness(options = {}) {
     ${sliceStatement(script, "let importScanSeq")}
     ${sliceStatement(script, "let dirtyDeleteID")}
     ${sliceEscapeHtml(script)}
+    ${sliceBlock(script, "async function refreshBoundedSnapshot(")}
     ${sliceBlock(script, "function runWithButtonBusy")}
     ${sliceBlock(script, "function isButtonBusyTimeoutOrNetwork")}
     ${sliceBlock(script, "function buttonBusyUncertainMessage")}
@@ -1625,6 +1626,7 @@ function createPr4Harness(options = {}) {
     let replacementCheckFired = null;
     let replacementRetry = null;
     let lifecycleElapsedTimer = null;
+    ${sliceBlock(script, "async function refreshBoundedSnapshot(")}
     ${sliceBlock(script, "function runWithButtonBusy(")}
     ${sliceBlock(script, "function cancelReplacementRetry(")}
     ${sliceBlock(script, "function pendingReplacementFor(")}
@@ -2181,7 +2183,8 @@ test("replacement Retry: id and lock-driven disabled/aria-busy in renderInstance
   const p1 = h2.api.retryReplacementContinuation();
   assert.equal(h2.refreshCalls, 1, "first Retry invokes refresh() exactly once");
   assert.equal(h2.api.loadingActions.has("replacement-retry"), true, "replacement-retry lock taken synchronously");
-  assert.equal(h2.timers.size, 0, "timeoutMs:0 schedules no abort timer");
+  assert.equal(h2.api.buttonBusyRuns.get("replacement-retry").timer, null, "timeoutMs:0 schedules no lock-level abort timer on the run");
+  assert.deepEqual([...h2.timers.values()].map((t) => t.ms), [5000], "only the 5s refreshBounded wait timer is scheduled while refresh is pending");
   const busyTag = replacementRetryTag(h2);
   assert.ok(busyTag.includes("disabled"), "busy replacement Retry has disabled attribute");
   assert.ok(busyTag.includes('aria-busy="true"'), "busy replacement Retry has aria-busy=true for panel ::before spinner");
@@ -2200,9 +2203,41 @@ test("replacement Retry: id and lock-driven disabled/aria-busy in renderInstance
   await Promise.all([p1, p2, p3]);
   assert.equal(h2.refreshCalls, 1, "settle does not trigger extra refresh calls");
   assert.equal(h2.api.loadingActions.has("replacement-retry"), false, "lock released when refresh() promise settles");
+  assert.equal(h2.timers.size, 0, "refresh wait timer cleaned when refresh settles");
   const afterTag = replacementRetryTag(h2);
   assert.ok(!afterTag.includes("disabled"), "replacement Retry re-enabled after refresh settles");
   assert.ok(afterTag.includes('aria-busy="false"'));
+});
+
+test("replacement Retry bounded on hung refresh: timeoutMs stays 0 (run.timer null) yet lock and button release at 5s so user can retry again", async () => {
+  const hung = deferred();
+  let call = 0;
+  const h = createPr4Harness({
+    refreshImpl: () => {
+      call++;
+      return call === 1 ? hung.promise : Promise.resolve();
+    },
+  });
+  h.state.instances = [{ id: "old-1", kind: "pty", status: "stopped" }];
+  h.state.replacements = { "old-1": "target-missing" };
+  h.state.activeInst = "old-1";
+  h.api.renderInstanceStatusPanel();
+
+  const p = h.api.retryReplacementContinuation();
+  assert.equal(h.api.buttonBusyRuns.get("replacement-retry").timer, null, "run has no abort timer");
+  assert.equal(replacementRetryTag(h).includes("disabled"), true);
+  assert.equal(h.refreshCalls, 1);
+
+  h.fireTimerByDelay(5000);
+  await p;
+  assert.equal(h.api.loadingActions.has("replacement-retry"), false, "replacement-retry lock released after 5s cap despite hung refresh");
+  assert.equal(h.api.buttonBusyRuns.has("replacement-retry"), false);
+  assert.equal(h.timers.size, 0, "all wait timers cleaned");
+  assert.ok(!replacementRetryTag(h).includes("disabled"), "Retry button re-enabled after 5s cap");
+
+  await h.api.retryReplacementContinuation();
+  assert.equal(h.refreshCalls, 2, "user can click Retry again after bounded release (guard no longer returns stale hung promise)");
+  assert.equal(h.api.loadingActions.has("replacement-retry"), false);
 });
 
 test("replacement Retry focus restore: refocuses re-enabled Retry after settle when focus stayed on body, never steals moved focus, stops when button disappears", async () => {

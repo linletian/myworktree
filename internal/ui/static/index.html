@@ -4751,9 +4751,10 @@
                     nextBtn.focus({ preventScroll: true });
                 }
             };
-            // Lock follows the single existing refresh() promise (no new
-            // timeout abort and no change to refresh's signature).
-            return runWithButtonBusy("replacement-retry", { timeoutMs: 0, onChange: onRetryChange }, () => refresh());
+            // Task awaits the single existing refresh() promise via refreshBounded
+            // (5s cap on task wait; timeoutMs:0 keeps no lock abort timer and refresh
+            // signature unchanged, so a hung refresh never pins the lock forever).
+            return runWithButtonBusy("replacement-retry", { timeoutMs: 0, onChange: onRetryChange }, ({ refreshBounded }) => refreshBounded());
         }
 
         // Runs inside refresh() after the single snapshot is applied and
@@ -9154,6 +9155,21 @@
         // Generic non-instance L1 busy helper (button-busy-ux). Shares the
         // loadingActions Set with term:/finder: without touching their manual
         // paths; token guard prevents stale finally from deleting a newer lock.
+        async function refreshBoundedSnapshot(maxMs = 5000) {
+            if (typeof refresh !== "function") return;
+            let timerID = null;
+            try {
+                const p = Promise.resolve(refresh()).catch(() => {});
+                await Promise.race([
+                    p,
+                    new Promise((resolve) => { timerID = setTimeout(resolve, maxMs); })
+                ]);
+            } catch (_) {
+            } finally {
+                if (timerID !== null && timerID !== undefined) clearTimeout(timerID);
+            }
+        }
+
         function runWithButtonBusy(key, options, task) {
             const opts = options || {};
             const existing = buttonBusyRuns.get(key);
@@ -9170,22 +9186,7 @@
                 }
             };
             notify();
-            // Bounded snapshot refresh for write tasks' in-lock post-write refresh:
-            // signal cannot abort refresh(), so cap how long task settlement waits on it.
-            // Lock release still follows taskPromise.finally (never on timer alone).
-            const refreshBounded = async (maxMs = 5000) => {
-                if (typeof refresh !== "function") return;
-                let timerID = null;
-                try {
-                    await Promise.race([
-                        Promise.resolve().then(() => refresh()).catch(() => {}),
-                        new Promise((resolve) => { timerID = setTimeout(resolve, maxMs); })
-                    ]);
-                } finally {
-                    if (timerID !== null && timerID !== undefined) clearTimeout(timerID);
-                }
-            };
-            const taskCtx = { signal: controller ? controller.signal : undefined, key, token, refreshBounded };
+            const taskCtx = { signal: controller ? controller.signal : undefined, key, token, refreshBounded: refreshBoundedSnapshot };
             let taskPromise;
             try {
                 taskPromise = Promise.resolve(task(taskCtx));
@@ -10089,10 +10090,12 @@
             const refreshBounded = async () => {
                 let timerID = null;
                 try {
+                    const p = Promise.resolve(refresh()).catch(() => {});
                     await Promise.race([
-                        Promise.resolve().then(() => refresh()).catch(() => {}),
+                        p,
                         new Promise((resolve) => { timerID = setTimeout(resolve, 5000); })
                     ]);
+                } catch (_) {
                 } finally {
                     if (timerID !== null && timerID !== undefined) clearTimeout(timerID);
                 }
