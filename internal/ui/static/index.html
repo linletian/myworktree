@@ -14113,7 +14113,7 @@
                         signal
                     });
                     // Update the LLM settings button visibility
-                    await loadLLMSettingsVisibility();
+                    await loadLLMSettingsVisibility(signal);
                     closeLLMSettingsDialog();
                 } catch (e) {
                     errorDiv.textContent = "Save failed: " + e.message;
@@ -14151,12 +14151,13 @@
         }
 
         // Load and update the LLM Settings button visibility and AI Generate button state.
-        async function loadLLMSettingsVisibility() {
+        async function loadLLMSettingsVisibility(signal) {
             try {
-                const cfg = await api("/api/llm/config");
+                const cfg = signal ? await api("/api/llm/config", { signal }) : await api("/api/llm/config");
                 updateLLMSettingsButtonVisibility(cfg.is_secure);
                 updateAIGenerateButtonVisual(cfg.available);
             } catch (e) {
+                if (signal && signal.aborted) throw e;
                 updateLLMSettingsButtonVisibility(false);
                 updateAIGenerateButtonVisual(false);
             }

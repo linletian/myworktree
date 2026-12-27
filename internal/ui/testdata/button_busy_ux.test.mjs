@@ -1817,6 +1817,58 @@ test("LLM Save and Test share llm-config mutex both ways; Save success runs load
   }
 });
 
+test("LLM Save visibility refresh passes lock signal: 30s abort cancels hung GET, releases lock, keeps dialog open without fallback visual overwrite; no-arg call unchanged", async () => {
+  const h = createPr4Harness({
+    remote: true,
+    apiImpl: (path, opts) => {
+      if (path === "/api/llm/config" && opts.method === "PATCH") return Promise.resolve({ ok: true });
+      if (path === "/api/llm/config") {
+        return new Promise((_, rej) => {
+          opts.signal.addEventListener("abort", () => rej(Object.assign(new Error("aborted"), { name: "AbortError" })));
+        });
+      }
+      return Promise.resolve({});
+    },
+  });
+  h.btnLLMSettings.style.display = "inline-block";
+  h.btnAIGenerate.classList.remove("muted");
+
+  const pSave = h.api.saveLLMSettings();
+  await settle();
+  const patchCall = h.apiCalls.find((c) => c.method === "PATCH");
+  const getCall = h.apiCalls.find((c) => c.method === "GET" && c.path === "/api/llm/config");
+  assert.ok(patchCall && patchCall.signal, "Save PATCH carried lock signal");
+  assert.ok(getCall, "Save issued follow-up visibility GET while lock held");
+  assert.equal(getCall.signal, patchCall.signal, "visibility GET shares exact same AbortSignal as Save PATCH");
+  assert.equal(h.api.loadingActions.has("llm-config"), true, "llm-config lock still held while visibility GET pending");
+
+  h.fireTimerByDelay(30000);
+  await pSave;
+  assert.equal(getCall.signal.aborted, true, "30s timer aborted the shared signal");
+  assert.equal(h.api.loadingActions.has("llm-config"), false, "llm-config lock released after abort rejects visibility GET");
+  assert.equal(h.api._llmConfigBusyAction(), null, "llmConfigBusyAction cleared after abort");
+  assert.equal(h.llmCloseCalls, 0, "aborted visibility refresh is not treated as Save success close");
+  assert.equal(h.llmDlg.open, true, "LLM dialog stays open after aborted visibility refresh");
+  assert.equal(h.btnLLMSettings.style.display, "inline-block", "aborted refresh did not apply fallback hide to LLM Settings button");
+  assert.equal(h.btnAIGenerate.classList.contains("muted"), false, "aborted refresh did not apply fallback muted to AI Generate");
+  assert.equal(h.llmError.style.display, "block");
+  assert.ok(h.llmError.textContent.startsWith("Save failed: "), "abort surfaced through original Save catch copy");
+  for (const b of [h.llmTestBtn, h.llmSaveBtn, h.llmCancelBtn, h.llmCloseBtn]) {
+    assert.equal(b.disabled, false);
+    assert.equal(b.getAttribute("aria-busy"), "false");
+  }
+
+  const hIdle = createPr4Harness({
+    remote: true,
+    apiImpl: () => Promise.reject(new Error("config read failed")),
+  });
+  await hIdle.api.loadLLMSettingsVisibility();
+  assert.equal(hIdle.apiCalls.length, 1);
+  assert.equal(hIdle.apiCalls[0].signal, undefined, "no-arg loadLLMSettingsVisibility keeps signal-less GET");
+  assert.equal(hIdle.btnLLMSettings.style.display, "none", "no-arg failure keeps original fallback visibility update");
+  assert.equal(hIdle.btnAIGenerate.classList.contains("muted"), true, "no-arg failure keeps original fallback muted update");
+});
+
 test("openLLMSettingsDialog entry #btnLLMSettings busy lock (15s), fills form and showModal on success, failure writes errorDiv then showModal, already-open and reentry guards", async () => {
   const cfgD = deferred();
   const h = createPr4Harness({
