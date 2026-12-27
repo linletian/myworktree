@@ -9338,6 +9338,9 @@
             }
             el.showModal();
         }
+        // closeModal stays intentionally ungated: L2 dialogs keep user close
+        // usable and L1 tasks call closeModal on success while still holding
+        // their lock. L1 user close controls are gated via syncL1DialogCloseBusy.
         function closeModal(id) { document.getElementById(id).close(); }
 
         function onBaseRefChange() {

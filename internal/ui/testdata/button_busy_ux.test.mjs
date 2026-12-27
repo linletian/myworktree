@@ -1309,6 +1309,91 @@ test("openTagsDir pencil busy: tags-open lock, loading class + aria-busy, .spinn
   assert.equal(hTo.tagsBtn.getAttribute("aria-busy"), "false");
 });
 
+test("closeModal boundary: L1 user close controls and Esc lock during write busy while closeModal program close and non-L1 dialogs stay ungated", async () => {
+  assert.ok(!sliceBlock(script, "function closeModal").includes("loadingActions"), "closeModal itself never reads loadingActions");
+  assert.ok(!sliceBlock(script, "function syncPendingButtons").includes("closeModal"), "L2 syncPendingButtons never touches closeModal");
+
+  const startDlgCancel = makeButtonStub("", "closeModal('modal-start-instance')", "Cancel");
+  const startDlg = makeWtNode("dialog");
+  startDlg.id = "modal-start-instance";
+  startDlg.open = true;
+  startDlg.querySelectorAll = (sel) => (sel === "button" ? [startDlgCancel] : []);
+
+  const createD = deferred();
+  const importD = deferred();
+  const dirtyD = deferred();
+  const h = createWtHarness({
+    apiImpl: (path) => {
+      if (path === "/api/worktrees") return createD.promise;
+      if (path === "/api/worktrees/import") return importD.promise;
+      if (path === "/api/worktrees/delete") return dirtyD.promise;
+      return Promise.resolve({});
+    },
+  });
+  h.byId["modal-start-instance"] = startDlg;
+
+  // 1. Create write busy locks only create close controls + Esc.
+  h.createDlg.showModal();
+  const pCreate = h.api.doCreateWorktree();
+  assert.equal(h.createCancel.disabled, true);
+  assert.equal(h.createClose.disabled, true);
+  assert.equal(h.createSubmit.disabled, true);
+  assert.equal(h.createSubmit.getAttribute("aria-busy"), "true");
+  assert.equal(h.aiGenBtn.disabled, false, "AI Generate button inside create dialog is not a close control");
+  assert.equal(h.llmBtn.disabled, false, "LLM Settings button inside create dialog is not a close control");
+  assert.equal(dispatchDialogEvent(h.createDlg, "cancel").defaultPrevented, true, "Esc prevented during create write busy");
+  assert.equal(h.importCancel.disabled, false, "import dialog close not locked by create busy");
+  assert.equal(dispatchDialogEvent(h.importDlg, "cancel").defaultPrevented, false);
+  assert.equal(startDlgCancel.disabled, false, "L2 start modal Cancel untouched by create close lock");
+  assert.equal(h.api.closeModal("modal-start-instance"), undefined);
+  assert.equal(startDlg.open, false, "L2 closeModal program/user path still closes without lock");
+  assert.equal(h.createDlg.open, true);
+
+  // closeModal program call itself is not blocked even while wt-create lock is held.
+  h.api.closeModal("modal-create-wt");
+  assert.equal(h.createDlg.open, false, "closeModal still closes L1 dialog programmatically while lock held (success-path dependency)");
+  h.createDlg.showModal();
+
+  createD.resolve({ id: "wt-new" });
+  await pCreate;
+  assert.equal(h.api.loadingActions.has("wt-create"), false);
+  assert.equal(h.createCancel.disabled, false, "create close controls re-enabled after lock release");
+  assert.equal(h.createClose.disabled, false);
+  assert.equal(dispatchDialogEvent(h.createDlg, "cancel").defaultPrevented, false, "Esc restored after create unlock");
+
+  // 2. Import write busy locks import close controls only.
+  h.importDlg.showModal();
+  const pImport = h.api.doImportWorktree();
+  assert.equal(h.importCancel.disabled, true);
+  assert.equal(h.importClose.disabled, true);
+  assert.equal(h.importSubmit.disabled, true);
+  assert.equal(dispatchDialogEvent(h.importDlg, "cancel").defaultPrevented, true);
+  assert.equal(h.createCancel.disabled, false, "create close controls not locked by import busy");
+  assert.equal(startDlgCancel.disabled, false);
+  importD.resolve({ id: "wt-imported" });
+  await pImport;
+  assert.equal(h.importCancel.disabled, false);
+  assert.equal(h.importClose.disabled, false);
+  assert.equal(dispatchDialogEvent(h.importDlg, "cancel").defaultPrevented, false);
+
+  // 3. Force delete busy locks dirty dialog close controls and preserves dirtyDeleteID on Esc.
+  h.api.showWorktreeDirtyDialog("w1", { dirty: { entries: 1, deleted: 0, modified: 1, untracked: 0 } });
+  h.forceBtn.dataset.confirm = "1";
+  const pDirty = h.api.forceDeleteDirtyWorktree();
+  assert.equal(h.dirtyCancel.disabled, true);
+  assert.equal(h.dirtyClose.disabled, true);
+  assert.equal(h.forceBtn.disabled, true);
+  const dirtyEv = dispatchDialogEvent(h.dirtyDlg, "cancel");
+  assert.equal(dirtyEv.defaultPrevented, true, "Esc prevented during force delete busy");
+  assert.equal(h.api._dirtyDeleteID(), "w1", "dirtyDeleteID preserved when Esc is blocked during force busy");
+  assert.equal(startDlgCancel.disabled, false, "L2 start modal Cancel still untouched by force busy");
+  dirtyD.resolve({ ignored_destroyed: 0 });
+  await pDirty;
+  assert.equal(h.dirtyCancel.disabled, false);
+  assert.equal(h.dirtyClose.disabled, false);
+  assert.equal(dispatchDialogEvent(h.dirtyDlg, "cancel").defaultPrevented, false);
+});
+
 // --- PR4 LLM / shortcuts / replacement Retry harness -------------------------
 
 function createPr4Harness(options = {}) {
