@@ -4018,11 +4018,11 @@ func TestHeaderButtonBusyAnchors(t *testing.T) {
 
 	spinSel := `#instance-actions button[aria-busy="true"]::before`
 	allowedSpinSelectors := map[string]bool{
-		`#instance-actions button[aria-busy="true"]::before`:           true,
-		`.form-actions button[aria-busy="true"]::before`:                true,
-		`#btnAIGenerate[aria-busy="true"]::before`:                      true,
-		`#btnLLMSettings[aria-busy="true"]::before`:                     true,
-		`#instance-status-panel button[aria-busy="true"]::before`:       true,
+		`#instance-actions button[aria-busy="true"]::before`:      true,
+		`.form-actions button[aria-busy="true"]::before`:          true,
+		`#btnAIGenerate[aria-busy="true"]::before`:                true,
+		`#btnLLMSettings[aria-busy="true"]::before`:               true,
+		`#instance-status-panel button[aria-busy="true"]::before`: true,
 	}
 	disabledBusyAt := strings.Index(style, `#instance-actions button:disabled[aria-busy="true"] {`)
 	if disabledBusyAt < 0 {
