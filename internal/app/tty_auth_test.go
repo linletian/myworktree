@@ -626,6 +626,17 @@ func TestTTYWSAuthRevokedBetweenHeartbeatWritesIsCheckedPerWrite(t *testing.T) {
 // frame, EOF or a reset — a read timeout is explicitly not accepted as the
 // end signal, because a silent open socket would otherwise pass.
 //
+// OneWriteBound in the name is the product contract being pinned: the write
+// already in flight is released by its own timeout, with no second timeout
+// and no 2x grace. The assertion compares elapsed time against timeout+slack
+// only because observation from outside the handler adds overhead after that
+// deadline: goroutine wakeup once the socket write deadline fires, the defer
+// chain up to clientHandle.Close() dropping the ttyClients entry (cancel,
+// SetConnectionType, logSummary and unregisterTTYClient — lock-bounded steps;
+// conn.Close runs after clientHandle.Close, so socket teardown is not on this
+// path), and waitTTYClients' 5ms poll interval. slack = 100ms is ~3.5x the
+// largest CI overshoot observed (28.3ms over 500ms), not another write bound.
+//
 // Not parallel: t.Setenv.
 func TestTTYWSAuthRevokedWithStalledPeerExitsWithinOneWriteBound(t *testing.T) {
 	const timeout = 500 * time.Millisecond
@@ -653,9 +664,14 @@ func TestTTYWSAuthRevokedWithStalledPeerExitsWithinOneWriteBound(t *testing.T) {
 	// its own start, which is at most one timeout before this instant, so the
 	// teardown is due no later than one timeout from the revocation (plus
 	// scheduling slack, not a second timeout).
-	reclaimed := waitTTYClients(t, srv, instID, 0, timeout+250*time.Millisecond)
-	if el := reclaimed.Sub(revokeAt); el > timeout {
-		t.Fatalf("the stalled handler was released %s after the revocation, want at most the %s write bound", el, timeout)
+	const slack = 100 * time.Millisecond
+	// Keep the poll budget strictly above the assertion bound so the detailed
+	// assertion below is the primary failure point and reports the real elapsed
+	// time; waitTTYClients' own deadline Fatalf is only the backstop for a
+	// handler that never unwinds at all.
+	reclaimed := waitTTYClients(t, srv, instID, 0, timeout+2*slack)
+	if el := reclaimed.Sub(revokeAt); el > timeout+slack {
+		t.Fatalf("the stalled handler was released %s after the revocation, want at most the %s write bound plus %s scheduling slack", el, timeout, slack)
 	}
 	// The slices below are 1 s because a FIN that follows a flushed-but-stalled
 	// write can legitimately sit behind a retransmit timer; what must NOT
