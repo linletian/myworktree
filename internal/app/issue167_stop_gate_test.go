@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"myworktree/internal/framework"
 	"myworktree/internal/instance/dsh_web"
@@ -25,6 +26,10 @@ type gateStubKind struct {
 
 	stopCalls int
 	failFirst bool
+	// forceUnhealthy, when set, makes Status() report Unhealthy so
+	// a test can drive the record through the lifecycle poll
+	// without a real probe. Guarded by mu.
+	forceUnhealthy bool
 }
 
 func (k *gateStubKind) Manifest() framework.KindInfo {
@@ -49,7 +54,18 @@ func (k *gateStubKind) Stop(framework.Handle, int) error {
 }
 
 func (k *gateStubKind) Status(framework.Handle) (framework.Status, string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.forceUnhealthy {
+		return framework.StatusUnhealthy, "probe failed"
+	}
 	return framework.StatusRunning, ""
+}
+
+func (k *gateStubKind) setForceUnhealthy(on bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.forceUnhealthy = on
 }
 
 func (k *gateStubKind) ReadLogs(framework.Handle, int64, int64) (string, int64, error) {
@@ -176,13 +192,44 @@ func TestIssue167StopGateTerminalRejected(t *testing.T) {
 func TestIssue167StopGateNonTerminalProceeds(t *testing.T) {
 	for _, status := range []string{"running", "unhealthy"} {
 		kind := &gateStubKind{name: "opencode-web"}
-		srv := newStopGateServer(t, gateSeedState("gate-live", status), kind)
-		srv.ocScope.Record("gate-live", opencode_web.ScopeState{Scope: opencode_web.ScopeOutOfScope, Directory: "/elsewhere"})
-		rec := gateHTTPStop(t, srv, "gate-live")
+		// Start a real instance so the record has an in-memory
+		// handle: a seeded live record with no handle now errors
+		// with instance_not_running (issue #142) instead of
+		// returning a no-op 200. The gate pass-through under
+		// test is unchanged.
+		srv := newStopGateServer(t, store.State{
+			Version:   1,
+			Worktrees: []store.ManagedWorktree{{ID: "wt1", Name: "wt1", Path: t.TempDir()}},
+		}, kind)
+		inst, err := srv.instanceMgr.Start(context.Background(), framework.StartParams{
+			WorktreeID: "wt1", Kind: "opencode-web", Name: "gate-live",
+		})
+		if err != nil {
+			t.Fatalf("%s start: %v", status, err)
+		}
+		t.Cleanup(func() { _ = srv.instanceMgr.Stop(inst.ID) })
+		// Drive the record into the status under test through
+		// the lifecycle poll; the handle stays registered.
+		if status == "unhealthy" {
+			kind.setForceUnhealthy(true)
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				got, gerr := srv.instanceMgr.Get(inst.ID)
+				if gerr == nil && got.Status == framework.StatusUnhealthy.String() {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("record did not reach unhealthy: got=%+v err=%v", got, gerr)
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
+		srv.ocScope.Record(inst.ID, opencode_web.ScopeState{Scope: opencode_web.ScopeOutOfScope, Directory: "/elsewhere"})
+		rec := gateHTTPStop(t, srv, inst.ID)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s HTTP Stop: status=%d, want 200 (%s)", status, rec.Code, rec.Body.String())
 		}
-		if _, ok := srv.ocScope.Get("gate-live"); ok {
+		if _, ok := srv.ocScope.Get(inst.ID); ok {
 			t.Errorf("%s: successful Stop did not clear scope state", status)
 		}
 	}

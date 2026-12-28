@@ -161,7 +161,7 @@ func (m *Manager) stopStartOperation(op *startOperation) error {
 		// signal (PLAN §2.3: only an explicit Stop retry after a
 		// failed attempt starts the next sequence).
 		if sop := m.lookupStop(op.id); sop != nil {
-			return m.waitFirstAttemptBounded(sop)
+			return m.waitFirstAttemptBounded(sop, m.stopWaitBound)
 		}
 		if inst, gerr := m.Get(op.id); gerr == nil {
 			if st, perr := ParseStatus(inst.Status); perr == nil && st == StatusStopping {
@@ -177,7 +177,7 @@ func (m *Manager) stopStartOperation(op *startOperation) error {
 					if serr != nil {
 						return serr
 					}
-					return m.waitFirstAttemptBounded(sop)
+					return m.waitFirstAttemptBounded(sop, m.stopWaitBound)
 				}
 				if !intent.IsValid() {
 					// op.done closed (no late handle can still come from
@@ -230,6 +230,19 @@ func (a *stopAttempt) isDone() bool {
 	default:
 		return false
 	}
+}
+
+// currentAttemptSeq reports the sequence number of the current
+// attempt (0 if none has started). Used by the shutdown sweep to
+// tell whether a retry sequence already ran, so a second join
+// does not signal a third Kind.Stop call.
+func (op *stopOperation) currentAttemptSeq() int {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	if op.current == nil {
+		return 0
+	}
+	return op.current.seq
 }
 
 // stopOperation is the single background teardown owner for one
@@ -304,14 +317,20 @@ func (m *Manager) ensureStopOperation(id string, generation uint64, handle Handl
 // arriving during an attempt all wait on that same attempt and
 // never trigger a retry by themselves.
 func (m *Manager) joinStopOperation(op *stopOperation) error {
-	return m.joinStopOperationBounded(op)
+	return m.joinStopOperationBounded(op, m.stopWaitBound, 1)
 }
 
-func (m *Manager) joinStopOperationBounded(op *stopOperation) error {
-	bound := m.stopWaitBound
+// joinStopOperationBounded joins the stopOperation's current
+// attempt. maxSignals caps how many retryCh signals this join
+// may send: once the cap is reached, a failed attempt's error is
+// returned instead of spawning another sequence, so the number
+// of Kind.Stop calls stays bounded by the caller rather than by
+// the wait bound. All current callers pass 1.
+func (m *Manager) joinStopOperationBounded(op *stopOperation, bound time.Duration, maxSignals int) error {
 	if bound <= 0 {
 		bound = time.Second
 	}
+	signals := 0
 	timer := time.NewTimer(bound)
 	defer timer.Stop()
 	waitDone := func(done <-chan struct{}) (bool, error) {
@@ -357,6 +376,11 @@ func (m *Manager) joinStopOperationBounded(op *stopOperation) error {
 			}
 			return nil
 		}
+		if signals >= maxSignals {
+			op.mu.Unlock()
+			return cur.err
+		}
+		signals++
 		w := make(chan struct{})
 		op.waiters = append(op.waiters, w)
 		op.mu.Unlock()
@@ -391,8 +415,10 @@ func (m *Manager) waitFirstAttempt(op *stopOperation) error {
 
 // waitFirstAttemptBounded is the public-call wait on the first
 // attempt: timeout returns ErrStopInProgress, the owner continues.
-func (m *Manager) waitFirstAttemptBounded(op *stopOperation) error {
-	bound := m.stopWaitBound
+// The bound is a parameter (public paths pass m.stopWaitBound;
+// shutdown passes the remaining shared deadline) so the wait
+// machinery stays single-sourced.
+func (m *Manager) waitFirstAttemptBounded(op *stopOperation, bound time.Duration) error {
 	if bound <= 0 {
 		bound = time.Second
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -109,51 +110,54 @@ func postInstance(t *testing.T, h func(http.ResponseWriter, *http.Request), path
 // ok=true forever (Reset had no production caller), so this fails red if any
 // of the dropScopeState calls is removed.
 func TestHandleInstanceStopClearsScopeTrackers(t *testing.T) {
+	// Start real instances so each has an in-memory handle: a seeded
+	// running record with no handle is no longer a successful Stop
+	// (issue #142 ErrInstanceNotRunning), so this wiring test must
+	// exercise the live-handle path it was written against.
 	srv := newScopeResetServer(t, store.State{
 		Version: 1,
 		Worktrees: []store.ManagedWorktree{
 			{ID: "wt1", Name: "wt1", Path: t.TempDir()},
 		},
-		Instances: []store.ManagedInstance{
-			managedTestInstance("oc-stop", "opencode-web", "/wt", "running", nil),
-			managedTestInstance("dsh-stop", store.KindDsh, "/wt", "running", nil),
-			managedTestInstance("oc-keep", "opencode-web", "/wt", "running", nil),
-		},
 	})
 
-	// Record on both trackers, plus the untouched neighbour.
-	srv.ocScope.Record("oc-stop", opencode_web.ScopeState{Scope: opencode_web.ScopeOutOfScope, Directory: "/elsewhere"})
-	srv.dshScope.Record("dsh-stop", dsh_web.ScopeState{Scope: dsh_web.ScopeOutOfScope, Directory: "/elsewhere"})
-	srv.ocScope.Record("oc-keep", opencode_web.ScopeState{Scope: opencode_web.ScopeOutOfScope, Directory: "/kept"})
+	ocStopID := startKindInstance(t, srv.instanceMgr, "opencode-web")
+	dshStopID := startKindInstance(t, srv.instanceMgr, store.KindDsh)
+	ocKeepID := startKindInstance(t, srv.instanceMgr, "opencode-web")
 
-	if _, ok := srv.ocScope.Get("oc-stop"); !ok {
+	// Record on both trackers, plus the untouched neighbour.
+	srv.ocScope.Record(ocStopID, opencode_web.ScopeState{Scope: opencode_web.ScopeOutOfScope, Directory: "/elsewhere"})
+	srv.dshScope.Record(dshStopID, dsh_web.ScopeState{Scope: dsh_web.ScopeOutOfScope, Directory: "/elsewhere"})
+	srv.ocScope.Record(ocKeepID, opencode_web.ScopeState{Scope: opencode_web.ScopeOutOfScope, Directory: "/kept"})
+
+	if _, ok := srv.ocScope.Get(ocStopID); !ok {
 		t.Fatal("precondition: opencode state was not recorded")
 	}
-	if _, ok := srv.dshScope.Get("dsh-stop"); !ok {
+	if _, ok := srv.dshScope.Get(dshStopID); !ok {
 		t.Fatal("precondition: dsh state was not recorded")
 	}
 
-	w := postInstance(t, srv.handleInstanceStop, "/api/instances/stop", `{"id":"oc-stop"}`)
+	w := postInstance(t, srv.handleInstanceStop, "/api/instances/stop", fmt.Sprintf(`{"id":%q}`, ocStopID))
 	if w.Code != http.StatusOK {
-		t.Fatalf("stop oc-stop: status %d, want 200 (%s)", w.Code, w.Body.String())
+		t.Fatalf("stop %s: status %d, want 200 (%s)", ocStopID, w.Code, w.Body.String())
 	}
-	if _, ok := srv.ocScope.Get("oc-stop"); ok {
-		t.Error("opencode tracker still holds oc-stop after Stop")
+	if _, ok := srv.ocScope.Get(ocStopID); ok {
+		t.Error("opencode tracker still holds ocStop after Stop")
 	}
 
-	w = postInstance(t, srv.handleInstanceStop, "/api/instances/stop", `{"id":"dsh-stop"}`)
+	w = postInstance(t, srv.handleInstanceStop, "/api/instances/stop", fmt.Sprintf(`{"id":%q}`, dshStopID))
 	if w.Code != http.StatusOK {
-		t.Fatalf("stop dsh-stop: status %d, want 200 (%s)", w.Code, w.Body.String())
+		t.Fatalf("stop %s: status %d, want 200 (%s)", dshStopID, w.Code, w.Body.String())
 	}
-	if _, ok := srv.dshScope.Get("dsh-stop"); ok {
-		t.Error("dsh tracker still holds dsh-stop after Stop")
+	if _, ok := srv.dshScope.Get(dshStopID); ok {
+		t.Error("dsh tracker still holds dshStop after Stop")
 	}
 
 	// The third instance was never touched — its warning must survive, which
 	// is what makes the two clears above a targeted delete rather than a
 	// coincidental empty map.
-	if _, ok := srv.ocScope.Get("oc-keep"); !ok {
-		t.Error("untouched instance oc-keep lost its scope state")
+	if _, ok := srv.ocScope.Get(ocKeepID); !ok {
+		t.Error("untouched instance ocKeep lost its scope state")
 	}
 }
 

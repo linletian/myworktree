@@ -252,7 +252,7 @@ myworktree instance start --worktree <worktreeId> --tag <tagId>
 myworktree instance start --worktree <worktreeId> --cmd "echo hello && ls"
 myworktree instance start --worktree <worktreeId>  # 启动一个可交互 shell instance
 myworktree instance list
-myworktree instance stop <instanceId>
+myworktree instance stop <instanceId>  # 仅限已结束的记录；停止运行中的实例请走 daemon（HTTP/MCP）
 
 # config（每进程客户端 Token；daemonID 见启动输出）
 mw config                                             # 交互式引导；选择明确的 daemon 目标

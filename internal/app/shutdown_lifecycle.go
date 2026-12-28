@@ -17,7 +17,7 @@ package app
 //  3. New requests are refused and in-flight ORDINARY requests get the
 //     existing 5-second bound (httpSrv.Shutdown). Portal.Stop runs CONCURRENTLY
 //     with it, so the two 5-second bounds cannot stack into 10.
-//  4. Every background loop is joined (dsh instances, session watch, samplers).
+//  4. Every background loop is joined (dsh/opencode-web instances, session watch, samplers).
 //  5. Only then the token file decision: a clean shutdown deletes THIS
 //     daemon's own file (config.DeleteProcessAuth(daemonID), and only when
 //     New() actually initialized it — processAuthFileReady). A shutdown error
@@ -174,14 +174,18 @@ func (s *Server) shutdownSequence() {
 		}()
 	}
 
-	// 4. dsh instances first among the loops (behavior parity with tty
-	//    instances, which die when their PTY hangs up): their SSE connections
-	//    then close, so the HTTP servers above shut down promptly. The session
-	//    watch and the two samplers are joined on the same contract as before
-	//    T12b — Shutdown returning is the proof no tick survives it. None of
-	//    them reads a token file.
+	// 4. Web-kind instances before the loops: dsh first (behavior parity
+	//    with tty instances, which die when their PTY hangs up) so its SSE
+	//    connections close and the HTTP servers above shut down promptly,
+	//    then opencode-web, whose `opencode serve` child is a plain
+	//    exec.Command with no parent-death link and would otherwise outlive
+	//    the daemon as an orphan (issue #142). The session watch and the
+	//    two samplers are joined on the same contract as before T12b —
+	//    Shutdown returning is the proof no tick survives it. None of them
+	//    reads a token file.
 	if s.instanceMgr != nil {
 		s.instanceMgr.StopAllKind(store.KindDsh)
+		s.instanceMgr.StopAllKind(store.KindOpencode)
 	}
 	if s.dshWatch != nil {
 		s.dshWatch.Stop()

@@ -141,6 +141,7 @@ const (
 	KindPTY      = "pty"
 	KindReasonix = "reasonix"
 	KindDsh      = "dsh-web"
+	KindOpencode = "opencode-web"
 )
 
 // ManagedInstance is the persisted record for one running (or
