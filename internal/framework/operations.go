@@ -161,7 +161,7 @@ func (m *Manager) stopStartOperation(op *startOperation) error {
 		// signal (PLAN §2.3: only an explicit Stop retry after a
 		// failed attempt starts the next sequence).
 		if sop := m.lookupStop(op.id); sop != nil {
-			return m.waitFirstAttemptBounded(sop)
+			return m.waitFirstAttemptBounded(sop, m.stopWaitBound)
 		}
 		if inst, gerr := m.Get(op.id); gerr == nil {
 			if st, perr := ParseStatus(inst.Status); perr == nil && st == StatusStopping {
@@ -177,7 +177,7 @@ func (m *Manager) stopStartOperation(op *startOperation) error {
 					if serr != nil {
 						return serr
 					}
-					return m.waitFirstAttemptBounded(sop)
+					return m.waitFirstAttemptBounded(sop, m.stopWaitBound)
 				}
 				if !intent.IsValid() {
 					// op.done closed (no late handle can still come from
@@ -304,11 +304,10 @@ func (m *Manager) ensureStopOperation(id string, generation uint64, handle Handl
 // arriving during an attempt all wait on that same attempt and
 // never trigger a retry by themselves.
 func (m *Manager) joinStopOperation(op *stopOperation) error {
-	return m.joinStopOperationBounded(op)
+	return m.joinStopOperationBounded(op, m.stopWaitBound)
 }
 
-func (m *Manager) joinStopOperationBounded(op *stopOperation) error {
-	bound := m.stopWaitBound
+func (m *Manager) joinStopOperationBounded(op *stopOperation, bound time.Duration) error {
 	if bound <= 0 {
 		bound = time.Second
 	}
@@ -391,8 +390,10 @@ func (m *Manager) waitFirstAttempt(op *stopOperation) error {
 
 // waitFirstAttemptBounded is the public-call wait on the first
 // attempt: timeout returns ErrStopInProgress, the owner continues.
-func (m *Manager) waitFirstAttemptBounded(op *stopOperation) error {
-	bound := m.stopWaitBound
+// The bound is a parameter (public paths pass m.stopWaitBound;
+// shutdown passes the remaining shared deadline) so the wait
+// machinery stays single-sourced.
+func (m *Manager) waitFirstAttemptBounded(op *stopOperation, bound time.Duration) error {
 	if bound <= 0 {
 		bound = time.Second
 	}

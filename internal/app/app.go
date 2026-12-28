@@ -3203,8 +3203,10 @@ func (s *Server) stopGateRejectsTerminal(w http.ResponseWriter, id string) bool 
 // a stop still in progress is a structured 409 (record stays
 // stopping, background owner continues); an invalid lifecycle
 // transition race is also a structured 409 invalid_instance_state
-// (never a bare 400 that would surface as a frontend alert). Other
-// errors (driver Kind.Stop failure, legacy not-found) stay legacy 400.
+// (never a bare 400 that would surface as a frontend alert); a live
+// record with no in-memory handle is a structured 409
+// instance_not_running (nothing was signalled). Other errors
+// (driver Kind.Stop failure, legacy not-found) stay legacy 400.
 func (s *Server) writeStopError(w http.ResponseWriter, id string, err error) {
 	// A replaced alias is 410 before any other classification: the
 	// current instance must never be stopped through the alias, and
@@ -3217,6 +3219,19 @@ func (s *Server) writeStopError(w http.ResponseWriter, id string, err error) {
 	var invalid *framework.InvalidInstanceStateError
 	if errors.As(err, &invalid) {
 		writeInvalidInstanceState(w, invalid)
+		return
+	}
+	if errors.Is(err, framework.ErrInstanceNotRunning) {
+		// Live record with no in-memory handle (issue #142): no
+		// process was signalled, so this is a structured 409, not a
+		// success and not a driver 400.
+		status := ""
+		if inst, gerr := s.instanceMgr.Get(id); gerr == nil {
+			status = inst.Status
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "instance_not_running", "id": id, "status": status,
+		})
 		return
 	}
 	if errors.Is(err, framework.ErrStopInProgress) {

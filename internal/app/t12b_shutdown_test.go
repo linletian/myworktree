@@ -811,3 +811,34 @@ func TestT12bSecondStartFailureKeepsRunningDaemonsFile(t *testing.T) {
 		t.Fatal("the clean Shutdown of the first Start must still remove the file")
 	}
 }
+
+// Issue #142 §6: graceful Shutdown must stop opencode-web instances
+// too, not only dsh-web. The opencode `serve` child is a plain
+// exec.Command with no parent-death link, so without an explicit
+// StopAllKind it outlives the daemon as an orphan.
+func TestT12bShutdownStopsOpencodeAndDshInstances(t *testing.T) {
+	dshKind := &gateStubKind{name: store.KindDsh}
+	ocKind := &gateStubKind{name: store.KindOpencode}
+	h := t12bAssembledServer(t, dshKind, ocKind)
+
+	dshID := startKindInstance(t, h.mgr, store.KindDsh)
+	ocID := startKindInstance(t, h.mgr, store.KindOpencode)
+
+	h.srv.Shutdown()
+
+	if got := dshKind.stops(); got == 0 {
+		t.Fatal("Shutdown made no Kind.Stop call for the dsh-web instance")
+	}
+	if got := ocKind.stops(); got == 0 {
+		t.Fatal("Shutdown made no Kind.Stop call for the opencode-web instance")
+	}
+	for _, id := range []string{dshID, ocID} {
+		got, err := h.mgr.Get(id)
+		if err != nil {
+			t.Fatalf("Get(%s) after Shutdown: %v", id, err)
+		}
+		if got.Status != framework.StatusStopped.String() {
+			t.Fatalf("instance %s status=%q after Shutdown, want stopped", id, got.Status)
+		}
+	}
+}

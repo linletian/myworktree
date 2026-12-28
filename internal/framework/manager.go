@@ -29,6 +29,15 @@ const MainWorktreeID = "__main__"
 // ErrInstanceNotFound is returned by Get / Stop / Tail / etc. when the supplied id does not match any instance.
 var ErrInstanceNotFound = errors.New("unknown instance id")
 
+// ErrInstanceNotRunning is returned by Stop when the record is in a
+// live state (running/unhealthy, or a status that fails to parse)
+// but this daemon holds no in-memory handle for it: there is
+// nothing to signal, and reporting success would mask a lost
+// handle (issue #142). Terminal records stay idempotently nil;
+// `stopping`/`starting` handleless records keep their own typed
+// errors (ErrStopInProgress / InvalidInstanceStateError).
+var ErrInstanceNotRunning = errors.New("instance has no live handle")
+
 // ErrInstanceReplaced is the sentinel matched (via errors.Is) by
 // *InstanceReplacedError when an id is a replacement alias for a
 // current instance rather than a current instance itself.
@@ -797,7 +806,7 @@ func (m *Manager) Stop(id string) error {
 				if serr != nil {
 					return serr
 				}
-				return m.waitFirstAttemptBounded(sop)
+				return m.waitFirstAttemptBounded(sop, m.stopWaitBound)
 			}
 			return m.convergeParkedStoppingExit(id)
 		}
@@ -829,10 +838,13 @@ func (m *Manager) Stop(id string) error {
 			// no-op success; typed so the caller gets the status.
 			return &InvalidInstanceStateError{ID: id, Status: inst.Status}
 		default:
-			// running/unhealthy with no in-memory handle (e.g. a
-			// record seeded without a live process): nothing to
-			// signal; idempotent success as before.
-			return nil
+			// running/unhealthy (or an unparseable status) with no
+			// in-memory handle: nothing can be signalled, and a
+			// silent nil would claim success while a live process
+			// may still be outliving this daemon. Surface the
+			// handle loss instead (issue #142); terminal records
+			// above stay idempotent.
+			return fmt.Errorf("%w: %s", ErrInstanceNotRunning, id)
 		}
 	}
 	intent, _ := m.intentForStop(id)
@@ -862,7 +874,7 @@ func (m *Manager) Stop(id string) error {
 						if serr != nil {
 							return serr
 						}
-						return m.waitFirstAttemptBounded(sop)
+						return m.waitFirstAttemptBounded(sop, m.stopWaitBound)
 					}
 					return m.convergeParkedStoppingExit(id)
 				}
@@ -870,7 +882,7 @@ func (m *Manager) Stop(id string) error {
 				// retryCh; if its owner has not registered the operation
 				// yet, report bounded in-progress (structured 409).
 				if sop := m.lookupStop(id); sop != nil {
-					return m.waitFirstAttemptBounded(sop)
+					return m.waitFirstAttemptBounded(sop, m.stopWaitBound)
 				}
 				return ErrStopInProgress
 			}
@@ -889,7 +901,7 @@ claimed:
 		// The claimer reports the first attempt's outcome, bounded
 		// for public callers; later Stop calls arriving after a
 		// failure drive retries.
-		return m.waitFirstAttemptBounded(op)
+		return m.waitFirstAttemptBounded(op, m.stopWaitBound)
 	}
 	return m.joinStopOperation(op)
 }

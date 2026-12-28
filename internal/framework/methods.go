@@ -565,10 +565,24 @@ func (m *Manager) reconcileStaleToTerminal(id string) error {
 	})
 }
 
-// StopAllKind best-effort stops every in-memory running instance of
-// the given kind. Called on server shutdown for kinds whose processes
-// would otherwise outlive myworktree (dsh-web serve has no PTY to die
-// with). Kinds whose processes die with the server need no call.
+// StopAllKind stops every in-memory running instance of the given
+// kind. Called on server shutdown for kinds whose processes would
+// otherwise outlive myworktree (dsh-web serve has no PTY to die
+// with; opencode-web is a plain exec.Command with no parent-death
+// link). Kinds whose processes die with the server need no call.
+//
+// Shutdown must not inherit the public Stop wait bound (1s): a
+// driver teardown waits out its grace period and post-SIGKILL reap
+// bound inside the background stopOperation, so returning after
+// ErrStopInProgress would let the daemon exit and kill that owner
+// before SIGKILL is ever sent, leaving the child orphaned. Stops
+// are therefore issued concurrently (so every instance's teardown
+// window overlaps instead of serializing) under one shared
+// deadline from shutdownStopBound, and each stop is awaited on its
+// stopOperation's attempt — not on polling the store string — with
+// one explicit retry if the first attempt fails. Only a stop that
+// still has not terminalized by the shared deadline is logged and
+// abandoned.
 func (m *Manager) StopAllKind(kindName string) {
 	m.mu.Lock()
 	ids := make([]string, 0, len(m.running))
@@ -578,11 +592,68 @@ func (m *Manager) StopAllKind(kindName string) {
 		}
 	}
 	m.mu.Unlock()
+	deadline := time.Now().Add(m.shutdownStopBound())
+	var wg sync.WaitGroup
 	for _, id := range ids {
-		if err := m.Stop(id); err != nil {
-			m.logf("StopAllKind(%s): Stop(%s): %v", kindName, id, err)
-		}
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			if err := m.stopForShutdown(id, deadline); err != nil {
+				m.logf("StopAllKind(%s): Stop(%s): %v", kindName, id, err)
+			}
+		}(id)
 	}
+	wg.Wait()
+}
+
+// shutdownStopBound bounds the whole StopAllKind sweep (not each
+// instance): two driver grace periods plus slack for the
+// post-SIGKILL reap and the final persist retry, measured from
+// the start of the sweep so a slow first instance cannot hand a
+// fresh budget to every later one.
+func (m *Manager) shutdownStopBound() time.Duration {
+	grace := m.stopGraceSeconds
+	if grace <= 0 {
+		grace = 5
+	}
+	return time.Duration(2*grace)*time.Second + 5*time.Second
+}
+
+// stopForShutdown stops one instance under the shutdown deadline.
+// The first m.Stop walks the full initial gate and claim (and is
+// the only place a stopOperation is created). Whatever it returns,
+// the instance's stopOperation is then awaited against the
+// remaining deadline: waitFirstAttemptBounded only waits for the
+// current attempt's done channel and never signals retryCh, so
+// the first attempt is waited out exactly once. Only when it
+// has settled with a non-ErrStopInProgress error does one
+// joinStopOperationBounded signal the single retry sequence and
+// wait it out too. Strictly at most two Kind.Stop calls, and no
+// attempt is abandoned before its done channel closes or the
+// deadline passes. A nil op means Stop failed before any signal
+// (e.g. the initial stopping persist), so there is nothing to
+// join.
+func (m *Manager) stopForShutdown(id string, deadline time.Time) error {
+	err := m.Stop(id)
+	if err == nil {
+		return nil
+	}
+	op := m.lookupStop(id)
+	if op == nil {
+		return err
+	}
+	if errors.Is(err, ErrStopInProgress) {
+		// First attempt still in flight: wait it out with the
+		// remaining deadline without triggering a retry.
+		err = m.waitFirstAttemptBounded(op, time.Until(deadline))
+	}
+	if err == nil || errors.Is(err, ErrStopInProgress) || time.Now().After(deadline) {
+		// Success, first attempt still running at the deadline,
+		// or budget spent: never signal another sequence.
+		return err
+	}
+	// First attempt settled with an error: one explicit retry.
+	return m.joinStopOperationBounded(op, time.Until(deadline))
 }
 
 // cleanupKind releases kind-managed per-instance resources (see
