@@ -652,8 +652,9 @@ func (m *Manager) stopForShutdown(id string, deadline time.Time) error {
 		// or budget spent: never signal another sequence.
 		return err
 	}
-	// First attempt settled with an error: one explicit retry.
-	return m.joinStopOperationBounded(op, time.Until(deadline))
+	// First attempt settled with an error: exactly one explicit
+	// retry (joinStopOperationSingleRetry never re-signals).
+	return m.joinStopOperationSingleRetry(op, time.Until(deadline))
 }
 
 // cleanupKind releases kind-managed per-instance resources (see

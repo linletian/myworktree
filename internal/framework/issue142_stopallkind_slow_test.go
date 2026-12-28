@@ -253,3 +253,34 @@ func TestIssue142StopAllKindFastFailRetriesExactlyOnce(t *testing.T) {
 		t.Fatal("process still alive after StopAllKind returned")
 	}
 }
+
+// PR #202 review item 1: a driver whose Stop always fails must
+// not be re-signalled once per bound expiry. The sweep issues at
+// most two Kind.Stop calls (initial + one retry) per instance.
+func TestIssue142StopAllKindAlwaysFailingKindStopsAtMostTwice(t *testing.T) {
+	f := newIssue167Fixture(t)
+	f.kind.setStopErrors(
+		errors.New("simulated failure 1"),
+		errors.New("simulated failure 2"),
+		errors.New("simulated failure 3"),
+		errors.New("simulated failure 4"),
+	)
+
+	res := issue167Receive(t, f.startAsync(context.Background()), "start")
+	if res.Err != nil {
+		t.Fatalf("start: %v", res.Err)
+	}
+	id := res.Instance.ID
+	spawn, ok := f.kind.spawnCall(1)
+	if !ok {
+		t.Fatal("fixture Spawn call missing")
+	}
+	spawn.Ready.Close()
+	waitStoreStatus(t, f.mgr, id, StatusRunning.String())
+
+	f.mgr.StopAllKind(f.kind.name)
+
+	if got := f.kind.stopCount(); got > 2 {
+		t.Fatalf("Kind.Stop calls = %d, want at most 2 (initial + one retry)", got)
+	}
+}

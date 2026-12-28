@@ -369,6 +369,100 @@ func (m *Manager) joinStopOperationBounded(op *stopOperation, bound time.Duratio
 	}
 }
 
+// joinStopOperationSingleRetry waits for the current attempt to
+// settle, then — only if it failed — signals op.retryCh exactly
+// once and waits for that single retry attempt to settle, all
+// under one bound. Unlike joinStopOperationBounded it never
+// loops: a second failure is returned as-is instead of spawning
+// a third sequence, so a shutdown sweep issues at most one
+// retry per instance regardless of how small the bound is
+// relative to the driver's teardown time. (att.err is written
+// before close(att.done), so reading it after done closes is
+// safe without a lock.)
+func (m *Manager) joinStopOperationSingleRetry(op *stopOperation, bound time.Duration) error {
+	if bound <= 0 {
+		bound = time.Second
+	}
+	deadline := time.Now().Add(bound)
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	waitDone := func(done <-chan struct{}) (bool, error) {
+		select {
+		case <-done:
+			return true, nil
+		case <-timer.C:
+			return false, ErrStopInProgress
+		}
+	}
+	// Settle the current attempt without signalling a retry.
+	var firstErr error
+	for {
+		op.mu.Lock()
+		if op.doneClosed() {
+			op.mu.Unlock()
+			return nil
+		}
+		cur := op.current
+		if cur == nil {
+			w := make(chan struct{})
+			op.waiters = append(op.waiters, w)
+			op.mu.Unlock()
+			if ok, err := waitDone(w); !ok {
+				return err
+			}
+			continue
+		}
+		if !cur.isDone() {
+			op.mu.Unlock()
+			if ok, err := waitDone(cur.done); !ok {
+				return err
+			}
+			firstErr = cur.err
+		} else {
+			firstErr = cur.err
+			op.mu.Unlock()
+		}
+		break
+	}
+	if firstErr == nil {
+		if ok, err := waitDone(op.done); !ok {
+			return err
+		}
+		return nil
+	}
+	// Signal exactly one retry, then wait for that attempt only.
+	// The owner sets op.current before waking waiters, so once
+	// the waiter fires the retry attempt is the current one.
+	op.mu.Lock()
+	w := make(chan struct{})
+	op.waiters = append(op.waiters, w)
+	op.mu.Unlock()
+	select {
+	case op.retryCh <- struct{}{}:
+	default:
+	}
+	if ok, err := waitDone(w); !ok {
+		return err
+	}
+	for {
+		op.mu.Lock()
+		cur := op.current
+		if cur == nil {
+			op.mu.Unlock()
+			if time.Now().After(deadline) {
+				return ErrStopInProgress
+			}
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		op.mu.Unlock()
+		if ok, err := waitDone(cur.done); !ok {
+			return err
+		}
+		return cur.err
+	}
+}
+
 // waitFirstAttempt blocks until the first attempt of a freshly
 // claimed stopOperation finishes and returns its error. Used by the
 // Start owner reclaiming a late handle: it must not wait for a

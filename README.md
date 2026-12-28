@@ -257,7 +257,7 @@ myworktree instance start --worktree <worktreeId> --tag <tagId>
 myworktree instance start --worktree <worktreeId> --cmd "echo hello && ls"
 myworktree instance start --worktree <worktreeId>  # starts an interactive shell instance
 myworktree instance list
-myworktree instance stop <instanceId>
+myworktree instance stop <instanceId>  # terminal records only; stopping a live instance goes through the daemon (HTTP/MCP)
 
 # config (per-process client token; daemonID is shown by startup output)
 mw config                                             # interactive guide; choose an explicit daemon target
