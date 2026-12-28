@@ -625,10 +625,13 @@ func (m *Manager) shutdownStopBound() time.Duration {
 // the instance's stopOperation is then awaited against the
 // remaining deadline: waitFirstAttemptBounded only waits for the
 // current attempt's done channel and never signals retryCh, so
-// the first attempt is waited out exactly once. Only when it
+// the current attempt is waited out exactly once. Only when it
 // has settled with a non-ErrStopInProgress error does one
-// joinStopOperationBounded signal the single retry sequence and
-// wait it out too. Strictly at most two Kind.Stop calls, and no
+// maxSignals=1 join signal the single retry sequence and wait
+// it out too. The current attempt's seq guards the total: when
+// a stopOperation already existed, m.Stop's own join may have
+// consumed the retry signal already, in which case no further
+// join is issued. Strictly at most two Kind.Stop calls, and no
 // attempt is abandoned before its done channel closes or the
 // deadline passes. A nil op means Stop failed before any signal
 // (e.g. the initial stopping persist), so there is nothing to
@@ -643,18 +646,24 @@ func (m *Manager) stopForShutdown(id string, deadline time.Time) error {
 		return err
 	}
 	if errors.Is(err, ErrStopInProgress) {
-		// First attempt still in flight: wait it out with the
-		// remaining deadline without triggering a retry.
+		// Current attempt still in flight: wait it out with
+		// the remaining deadline without triggering a retry.
 		err = m.waitFirstAttemptBounded(op, time.Until(deadline))
 	}
 	if err == nil || errors.Is(err, ErrStopInProgress) || time.Now().After(deadline) {
-		// Success, first attempt still running at the deadline,
-		// or budget spent: never signal another sequence.
+		// Success, current attempt still running at the
+		// deadline, or budget spent: never signal another
+		// sequence.
 		return err
 	}
-	// First attempt settled with an error: exactly one explicit
-	// retry (joinStopOperationSingleRetry never re-signals).
-	return m.joinStopOperationSingleRetry(op, time.Until(deadline))
+	if op.currentAttemptSeq() >= 2 {
+		// A retry sequence already ran (e.g. m.Stop joined a
+		// pre-existing failed attempt): do not signal a third.
+		return err
+	}
+	// Current attempt settled with an error: exactly one
+	// explicit retry, capped at a single retryCh signal.
+	return m.joinStopOperationBounded(op, time.Until(deadline), 1)
 }
 
 // cleanupKind releases kind-managed per-instance resources (see

@@ -284,3 +284,45 @@ func TestIssue142StopAllKindAlwaysFailingKindStopsAtMostTwice(t *testing.T) {
 		t.Fatalf("Kind.Stop calls = %d, want at most 2 (initial + one retry)", got)
 	}
 }
+
+// PR #202 second review, item 1 (residue case): a failed
+// stopOperation already exists when the sweep starts. The sweep
+// must add at most one more Kind.Stop call, not loop until its
+// bound expires.
+func TestIssue142StopAllKindResidueFailedAttemptAddsAtMostOne(t *testing.T) {
+	f := newIssue167Fixture(t)
+	f.kind.setStopErrors(
+		errors.New("simulated failure 1"),
+		errors.New("simulated failure 2"),
+		errors.New("simulated failure 3"),
+		errors.New("simulated failure 4"),
+	)
+
+	res := issue167Receive(t, f.startAsync(context.Background()), "start")
+	if res.Err != nil {
+		t.Fatalf("start: %v", res.Err)
+	}
+	id := res.Instance.ID
+	spawn, ok := f.kind.spawnCall(1)
+	if !ok {
+		t.Fatal("fixture Spawn call missing")
+	}
+	spawn.Ready.Close()
+	waitStoreStatus(t, f.mgr, id, StatusRunning.String())
+
+	// First Stop fails fast: a failed stopOperation now exists and
+	// the owner is parked on retryCh.
+	if err := f.mgr.Stop(id); err == nil {
+		t.Fatal("first Stop unexpectedly succeeded")
+	}
+	if got := f.kind.stopCount(); got != 1 {
+		t.Fatalf("Kind.Stop calls after first Stop = %d, want 1", got)
+	}
+
+	f.mgr.StopAllKind(f.kind.name)
+
+	if got := f.kind.stopCount(); got > 2 {
+		t.Fatalf("Kind.Stop calls after sweep = %d, want at most 2 (residue attempt + one retry)", got)
+	}
+	_ = spawn // process legitimately stays alive: every attempt failed
+}
