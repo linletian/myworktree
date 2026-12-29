@@ -18,6 +18,7 @@ type Branch struct {
 
 type Cmd struct {
 	*exec.Cmd
+	ctx    context.Context
 	cancel context.CancelFunc
 }
 
@@ -58,7 +59,7 @@ func GitCommand(timeout time.Duration, gitRoot string, args ...string) *Cmd {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = gitRoot
-	return &Cmd{Cmd: cmd, cancel: cancel}
+	return &Cmd{Cmd: cmd, ctx: ctx, cancel: cancel}
 }
 
 func DefaultBranch(gitRoot string) string {
